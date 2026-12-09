@@ -13,8 +13,8 @@ crates/ocr-core/      # 核心引擎（不依赖 clap / Tauri，阶段 2 直接�
   src/prompt.rs       # §4 定稿 System / User Prompt
   src/ffmpeg.rs       # ffmpeg 发现、ffprobe 探针、单帧预览、硬解抽帧管道（含静默回退）
   src/dedup.rs        # Otsu+前景 IoU（MAD 对照）、空白帧过滤、关键帧内存/磁盘切换与区间收集
-  src/stitch.rs       # 纵向拼图批次规划与编号映射（渲染 stub）
-  src/vlm.rs          # 请求体构造、``` 剥离、id 集合严格校验（HTTP stub）
+  src/stitch.rs       # 纵向拼图：等比缩放 + 内置 5x7 点阵编号 + 4px 分隔线 + JPEG
+  src/vlm.rs          # OpenAI 兼容调用、信号量并发、429/网络退避、有界二分拆图
   src/store.rs        # manifest 原子写 / results.jsonl 追加 fsync / 半截行容忍
   src/srt.rs          # 时间轴合并、双语排版、UTF-8(BOM) 导出
   src/pipeline.rs     # 四段式流水线编排入口
@@ -53,7 +53,8 @@ cargo run -- probe movie.mkv
 
 - [x] 阶段 1 ①：workspace 骨架、CLI 参数（文档 §5 全量）、数据结构、Prompt 模板
 - [x] 阶段 1 ②：ffprobe 探针 + 单帧预览 + 硬解抽帧管道（自动回退 CPU）+ 去重/关键帧落盘
-- [ ] 阶段 1 ③：纵向拼图、VLM 并发与退避、二分拆图、端到端基准
+- [x] 阶段 1 ③：纵向拼图、VLM 并发/退避/二分拆图、原子 manifest 与 JSONL 续跑、SRT 导出
+- [ ] 阶段 1 ④：pipeline 串联 + 8 类测试集基准（CER/Token/耗时）
 
 ## 本地测试用 FFmpeg（不入库）
 

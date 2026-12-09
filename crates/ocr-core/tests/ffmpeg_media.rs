@@ -191,10 +191,14 @@ fn dedup_and_keyframe_collection_end_to_end() {
 
     for frame in &frames {
         let gray = GrayFrame::from_rgb24(&frame.data, frame.width, frame.height).expect("转灰度");
-        let verdict = stream.push(gray.clone());
+        let verdict = stream.push(gray.clone(), frame.timestamp_ms);
         last_ts = frame.timestamp_ms;
-        if verdict.verdict == FrameVerdict::NewSegment {
-            collector.start_segment(frame.timestamp_ms, &gray).unwrap();
+        match verdict.verdict {
+            FrameVerdict::NewSegment => {
+                collector.start_segment(frame.timestamp_ms, &gray).unwrap();
+            }
+            FrameVerdict::SegmentEnd => collector.close_segment(verdict.timestamp_ms),
+            FrameVerdict::Blank | FrameVerdict::Duplicate => {}
         }
     }
     collector.finish(last_ts + 500).unwrap();
@@ -211,7 +215,13 @@ fn dedup_and_keyframe_collection_end_to_end() {
         "start={}",
         entries[1].start_ms
     );
-    assert_eq!(entries[0].end_ms, entries[1].start_ms);
+    // 字幕 A 在进入空白段的时刻收口，而不是拉伸到下一句开头
+    assert!(
+        (1_800..=2_200).contains(&entries[0].end_ms),
+        "end={}",
+        entries[0].end_ms
+    );
+    assert!(entries[0].end_ms < entries[1].start_ms);
     assert!(entries[0].end_ms > entries[0].start_ms);
     // 图片可解码（内存或磁盘）
     for e in &entries {

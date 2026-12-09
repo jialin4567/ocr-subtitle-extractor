@@ -72,6 +72,8 @@ pub struct DedupConfig {
     pub mad_threshold: f32,
     /// 空白帧前景占比下限。
     pub min_fg_ratio: f32,
+    /// 连续多少帧空白才确认字幕结束（防单帧闪烁把一句拆碎）。
+    pub blank_hold: u32,
 }
 
 impl Default for DedupConfig {
@@ -81,6 +83,7 @@ impl Default for DedupConfig {
             iou_threshold: 0.80,
             mad_threshold: 0.02,
             min_fg_ratio: DEFAULT_MIN_FG_RATIO,
+            blank_hold: 2,
         }
     }
 }
@@ -222,6 +225,8 @@ pub fn decide(frame_index: u32, prev: &GrayFrame, cur: &GrayFrame, cfg: &DedupCo
 pub enum FrameVerdict {
     /// 空白帧：直接跳过，不作为关键帧。
     Blank,
+    /// 连续空白达到 `blank_hold`，字幕段在此刻（首帧空白时间）结束。
+    SegmentEnd,
     /// 与当前字幕段首帧重合，丢弃。
     Duplicate,
     /// 新字幕段开始，需保留为关键帧。
@@ -232,49 +237,80 @@ pub enum FrameVerdict {
 pub struct ScoredVerdict {
     pub verdict: FrameVerdict,
     pub score: f32,
+    /// 该判定对应的帧时间戳（`SegmentEnd` 为首个空白帧的时间）。
+    pub timestamp_ms: u64,
 }
 
 /// 有状态去重器：始终与「当前字幕段首帧」比较，避免动态背景中逐帧漂移。
 pub struct DedupStream {
     cfg: DedupConfig,
     anchor: Option<GrayFrame>,
+    blank_run: u32,
+    first_blank_ms: u64,
+    /// 当前字幕段是否已因确认空白而关闭。
+    closed: bool,
 }
 
 impl DedupStream {
     pub fn new(cfg: DedupConfig) -> Self {
-        Self { cfg, anchor: None }
+        Self {
+            cfg,
+            anchor: None,
+            blank_run: 0,
+            first_blank_ms: 0,
+            closed: false,
+        }
     }
 
     pub fn config(&self) -> DedupConfig {
         self.cfg
     }
 
-    pub fn push(&mut self, frame: GrayFrame) -> ScoredVerdict {
+    pub fn push(&mut self, frame: GrayFrame, timestamp_ms: u64) -> ScoredVerdict {
         if is_blank(&frame, self.cfg.min_fg_ratio) {
+            if self.blank_run == 0 {
+                self.first_blank_ms = timestamp_ms;
+            }
+            self.blank_run += 1;
             // 空白帧不更新锚点：防止字幕淡入淡出把同一句拆成多段。
+            let verdict = if !self.closed && self.blank_run >= self.cfg.blank_hold.max(1) {
+                self.closed = true;
+                self.anchor = None;
+                FrameVerdict::SegmentEnd
+            } else {
+                FrameVerdict::Blank
+            };
             return ScoredVerdict {
-                verdict: FrameVerdict::Blank,
+                verdict,
                 score: 0.0,
+                timestamp_ms: self.first_blank_ms,
             };
         }
-        let Some(anchor) = self.anchor.as_ref() else {
+
+        self.blank_run = 0;
+        if self.closed || self.anchor.is_none() {
             self.anchor = Some(frame);
+            self.closed = false;
             return ScoredVerdict {
                 verdict: FrameVerdict::NewSegment,
                 score: 1.0,
+                timestamp_ms,
             };
-        };
+        }
+        let anchor = self.anchor.as_ref().expect("anchor 已确认存在");
         let score = similarity(anchor, &frame, &self.cfg);
         if score >= self.cfg.similarity_threshold() {
             ScoredVerdict {
                 verdict: FrameVerdict::Duplicate,
                 score,
+                timestamp_ms,
             }
         } else {
             self.anchor = Some(frame);
             ScoredVerdict {
                 verdict: FrameVerdict::NewSegment,
                 score,
+                timestamp_ms,
             }
         }
     }
@@ -477,6 +513,13 @@ impl KeyframeCollector {
         }
     }
 
+    /// 字幕消失（连续空白确认）：以消除时刻收口当前段，避免把空白时间拉伸进上一句。
+    pub fn close_segment(&mut self, end_ms: u64) {
+        if let Some(id) = self.current.take() {
+            self.buffer.set_end(id, end_ms);
+        }
+    }
+
     /// 新字幕段开始：以上一段的 `end_ms` 收口，并保留当前帧。
     pub fn start_segment(&mut self, start_ms: u64, frame: &GrayFrame) -> Result<u32> {
         if self.finished {
@@ -567,19 +610,52 @@ mod tests {
     }
 
     #[test]
-    fn stream_keeps_anchor_across_blanks() {
+    fn stream_closes_segment_on_confirmed_blank() {
         let mut stream = DedupStream::new(DedupConfig::default());
         let a = bar_frame(40, 10, 4, 6);
-        assert_eq!(stream.push(a.clone()).verdict, FrameVerdict::NewSegment);
-        assert_eq!(stream.push(a.clone()).verdict, FrameVerdict::Duplicate);
-        assert_eq!(stream.push(bar_frame(40, 10, 0, 0)).verdict, FrameVerdict::Blank);
-        // 空白后同一句仍判重，不产生新段
-        assert_eq!(stream.push(a).verdict, FrameVerdict::Duplicate);
-        // 换位后是新段
-        assert_eq!(
-            stream.push(bar_frame(40, 10, 20, 6)).verdict,
-            FrameVerdict::NewSegment
-        );
+        let blank = bar_frame(40, 10, 0, 0);
+
+        assert_eq!(stream.push(a.clone(), 0).verdict, FrameVerdict::NewSegment);
+        assert_eq!(stream.push(a.clone(), 500).verdict, FrameVerdict::Duplicate);
+        // 第一帧空白只记为候选，不关闭
+        let v1 = stream.push(blank.clone(), 1000);
+        assert_eq!(v1.verdict, FrameVerdict::Blank);
+        // 连续第二帧空白确认字幕结束，end 回填为首个空白帧时间
+        let v2 = stream.push(blank.clone(), 1500);
+        assert_eq!(v2.verdict, FrameVerdict::SegmentEnd);
+        assert_eq!(v2.timestamp_ms, 1000);
+        // 空白后同句重新出现 → 新段（不并入旧段）
+        assert_eq!(stream.push(a, 2000).verdict, FrameVerdict::NewSegment);
+    }
+
+    #[test]
+    fn single_blank_flicker_does_not_fragment() {
+        let mut stream = DedupStream::new(DedupConfig::default());
+        let a = bar_frame(40, 10, 4, 6);
+        let blank = bar_frame(40, 10, 0, 0);
+        assert_eq!(stream.push(a.clone(), 0).verdict, FrameVerdict::NewSegment);
+        assert_eq!(stream.push(blank, 500).verdict, FrameVerdict::Blank);
+        assert_eq!(stream.push(a, 1000).verdict, FrameVerdict::Duplicate);
+    }
+
+    #[test]
+    fn collector_closes_at_blank_instead_of_next_segment() {
+        let dir = std::env::temp_dir().join(format!("ocr-kf-close-{}", std::process::id()));
+        let mut collector = KeyframeCollector::new(&dir);
+        let a = bar_frame(80, 20, 8, 16);
+        let b = bar_frame(80, 20, 40, 16);
+
+        collector.start_segment(1_000, &a).unwrap();
+        collector.close_segment(1_800);
+        collector.start_segment(5_000, &b).unwrap();
+        collector.finish(6_000).unwrap();
+
+        let entries = collector.entries();
+        assert_eq!(entries[0].start_ms, 1_000);
+        assert_eq!(entries[0].end_ms, 1_800, "空白段不应拉伸进上一句");
+        assert_eq!(entries[1].start_ms, 5_000);
+        assert_eq!(entries[1].end_ms, 6_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

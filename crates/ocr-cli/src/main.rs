@@ -3,6 +3,8 @@ mod cli;
 use clap::Parser;
 use cli::{ApiArgs, Cli, Command, ProbeArgs, RunArgs, SmokeArgs};
 use ocr_core::config::{ApiConfig, RunConfig};
+use ocr_core::stitch::StitchConfig;
+use ocr_core::vlm::{RetryConfig, VlmClient};
 use ocr_core::error::{OcrError, Result};
 use ocr_core::{ffmpeg, pipeline, prompt, vlm};
 
@@ -133,6 +135,47 @@ fn cmd_probe(args: ProbeArgs, tools: ffmpeg::FfmpegTools) -> Result<()> {
     Ok(())
 }
 
+fn cmd_smoke_send(args: &SmokeArgs, api: ApiConfig) -> Result<()> {
+    let Some(image) = &args.image else {
+        return Err(OcrError::Config("--send 需要 --image 指定拼图文件".into()));
+    };
+    api.validate()?;
+    let jpeg = std::fs::read(image)?;
+    if !jpeg.starts_with(&[0xFF, 0xD8]) {
+        return Err(OcrError::Config(format!(
+            "{} 不是 JPEG 拼图",
+            image.display()
+        )));
+    }
+    let client = VlmClient::new(api, RetryConfig::default(), StitchConfig::default())?;
+    println!("endpoint: {}\n发送 {args} 行的一次真实请求…", client.endpoint(), args = args.rows);
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| OcrError::Config(format!("初始化异步运行时失败：{e}")))?;
+    let result = rt.block_on(client.smoke(&jpeg, args.rows, args.mode))?;
+    println!(
+        "请求数 : {}\n耗时   : {} ms\ntokens : prompt={} completion={} total={}",
+        result.requests,
+        result.latency.as_millis(),
+        result.usage.prompt_tokens,
+        result.usage.completion_tokens,
+        result.usage.total_tokens
+    );
+    match (&result.parsed, &result.parse_error) {
+        (Some(resp), _) => println!("校验   : 通过，items={}（id 集合与 1..={} 完全一致）", resp.items.len(), args.rows),
+        (None, Some(err)) => println!("校验   : 失败（{}）", err),
+        _ => {}
+    }
+    println!("----- 模型原文（截断）-----\n{}", truncate_text(&result.content, 600));
+    Ok(())
+}
+
+fn truncate_text(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    format!("{}…", s.chars().take(max).collect::<String>())
+}
+
 fn cmd_smoke(args: SmokeArgs) -> Result<()> {
     if !(1..=200).contains(&args.rows) {
         return Err(OcrError::Config(format!(
@@ -141,8 +184,12 @@ fn cmd_smoke(args: SmokeArgs) -> Result<()> {
         )));
     }
     if let Some(img) = &args.image {
-        let bytes = vlm::check_image(img)?;
-        println!("拼图    : {} ({bytes} 字节)", img.display());
+        let meta = std::fs::metadata(img)
+            .map_err(|e| OcrError::Config(format!("拼图不可读 {}：{e}", img.display())))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(OcrError::Config(format!("拼图为空或不是文件：{}", img.display())));
+        }
+        println!("拼图    : {} ({} 字节)", img.display(), meta.len());
     } else {
         println!("拼图    : <未提供，仅渲染 Prompt>");
     }
@@ -153,7 +200,10 @@ fn cmd_smoke(args: SmokeArgs) -> Result<()> {
     }
 
     let api = merge_api(&args.api);
-    let body = vlm::build_chat_request(&api, args.rows, args.mode);
+    if args.send {
+        return cmd_smoke_send(&args, api);
+    }
+    let body = vlm::build_chat_request(&api, args.rows, args.mode, &[]);
     let endpoint = if api.base_url.trim().is_empty() {
         "<未设置>".to_string()
     } else {

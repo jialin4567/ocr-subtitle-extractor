@@ -96,15 +96,25 @@ impl TaskStore {
             .map_err(|e| OcrError::Store(format!("打开 {} 失败：{e}", path.display())))?;
         let mut records = Vec::new();
         let mut dropped = 0usize;
-        for line in BufReader::new(file).lines() {
-            let line = line?;
+        let lines: Vec<String> = BufReader::new(file)
+            .lines()
+            .collect::<std::io::Result<_>>()?;
+        let last_non_empty = lines.iter().rposition(|l| !l.trim().is_empty());
+        for (index, line) in lines.iter().enumerate() {
             let t = line.trim();
             if t.is_empty() {
                 continue;
             }
             match serde_json::from_str::<BatchRecord>(t) {
                 Ok(rec) => records.push(rec),
-                Err(_) => dropped += 1,
+                Err(e) => {
+                    dropped += 1;
+                    if Some(index) == last_non_empty {
+                        tracing::warn!(line = index + 1, error = %e, "丢弃崩溃遗留的半截末行，将重跑对应批次");
+                    } else {
+                        tracing::warn!(line = index + 1, error = %e, "丢弃损坏的 JSONL 行");
+                    }
+                }
             }
         }
         Ok((records, dropped))
@@ -141,6 +151,44 @@ mod tests {
                 image: "frames/000001.jpg".into(),
             }],
         )
+    }
+
+    #[test]
+    fn half_written_last_line_is_tolerated() {
+        let dir = std::env::temp_dir().join(format!("ocr-store-tail-{}", std::process::id()));
+        let store = TaskStore::open(&dir).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 18,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![SubtitleItem { id: 1, zh: "第一".into(), en: String::new() }],
+            })
+            .unwrap();
+        // 模拟崩溃：追加半截 JSON（无换行）
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(store.results_path())
+            .unwrap();
+        f.write_all(b"{\"batch_index\":1,\"first_id\":19,\"ite").unwrap();
+        f.sync_all().unwrap();
+
+        let (records, dropped) = store.load_results().unwrap();
+        assert_eq!(records.len(), 1, "已落盘批次必须保留");
+        assert_eq!(dropped, 1, "半截末行应被丢弃");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_is_renamed_from_tmp() {
+        let dir = std::env::temp_dir().join(format!("ocr-store-atomic-{}", std::process::id()));
+        let store = TaskStore::open(&dir).unwrap();
+        store.save_manifest(&sample_manifest()).unwrap();
+        assert!(store.manifest_path().is_file());
+        assert!(!dir.join("manifest.json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

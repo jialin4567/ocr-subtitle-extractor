@@ -1,20 +1,41 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant, SystemTime};
+
+use base64::Engine;
+use serde_json::Value;
 
 use crate::config::ApiConfig;
 use crate::error::{OcrError, Result};
 use crate::prompt;
-use crate::types::{OcrMode, OcrResponse, Roi};
+use crate::stitch::{self, SpriteRow, StitchConfig};
+use crate::types::{OcrMode, OcrResponse, Segment, SubtitleItem};
 
-/// 请求体构造：仅拼装 JSON，不发网络请求（本阶段用于 `smoke` 排雷）。
-pub fn build_chat_request(api: &ApiConfig, n: usize, mode: OcrMode) -> serde_json::Value {
+/// 失败行标记（文档要求：单条持续失败不阻塞整片）。
+pub const OCR_FAILED_MARKER: &str = "[OCR_FAILED]";
+
+// ---------------------------------------------------------------------------
+// 请求体
+// ---------------------------------------------------------------------------
+
+/// 构造一次视觉请求：系统/用户 Prompt + base64 JPEG data URL。
+pub fn build_chat_request(
+    api: &ApiConfig,
+    n: usize,
+    mode: OcrMode,
+    jpeg: &[u8],
+) -> serde_json::Value {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let data_url = format!("data:image/jpeg;base64,{b64}");
     let mut body = serde_json::json!({
         "model": api.model,
         "temperature": 0,
         "stream": false,
         "messages": [
             {"role": "system", "content": prompt::SYSTEM_PROMPT},
-            {"role": "user", "content": prompt::user_message(n, mode)},
+            {"role": "user", "content": [
+                {"type": "text", "text": prompt::user_message(n, mode)},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ]},
         ],
     });
     if api.json_object {
@@ -26,7 +47,10 @@ pub fn build_chat_request(api: &ApiConfig, n: usize, mode: OcrMode) -> serde_jso
 /// 剥离模型可能附带的 ```json 代码块包裹。
 pub fn strip_code_fence(raw: &str) -> &str {
     let t = raw.trim();
-    let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
+    let t = t
+        .strip_prefix("```json")
+        .or_else(|| t.strip_prefix("```"))
+        .unwrap_or(t);
     let t = t.trim_start_matches([' ', '\n', '\r']);
     t.strip_suffix("```").unwrap_or(t).trim()
 }
@@ -40,78 +64,907 @@ pub fn parse_ocr_response(raw: &str, expected_n: usize) -> Result<OcrResponse> {
     Ok(resp)
 }
 
-/// 等待下一步实现的网络客户端占位；阶段 1 骨架仅保证类型与 URL 契约稳定。
+// ---------------------------------------------------------------------------
+// 重试配置
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone)]
+pub struct RetryConfig {
+    /// 429 指数退避基准（文档 2s）。
+    pub rate_limit_base: Duration,
+    /// 429 最大重试次数（文档 5）。
+    pub rate_limit_max_retries: u32,
+    /// 网络/超时/5xx 退避基准（文档 1s，序列 1/2/4s）。
+    pub network_base: Duration,
+    /// 网络类最大重试次数（文档 3）。
+    pub network_max_retries: u32,
+    /// 指数退避抖动比例（文档 ±20%）。
+    pub jitter_ratio: f64,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            rate_limit_base: Duration::from_secs(2),
+            rate_limit_max_retries: 5,
+            network_base: Duration::from_secs(1),
+            network_max_retries: 3,
+            jitter_ratio: 0.2,
+        }
+    }
+}
+
+impl RetryConfig {
+    /// 单测/本地联调用：毫秒级退避，语义不变。
+    pub fn fast() -> Self {
+        Self {
+            rate_limit_base: Duration::from_millis(5),
+            rate_limit_max_retries: 5,
+            network_base: Duration::from_millis(2),
+            network_max_retries: 3,
+            jitter_ratio: 0.0,
+        }
+    }
+}
+
+/// `Retry-After` 解析：支持秒数与 HTTP-date；解析失败返回 `None`。
+pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let v = value.trim();
+    if let Ok(secs) = v.parse::<f64>() {
+        return Some(Duration::from_secs_f64(secs.max(0.0)));
+    }
+    let at = httpdate::parse_http_date(v).ok()?;
+    Some(at.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+fn jittered(base: Duration, ratio: f64) -> Duration {
+    if ratio <= 0.0 {
+        return base;
+    }
+    let seed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let rand = (seed % 10_000) as f64 / 10_000.0;
+    let factor = (1.0 - ratio) + 2.0 * ratio * rand;
+    base.mul_f64(factor.max(0.0))
+}
+
+// ---------------------------------------------------------------------------
+// 结果类型
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+impl Usage {
+    fn merge(&mut self, other: Usage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.total_tokens += other.total_tokens;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FailedRow {
+    pub global_id: u32,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub marker: &'static str,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BatchOutcome {
+    pub segments: Vec<Segment>,
+    pub failures: Vec<FailedRow>,
+    pub usage: Usage,
+    pub requests: u32,
+    pub latency: Duration,
+}
+
+/// 冒烟请求结果（`ocr smoke --send`）。
+#[derive(Debug, Clone)]
+pub struct SmokeResult {
+    pub content: String,
+    pub parsed: Option<OcrResponse>,
+    pub parse_error: Option<String>,
+    pub usage: Usage,
+    pub latency: Duration,
+    pub requests: u32,
+}
+
+// ---------------------------------------------------------------------------
+// 内部错误：区分是否可拆图
+// ---------------------------------------------------------------------------
+
+enum ChunkError {
+    /// 429 退避耗尽：不拆图，整批失败。
+    RateLimited(String),
+    /// 网络/超时/5xx 退避耗尽：整批失败。
+    Network(String),
+    /// 其他 HTTP 错误：整批失败。
+    Http(String),
+    /// JSON 或 id 集合错误：可二分拆图。
+    Parse(String),
+}
+
+/// 全片识别汇总（并发批次合并后）。
+#[derive(Debug, Clone, Default)]
+pub struct RecognizeReport {
+    pub segments: Vec<Segment>,
+    pub failures: Vec<FailedRow>,
+    pub usage: Usage,
+    pub requests: u32,
+    pub latency: Duration,
+    pub batches_total: usize,
+    /// 整批失败（429/网络耗尽）的批次与原因，不阻塞其余批次。
+    pub batch_errors: Vec<(u32, String)>,
+}
+
+/// OpenAI 兼容视觉客户端：`recognize_all` 内部用信号量控制并发（默认 4）。
+#[derive(Clone)]
 pub struct VlmClient {
-    pub api: ApiConfig,
+    http: reqwest::Client,
+    api: ApiConfig,
+    retry: RetryConfig,
+    stitch_cfg: StitchConfig,
 }
 
 impl VlmClient {
-    pub fn new(api: ApiConfig) -> Self {
-        Self { api }
+    pub fn new(api: ApiConfig, retry: RetryConfig, stitch_cfg: StitchConfig) -> Result<Self> {
+        api.validate()?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(api.timeout_secs.max(1)))
+            .build()
+            .map_err(|e| OcrError::Api(format!("构造 HTTP 客户端失败：{e}")))?;
+        Ok(Self {
+            http,
+            api,
+            retry,
+            stitch_cfg,
+        })
     }
 
     pub fn endpoint(&self) -> String {
         self.api.chat_completions_url()
     }
 
-    pub async fn recognize_batch(&self, _batch: &[PathBuf], _mode: OcrMode) -> Result<OcrResponse> {
-        // 下一步：reqwest + 信号量并发 + Retry-After / 指数退避 + 二分拆图。
-        Err(OcrError::NotImplemented("vlm::recognize_batch（HTTP 调用与退避）"))
+    /// 全片识别：按 `batch_size` 切批，用信号量限制并发；单批失败仅记录，不中断整片。
+    pub async fn recognize_all(
+        &self,
+        rows: &[SpriteRow],
+        mode: OcrMode,
+    ) -> Result<RecognizeReport> {
+        if rows.is_empty() {
+            return Ok(RecognizeReport::default());
+        }
+        let batch = self.stitch_cfg.batch_size.max(1);
+        let chunks: Vec<Vec<SpriteRow>> = rows.chunks(batch).map(<[SpriteRow]>::to_vec).collect();
+        let batches_total = chunks.len();
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            self.api.concurrency.max(1) as usize,
+        ));
+        let client = std::sync::Arc::new(self.clone());
+        let mut set = tokio::task::JoinSet::new();
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let semaphore = semaphore.clone();
+            let client = client.clone();
+            set.spawn(async move {
+                let _permit = semaphore.acquire_owned().await;
+                let result = client.recognize_batch(&chunk, mode).await;
+                (index, result)
+            });
+        }
+
+        let mut finished: Vec<(usize, Result<BatchOutcome>)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            let item = joined
+                .map_err(|e| OcrError::Api(format!("识别任务异常终止：{e}")))?;
+            finished.push(item);
+        }
+        finished.sort_by_key(|(index, _)| *index);
+
+        let mut report = RecognizeReport {
+            batches_total,
+            ..Default::default()
+        };
+        for (index, result) in finished {
+            match result {
+                Ok(outcome) => {
+                    report.segments.extend(outcome.segments);
+                    report.failures.extend(outcome.failures);
+                    report.usage.merge(outcome.usage);
+                    report.requests += outcome.requests;
+                    report.latency += outcome.latency;
+                }
+                Err(e) => {
+                    tracing::error!(batch = index, error = %e, "批次失败，继续后续批次");
+                    report.batch_errors.push((index as u32, e.to_string()));
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// 单批识别：内部按 `batch_size` 切分，并处理 429/网络重试与有界二分拆图。
+    pub async fn recognize_batch(&self, rows: &[SpriteRow], mode: OcrMode) -> Result<BatchOutcome> {
+        if rows.is_empty() {
+            return Ok(BatchOutcome::default());
+        }
+        let batch = self.stitch_cfg.batch_size.max(1);
+        let mut queue: VecDeque<Vec<SpriteRow>> =
+            rows.chunks(batch).map(<[SpriteRow]>::to_vec).collect();
+        let mut outcome = BatchOutcome::default();
+
+        while let Some(chunk) = queue.pop_front() {
+            let started = Instant::now();
+            match self.try_chunk(&chunk, mode, &mut outcome).await {
+                Ok(segments) => outcome.segments.extend(segments),
+                Err(ChunkError::Parse(reason)) => {
+                    if chunk.len() > 1 {
+                        // 有界二分：对半拆分，局部编号各自从 1 重新开始。
+                        let mid = chunk.len() / 2;
+                        let (left, right) = chunk.split_at(mid);
+                        queue.push_front(right.to_vec());
+                        queue.push_front(left.to_vec());
+                        tracing::warn!(
+                            reason,
+                            from = chunk.len(),
+                            "解析失败，触发二分拆图"
+                        );
+                    } else {
+                        let row = &chunk[0];
+                        outcome.failures.push(FailedRow {
+                            global_id: row.global_id,
+                            start_ms: row.start_ms,
+                            end_ms: row.end_ms,
+                            marker: OCR_FAILED_MARKER,
+                            reason,
+                        });
+                    }
+                }
+                Err(ChunkError::RateLimited(reason)) => {
+                    outcome.latency += started.elapsed();
+                    return Err(OcrError::Api(format!("429 退避耗尽（不拆图）：{reason}")));
+                }
+                Err(ChunkError::Network(reason)) => {
+                    outcome.latency += started.elapsed();
+                    return Err(OcrError::Api(format!("网络重试耗尽：{reason}")));
+                }
+                Err(ChunkError::Http(reason)) => {
+                    outcome.latency += started.elapsed();
+                    return Err(OcrError::Api(reason));
+                }
+            }
+            outcome.latency += started.elapsed();
+        }
+        Ok(outcome)
+    }
+
+    async fn try_chunk(
+        &self,
+        chunk: &[SpriteRow],
+        mode: OcrMode,
+        outcome: &mut BatchOutcome,
+    ) -> std::result::Result<Vec<Segment>, ChunkError> {
+        let sprite = stitch::render_sprite(chunk, &self.stitch_cfg)
+            .map_err(|e| ChunkError::Http(format!("拼图渲染失败：{e}")))?;
+        let n = chunk.len();
+        let (content, usage, requests) = self.send_chat(&sprite.jpeg, n, mode).await?;
+        outcome.usage.merge(usage);
+        outcome.requests += requests;
+
+        let parsed = parse_ocr_response(&content, n)
+            .map_err(|e| ChunkError::Parse(e.to_string()))?;
+
+        Ok(parsed
+            .items
+            .into_iter()
+            .zip(chunk)
+            .map(|(item, row)| Segment {
+                start_ms: row.start_ms,
+                end_ms: row.end_ms,
+                zh: item.zh,
+                en: item.en,
+            })
+            .collect())
+    }
+
+    /// 发送一次（含重试）请求，返回 (模型原文, usage, 实际请求数)。
+    async fn send_chat(
+        &self,
+        jpeg: &[u8],
+        n: usize,
+        mode: OcrMode,
+    ) -> std::result::Result<(String, Usage, u32), ChunkError> {
+        let body = build_chat_request(&self.api, n, mode, jpeg);
+        let url = self.endpoint();
+        let mut rate_attempt = 0u32;
+        let mut net_attempt = 0u32;
+        let mut requests = 0u32;
+
+        loop {
+            requests += 1;
+            let response = self
+                .http
+                .post(&url)
+                .bearer_auth(&self.api.api_key)
+                .json(&body)
+                .send()
+                .await;
+
+            match response {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.as_u16() == 429 {
+                        if rate_attempt >= self.retry.rate_limit_max_retries {
+                            return Err(ChunkError::RateLimited(format!(
+                                "已重试 {} 次",
+                                rate_attempt
+                            )));
+                        }
+                        let header = resp
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| parse_retry_after(v, SystemTime::now()));
+                        let delay = header.unwrap_or_else(|| {
+                            jittered(
+                                self.retry.rate_limit_base.mul_f64(2f64.powi(rate_attempt as i32)),
+                                self.retry.jitter_ratio,
+                            )
+                        });
+                        tracing::warn!(?delay, "收到 429，按 Retry-After/指数退避");
+                        tokio::time::sleep(delay).await;
+                        rate_attempt += 1;
+                        continue;
+                    }
+
+                    if status.is_server_error() {
+                        if net_attempt >= self.retry.network_max_retries {
+                            return Err(ChunkError::Network(format!("HTTP {status}")));
+                        }
+                        let delay = jittered(
+                            self.retry.network_base.mul_f64(2f64.powi(net_attempt as i32)),
+                            self.retry.jitter_ratio,
+                        );
+                        tracing::warn!(?delay, %status, "5xx，退避重试");
+                        tokio::time::sleep(delay).await;
+                        net_attempt += 1;
+                        continue;
+                    }
+
+                    let raw = resp
+                        .text()
+                        .await
+                        .map_err(|e| ChunkError::Network(format!("读取响应失败：{e}")))?;
+                    if !status.is_success() {
+                        return Err(ChunkError::Http(format!(
+                            "HTTP {status}：{}",
+                            truncate(&raw, 300)
+                        )));
+                    }
+                    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    let content = value["choices"][0]["message"]["content"]
+                        .as_str()
+                        .map(ToString::to_string)
+                        .ok_or_else(|| {
+                            ChunkError::Parse(format!(
+                                "响应缺少 choices[0].message.content：{}",
+                                truncate(&raw, 200)
+                            ))
+                        })?;
+                    let usage = usage_from(&value["usage"]);
+                    return Ok((content, usage, requests));
+                }
+                Err(e) => {
+                    if net_attempt >= self.retry.network_max_retries {
+                        return Err(ChunkError::Network(e.to_string()));
+                    }
+                    let delay = jittered(
+                        self.retry.network_base.mul_f64(2f64.powi(net_attempt as i32)),
+                        self.retry.jitter_ratio,
+                    );
+                    tracing::warn!(?delay, error = %e, "网络错误，退避重试");
+                    tokio::time::sleep(delay).await;
+                    net_attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// 冒烟：发一次真实请求并返回原文/解析结果/token 统计。
+    pub async fn smoke(&self, jpeg: &[u8], n: usize, mode: OcrMode) -> Result<SmokeResult> {
+        let body = build_chat_request(&self.api, n, mode, jpeg);
+        let started = Instant::now();
+        let mut requests = 0u32;
+        let mut rate_attempt = 0u32;
+        let mut net_attempt = 0u32;
+
+        let (content, usage) = loop {
+            requests += 1;
+            let resp = self
+                .http
+                .post(self.endpoint())
+                .bearer_auth(&self.api.api_key)
+                .json(&body)
+                .send()
+                .await;
+            match resp {
+                Ok(r) if r.status().as_u16() == 429 => {
+                    if rate_attempt >= self.retry.rate_limit_max_retries {
+                        return Err(OcrError::Api("429 退避耗尽".into()));
+                    }
+                    let header = r
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| parse_retry_after(v, SystemTime::now()));
+                    let delay = header.unwrap_or_else(|| {
+                        jittered(
+                            self.retry.rate_limit_base.mul_f64(2f64.powi(rate_attempt as i32)),
+                            self.retry.jitter_ratio,
+                        )
+                    });
+                    tokio::time::sleep(delay).await;
+                    rate_attempt += 1;
+                    continue;
+                }
+                Ok(r) if r.status().is_server_error() => {
+                    if net_attempt >= self.retry.network_max_retries {
+                        return Err(OcrError::Api(format!("HTTP {}", r.status())));
+                    }
+                    let delay = jittered(
+                        self.retry.network_base.mul_f64(2f64.powi(net_attempt as i32)),
+                        self.retry.jitter_ratio,
+                    );
+                    tokio::time::sleep(delay).await;
+                    net_attempt += 1;
+                    continue;
+                }
+                Ok(r) => {
+                    let status = r.status();
+                    let raw = r
+                        .text()
+                        .await
+                        .map_err(|e| OcrError::Api(format!("读取响应失败：{e}")))?;
+                    if !status.is_success() {
+                        return Err(OcrError::Api(format!(
+                            "HTTP {status}：{}",
+                            truncate(&raw, 300)
+                        )));
+                    }
+                    let value: Value = serde_json::from_str(&raw)
+                        .map_err(|e| OcrError::Api(format!("响应不是 JSON：{e}")))?;
+                    break (extract_content(&value)?, usage_from(&value["usage"]));
+                }
+                Err(e) => {
+                    if net_attempt >= self.retry.network_max_retries {
+                        return Err(OcrError::Api(format!("网络错误：{e}")));
+                    }
+                    let delay = jittered(
+                        self.retry.network_base.mul_f64(2f64.powi(net_attempt as i32)),
+                        self.retry.jitter_ratio,
+                    );
+                    tokio::time::sleep(delay).await;
+                    net_attempt += 1;
+                    continue;
+                }
+            }
+        };
+
+        let parsed = parse_ocr_response(&content, n);
+        let (parsed, parse_error) = match parsed {
+            Ok(v) => (Some(v), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        Ok(SmokeResult {
+            content,
+            parsed,
+            parse_error,
+            usage,
+            latency: started.elapsed(),
+            requests,
+        })
     }
 }
 
-/// 记录当前裁剪参数，供后续拼图/裁剪保持一致。
-#[derive(Debug, Clone, Copy)]
-pub struct CropRect {
-    pub roi: Roi,
+fn extract_content(value: &Value) -> Result<String> {
+    value["choices"][0]["message"]["content"]
+        .as_str()
+        .map(ToString::to_string)
+        .ok_or_else(|| OcrError::Api("响应缺少 choices[0].message.content".into()))
 }
 
-impl CropRect {
-    pub fn from_roi(roi: Roi) -> Self {
-        Self { roi }
+fn usage_from(value: &Value) -> Usage {
+    Usage {
+        prompt_tokens: value["prompt_tokens"].as_u64().unwrap_or(0),
+        completion_tokens: value["completion_tokens"].as_u64().unwrap_or(0),
+        total_tokens: value["total_tokens"].as_u64().unwrap_or(0),
     }
 }
 
-/// 便捷检查：本地图片文件存在且非空（smoke 前置校验）。
-pub fn check_image(path: &Path) -> Result<u64> {
-    let meta = std::fs::metadata(path).map_err(|e| {
-        OcrError::Config(format!("拼图文件不可读 {}：{e}", path.display()))
-    })?;
-    if !meta.is_file() || meta.len() == 0 {
-        return Err(OcrError::Config(format!(
-            "拼图文件为空或不是普通文件：{}",
-            path.display()
-        )));
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let t: String = s.chars().take(max).collect();
+        format!("{t}…")
     }
-    Ok(meta.len())
 }
 
-/// 可选：本地 ffmpeg 版本行（不依赖 ffmpeg 模块，避免循环）。
-pub fn ffmpeg_banner(bin: &Path) -> Option<String> {
-    let out = Command::new(bin).arg("-version").output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines().next().map(str::trim).map(ToString::to_string)
+/// 供调用方把 `[OCR_FAILED]` 行转成占位字幕段。
+pub fn failed_rows_to_segments(failures: &[FailedRow]) -> Vec<Segment> {
+    failures
+        .iter()
+        .map(|f| Segment {
+            start_ms: f.start_ms,
+            end_ms: f.end_ms,
+            zh: f.marker.to_string(),
+            en: String::new(),
+        })
+        .collect()
+}
+
+/// 兼容旧调用：仅做文本合并（保留给非 HTTP 场景）。
+pub fn merge_items(items: &[SubtitleItem], base_id: u32) -> Vec<SubtitleItem> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| SubtitleItem {
+            id: base_id + i as u32,
+            zh: item.zh.clone(),
+            en: item.en.clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
-    #[test]
-    fn fence_is_stripped() {
-        let raw = "```json\n{\"items\":[]}\n```";
-        assert_eq!(strip_code_fence(raw), "{\"items\":[]}");
+    fn api_for(base: &str) -> ApiConfig {
+        ApiConfig {
+            base_url: base.to_string(),
+            api_key: "test-key".into(),
+            model: "mock-vl".into(),
+            concurrency: 4,
+            timeout_secs: 10,
+            json_object: true,
+        }
+    }
+
+    struct MockServer {
+        base: String,
+        hits: Arc<AtomicUsize>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    /// 极简 HTTP mock：按请求序号与原始 body 决定响应。
+    async fn start_mock<F>(handler: F) -> MockServer
+    where
+        F: Fn(usize, &str) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let (headers_end, body_len) = loop {
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = find_headers_end(&buf) {
+                            let body_len = content_length(&buf[..pos]);
+                            break (pos, body_len);
+                        }
+                    };
+                    while buf.len() < headers_end + body_len {
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(&buf[headers_end..]).to_string();
+                    let index = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (status, headers, resp_body) = handler(index, &body);
+                    let mut out = format!(
+                        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        if status == 200 { "OK" } else { "ERR" },
+                        resp_body.len()
+                    );
+                    for (k, v) in headers {
+                        out.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    out.push_str("\r\n");
+                    out.push_str(&resp_body);
+                    let _ = stream.write_all(out.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        MockServer {
+            base: format!("http://{addr}"),
+            hits,
+            handle,
+        }
+    }
+
+    fn find_headers_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+    }
+
+    fn content_length(head: &[u8]) -> usize {
+        let text = String::from_utf8_lossy(head);
+        text.lines()
+            .find_map(|l| {
+                let l = l.to_ascii_lowercase();
+                l.strip_prefix("content-length:")
+                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+            })
+            .unwrap_or(0)
+    }
+
+    fn chat_response(items: &str, prompt_tokens: u64) -> String {
+        serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": format!("{{\"items\":{items}}}")}}],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": 7,
+                "total_tokens": prompt_tokens + 7
+            }
+        })
+        .to_string()
+    }
+
+    fn rows(count: usize, dir: &std::path::Path) -> Vec<SpriteRow> {
+        (0..count)
+            .map(|i| {
+                let path = dir.join(format!("r{i}.png"));
+                let mut img = image::RgbImage::from_pixel(160, 40, image::Rgb([0, 0, 0]));
+                for y in 10..30 {
+                    for x in 10..40 {
+                        img.put_pixel(x, y, image::Rgb([255, 255, 255]));
+                    }
+                }
+                img.save(&path).unwrap();
+                SpriteRow {
+                    global_id: 10 + i as u32,
+                    image: path,
+                    start_ms: i as u64 * 1000,
+                    end_ms: i as u64 * 1000 + 900,
+                }
+            })
+            .collect()
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-vlm-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn success_parses_items_and_usage() {
+        let server = start_mock(|_, body| {
+            let n = if body.contains("本批共 2 行") { 2 } else { 1 };
+            let items = if n == 2 {
+                r#"[{"id":1,"zh":"你好","en":""},{"id":2,"zh":"再见","en":""}]"#
+            } else {
+                r#"[{"id":1,"zh":"你好","en":""}]"#
+            };
+            (200, vec![], chat_response(items, 100))
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig { width: 480, label_width: 60, ..Default::default() },
+        )
+        .unwrap();
+        let rows = rows(2, &dir);
+        let outcome = client.recognize_batch(&rows, OcrMode::Bilingual).await.unwrap();
+        assert_eq!(outcome.segments.len(), 2);
+        assert_eq!(outcome.segments[0].zh, "你好");
+        assert_eq!(outcome.segments[0].start_ms, 0);
+        assert_eq!(outcome.failures.len(), 0);
+        assert_eq!(outcome.usage.total_tokens, 107);
+        assert_eq!(outcome.requests, 1);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_backs_off_without_splitting() {
+        let server = start_mock(|index, _body| {
+            if index <= 2 {
+                (429, vec![("Retry-After".into(), "0".into())], "{}".into())
+            } else {
+                let items = r#"[{"id":1,"zh":"一","en":""},{"id":2,"zh":"二","en":""}]"#;
+                (200, vec![], chat_response(items, 10))
+            }
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig { width: 480, label_width: 60, ..Default::default() },
+        )
+        .unwrap();
+        let rows = rows(2, &dir);
+        let outcome = client.recognize_batch(&rows, OcrMode::Bilingual).await.unwrap();
+        assert_eq!(outcome.segments.len(), 2);
+        // 若被拆图，请求数会明显多于 3
+        assert_eq!(outcome.requests, 3, "429 后不得拆图");
+        assert_eq!(server.hits.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_json_triggers_bounded_split() {
+        let server = start_mock(|index, body| {
+            if index == 1 {
+                (200, vec![], chat_response("not-json-at-all", 5))
+            } else {
+                let n = if body.contains("本批共 1 行") { 1 } else { 2 };
+                let items = if n == 1 {
+                    r#"[{"id":1,"zh":"单","en":""}]"#
+                } else {
+                    r#"[{"id":1,"zh":"甲","en":""},{"id":2,"zh":"乙","en":""}]"#
+                };
+                (200, vec![], chat_response(items, 5))
+            }
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig { width: 480, label_width: 60, ..Default::default() },
+        )
+        .unwrap();
+        let rows = rows(2, &dir);
+        let outcome = client.recognize_batch(&rows, OcrMode::Bilingual).await.unwrap();
+        assert_eq!(outcome.segments.len(), 2);
+        assert_eq!(outcome.requests, 3, "1 次整批 + 2 次半批");
+        assert_eq!(outcome.failures.len(), 0);
+        assert_eq!(outcome.segments[0].start_ms, 0);
+        assert_eq!(outcome.segments[1].start_ms, 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn id_mismatch_triggers_split() {
+        let server = start_mock(|index, _body| {
+            if index == 1 {
+                let bad = r#"[{"id":1,"zh":"甲","en":""},{"id":3,"zh":"乙","en":""}]"#;
+                (200, vec![], chat_response(bad, 5))
+            } else {
+                let one = r#"[{"id":1,"zh":"单","en":""}]"#;
+                (200, vec![], chat_response(one, 5))
+            }
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig { width: 480, label_width: 60, ..Default::default() },
+        )
+        .unwrap();
+        let rows = rows(2, &dir);
+        let outcome = client.recognize_batch(&rows, OcrMode::Bilingual).await.unwrap();
+        assert_eq!(outcome.requests, 3);
+        assert_eq!(outcome.segments.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn single_frame_failure_is_marked_and_does_not_abort() {
+        let server = start_mock(|_, _| (200, vec![], chat_response("oops", 3))).await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig { width: 480, label_width: 60, ..Default::default() },
+        )
+        .unwrap();
+        let rows = rows(1, &dir);
+        let outcome = client.recognize_batch(&rows, OcrMode::Bilingual).await.unwrap();
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(outcome.failures[0].marker, OCR_FAILED_MARKER);
+        assert_eq!(outcome.failures[0].global_id, 10);
+        assert_eq!(outcome.requests, 1, "单帧不再拆图");
+        let segs = failed_rows_to_segments(&outcome.failures);
+        assert_eq!(segs[0].zh, OCR_FAILED_MARKER);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recognize_all_aggregates_batches_in_order() {
+        let server = start_mock(|_, _| {
+            let items = r#"[{"id":1,"zh":"行","en":""}]"#;
+            (200, vec![], chat_response(items, 10))
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                batch_size: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(3, &dir);
+        let report = client.recognize_all(&rows, OcrMode::Bilingual).await.unwrap();
+        assert_eq!(report.batches_total, 3);
+        assert_eq!(report.segments.len(), 3);
+        assert_eq!(report.requests, 3);
+        assert_eq!(report.usage.total_tokens, 51);
+        assert!(report.batch_errors.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn request_has_two_messages_and_model() {
-        let api = ApiConfig {
-            model: "m".into(),
-            ..Default::default()
-        };
-        let v = build_chat_request(&api, 3, OcrMode::Zh);
-        assert_eq!(v["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(v["response_format"]["type"], "json_object");
+    fn retry_after_supports_seconds_and_http_date() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(parse_retry_after("3", now), Some(Duration::from_secs(3)));
+        assert_eq!(parse_retry_after("0", now), Some(Duration::ZERO));
+        let date = httpdate::fmt_http_date(now + Duration::from_secs(10));
+        let parsed = parse_retry_after(&date, now).unwrap();
+        assert!(parsed <= Duration::from_secs(10) && parsed >= Duration::from_secs(9));
+        assert_eq!(parse_retry_after("not-a-date", now), None);
+    }
+
+    #[test]
+    fn request_carries_data_url_and_json_mode() {
+        let api = ApiConfig { model: "m".into(), ..Default::default() };
+        let body = build_chat_request(&api, 2, OcrMode::Zh, &[0xFF, 0xD8, 0xFF]);
+        let url = body["messages"][1]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        assert!(url.starts_with("data:image/jpeg;base64,"));
+        assert_eq!(body["response_format"]["type"], "json_object");
     }
 }

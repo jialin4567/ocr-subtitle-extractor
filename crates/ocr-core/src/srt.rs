@@ -18,7 +18,58 @@ fn clean(s: &str) -> &str {
     s.trim()
 }
 
-/// 相邻同文本（忽略极个别标点差异 → 这里先做严格相等）且间隔 < 300ms 的合并。
+/// 比较用归一化：忽略空白与中英文标点，兼容“完全一致或仅差极个别标点”。
+fn normalize_for_compare(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && !is_punctuation(*c))
+        .collect()
+}
+
+fn is_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。'
+            | '！'
+            | '？'
+            | '、'
+            | '；'
+            | '：'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '（'
+            | '）'
+            | '《'
+            | '》'
+            | '…'
+            | '—'
+            | '·'
+            | ','
+            | '.'
+            | '!'
+            | '?'
+            | ';'
+            | ':'
+            | '"'
+            | '\''
+            | '('
+            | ')'
+            | '-'
+            | '~'
+    )
+}
+
+fn same_text(a: &Segment, b: &Segment) -> bool {
+    let zh_a = normalize_for_compare(&a.zh);
+    let zh_b = normalize_for_compare(&b.zh);
+    let en_a = normalize_for_compare(&a.en);
+    let en_b = normalize_for_compare(&b.en);
+    let has_text = !(zh_a.is_empty() && en_a.is_empty());
+    zh_a == zh_b && en_a == en_b && has_text
+}
+
+/// 相邻同文本且间隔 < 300ms 的合并（时间轴后处理统一收口）。
 pub fn merge_adjacent(segments: &mut Vec<Segment>) {
     if segments.len() < 2 {
         return;
@@ -26,9 +77,8 @@ pub fn merge_adjacent(segments: &mut Vec<Segment>) {
     let mut merged: Vec<Segment> = Vec::with_capacity(segments.len());
     for seg in segments.drain(..) {
         if let Some(last) = merged.last_mut() {
-            let same_text = clean(&last.zh) == clean(&seg.zh) && clean(&last.en) == clean(&seg.en);
             let gap = seg.start_ms.saturating_sub(last.end_ms);
-            if same_text && gap < MERGE_GAP_MS {
+            if same_text(last, &seg) && gap < MERGE_GAP_MS {
                 last.end_ms = last.end_ms.max(seg.end_ms);
                 continue;
             }
@@ -133,6 +183,32 @@ mod tests {
         merge_adjacent(&mut segs);
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].end_ms, 1500);
+    }
+
+    #[test]
+    fn punctuation_only_difference_merges_but_boundary_does_not() {
+        let mut segs = vec![
+            Segment { start_ms: 0, end_ms: 1000, zh: "你好，世界".into(), en: String::new() },
+            Segment { start_ms: 1299, end_ms: 1500, zh: "你好世界".into(), en: String::new() },
+            Segment { start_ms: 1800, end_ms: 1900, zh: "你好世界！".into(), en: String::new() },
+        ];
+        merge_adjacent(&mut segs);
+        // 第一条与第二条（间隔 299ms、仅标点差异）合并；第三条间隔 300ms 不合并
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].end_ms, 1500);
+        assert_eq!(segs[1].start_ms, 1800);
+    }
+
+    #[test]
+    fn bilingual_drops_missing_side_without_blank_line() {
+        let segs = vec![
+            Segment { start_ms: 0, end_ms: 500, zh: "中文".into(), en: String::new() },
+            Segment { start_ms: 600, end_ms: 900, zh: String::new(), en: "English".into() },
+        ];
+        let text = render_srt(&segs, ExportMode::Bilingual);
+        assert!(text.contains("1\n00:00:00,000 --> 00:00:00,500\n中文\n\n"), "{text}");
+        assert!(text.contains("2\n00:00:00,600 --> 00:00:00,900\nEnglish\n\n"), "{text}");
+        assert!(!text.contains("中文\n\nEnglish"));
     }
 
     #[test]

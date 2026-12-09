@@ -120,6 +120,9 @@ pub struct SmokeArgs {
     /// 仅打印 Prompt，不打印请求体
     #[arg(long)]
     pub prompt_only: bool,
+    /// 真实发起一次请求（需 --image 与 API 配置）
+    #[arg(long)]
+    pub send: bool,
     #[command(flatten)]
     pub api: ApiArgs,
 }

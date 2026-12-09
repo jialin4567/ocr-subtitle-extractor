@@ -1,14 +1,16 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use image::{Rgb, RgbImage};
 
 use crate::error::{OcrError, Result};
 use crate::types::FrameEntry;
 
-/// 拼图参数：每批 15~20 行（默认 18），宽度默认 1280，左侧编号 + 4px 分隔线。
+/// 拼图参数：每批 15~20 行（默认 18），总宽默认 1280，左侧编号 + 4px 分隔线。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StitchConfig {
     pub width: u32,
     pub batch_size: usize,
-    /// 左侧局部编号黑底白字区域的像素宽（随缩放比例适配）。
+    /// 左侧局部编号黑底白字区域宽度（总宽的一部分）。
     pub label_width: u32,
     pub separator_px: u32,
     pub jpeg_quality: u8,
@@ -24,6 +26,67 @@ impl Default for StitchConfig {
             jpeg_quality: 88,
         }
     }
+}
+
+impl StitchConfig {
+    /// 字幕内容区宽度（总宽减去编号列）。
+    pub fn content_width(&self) -> u32 {
+        self.width.saturating_sub(self.label_width).max(64)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.batch_size < 1 || self.batch_size > 20 {
+            return Err(OcrError::Config(format!(
+                "batch_size 应在 1~20，实际 {}",
+                self.batch_size
+            )));
+        }
+        if self.width < 256 || self.label_width + 64 > self.width {
+            return Err(OcrError::Config(format!(
+                "拼图宽度/编号列配置不合理：width={} label={}",
+                self.width, self.label_width
+            )));
+        }
+        if !(1..=100).contains(&self.jpeg_quality) {
+            return Err(OcrError::Config("JPEG 质量应在 1~100".into()));
+        }
+        Ok(())
+    }
+}
+
+/// 单行拼图源（已裁剪关键帧 + 全局 id）。
+#[derive(Debug, Clone)]
+pub struct SpriteRow {
+    pub global_id: u32,
+    pub image: PathBuf,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+impl SpriteRow {
+    pub fn from_entry(entry: &FrameEntry, task_dir: &Path) -> Self {
+        let image = if entry.image.is_absolute() {
+            entry.image.clone()
+        } else {
+            task_dir.join(&entry.image)
+        };
+        Self {
+            global_id: entry.id,
+            image,
+            start_ms: entry.start_ms,
+            end_ms: entry.end_ms,
+        }
+    }
+}
+
+/// 拼图产物：JPEG 字节 + 尺寸/行数/质量元信息。
+#[derive(Debug, Clone)]
+pub struct SpriteInfo {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub rows: usize,
+    pub quality: u8,
 }
 
 /// 全局帧区间 -> 每批 `(batch_index, frames)`。
@@ -44,45 +107,244 @@ pub fn label_for(local_index: usize, total: usize) -> String {
     format!("[{local_index:0width$}]")
 }
 
-/// 局部编号解码回全局 id 的映射说明：`global_id = batch.first_id + local - 1`。
+/// 局部编号解码回全局 id：`global_id = batch.first_id + local - 1`。
 pub fn global_id(first_id: u32, local_index: usize) -> u32 {
     first_id + local_index as u32 - 1
 }
 
-/// 单行拼图源（已裁剪关键帧 + 全局 id）。
-#[derive(Debug, Clone)]
-pub struct SpriteRow {
-    pub global_id: u32,
-    pub image: PathBuf,
-    pub start_ms: u64,
-    pub end_ms: u64,
+// ---------------------------------------------------------------------------
+// 内置 5x7 点阵字形（仅数字与方括号，零字体依赖）
+// ---------------------------------------------------------------------------
+
+fn glyph(ch: char) -> Option<[u8; 7]> {
+    let g = match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+        '3' => [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        _ => return None,
+    };
+    Some(g)
 }
 
-/// 拼图产物描述。
-#[derive(Debug, Clone)]
-pub struct SpriteBatch {
-    pub batch_index: u32,
-    pub first_id: u32,
-    pub last_id: u32,
-    pub rows: Vec<SpriteRow>,
-    pub output: PathBuf,
+const GLYPH_W: u32 = 5;
+const GLYPH_H: u32 = 7;
+const GLYPH_GAP: u32 = 1;
+
+fn text_units(text: &str) -> u32 {
+    let chars = text.chars().count() as u32;
+    if chars == 0 {
+        0
+    } else {
+        chars * (GLYPH_W + GLYPH_GAP) - GLYPH_GAP
+    }
 }
 
-/// 读取单帧图片为 RGB 图像（拼图输入）。
-pub fn load_frame(path: &std::path::Path) -> Result<image::RgbImage> {
+/// 在 `area` 内居中绘制点阵文本，返回是否至少绘制了一个字形。
+fn draw_text(
+    canvas: &mut RgbImage,
+    area_x: u32,
+    area_y: u32,
+    area_w: u32,
+    area_h: u32,
+    text: &str,
+    color: Rgb<u8>,
+) -> bool {
+    let units_w = text_units(text);
+    if units_w == 0 {
+        return false;
+    }
+    let units_h = GLYPH_H;
+    let scale_w = area_w.saturating_sub(8) / units_w.max(1);
+    let scale_h = area_h.saturating_sub(8) / units_h;
+    let scale = scale_w.min(scale_h).clamp(1, 8);
+    let text_w = units_w * scale;
+    let text_h = units_h * scale;
+    let mut x = area_x + area_w.saturating_sub(text_w) / 2;
+    let y = area_y + area_h.saturating_sub(text_h) / 2;
+    let mut drew = false;
+
+    for ch in text.chars() {
+        let Some(bits) = glyph(ch) else {
+            x += (GLYPH_W + GLYPH_GAP) * scale;
+            continue;
+        };
+        drew = true;
+        for (row, bits) in bits.iter().enumerate() {
+            for col in 0..GLYPH_W {
+                if bits & (1 << (GLYPH_W - 1 - col)) == 0 {
+                    continue;
+                }
+                let px = x + col * scale;
+                let py = y + row as u32 * scale;
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let (px, py) = (px + dx, py + dy);
+                        if px < canvas.width() && py < canvas.height() {
+                            canvas.put_pixel(px, py, color);
+                        }
+                    }
+                }
+            }
+        }
+        x += (GLYPH_W + GLYPH_GAP) * scale;
+    }
+    drew
+}
+
+// ---------------------------------------------------------------------------
+// 渲染
+// ---------------------------------------------------------------------------
+
+/// 等比缩放到目标宽度（高度按原比例取整，不拉伸）。
+fn scale_row(path: &Path, target_w: u32) -> Result<RgbImage> {
     let img = image::open(path)
-        .map_err(|e| OcrError::Media(format!("读取关键帧失败 {}：{e}", path.display())))?;
-    Ok(img.to_rgb8())
+        .map_err(|e| OcrError::Media(format!("读取关键帧失败 {}：{e}", path.display())))?
+        .to_rgb8();
+    if img.width() == 0 || img.height() == 0 {
+        return Err(OcrError::Media(format!(
+            "关键帧尺寸非法：{}",
+            path.display()
+        )));
+    }
+    let new_h = ((img.height() as f64 * target_w as f64) / img.width() as f64).round() as u32;
+    Ok(image::imageops::resize(
+        &img,
+        target_w,
+        new_h.max(2),
+        image::imageops::FilterType::Triangle,
+    ))
 }
 
-/// 阶段三：纵向拼图渲染（下一步实现编号绘制与分隔线）。
-pub fn render_sprite(_rows: &[SpriteRow], _cfg: &StitchConfig, _output: &PathBuf) -> Result<SpriteBatch> {
-    Err(OcrError::NotImplemented("stitch::render_sprite（纵向拼图与编号绘制）"))
+/// 纵向拼图：每行等比缩放 + 左侧 `[NN]` 编号 + 行间 4px 亮色分隔线。
+pub fn render_sprite(rows: &[SpriteRow], cfg: &StitchConfig) -> Result<SpriteInfo> {
+    cfg.validate()?;
+    if rows.is_empty() {
+        return Err(OcrError::Config("拼图行数为 0".into()));
+    }
+
+    let content_w = cfg.content_width();
+    let scaled: Vec<RgbImage> = rows
+        .iter()
+        .map(|r| scale_row(&r.image, content_w))
+        .collect::<Result<_>>()?;
+
+    let sep_total = cfg.separator_px * (rows.len().saturating_sub(1)) as u32;
+    let total_h: u32 = scaled.iter().map(|i| i.height()).sum::<u32>() + sep_total;
+    let mut canvas = RgbImage::from_pixel(cfg.width, total_h.max(1), Rgb([0, 0, 0]));
+
+    let sep_color = Rgb([255, 215, 0]);
+    let mut y = 0u32;
+    for (index, img) in scaled.iter().enumerate() {
+        let row_h = img.height();
+        // 内容区
+        for (row_y, row) in img.rows().enumerate() {
+            for (col_x, px) in row.enumerate() {
+                let x = cfg.label_width + col_x as u32;
+                if x < canvas.width() && y + (row_y as u32) < canvas.height() {
+                    canvas.put_pixel(x, y + row_y as u32, *px);
+                }
+            }
+        }
+        // 左侧编号（黑底白字）
+        draw_text(
+            &mut canvas,
+            0,
+            y,
+            cfg.label_width,
+            row_h,
+            &label_for(index + 1, rows.len()),
+            Rgb([255, 255, 255]),
+        );
+        y += row_h;
+
+        // 行间分隔线（最后一行不画）
+        if index + 1 < scaled.len() {
+            let h = cfg.separator_px.min(canvas.height().saturating_sub(y));
+            for dy in 0..h {
+                for x in 0..canvas.width() {
+                    canvas.put_pixel(x, y + dy, sep_color);
+                }
+            }
+            y += h;
+        }
+    }
+
+    let mut jpeg = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+        &mut jpeg,
+        cfg.jpeg_quality.clamp(1, 100),
+    );
+    encoder
+        .encode_image(&canvas)
+        .map_err(|e| OcrError::Media(format!("拼图 JPEG 编码失败：{e}")))?;
+
+    Ok(SpriteInfo {
+        jpeg,
+        width: canvas.width(),
+        height: canvas.height(),
+        rows: rows.len(),
+        quality: cfg.jpeg_quality,
+    })
+}
+
+/// 渲染并落盘（调试与冒烟测试）。
+pub fn render_sprite_to_file(
+    rows: &[SpriteRow],
+    cfg: &StitchConfig,
+    output: &Path,
+) -> Result<SpriteInfo> {
+    let info = render_sprite(rows, cfg)?;
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(output, &info.jpeg)?;
+    Ok(info)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-stitch-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_row_image(dir: &Path, name: &str, w: u32, h: u32, offset: u32) -> SpriteRow {
+        let mut img = RgbImage::from_pixel(w, h, Rgb([0, 0, 0]));
+        for y in 0..h / 2 {
+            for x in offset..(offset + w / 4).min(w) {
+                img.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        let path = dir.join(name);
+        img.save(&path).unwrap();
+        SpriteRow {
+            global_id: 1,
+            image: path,
+            start_ms: 0,
+            end_ms: 500,
+        }
+    }
 
     #[test]
     fn batches_are_chunked_in_order() {
@@ -105,5 +367,63 @@ mod tests {
         assert_eq!(label_for(1, 18), "[01]");
         assert_eq!(label_for(100, 120), "[100]");
         assert_eq!(global_id(19, 2), 20);
+    }
+
+    #[test]
+    fn sprite_geometry_is_exact_and_aspect_preserved() {
+        let dir = temp_dir("geom");
+        let rows: Vec<SpriteRow> = (0..3)
+            .map(|i| write_row_image(&dir, &format!("{i}.png"), 160, 40, 10 + i * 10))
+            .collect();
+        let cfg = StitchConfig {
+            width: 320,
+            label_width: 72,
+            separator_px: 4,
+            batch_size: 18,
+            jpeg_quality: 85,
+        };
+        let info = render_sprite(&rows, &cfg).unwrap();
+        let content_w = 320 - 72;
+        let row_h = ((40.0 * content_w as f64) / 160.0).round() as u32;
+        assert_eq!(info.width, 320);
+        assert_eq!(info.height, row_h * 3 + 4 * 2);
+        assert_eq!(info.rows, 3);
+        assert!(info.jpeg.starts_with(&[0xFF, 0xD8]));
+        assert!(info.jpeg.len() > 2_000);
+
+        let img = image::load_from_memory(&info.jpeg).unwrap().to_rgb8();
+        assert_eq!(img.dimensions(), (320, info.height));
+        // 分隔线为亮色（JPEG 压缩后允许轻微色偏）
+        let sep = img.get_pixel(160, row_h).0;
+        assert!(sep[0] > 200 && sep[1] > 180 && sep[2] < 90, "分隔线颜色异常：{sep:?}");
+        // 编号区有白色点阵
+        let white = (0..72)
+            .flat_map(|x| (0..row_h).map(move |y| (x, y)))
+            .filter(|(x, y)| img.get_pixel(*x, *y).0 == [255, 255, 255])
+            .count();
+        assert!(white > 10, "编号点阵像素过少：{white}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_writes_file_and_rejects_bad_config() {
+        let dir = temp_dir("file");
+        let rows = vec![write_row_image(&dir, "a.png", 160, 40, 8)];
+        let out = dir.join("out/sprite.jpg");
+        let info = render_sprite_to_file(&rows, &StitchConfig::default(), &out).unwrap();
+        assert!(out.is_file());
+        assert!(info.width == 1280);
+
+        let bad = StitchConfig { batch_size: 0, ..Default::default() };
+        assert!(render_sprite(&rows, &bad).is_err());
+        assert!(render_sprite(&[], &StitchConfig::default()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn label_text_never_exceeds_area() {
+        let mut canvas = RgbImage::from_pixel(40, 20, Rgb([0, 0, 0]));
+        assert!(draw_text(&mut canvas, 0, 0, 40, 20, &label_for(1, 9), Rgb([255, 255, 255])));
+        assert!(!draw_text(&mut canvas, 0, 0, 40, 20, "", Rgb([255, 255, 255])));
     }
 }
