@@ -1,23 +1,9 @@
-# Rust
-/target/
-**/*.rs.bk
-
-# 本地环境与密钥
+/target
+/tasks
 .env
-.env.*
-!.env.example
-
-# 任务目录（抽帧 / 拼图 / 断点续跑产物）
-/tasks/
-/tmp/
-*.tmp
-
-# 输出与测试产物
-/*.srt
-/samples/frames/
-
-# 编辑器 / 系统
-.idea/
-.vscode/
-.DS_Store
-Thumbs.db
+*.srt
+node_modules/
+apps/desktop/dist/*
+!apps/desktop/dist/index.html
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/

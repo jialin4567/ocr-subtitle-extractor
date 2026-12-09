@@ -58,6 +58,20 @@ cargo run -- probe movie.mkv
 - [x] 阶段 1 ③：纵向拼图、VLM 并发/退避/二分拆图、原子 manifest 与 JSONL 续跑、SRT 导出
 - [x] 阶段 1 ④：pipeline 串联（真断点续跑/取消/逐批 fsync）+ 端到端 CLI 测试
 - [ ] 阶段 1 ⑤：8 类测试集基准实测（CER / Token / 耗时）
+- [x] 阶段 2 ①：`apps/desktop` Tauri v2 工程、完整 Rust IPC 后端、样式 Token/IPC/Store 层
+
+## 桌面端（阶段 2）
+
+```bash
+source scripts/dev-env.sh          # 注入本地 webkit/gtk 依赖（不入库）
+cd apps/desktop
+npm install
+npm run build                      # tsc --noEmit + vite build
+npm run test                       # vitest
+npm run tauri dev                  # 需要 @tauri-apps/cli（下一步接入）
+cargo check --workspace --all-targets
+cargo test --workspace
+```
 
 ## 本地测试用 FFmpeg（不入库）
 

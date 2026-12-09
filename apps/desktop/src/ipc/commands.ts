@@ -1,0 +1,114 @@
+import { invoke } from "@tauri-apps/api/core";
+
+import type {
+  AspectRequest,
+  AspectWarningDto,
+  DetectFfmpegRequest,
+  DetectFfmpegResult,
+  EnqueueTasksRequest,
+  ExportLogsRequest,
+  LogPayload,
+  LogsRequest,
+  PreviewFrameDto,
+  PreviewFrameRequest,
+  ProbeVideoRequest,
+  RemoveTaskRequest,
+  ResumableTaskDto,
+  Settings,
+  SmokeRequest,
+  SmokeResultDto,
+  TaskDto,
+  TaskIdRequest,
+  VideoMetaDto,
+} from "./types";
+
+/** 浏览器开发模式下没有 Tauri 运行时，统一给出可读错误而不是崩溃。 */
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export class IpcNotAvailableError extends Error {
+  readonly code = "not_tauri";
+  readonly hint = "请通过 `npm run tauri dev` 启动桌面端，或在 Tauri 应用中使用。";
+
+  constructor() {
+    super("当前不在 Tauri 运行时中");
+    this.name = "IpcNotAvailableError";
+  }
+}
+
+function normalizeError(err: unknown): never {
+  if (err && typeof err === "object" && "code" in err && "message" in err) {
+    throw err;
+  }
+  const message = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
+  throw { code: "unknown", message } as { code: string; message: string };
+}
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    throw new IpcNotAvailableError();
+  }
+  try {
+    return await invoke<T>(cmd, args);
+  } catch (err) {
+    normalizeError(err);
+  }
+}
+
+export const detectFfmpeg = (req: DetectFfmpegRequest = {}) =>
+  call<DetectFfmpegResult>("detect_ffmpeg", { req });
+
+export const probeVideo = (req: ProbeVideoRequest) =>
+  call<VideoMetaDto>("probe_video", { req });
+
+export const extractPreview = (req: PreviewFrameRequest) =>
+  call<PreviewFrameDto>("extract_preview", { req });
+
+export const checkAspectRatios = (req: AspectRequest) =>
+  call<AspectWarningDto[]>("check_aspect_ratios", { req });
+
+export const loadSettings = () => call<Settings>("load_settings");
+
+export const saveSettings = (settings: Settings) =>
+  call<Settings>("save_settings", { settings });
+
+export const testConnection = (req: SmokeRequest) =>
+  call<SmokeResultDto>("test_connection", { req });
+
+export const listResumableTasks = () =>
+  call<ResumableTaskDto[]>("list_resumable_tasks");
+
+export const listTasks = () => call<TaskDto[]>("list_tasks");
+
+export const startTask = (req: EnqueueTasksRequest) =>
+  call<TaskDto[]>("start_task", { req });
+
+export const pauseTask = (req: TaskIdRequest) =>
+  call<TaskDto>("pause_task", { req });
+
+export const resumeTask = (req: TaskIdRequest) =>
+  call<TaskDto>("resume_task", { req });
+
+export const removeTask = (req: RemoveTaskRequest) =>
+  call<void>("remove_task", { req });
+
+export const getLogs = (req?: LogsRequest) =>
+  call<LogPayload[]>("get_logs", { req });
+
+export const clearLogs = () => call<void>("clear_logs");
+
+export const exportLogs = (req: ExportLogsRequest) =>
+  call<string>("export_logs", { req });
+
+export const openOutput = (req: TaskIdRequest) =>
+  call<void>("open_output", { req });
+
+export const openTaskDir = (req: TaskIdRequest) =>
+  call<void>("open_task_dir", { req });
+
+export const revealInFolder = (path: string) =>
+  call<void>("reveal_in_folder", { path });
+
+export const validateSettings = (settings: Settings) =>
+  call<void>("validate_settings", { settings });

@@ -1,0 +1,57 @@
+/* 动效：仅 opacity / transform / 进度条宽度。 */
+.fade-in {
+  animation: fade-in var(--motion-slow) var(--ease);
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.progress-fill {
+  transition: width var(--motion-slow) linear;
+}
+
+.progress-fill.no-transition {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner::after {
+    content: "处理中…";
+  }
+}
+
+.spinner {
+  display: inline-block;
+}
+
+.spinner::after {
+  content: "";
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 700ms linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner::after {
+    width: auto;
+    height: auto;
+    border: 0;
+    animation: none;
+  }
+}

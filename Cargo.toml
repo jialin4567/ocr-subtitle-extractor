@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ocr-core", "crates/ocr-cli"]
+members = ["crates/ocr-core", "crates/ocr-cli", "apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

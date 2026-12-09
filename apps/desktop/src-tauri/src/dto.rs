@@ -1,0 +1,666 @@
+//! IPC 数据契约。所有结构体字段与前端 `src/ipc/types.ts` 一一对应。
+//!
+//! 错误与日志中不得出现 `api_key` 明文：`ApiSettings` 手写 `Debug` 做脱敏。
+
+use std::path::{Path, PathBuf};
+
+use ocr_core::config::ApiConfig;
+use ocr_core::error::OcrError;
+use ocr_core::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi, VideoMeta};
+use serde::{Deserialize, Serialize};
+
+pub const BUILTIN_SAMPLE_JPEG: &[u8] = include_bytes!("../../assets/sample.jpg");
+
+// ---------------------------------------------------------------------------
+// 错误
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcError {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl IpcError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn not_tauri() -> Self {
+        Self::new("not_tauri", "当前不在 Tauri 运行时中")
+            .with_hint("请通过 `npm run tauri dev` 启动桌面端")
+    }
+}
+
+impl std::fmt::Display for IpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for IpcError {}
+
+impl From<OcrError> for IpcError {
+    fn from(err: OcrError) -> Self {
+        let code = match &err {
+            OcrError::Config(_) => "config",
+            OcrError::MissingDependency(msg)
+                if msg.to_ascii_lowercase().contains("ffmpeg")
+                    || msg.to_ascii_lowercase().contains("ffprobe") =>
+            {
+                "ffmpeg_missing"
+            }
+            OcrError::MissingDependency(_) => "dependency_missing",
+            OcrError::Media(_) => "media",
+            OcrError::Api(_) => "api",
+            OcrError::Parse(_) => "parse",
+            OcrError::Store(_) => "store",
+            OcrError::Io(_) => "io",
+            OcrError::NotImplemented(_) => "not_implemented",
+        };
+        let hint = match &err {
+            OcrError::MissingDependency(_) => {
+                Some("请安装 ffmpeg/ffprobe，或在设置中手动指定可执行文件路径".into())
+            }
+            OcrError::Api(_) => Some("检查 Base URL、API Key、模型名与网络连通性".into()),
+            OcrError::Store(_) => Some("可在任务列表中移除该任务后重新开始".into()),
+            _ => None,
+        };
+        Self {
+            code: code.into(),
+            message: err.to_string(),
+            hint,
+        }
+    }
+}
+
+impl From<std::io::Error> for IpcError {
+    fn from(err: std::io::Error) -> Self {
+        Self::new("io", err.to_string())
+    }
+}
+
+pub type IpcResult<T> = Result<T, IpcError>;
+
+// ---------------------------------------------------------------------------
+// 媒体 / 预览
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoMetaDto {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub fps: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pix_fmt: Option<String>,
+}
+
+impl From<VideoMeta> for VideoMetaDto {
+    fn from(meta: VideoMeta) -> Self {
+        Self {
+            path: meta.path.display().to_string(),
+            width: meta.width,
+            height: meta.height,
+            duration_ms: meta.duration_ms,
+            fps: meta.fps,
+            bit_depth: meta.bit_depth,
+            codec: meta.codec,
+            pix_fmt: meta.pix_fmt,
+        }
+    }
+}
+
+impl VideoMetaDto {
+    pub fn to_meta(&self) -> VideoMeta {
+        VideoMeta {
+            path: PathBuf::from(&self.path),
+            width: self.width,
+            height: self.height,
+            duration_ms: self.duration_ms,
+            fps: self.fps,
+            bit_depth: self.bit_depth,
+            codec: self.codec.clone(),
+            pix_fmt: self.pix_fmt.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoiDto {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl From<Roi> for RoiDto {
+    fn from(r: Roi) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+        }
+    }
+}
+
+impl RoiDto {
+    pub fn to_roi(&self) -> Roi {
+        Roi::new(self.x, self.y, self.w, self.h)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewFrameDto {
+    pub jpeg_base64: String,
+    pub width: u32,
+    pub height: u32,
+    pub time_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AspectWarningDto {
+    pub path: String,
+    pub deviation_percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectFfmpegResult {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ffmpeg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ffprobe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// `path` / `manual` / `missing`
+    pub source: String,
+}
+
+// ---------------------------------------------------------------------------
+// 设置
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ApiSettings {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub concurrency: u8,
+    pub timeout_secs: u64,
+    pub json_object: bool,
+}
+
+impl std::fmt::Debug for ApiSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiSettings")
+            .field("base_url", &self.base_url)
+            .field("api_key", &masked_key(&self.api_key))
+            .field("model", &self.model)
+            .field("concurrency", &self.concurrency)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("json_object", &self.json_object)
+            .finish()
+    }
+}
+
+impl Default for ApiSettings {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            concurrency: 4,
+            timeout_secs: 120,
+            json_object: true,
+        }
+    }
+}
+
+impl ApiSettings {
+    pub fn to_api_config(&self) -> ApiConfig {
+        ApiConfig {
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            model: self.model.clone(),
+            concurrency: self.concurrency,
+            timeout_secs: self.timeout_secs,
+            json_object: self.json_object,
+        }
+    }
+
+    pub fn validate(&self) -> IpcResult<()> {
+        if self.base_url.trim().is_empty() {
+            return Err(IpcError::new("config", "缺少 API Base URL"));
+        }
+        if !(3..=5).contains(&self.concurrency) {
+            return Err(IpcError::new("config", "并发数应在 3~5"));
+        }
+        if self.timeout_secs == 0 || self.timeout_secs > 3600 {
+            return Err(IpcError::new("config", "请求超时应在 1~3600 秒"));
+        }
+        if self.model.trim().is_empty() {
+            return Err(IpcError::new("config", "缺少模型名"));
+        }
+        self.to_api_config().validate().map_err(IpcError::from)
+    }
+
+    pub fn masked_key(&self) -> String {
+        masked_key(&self.api_key)
+    }
+}
+
+pub fn masked_key(key: &str) -> String {
+    let chars: Vec<char> = key.trim().chars().collect();
+    match chars.len() {
+        0 => "<未设置>".into(),
+        1..=8 => "*".repeat(chars.len()),
+        n => {
+            let head: String = chars[..4].iter().collect();
+            let tail: String = chars[n - 4..].iter().collect();
+            format!("{head}***{tail}")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunSettings {
+    pub fps: f32,
+    pub dedup_mode: DedupMode,
+    pub stitch_width: u32,
+    pub batch_size: u32,
+    pub mode: OcrMode,
+}
+
+impl Default for RunSettings {
+    fn default() -> Self {
+        Self {
+            fps: 2.0,
+            dedup_mode: DedupMode::Iou,
+            stitch_width: 1280,
+            batch_size: 18,
+            mode: OcrMode::Bilingual,
+        }
+    }
+}
+
+impl RunSettings {
+    pub fn validate(&self) -> IpcResult<()> {
+        if !(1.0..=5.0).contains(&self.fps) || !self.fps.is_finite() {
+            return Err(IpcError::new("config", "fps 应在 1~5"));
+        }
+        if !(15..=20).contains(&self.batch_size) {
+            return Err(IpcError::new("config", "每批行数应在 15~20"));
+        }
+        if self.stitch_width < 256 {
+            return Err(IpcError::new("config", "拼图宽度不应小于 256px"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportSettings {
+    pub mode: ExportMode,
+    pub encoding: Encoding,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self {
+            mode: ExportMode::Bilingual,
+            encoding: Encoding::Utf8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub api: ApiSettings,
+    #[serde(default)]
+    pub run: RunSettings,
+    #[serde(default)]
+    pub export: ExportSettings,
+    #[serde(default)]
+    pub appearance: Appearance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffprobe_path: Option<String>,
+}
+
+impl Settings {
+    pub fn validate(&self) -> IpcResult<()> {
+        self.run.validate()?;
+        if let Some(p) = &self.ffmpeg_path {
+            if p.trim().is_empty() {
+                return Err(IpcError::new("config", "ffmpeg 路径为空"));
+            }
+        }
+        if let Some(p) = &self.ffprobe_path {
+            if p.trim().is_empty() {
+                return Err(IpcError::new("config", "ffprobe 路径为空"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ffmpeg_pathbuf(&self) -> Option<PathBuf> {
+        self.ffmpeg_path.as_ref().map(PathBuf::from)
+    }
+
+    pub fn ffprobe_pathbuf(&self) -> Option<PathBuf> {
+        self.ffprobe_path.as_ref().map(PathBuf::from)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 任务 / 进度
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Waiting,
+    Probing,
+    Extracting,
+    Recognizing,
+    Paused,
+    Partial,
+    Done,
+    Error,
+}
+
+impl TaskStatus {
+    pub fn is_running(self) -> bool {
+        matches!(
+            self,
+            TaskStatus::Probing | TaskStatus::Extracting | TaskStatus::Recognizing
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TaskProgress {
+    pub frames_extracted: u64,
+    pub frames_kept: u64,
+    pub batches_done: usize,
+    pub batches_total: usize,
+    pub tokens: u64,
+    /// 续跑首事件携带：已完成批次数，前端用于「已从第 N 批续接」提示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskDto {
+    pub task_id: String,
+    pub path: String,
+    pub name: String,
+    pub status: TaskStatus,
+    pub task_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roi: Option<RoiDto>,
+    pub run: RunSettings,
+    pub export: ExportSettings,
+    pub progress: TaskProgress,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aspect_deviation_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub srt_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_rows: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_errors: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<IpcError>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resumable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineReportDto {
+    pub total_ms: u64,
+    pub probe_ms: u64,
+    pub extract_ms: u64,
+    pub recognize_ms: u64,
+    pub export_ms: u64,
+    pub frames_extracted: u64,
+    pub frames_kept: u64,
+    pub batches_total: usize,
+    pub batches_skipped: usize,
+    pub batches_run: usize,
+    pub requests: u32,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub failed_rows: usize,
+    pub items_parsed: usize,
+    pub segments_exported: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    pub task_dir: String,
+    pub cancelled: bool,
+    pub batch_errors: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressPayload {
+    pub task_id: String,
+    pub stage: String,
+    pub frames_extracted: u64,
+    pub frames_kept: u64,
+    pub batches_done: usize,
+    pub batches_total: usize,
+    pub tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogPayload {
+    pub ts: u64,
+    pub level: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskStatePayload {
+    pub task_id: String,
+    pub status: TaskStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<PipelineReportDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<IpcError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmokeResultDto {
+    pub ok: bool,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsed_n: Option<usize>,
+    pub tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
+    pub content_excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumableTaskDto {
+    pub task_id: String,
+    pub task_dir: String,
+    pub video_path: String,
+    pub name: String,
+    pub mode: OcrMode,
+    pub batches_done: usize,
+    pub batches_total: usize,
+    pub frames_kept: usize,
+    /// 固定为 `paused`（未完成即可续跑）。
+    pub status: TaskStatus,
+}
+
+// ---------------------------------------------------------------------------
+// 命令入参
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DetectFfmpegRequest {
+    #[serde(default)]
+    pub ffmpeg_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ffprobe_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProbeVideoRequest {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub ffmpeg_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ffprobe_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PreviewFrameRequest {
+    pub path: PathBuf,
+    pub time_ms: u64,
+    #[serde(default)]
+    pub max_width: Option<u32>,
+    #[serde(default)]
+    pub ffmpeg_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ffprobe_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AspectRequest {
+    pub reference: VideoMetaDto,
+    #[serde(default)]
+    pub batch: Vec<VideoMetaDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SmokeRequest {
+    pub api: ApiSettings,
+    pub mode: OcrMode,
+    #[serde(default)]
+    pub preview_jpeg_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EnqueueTasksRequest {
+    #[serde(default)]
+    pub paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub roi: Option<RoiDto>,
+    #[serde(default)]
+    pub run: RunSettings,
+    #[serde(default)]
+    pub export: ExportSettings,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TaskIdRequest {
+    pub task_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoveTaskRequest {
+    pub task_id: String,
+    #[serde(default)]
+    pub delete_dir: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LogsRequest {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExportLogsRequest {
+    pub path: PathBuf,
+}
+
+pub fn path_to_string(path: &Path) -> String {
+    path.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_settings_debug_masks_key() {
+        let api = ApiSettings {
+            api_key: "sk-1234567890abcdef".into(),
+            ..Default::default()
+        };
+        let dbg = format!("{api:?}");
+        assert!(!dbg.contains("sk-1234567890abcdef"), "{dbg}");
+        assert!(dbg.contains("sk-1***cdef"), "{dbg}");
+    }
+
+    #[test]
+    fn error_codes_map_from_core() {
+        let err = IpcError::from(OcrError::MissingDependency("未找到 ffmpeg".into()));
+        assert_eq!(err.code, "ffmpeg_missing");
+        let err = IpcError::from(OcrError::Api("boom".into()));
+        assert_eq!(err.code, "api");
+        assert!(err.hint.is_some());
+    }
+
+    #[test]
+    fn run_settings_ranges_are_checked() {
+        let mut run = RunSettings::default();
+        assert!(run.validate().is_ok());
+        run.fps = 6.0;
+        assert!(run.validate().is_err());
+        run = RunSettings::default();
+        run.batch_size = 21;
+        assert!(run.validate().is_err());
+    }
+
+    #[test]
+    fn builtin_sample_is_jpeg() {
+        assert!(BUILTIN_SAMPLE_JPEG.starts_with(&[0xFF, 0xD8]));
+    }
+}
