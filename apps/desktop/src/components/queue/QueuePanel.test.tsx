@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../ipc/commands", async (importOriginal) => {
@@ -79,10 +79,14 @@ describe("QueuePanel", () => {
     fireEvent.click(screen.getByRole("switch", { name: "同时删除任务目录" }));
     fireEvent.click(screen.getByRole("button", { name: "移除" }));
 
-    expect(ipc.removeTask).toHaveBeenCalledWith({
-      task_id: "movie-1700000000000",
-      delete_dir: true,
-    });
+    // confirmRemove 为异步：用 waitFor 包住 promise 落地后的状态更新，避免 act 警告。
+    await waitFor(() =>
+      expect(ipc.removeTask).toHaveBeenCalledWith({
+        task_id: "movie-1700000000000",
+        delete_dir: true,
+      }),
+    );
+    await waitFor(() => expect(useQueue.getState().tasks).toHaveLength(0));
   });
 
   it("宽高比偏差徽标可查看明细，不阻止任务", () => {

@@ -8,6 +8,13 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.80"
 
+[profile.release]
+# 体积目标：strip 符号 + thin LTO + 单 codegen unit。
+# 兼顾性能（保留 opt-level 默认 3）；Tauri 安装包目标 ~10MB。
+strip = true
+lto = "thin"
+codegen-units = 1
+
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

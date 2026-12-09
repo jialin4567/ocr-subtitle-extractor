@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release ${{ matrix.target }}
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            VERSION=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+            echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 未购买签名证书：构建未签名安装包，Release 说明中给出放行步骤。
+      - name: Build desktop bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          args: --target ${{ matrix.target }}
+          tagName: ${{ steps.tag.outputs.tag }}
+          releaseName: "OCR 字幕提取 ${{ steps.tag.outputs.tag }}"
+          releaseDraft: false
+          prerelease: false
+          releaseBody: |
+            ## 下载说明
+
+            - **macOS**：`aarch64` 对应 Apple Silicon，`x86_64` 对应 Intel；下载 `.dmg`。
+            - **Windows**：下载 `.msi` 或 `.exe` 安装包。
+            - **CLI**：各平台 `ocr-*.tar.gz` / `ocr-*.zip`，解压后独立运行，需系统已安装 FFmpeg。
+            - 安装包与 CLI 均未签名，属于自用/小范围分发构建。
+
+            ## macOS 首次启动（未签名）
+
+            若提示“已损坏，无法打开”或“无法验证开发者”，执行：
+
+            ```bash
+            xattr -cr "/Applications/OCR 字幕提取.app"
+            ```
+
+            随后右键 App →“打开”；或到 系统设置 → 隐私与安全性 → 仍要打开。
+
+            ## Windows 首次启动（SmartScreen）
+
+            运行安装包/程序时若出现“Windows 已保护你的电脑”，点击 **更多信息 → 仍要运行**。CLI 压缩包同样适用。
+
+            ## FFmpeg
+
+            桌面端与 CLI 都需要外部 FFmpeg（`ffmpeg` 与 `ffprobe`）。安装方式见仓库 README。
+
+      - name: Build CLI
+        shell: bash
+        run: cargo build --release -p ocr-cli --target ${{ matrix.target }}
+
+      - name: Package and upload CLI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          OUT="ocr-${TAG}-${TARGET}"
+          mkdir -p dist-cli
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            cp "target/${TARGET}/release/ocr.exe" dist-cli/ocr.exe
+            (cd dist-cli && 7z a "../${OUT}.zip" ocr.exe >/dev/null)
+            gh release upload "${TAG}" "${OUT}.zip" --clobber
+          else
+            cp "target/${TARGET}/release/ocr" dist-cli/ocr
+            chmod +x dist-cli/ocr
+            tar -C dist-cli -czf "${OUT}.tar.gz" ocr
+            gh release upload "${TAG}" "${OUT}.tar.gz" --clobber
+          fi
