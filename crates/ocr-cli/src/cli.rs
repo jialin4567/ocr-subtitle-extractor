@@ -1,0 +1,119 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+use ocr_core::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi};
+
+/// 跨平台长视频硬字幕 OCR 提取工具（阶段 1 CLI 原型）。
+///
+/// 示例：
+///   ocr probe movie.mkv
+///   ocr run movie.mkv --roi 0.08,0.86,0.84,0.10 --dry-run
+///   ocr smoke --rows 18 --mode bilingual
+#[derive(Debug, Parser)]
+#[command(name = "ocr", version, about, propagate_version = true)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// 完整流水线：抽帧 → 去重 → 拼图 → 识别 → SRT 导出
+    Run(RunArgs),
+    /// 检测外部 FFmpeg/FFprobe 与视频元数据
+    Probe(ProbeArgs),
+    /// Prompt / 请求体冒烟测试（阶段 1 步骤②，不发起网络请求）
+    Smoke(SmokeArgs),
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct ApiArgs {
+    /// OpenAI 兼容接口 Base URL（如 https://host/v1）
+    #[arg(long, value_name = "URL")]
+    pub api_base: Option<String>,
+    /// API Key（建议改用环境变量 OCR_API_KEY）
+    #[arg(long, value_name = "KEY")]
+    pub api_key: Option<String>,
+    /// 视觉模型名
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// API 并发数（3~5）
+    #[arg(long, value_name = "N")]
+    pub concurrency: Option<u8>,
+    /// 单请求超时秒数
+    #[arg(long, value_name = "SECS")]
+    pub timeout: Option<u64>,
+    /// 关闭 response_format=json_object（中转站不支持时使用）
+    #[arg(long)]
+    pub no_json_object: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct RunArgs {
+    /// 输入视频文件（--resume 时可省略）
+    #[arg(value_name = "INPUT")]
+    pub input: Option<PathBuf>,
+    /// 字幕区域相对比例 x,y,w,h（--resume 时可省略）
+    #[arg(long, value_name = "x,y,w,h")]
+    pub roi: Option<Roi>,
+    /// 识别模式
+    #[arg(long, default_value = "bilingual", value_name = "MODE")]
+    pub mode: OcrMode,
+    /// 抽帧率（1~5）
+    #[arg(long, default_value_t = 2.0, value_name = "FPS")]
+    pub fps: f32,
+    /// 去重算法
+    #[arg(long, default_value = "iou", value_name = "MODE")]
+    pub dedup_mode: DedupMode,
+    /// 拼图宽度（px）
+    #[arg(long, default_value_t = 1280, value_name = "PX")]
+    pub stitch_width: u32,
+    /// 每张拼图行数（15~20）
+    #[arg(long, default_value_t = 18, value_name = "N")]
+    pub batch_size: u32,
+    /// SRT 导出模式
+    #[arg(long, default_value = "bilingual", value_name = "MODE")]
+    pub export: ExportMode,
+    /// SRT 编码
+    #[arg(long, default_value = "utf8", value_name = "ENC")]
+    pub encoding: Encoding,
+    /// 输出 SRT 路径（默认同名 .srt）
+    #[arg(short = 'o', long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+    /// 从指定任务目录断点续跑
+    #[arg(long, value_name = "DIR")]
+    pub resume: Option<PathBuf>,
+    /// 仅校验参数并打印执行计划，不触碰媒体与网络
+    #[arg(long)]
+    pub dry_run: bool,
+    #[command(flatten)]
+    pub api: ApiArgs,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct ProbeArgs {
+    /// 输入视频文件
+    #[arg(value_name = "INPUT")]
+    pub input: PathBuf,
+    /// 以 JSON 输出
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct SmokeArgs {
+    /// 手工拼图（纵向 Sprite Sheet）路径，用于校验可读性与行数
+    #[arg(long, value_name = "IMAGE")]
+    pub image: Option<PathBuf>,
+    /// 本批行数（15~20）
+    #[arg(long, default_value_t = 18, value_name = "N")]
+    pub rows: usize,
+    /// 识别模式，用于渲染 User Message
+    #[arg(long, default_value = "bilingual", value_name = "MODE")]
+    pub mode: OcrMode,
+    /// 仅打印 Prompt，不打印请求体
+    #[arg(long)]
+    pub prompt_only: bool,
+    #[command(flatten)]
+    pub api: ApiArgs,
+}

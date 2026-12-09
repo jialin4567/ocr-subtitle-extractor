@@ -1,0 +1,168 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use crate::error::{OcrError, Result};
+use crate::types::{BatchRecord, DedupDecision, Manifest};
+use crate::{DECISIONS_FILE, MANIFEST_FILE, RESULTS_FILE};
+
+/// 任务目录：抽帧产物、`manifest.json`、`results.jsonl`、去重决策日志。
+#[derive(Debug, Clone)]
+pub struct TaskStore {
+    pub dir: PathBuf,
+}
+
+impl TaskStore {
+    /// 新建（或复用）任务目录。
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir).map_err(|e| {
+            OcrError::Store(format!("无法创建任务目录 {}：{e}", dir.display()))
+        })?;
+        Ok(Self { dir })
+    }
+
+    pub fn manifest_path(&self) -> PathBuf {
+        self.dir.join(MANIFEST_FILE)
+    }
+
+    pub fn results_path(&self) -> PathBuf {
+        self.dir.join(RESULTS_FILE)
+    }
+
+    pub fn decisions_path(&self) -> PathBuf {
+        self.dir.join(DECISIONS_FILE)
+    }
+
+    pub fn has_manifest(&self) -> bool {
+        self.manifest_path().is_file()
+    }
+
+    /// 原子写入：先写 `.tmp` + fsync，再 rename；文件存在即视为抽帧完整。
+    pub fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
+        let path = self.manifest_path();
+        let tmp = path.with_extension("json.tmp");
+        {
+            let mut f = File::create(&tmp)
+                .map_err(|e| OcrError::Store(format!("写入 {} 失败：{e}", tmp.display())))?;
+            serde_json::to_writer_pretty(&mut f, manifest)
+                .map_err(|e| OcrError::Store(format!("序列化 manifest 失败：{e}")))?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, &path)
+            .map_err(|e| OcrError::Store(format!("替换 {} 失败：{e}", path.display())))?;
+        Ok(())
+    }
+
+    pub fn load_manifest(&self) -> Result<Manifest> {
+        let path = self.manifest_path();
+        let bytes = fs::read(&path)
+            .map_err(|e| OcrError::Store(format!("读取 {} 失败：{e}", path.display())))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| OcrError::Store(format!("解析 {} 失败：{e}", path.display())))
+    }
+
+    /// 每批完成后追加一行并 fsync（断点续跑的一致性基础）。
+    pub fn append_result(&self, record: &BatchRecord) -> Result<()> {
+        self.append_jsonl(&self.results_path(), record)
+    }
+
+    pub fn append_decision(&self, decision: &DedupDecision) -> Result<()> {
+        self.append_jsonl(&self.decisions_path(), decision)
+    }
+
+    fn append_jsonl<T: serde::Serialize>(&self, path: &Path, value: &T) -> Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| OcrError::Store(format!("打开 {} 失败：{e}", path.display())))?;
+        let line = serde_json::to_string(value)
+            .map_err(|e| OcrError::Store(format!("序列化记录失败：{e}")))?;
+        f.write_all(line.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// 读取结果，容忍崩溃导致的半截末行（丢弃并统计），返回 `(有效记录, 丢弃行数)`。
+    pub fn load_results(&self) -> Result<(Vec<BatchRecord>, usize)> {
+        let path = self.results_path();
+        if !path.is_file() {
+            return Ok((Vec::new(), 0));
+        }
+        let file = File::open(&path)
+            .map_err(|e| OcrError::Store(format!("打开 {} 失败：{e}", path.display())))?;
+        let mut records = Vec::new();
+        let mut dropped = 0usize;
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<BatchRecord>(t) {
+                Ok(rec) => records.push(rec),
+                Err(_) => dropped += 1,
+            }
+        }
+        Ok((records, dropped))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{FrameEntry, OcrMode, Roi, SubtitleItem, VideoMeta};
+
+    fn sample_manifest() -> Manifest {
+        Manifest::new(
+            VideoMeta {
+                path: "a.mkv".into(),
+                width: 1920,
+                height: 1080,
+                duration_ms: 7_200_000,
+                codec: Some("hevc".into()),
+                pix_fmt: Some("yuv420p10le".into()),
+            },
+            Roi::new(0.1, 0.85, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            crate::types::DedupMode::Iou,
+            1280,
+            18,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 0,
+                end_ms: 500,
+                image: "frames/000001.jpg".into(),
+            }],
+        )
+    }
+
+    #[test]
+    fn manifest_roundtrip_and_resume_flags() {
+        let dir = std::env::temp_dir().join(format!("ocr-store-test-{}", std::process::id()));
+        let store = TaskStore::open(&dir).unwrap();
+        assert!(!store.has_manifest());
+        store.save_manifest(&sample_manifest()).unwrap();
+        assert!(store.has_manifest());
+        assert_eq!(store.load_manifest().unwrap().frames.len(), 1);
+
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![SubtitleItem { id: 1, zh: "你好".into(), en: String::new() }],
+            })
+            .unwrap();
+        let (records, dropped) = store.load_results().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(dropped, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

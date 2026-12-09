@@ -1,0 +1,403 @@
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{OcrError, Result};
+
+// ---------------------------------------------------------------------------
+// ROI
+// ---------------------------------------------------------------------------
+
+/// 字幕区域，统一保存为相对比例 `x,y,w,h`（0.0~1.0），与像素分辨率解耦。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Roi {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Roi {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// 校验：四项均在 0~1 且不越界、非零面积。
+    pub fn validate(&self) -> Result<()> {
+        let in_range = [self.x, self.y, self.w, self.h]
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v));
+        let positive = self.w > 0.0 && self.h > 0.0;
+        let inside = self.x + self.w <= 1.0 + f32::EPSILON && self.y + self.h <= 1.0 + f32::EPSILON;
+        if in_range && positive && inside {
+            Ok(())
+        } else {
+            Err(OcrError::Config(format!(
+                "ROI 非法：{}；要求 0~1 相对比例、面积非零且不越界",
+                self
+            )))
+        }
+    }
+
+    /// 换算为像素裁剪参数 `(x, y, w, h)`，保证宽高至少 2px（ffmpeg crop 需偶数）。
+    pub fn to_pixels(&self, frame_w: u32, frame_h: u32) -> (u32, u32, u32, u32) {
+        let x = (self.x * frame_w as f32).round().clamp(0.0, frame_w as f32) as u32;
+        let y = (self.y * frame_h as f32).round().clamp(0.0, frame_h as f32) as u32;
+        let w = (self.w * frame_w as f32).round().clamp(2.0, (frame_w - x) as f32) as u32;
+        let h = (self.h * frame_h as f32).round().clamp(2.0, (frame_h - y) as f32) as u32;
+        (x, y, w & !1, h & !1)
+    }
+}
+
+impl FromStr for Roi {
+    type Err = OcrError;
+
+    /// 解析 `x,y,w,h`（相对比例），如 `0.08,0.86,0.84,0.10`。
+    fn from_str(s: &str) -> Result<Self> {
+        let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+        if parts.len() != 4 {
+            return Err(OcrError::config(format!(
+                "ROI 需要 4 个以逗号分隔的相对比例值，实际为 {s:?}"
+            )));
+        }
+        let mut v = [0f32; 4];
+        for (i, p) in parts.iter().enumerate() {
+            v[i] = p
+                .parse::<f32>()
+                .map_err(|_| OcrError::config(format!("ROI 第 {} 项不是合法数字：{p:?}", i + 1)))?;
+        }
+        let roi = Roi::new(v[0], v[1], v[2], v[3]);
+        roi.validate()?;
+        Ok(roi)
+    }
+}
+
+impl fmt::Display for Roi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.4},{:.4},{:.4},{:.4}", self.x, self.y, self.w, self.h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 视频元数据
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoMeta {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pix_fmt: Option<String>,
+}
+
+impl VideoMeta {
+    pub fn aspect_ratio(&self) -> f64 {
+        if self.height == 0 {
+            0.0
+        } else {
+            self.width as f64 / self.height as f64
+        }
+    }
+}
+
+/// 批量处理时仅校验宽高比偏差（文档：偏差 > 5% 告警）。
+pub fn aspect_deviation_percent(reference: &VideoMeta, other: &VideoMeta) -> f64 {
+    let a = reference.aspect_ratio();
+    if a <= 0.0 {
+        return 0.0;
+    }
+    ((other.aspect_ratio() - a) / a).abs() * 100.0
+}
+
+pub const ASPECT_WARN_PERCENT: f64 = 5.0;
+
+// ---------------------------------------------------------------------------
+// 模式 / 枚举
+// ---------------------------------------------------------------------------
+
+macro_rules! string_enum {
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? } $(#[$meta:meta])*) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $($name::$variant => $text),+
+                }
+            }
+
+            pub fn values_hint() -> String {
+                [$($text),+].join(" / ")
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = OcrError;
+
+            fn from_str(s: &str) -> Result<Self> {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    $($text => Ok($name::$variant),)+
+                    other => Err(OcrError::config(format!(
+                        "不支持的 {} 取值 {:?}，可选：{}",
+                        stringify!($name),
+                        other,
+                        $name::values_hint()
+                    ))),
+                }
+            }
+        }
+    };
+}
+
+string_enum!(OcrMode {
+    Bilingual => "bilingual",
+    Zh => "zh",
+    En => "en",
+} /// 识别模式（对应 Prompt 的 `{MODE}`）。
+);
+
+string_enum!(DedupMode {
+    Iou => "iou",
+    Mad => "mad",
+} /// 去重算法；`iou` 为默认，`mad` 仅作阶段 1 对照。
+);
+
+string_enum!(ExportMode {
+    Zh => "zh",
+    En => "en",
+    Bilingual => "bilingual",
+} /// SRT 导出模式。
+);
+
+string_enum!(Encoding {
+    Utf8 => "utf8",
+    Utf8Bom => "utf8bom",
+} /// SRT 文件编码。
+);
+
+// ---------------------------------------------------------------------------
+// 帧 / 任务清单
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameEntry {
+    /// 全局唯一编号，从 1 开始。
+    pub id: u32,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// 相对任务目录的 JPEG 文件名（图片落盘后）。
+    pub image: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub tool_version: String,
+    pub video: VideoMeta,
+    pub roi: Roi,
+    pub mode: OcrMode,
+    pub fps: f32,
+    pub dedup_mode: DedupMode,
+    pub stitch_width: u32,
+    pub batch_size: u32,
+    pub frames: Vec<FrameEntry>,
+}
+
+impl Manifest {
+    pub const SCHEMA_VERSION: u32 = 1;
+
+    pub fn new(
+        video: VideoMeta,
+        roi: Roi,
+        mode: OcrMode,
+        fps: f32,
+        dedup_mode: DedupMode,
+        stitch_width: u32,
+        batch_size: u32,
+        frames: Vec<FrameEntry>,
+    ) -> Self {
+        Self {
+            schema_version: Self::SCHEMA_VERSION,
+            tool_version: crate::VERSION.to_string(),
+            video,
+            roi,
+            mode,
+            fps,
+            dedup_mode,
+            stitch_width,
+            batch_size,
+            frames,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 去重决策日志
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DedupAction {
+    Keep,
+    Drop,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DedupDecision {
+    pub frame_index: u32,
+    pub score: f32,
+    pub threshold: f32,
+    pub action: DedupAction,
+}
+
+// ---------------------------------------------------------------------------
+// 模型输出 / 字幕条目
+// ---------------------------------------------------------------------------
+
+fn de_null_to_empty<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.unwrap_or_default())
+}
+
+/// 单条识别结果，字段缺失 / `null` / 空串统一归一化为 `""`。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleItem {
+    pub id: u32,
+    #[serde(default, deserialize_with = "de_null_to_empty")]
+    pub zh: String,
+    #[serde(default, deserialize_with = "de_null_to_empty")]
+    pub en: String,
+}
+
+impl SubtitleItem {
+    pub fn is_empty(&self) -> bool {
+        self.zh.trim().is_empty() && self.en.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OcrResponse {
+    #[serde(default)]
+    pub items: Vec<SubtitleItem>,
+}
+
+impl OcrResponse {
+    /// 严格校验 id 集合与输入 `1..=expected_n` 完全一致（防漏号/跳号/重复/合并）。
+    pub fn validate_ids(&self, expected_n: usize) -> Result<()> {
+        let mut ids: Vec<u32> = self.items.iter().map(|i| i.id).collect();
+        ids.sort_unstable();
+        let expected: Vec<u32> = (1..=expected_n as u32).collect();
+        if ids != expected {
+            return Err(OcrError::Parse(format!(
+                "id 集合不匹配：期望 1..={expected_n}，实际 {} 项（重复或缺失），前若干为 {:?}",
+                self.items.len(),
+                &ids.iter().take(8).collect::<Vec<_>>()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `results.jsonl` 的单行记录。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchRecord {
+    pub batch_index: u32,
+    pub first_id: u32,
+    pub last_id: u32,
+    pub mode: OcrMode,
+    pub attempts: u32,
+    pub items: Vec<SubtitleItem>,
+}
+
+// ---------------------------------------------------------------------------
+// 字幕段（导出前）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Segment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub zh: String,
+    pub en: String,
+}
+
+impl Segment {
+    pub fn is_empty(&self) -> bool {
+        self.zh.trim().is_empty() && self.en.trim().is_empty()
+    }
+
+    pub fn text_for(&self, mode: ExportMode) -> &str {
+        match mode {
+            ExportMode::Zh => &self.zh,
+            ExportMode::En => &self.en,
+            ExportMode::Bilingual => {
+                if self.zh.trim().is_empty() {
+                    &self.en
+                } else {
+                    &self.zh
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roi_parses_and_rejects() {
+        let roi: Roi = "0.08,0.86,0.84,0.1".parse().unwrap();
+        assert!((roi.w - 0.84).abs() < 1e-6);
+        assert!("0.1,0.1,0.95,0.1".parse::<Roi>().is_err());
+        assert!("1,2,3".parse::<Roi>().is_err());
+    }
+
+    #[test]
+    fn id_set_must_be_exact() {
+        let resp = OcrResponse {
+            items: vec![
+                SubtitleItem { id: 1, ..Default::default() },
+                SubtitleItem { id: 3, ..Default::default() },
+            ],
+        };
+        assert!(resp.validate_ids(2).is_err());
+    }
+
+    #[test]
+    fn null_fields_become_empty() {
+        let raw = r#"{"items":[{"id":1,"zh":null,"en":"hi"}]}"#;
+        let resp: OcrResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(resp.items[0].zh, "");
+        assert_eq!(resp.items[0].en, "hi");
+    }
+
+    #[test]
+    fn aspect_deviation_is_relative() {
+        let a = VideoMeta { path: "a".into(), width: 1920, height: 800, duration_ms: 0, codec: None, pix_fmt: None };
+        let b = VideoMeta { width: 1920, height: 818, ..a.clone() };
+        assert!(aspect_deviation_percent(&a, &b) > 2.0);
+    }
+}

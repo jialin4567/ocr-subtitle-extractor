@@ -1,0 +1,19 @@
+[package]
+name = "ocr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "硬字幕 OCR 阶段 1 CLI 原型"
+
+[[bin]]
+name = "ocr"
+path = "src/main.rs"
+
+[dependencies]
+ocr-core = { path = "../ocr-core" }
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true

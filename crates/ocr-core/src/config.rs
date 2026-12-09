@@ -1,0 +1,267 @@
+use std::path::{Path, PathBuf};
+
+use crate::error::{OcrError, Result};
+use crate::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi};
+
+/// OpenAI 兼容接口配置。
+///
+/// 支持环境变量回退：`OCR_API_BASE` / `OCR_API_KEY` / `OCR_MODEL`，
+/// 其次兼容 `OPENAI_BASE_URL` / `OPENAI_API_KEY`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiConfig {
+    /// 形如 `https://host/v1`；结束符 `/` 会被规整。
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// 并发数，文档默认 4，允许 3~5。
+    pub concurrency: u8,
+    /// 单请求超时（秒）。
+    pub timeout_secs: u64,
+    /// 是否优先请求 `response_format: {"type":"json_object"}`（中转不支持时降级）。
+    pub json_object: bool,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            concurrency: 4,
+            timeout_secs: 120,
+            json_object: true,
+        }
+    }
+}
+
+impl ApiConfig {
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Some(v) = env_nonempty(&["OCR_API_BASE", "OPENAI_BASE_URL"]) {
+            cfg.base_url = v;
+        }
+        if let Some(v) = env_nonempty(&["OCR_API_KEY", "OPENAI_API_KEY"]) {
+            cfg.api_key = v;
+        }
+        if let Some(v) = env_nonempty(&["OCR_MODEL"]) {
+            cfg.model = v;
+        }
+        cfg
+    }
+
+    /// 规整 Base URL：去尾部 `/`，缺失 `/v1` 时补上（文档固定 `/v1/chat/completions`）。
+    pub fn normalized_base(&self) -> String {
+        let mut base = self.base_url.trim().trim_end_matches('/').to_string();
+        if !base.is_empty() && !base.ends_with("/v1") {
+            base.push_str("/v1");
+        }
+        base
+    }
+
+    pub fn chat_completions_url(&self) -> String {
+        format!("{}/chat/completions", self.normalized_base())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.base_url.trim().is_empty() {
+            return Err(OcrError::Config(
+                "缺少 API Base URL（--api-base 或 OCR_API_BASE）".into(),
+            ));
+        }
+        if !self.base_url.trim().starts_with("http") {
+            return Err(OcrError::Config(format!(
+                "API Base URL 必须以 http(s):// 开头：{}",
+                self.base_url
+            )));
+        }
+        if self.api_key.trim().is_empty() {
+            return Err(OcrError::Config(
+                "缺少 API Key（--api-key 或 OCR_API_KEY）".into(),
+            ));
+        }
+        if self.model.trim().is_empty() {
+            return Err(OcrError::Config(
+                "缺少模型名（--model 或 OCR_MODEL）".into(),
+            ));
+        }
+        if !(3..=5).contains(&self.concurrency) {
+            return Err(OcrError::Config(format!(
+                "并发数应在 3~5，实际 {}",
+                self.concurrency
+            )));
+        }
+        Ok(())
+    }
+
+    /// 脱敏展示，安全用于日志/`--help` 回显。
+    pub fn masked_key(&self) -> String {
+        let k = self.api_key.trim();
+        match k.len() {
+            0 => "<未设置>".into(),
+            1..=8 => "*".repeat(k.len()),
+            _ => format!("{}***{}", &k[..4], &k[k.len() - 4..]),
+        }
+    }
+}
+
+fn env_nonempty(keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.trim().is_empty())
+}
+
+/// 一次任务的全部解析后配置（CLI 最终产物；阶段 2 由 Tauri command 构造同结构）。
+#[derive(Debug, Clone)]
+pub struct RunConfig {
+    pub input: Option<PathBuf>,
+    pub roi: Option<Roi>,
+    pub mode: OcrMode,
+    pub fps: f32,
+    pub dedup_mode: DedupMode,
+    pub stitch_width: u32,
+    pub batch_size: u32,
+    pub export: ExportMode,
+    pub encoding: Encoding,
+    pub output: Option<PathBuf>,
+    pub resume_dir: Option<PathBuf>,
+    pub api: ApiConfig,
+    /// 只做参数校验与计划展示，不触碰媒体与网络。
+    pub dry_run: bool,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            input: None,
+            roi: None,
+            mode: OcrMode::Bilingual,
+            fps: 2.0,
+            dedup_mode: DedupMode::Iou,
+            stitch_width: 1280,
+            batch_size: 18,
+            export: ExportMode::Bilingual,
+            encoding: Encoding::Utf8,
+            output: None,
+            resume_dir: None,
+            api: ApiConfig::default(),
+            dry_run: false,
+        }
+    }
+}
+
+impl RunConfig {
+    /// 文档 §5 的取值范围约束。
+    pub fn validate(&self) -> Result<()> {
+        if let Some(dir) = &self.resume_dir {
+            if !dir.is_dir() {
+                return Err(OcrError::Config(format!(
+                    "断点续跑目录不存在：{}",
+                    dir.display()
+                )));
+            }
+        } else {
+            match &self.input {
+                Some(p) if p.is_file() => {}
+                Some(p) => {
+                    return Err(OcrError::Config(format!(
+                        "输入视频不存在或不是文件：{}",
+                        p.display()
+                    )))
+                }
+                None => {
+                    return Err(OcrError::Config(
+                        "缺少输入视频路径（--resume 时可省略）".into(),
+                    ))
+                }
+            }
+            match &self.roi {
+                Some(roi) => roi.validate()?,
+                None => {
+                    return Err(OcrError::Config(
+                        "缺少字幕区域 --roi x,y,w,h（--resume 时可省略）".into(),
+                    ))
+                }
+            }
+        }
+
+        if !(1.0..=5.0).contains(&self.fps) {
+            return Err(OcrError::Config(format!(
+                "--fps 应在 1~5，实际 {}",
+                self.fps
+            )));
+        }
+        if !(15..=20).contains(&self.batch_size) {
+            return Err(OcrError::Config(format!(
+                "--batch-size 应在 15~20，实际 {}",
+                self.batch_size
+            )));
+        }
+        if self.stitch_width < 512 || self.stitch_width > 4096 {
+            return Err(OcrError::Config(format!(
+                "--stitch-width 应在 512~4096，实际 {}",
+                self.stitch_width
+            )));
+        }
+        if !(3..=5).contains(&self.api.concurrency) {
+            return Err(OcrError::Config(format!(
+                "--concurrency 应在 3~5，实际 {}",
+                self.api.concurrency
+            )));
+        }
+        if !self.dry_run && !self.resume_dir.is_some() {
+            // 真正执行时才要求 API 配置；dry-run / 计划展示不强制。
+            self.api.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn output_path(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.output {
+            return Some(p.clone());
+        }
+        self.input.as_ref().map(|p| p.with_extension("srt"))
+    }
+
+    /// 供 `run --dry-run` 与日志展示的确定性计划文本。
+    pub fn plan_text(&self) -> String {
+        let input = self
+            .input
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<续跑>".into());
+        let roi = self.roi.map(|r| r.to_string()).unwrap_or_else(|| "<续跑>".into());
+        let output = self
+            .output_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<未定>".into());
+        let mut s = String::new();
+        s.push_str(&format!("输入        : {input}\n"));
+        s.push_str(&format!("ROI         : {roi}\n"));
+        s.push_str(&format!(
+            "识别/导出   : {} / {} / {}\n",
+            self.mode, self.export, self.encoding
+        ));
+        s.push_str(&format!(
+            "抽帧/去重   : fps={} mode={}\n",
+            self.fps, self.dedup_mode
+        ));
+        s.push_str(&format!(
+            "拼图/批次   : width={}px batch={} 行\n",
+            self.stitch_width, self.batch_size
+        ));
+        s.push_str(&format!(
+            "API         : {} model={} concurrency={} json_object={}\n",
+            self.api.normalized_base(),
+            if self.api.model.is_empty() { "<未设置>" } else { &self.api.model },
+            self.api.concurrency,
+            self.api.json_object
+        ));
+        s.push_str(&format!("输出        : {output}"));
+        s
+    }
+}
+
+/// 若 `--resume` 目录里已有 `manifest.json`，沿用其关键参数（CLI 显式值优先由调用方处理）。
+pub fn manifest_exists(dir: &Path) -> bool {
+    dir.join(crate::MANIFEST_FILE).is_file()
+}
