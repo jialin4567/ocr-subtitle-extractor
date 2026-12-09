@@ -30,6 +30,20 @@ impl Default for StitchConfig {
 
 impl StitchConfig {
     /// 字幕内容区宽度（总宽减去编号列）。
+    /// 按拼图总宽生成配置：编号列宽随总宽等比适配（48~96px，且不挤压内容区）。
+    pub fn for_width(width: u32, batch_size: usize) -> Self {
+        let label_width = (width / 16)
+            .clamp(48, 96)
+            .min(width.saturating_sub(64))
+            .max(32);
+        Self {
+            width,
+            batch_size,
+            label_width,
+            ..Default::default()
+        }
+    }
+
     pub fn content_width(&self) -> u32 {
         self.width.saturating_sub(self.label_width).max(64)
     }

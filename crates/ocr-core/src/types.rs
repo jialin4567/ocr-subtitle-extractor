@@ -198,11 +198,53 @@ string_enum!(ExportMode {
 } /// SRT 导出模式。
 );
 
-string_enum!(Encoding {
-    Utf8 => "utf8",
-    Utf8Bom => "utf8bom",
-} /// SRT 文件编码。
-);
+/// SRT 文件编码。
+///
+/// 序列化固定为 `utf8` / `utf8bom`，反序列化额外兼容 `utf8_bom` / `utf-8-bom`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Encoding {
+    #[serde(rename = "utf8", alias = "utf-8")]
+    Utf8,
+    #[serde(rename = "utf8bom", alias = "utf8_bom", alias = "utf-8-bom")]
+    Utf8Bom,
+}
+
+impl Encoding {
+    pub const ALL: &'static [Encoding] = &[Encoding::Utf8, Encoding::Utf8Bom];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "utf8",
+            Encoding::Utf8Bom => "utf8bom",
+        }
+    }
+
+    pub fn values_hint() -> String {
+        "utf8 / utf8bom".to_string()
+    }
+}
+
+impl fmt::Display for Encoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Encoding {
+    type Err = OcrError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let normalized = s.trim().to_ascii_lowercase().replace(['-', '_'], "");
+        match normalized.as_str() {
+            "utf8" => Ok(Encoding::Utf8),
+            "utf8bom" => Ok(Encoding::Utf8Bom),
+            other => Err(OcrError::config(format!(
+                "不支持的 Encoding 取值 {other:?}，可选：{}",
+                Encoding::values_hint()
+            ))),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 帧 / 任务清单
@@ -235,6 +277,7 @@ pub struct Manifest {
 impl Manifest {
     pub const SCHEMA_VERSION: u32 = 1;
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         video: VideoMeta,
         roi: Roi,
@@ -280,6 +323,13 @@ pub struct DedupDecision {
 }
 
 // ---------------------------------------------------------------------------
+// 失败标记
+// ---------------------------------------------------------------------------
+
+/// 单条持续失败（拆到单帧仍失败）时的占位标记。
+pub const OCR_FAILED_MARKER: &str = "[OCR_FAILED]";
+
+// ---------------------------------------------------------------------------
 // 模型输出 / 字幕条目
 // ---------------------------------------------------------------------------
 
@@ -323,7 +373,7 @@ impl OcrResponse {
             return Err(OcrError::Parse(format!(
                 "id 集合不匹配：期望 1..={expected_n}，实际 {} 项（重复或缺失），前若干为 {:?}",
                 self.items.len(),
-                &ids.iter().take(8).collect::<Vec<_>>()
+                ids.iter().take(8).collect::<Vec<_>>()
             )));
         }
         Ok(())
@@ -356,6 +406,11 @@ pub struct Segment {
 impl Segment {
     pub fn is_empty(&self) -> bool {
         self.zh.trim().is_empty() && self.en.trim().is_empty()
+    }
+
+    /// 是否为 `[OCR_FAILED]` 占位段。
+    pub fn is_failure(&self) -> bool {
+        self.zh.trim() == OCR_FAILED_MARKER || self.en.trim() == OCR_FAILED_MARKER
     }
 
     pub fn text_for(&self, mode: ExportMode) -> &str {

@@ -44,15 +44,34 @@ pub fn build_chat_request(
     body
 }
 
-/// 剥离模型可能附带的 ```json 代码块包裹。
+/// 剥离模型可能附带的代码块包裹（首行 ```` ```<lang>` 大小写不敏感）。
 pub fn strip_code_fence(raw: &str) -> &str {
-    let t = raw.trim();
-    let t = t
-        .strip_prefix("```json")
-        .or_else(|| t.strip_prefix("```"))
-        .unwrap_or(t);
-    let t = t.trim_start_matches([' ', '\n', '\r']);
-    t.strip_suffix("```").unwrap_or(t).trim()
+    let mut t = raw.trim();
+    if let Some(rest) = t.strip_prefix("```") {
+        // 去掉首行语言标记（如 json / JSON / Json）与其后的换行。
+        let after_lang = rest.find('\n').map(|pos| &rest[pos + 1..]).unwrap_or("");
+        t = if rest.starts_with('\n') || rest.starts_with('\r') {
+            rest.trim_start_matches(['\r', '\n'])
+        } else {
+            // 若首段不是纯语言标记且没有换行，则整体视为裸代码块内容。
+            let is_lang = rest
+                .split(['\r', '\n'])
+                .next()
+                .map(|l| {
+                    !l.trim().is_empty()
+                        && l.trim()
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                })
+                .unwrap_or(false);
+            if is_lang {
+                after_lang
+            } else {
+                rest
+            }
+        };
+    }
+    t.trim().strip_suffix("```").unwrap_or(t).trim()
 }
 
 /// 解析并校验一批模型输出；失败交由上层触发有界二分拆图。
@@ -109,12 +128,17 @@ impl RetryConfig {
 
 /// `Retry-After` 解析：支持秒数与 HTTP-date；解析失败返回 `None`。
 pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    const MAX_SECS: f64 = 3600.0;
     let v = value.trim();
     if let Ok(secs) = v.parse::<f64>() {
-        return Some(Duration::from_secs_f64(secs.max(0.0)));
+        if !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
+        return Some(Duration::from_secs_f64(secs.min(MAX_SECS)));
     }
     let at = httpdate::parse_http_date(v).ok()?;
-    Some(at.duration_since(now).unwrap_or(Duration::ZERO))
+    let delta = at.duration_since(now).unwrap_or(Duration::ZERO);
+    (delta <= Duration::from_secs(MAX_SECS as u64)).then_some(delta)
 }
 
 fn jittered(base: Duration, ratio: f64) -> Duration {
@@ -234,6 +258,8 @@ pub struct VlmClient {
     api: ApiConfig,
     retry: RetryConfig,
     stitch_cfg: StitchConfig,
+    /// 是否仍在使用 `response_format`；服务端不支持时自动降级为 `false`。
+    json_object: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl VlmClient {
@@ -243,11 +269,13 @@ impl VlmClient {
             .timeout(Duration::from_secs(api.timeout_secs.max(1)))
             .build()
             .map_err(|e| OcrError::Api(format!("构造 HTTP 客户端失败：{e}")))?;
+        let json_object = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(api.json_object));
         Ok(Self {
             http,
             api,
             retry,
             stitch_cfg,
+            json_object,
         })
     }
 
@@ -368,28 +396,45 @@ impl VlmClient {
         mode: OcrMode,
         outcome: &mut BatchOutcome,
     ) -> std::result::Result<Vec<RecognizedSegment>, ChunkError> {
-        let sprite = stitch::render_sprite(chunk, &self.stitch_cfg)
+        // 拼图是 CPU 密集操作，移出异步执行线程。
+        let rows = chunk.to_vec();
+        let stitch_cfg = self.stitch_cfg;
+        let sprite = tokio::task::spawn_blocking(move || stitch::render_sprite(&rows, &stitch_cfg))
+            .await
+            .map_err(|e| ChunkError::Http(format!("拼图任务异常：{e}")))?
             .map_err(|e| ChunkError::Http(format!("拼图渲染失败：{e}")))?;
         let n = chunk.len();
         let (content, usage, requests) = self.send_chat(&sprite.jpeg, n, mode).await?;
         outcome.usage.merge(usage);
         outcome.requests += requests;
 
-        let parsed =
+        let mut parsed =
             parse_ocr_response(&content, n).map_err(|e| ChunkError::Parse(e.to_string()))?;
 
+        // 模型可能乱序返回；按 item.id（1-based 局部序号）还原，绝不按下标 zip。
+        parsed.items.sort_by_key(|item| item.id);
         Ok(parsed
             .items
             .into_iter()
-            .zip(chunk)
-            .map(|(item, row)| RecognizedSegment {
-                global_id: row.global_id,
-                start_ms: row.start_ms,
-                end_ms: row.end_ms,
-                zh: item.zh,
-                en: item.en,
+            .filter_map(|item| {
+                let pos = (item.id as usize).checked_sub(1)?;
+                let row = chunk.get(pos)?;
+                Some(RecognizedSegment {
+                    global_id: row.global_id,
+                    start_ms: row.start_ms,
+                    end_ms: row.end_ms,
+                    zh: item.zh,
+                    en: item.en,
+                })
             })
             .collect())
+    }
+
+    /// 构造请求体；`json_object` 覆盖 `ApiConfig` 的初始开关，便于运行时降级。
+    fn make_body(&self, jpeg: &[u8], n: usize, mode: OcrMode, json_object: bool) -> Value {
+        let mut api = self.api.clone();
+        api.json_object = json_object;
+        build_chat_request(&api, n, mode, jpeg)
     }
 
     /// 发送一次（含重试）请求，返回 (模型原文, usage, 实际请求数)。
@@ -399,7 +444,9 @@ impl VlmClient {
         n: usize,
         mode: OcrMode,
     ) -> std::result::Result<(String, Usage, u32), ChunkError> {
-        let body = build_chat_request(&self.api, n, mode, jpeg);
+        use std::sync::atomic::Ordering;
+        let mut use_json = self.api.json_object && self.json_object.load(Ordering::SeqCst);
+        let mut body = self.make_body(jpeg, n, mode, use_json);
         let url = self.endpoint();
         let mut rate_attempt = 0u32;
         let mut net_attempt = 0u32;
@@ -444,6 +491,16 @@ impl VlmClient {
                         continue;
                     }
 
+                    // 不支持 json_object 的服务端常用 400/422：去掉 response_format 立即重试一次。
+                    if use_json && matches!(status.as_u16(), 400 | 422) {
+                        let _ = resp.text().await;
+                        tracing::warn!(%status, "服务端拒绝 response_format，自动降级重试");
+                        use_json = false;
+                        self.json_object.store(false, Ordering::SeqCst);
+                        body = self.make_body(jpeg, n, mode, false);
+                        continue;
+                    }
+
                     if status.is_server_error() {
                         if net_attempt >= self.retry.network_max_retries {
                             return Err(ChunkError::Network(format!("HTTP {status}")));
@@ -460,28 +517,43 @@ impl VlmClient {
                         continue;
                     }
 
-                    let raw = resp
-                        .text()
-                        .await
-                        .map_err(|e| ChunkError::Network(format!("读取响应失败：{e}")))?;
-                    if !status.is_success() {
-                        return Err(ChunkError::Http(format!(
-                            "HTTP {status}：{}",
-                            truncate(&raw, 300)
-                        )));
+                    // 响应体读取失败（超时/断连）同样进入网络重试。
+                    match resp.text().await {
+                        Ok(raw) => {
+                            if !status.is_success() {
+                                return Err(ChunkError::Http(format!(
+                                    "HTTP {status}：{}",
+                                    truncate(&raw, 300)
+                                )));
+                            }
+                            let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                            let content = value["choices"][0]["message"]["content"]
+                                .as_str()
+                                .map(ToString::to_string)
+                                .ok_or_else(|| {
+                                    ChunkError::Parse(format!(
+                                        "响应缺少 choices[0].message.content：{}",
+                                        truncate(&raw, 200)
+                                    ))
+                                })?;
+                            let usage = usage_from(&value["usage"]);
+                            return Ok((content, usage, requests));
+                        }
+                        Err(e) => {
+                            if net_attempt >= self.retry.network_max_retries {
+                                return Err(ChunkError::Network(format!("读取响应失败：{e}")));
+                            }
+                            let delay = jittered(
+                                self.retry
+                                    .network_base
+                                    .mul_f64(2f64.powi(net_attempt as i32)),
+                                self.retry.jitter_ratio,
+                            );
+                            tracing::warn!(?delay, error = %e, "读取响应失败，退避重试");
+                            tokio::time::sleep(delay).await;
+                            net_attempt += 1;
+                        }
                     }
-                    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                    let content = value["choices"][0]["message"]["content"]
-                        .as_str()
-                        .map(ToString::to_string)
-                        .ok_or_else(|| {
-                            ChunkError::Parse(format!(
-                                "响应缺少 choices[0].message.content：{}",
-                                truncate(&raw, 200)
-                            ))
-                        })?;
-                    let usage = usage_from(&value["usage"]);
-                    return Ok((content, usage, requests));
                 }
                 Err(e) => {
                     if net_attempt >= self.retry.network_max_retries {
@@ -503,7 +575,9 @@ impl VlmClient {
 
     /// 冒烟：发一次真实请求并返回原文/解析结果/token 统计。
     pub async fn smoke(&self, jpeg: &[u8], n: usize, mode: OcrMode) -> Result<SmokeResult> {
-        let body = build_chat_request(&self.api, n, mode, jpeg);
+        use std::sync::atomic::Ordering;
+        let mut use_json = self.api.json_object && self.json_object.load(Ordering::SeqCst);
+        let mut body = self.make_body(jpeg, n, mode, use_json);
         let started = Instant::now();
         let mut requests = 0u32;
         let mut rate_attempt = 0u32;
@@ -540,6 +614,13 @@ impl VlmClient {
                     rate_attempt += 1;
                     continue;
                 }
+                Ok(r) if use_json && matches!(r.status().as_u16(), 400 | 422) => {
+                    let _ = r.text().await;
+                    use_json = false;
+                    self.json_object.store(false, Ordering::SeqCst);
+                    body = self.make_body(jpeg, n, mode, false);
+                    continue;
+                }
                 Ok(r) if r.status().is_server_error() => {
                     if net_attempt >= self.retry.network_max_retries {
                         return Err(OcrError::Api(format!("HTTP {}", r.status())));
@@ -556,10 +637,23 @@ impl VlmClient {
                 }
                 Ok(r) => {
                     let status = r.status();
-                    let raw = r
-                        .text()
-                        .await
-                        .map_err(|e| OcrError::Api(format!("读取响应失败：{e}")))?;
+                    let raw = match r.text().await {
+                        Ok(raw) => raw,
+                        Err(e) => {
+                            if net_attempt >= self.retry.network_max_retries {
+                                return Err(OcrError::Api(format!("读取响应失败：{e}")));
+                            }
+                            let delay = jittered(
+                                self.retry
+                                    .network_base
+                                    .mul_f64(2f64.powi(net_attempt as i32)),
+                                self.retry.jitter_ratio,
+                            );
+                            tokio::time::sleep(delay).await;
+                            net_attempt += 1;
+                            continue;
+                        }
+                    };
                     if !status.is_success() {
                         return Err(OcrError::Api(format!(
                             "HTTP {status}：{}",
@@ -725,10 +819,16 @@ mod tests {
                     let body = String::from_utf8_lossy(&buf[headers_end..]).to_string();
                     let index = counter.fetch_add(1, Ordering::SeqCst) + 1;
                     let (status, headers, resp_body) = handler(index, &body);
-                    let mut out = format!(
-                        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-                        if status == 200 { "OK" } else { "ERR" },
+                    // 状态 299 约定：声明超长 Content-Length 后提前断开，模拟响应体中断。
+                    let advertised = if status == 299 {
+                        resp_body.len() + 10_000
+                    } else {
                         resp_body.len()
+                    };
+                    let mut out = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {advertised}\r\nConnection: close\r\n",
+                        if status == 200 || status == 299 { 200 } else { status },
+                        if status == 200 || status == 299 { "OK" } else { "ERR" },
                     );
                     for (k, v) in headers {
                         out.push_str(&format!("{k}: {v}\r\n"));
@@ -1030,6 +1130,154 @@ mod tests {
         let parsed = parse_retry_after(&date, now).unwrap();
         assert!(parsed <= Duration::from_secs(10) && parsed >= Duration::from_secs(9));
         assert_eq!(parse_retry_after("not-a-date", now), None);
+        assert_eq!(parse_retry_after("NaN", now), None);
+        assert_eq!(parse_retry_after("inf", now), None);
+        assert_eq!(parse_retry_after("-5", now), None);
+        assert_eq!(
+            parse_retry_after("1e9", now),
+            Some(Duration::from_secs(3600))
+        );
+    }
+
+    #[test]
+    fn code_fence_is_case_insensitive() {
+        assert_eq!(strip_code_fence("```JSON\n{\"a\":1}\n```"), "{\"a\":1}");
+        assert_eq!(strip_code_fence("```json\n{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(strip_code_fence("{\"a\":1}"), "{\"a\":1}");
+    }
+
+    #[tokio::test]
+    async fn out_of_order_items_follow_item_id() {
+        let server = start_mock(|_, _| {
+            let items = r#"[{"id":2,"zh":"第二","en":""},{"id":1,"zh":"第一","en":""}]"#;
+            (200, vec![], chat_response(items, 5))
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(2, &dir);
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
+        assert_eq!(outcome.segments.len(), 2);
+        assert_eq!(outcome.segments[0].global_id, 10);
+        assert_eq!(outcome.segments[0].zh, "第一");
+        assert_eq!(outcome.segments[1].global_id, 11);
+        assert_eq!(outcome.segments[1].zh, "第二");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn response_format_rejected_downgrades_and_retries() {
+        let server = start_mock(|index, body| {
+            if index == 1 {
+                assert!(
+                    body.contains("response_format"),
+                    "首次应携带 response_format"
+                );
+                (400, vec![], "unsupported".into())
+            } else {
+                assert!(!body.contains("response_format"), "降级后不得再携带");
+                let items = r#"[{"id":1,"zh":"降级","en":""}]"#;
+                (200, vec![], chat_response(items, 5))
+            }
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(1, &dir);
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
+        assert_eq!(outcome.segments.len(), 1);
+        assert_eq!(outcome.requests, 2);
+        // 同一客户端的后续批次也应保持降级。
+        let outcome2 = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
+        assert_eq!(outcome2.requests, 1);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn truncated_response_body_is_retried() {
+        let server = start_mock(|index, _| {
+            if index == 1 {
+                (299, vec![], "{\"choices\":[".into())
+            } else {
+                let items = r#"[{"id":1,"zh":"重试成功","en":""}]"#;
+                (200, vec![], chat_response(items, 5))
+            }
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(1, &dir);
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
+        assert_eq!(outcome.segments[0].zh, "重试成功");
+        assert_eq!(outcome.requests, 2);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_exhaustion_fails_batch_without_splitting() {
+        let server =
+            start_mock(|_, _| (429, vec![("Retry-After".into(), "0".into())], "{}".into())).await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(2, &dir);
+        let err = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OcrError::Api(_)), "实际：{err}");
+        // 初始 1 次 + 5 次重试；不得拆图。
+        assert_eq!(server.hits.load(Ordering::SeqCst), 6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

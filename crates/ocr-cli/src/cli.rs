@@ -32,7 +32,7 @@ pub enum Command {
     Smoke(SmokeArgs),
 }
 
-#[derive(Debug, Args, Clone, Default)]
+#[derive(Args, Clone, Default)]
 pub struct ApiArgs {
     /// OpenAI 兼容接口 Base URL（如 https://host/v1）
     #[arg(long, value_name = "URL")]
@@ -52,6 +52,35 @@ pub struct ApiArgs {
     /// 关闭 response_format=json_object（中转站不支持时使用）
     #[arg(long)]
     pub no_json_object: bool,
+}
+
+impl std::fmt::Debug for ApiArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiArgs")
+            .field("api_base", &self.api_base)
+            .field("api_key", &mask_key(self.api_key.as_deref()))
+            .field("model", &self.model)
+            .field("concurrency", &self.concurrency)
+            .field("timeout", &self.timeout)
+            .field("no_json_object", &self.no_json_object)
+            .finish()
+    }
+}
+
+/// 命令行回显时脱敏 API Key（按字符截取，避免多字节切片 panic）。
+fn mask_key(key: Option<&str>) -> String {
+    let Some(k) = key.map(str::trim).filter(|k| !k.is_empty()) else {
+        return "<未设置>".into();
+    };
+    let chars: Vec<char> = k.chars().collect();
+    match chars.len() {
+        1..=8 => "*".repeat(chars.len()),
+        n => {
+            let head: String = chars[..4].iter().collect();
+            let tail: String = chars[n - 4..].iter().collect();
+            format!("{head}***{tail}")
+        }
+    }
 }
 
 #[derive(Debug, Args, Clone)]

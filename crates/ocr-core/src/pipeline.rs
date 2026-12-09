@@ -14,18 +14,19 @@ use crate::srt;
 use crate::stitch::{SpriteRow, StitchConfig};
 use crate::store::TaskStore;
 use crate::types::{
-    aspect_deviation_percent, BatchRecord, FrameEntry, Manifest, Segment, SubtitleItem, VideoMeta,
-    ASPECT_WARN_PERCENT,
+    aspect_deviation_percent, BatchRecord, DedupAction, DedupDecision, FrameEntry, Manifest,
+    Segment, SubtitleItem, VideoMeta, ASPECT_WARN_PERCENT, OCR_FAILED_MARKER,
 };
-use crate::vlm::{FailedRow, RecognizedSegment, RetryConfig, Usage, VlmClient, OCR_FAILED_MARKER};
+use crate::vlm::{FailedRow, RecognizedSegment, RetryConfig, Usage, VlmClient};
 
 // ---------------------------------------------------------------------------
 // 进度 / 取消 / 报告
 // ---------------------------------------------------------------------------
 
 /// 四段式流水线中的阶段（进度回调使用）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PipelineStage {
+    #[default]
     Probe,
     Extract,
     Recognize,
@@ -42,12 +43,6 @@ impl PipelineStage {
             PipelineStage::Export => "export",
             PipelineStage::Done => "done",
         }
-    }
-}
-
-impl Default for PipelineStage {
-    fn default() -> Self {
-        PipelineStage::Probe
     }
 }
 
@@ -138,7 +133,7 @@ pub struct PipelineReport {
 #[derive(Debug, Default)]
 struct RecognitionState {
     done: usize,
-    tokens: u64,
+    usage: Usage,
     requests: u32,
     batch_errors: usize,
 }
@@ -190,7 +185,12 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             .input
             .as_ref()
             .ok_or_else(|| OcrError::Config("缺少输入视频路径".into()))?;
-        let meta = ffmpeg::probe_video(&tools, input)?;
+        let probe_tools = tools.clone();
+        let probe_input = input.clone();
+        let meta =
+            tokio::task::spawn_blocking(move || ffmpeg::probe_video(&probe_tools, &probe_input))
+                .await
+                .map_err(|e| OcrError::Media(format!("探针任务异常：{e}")))??;
         stages.probe = started_probe.elapsed();
         hooks.emit(ProgressEvent {
             stage: PipelineStage::Probe,
@@ -205,15 +205,27 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             .roi
             .ok_or_else(|| OcrError::Config("缺少字幕区域 --roi".into()))?;
         let started_extract = Instant::now();
-        let extraction = extract_keyframes(
-            &tools,
-            &meta,
-            &roi,
-            cfg.fps,
-            cfg.dedup_mode,
-            &task_dir,
-            &hooks,
-        )?;
+        let extract_tools = tools.clone();
+        let extract_meta = meta.clone();
+        let extract_store = store.clone();
+        let extract_dir = task_dir.clone();
+        let extract_hooks = hooks.clone();
+        let extract_fps = cfg.fps;
+        let extract_dedup = cfg.dedup_mode;
+        let extraction = tokio::task::spawn_blocking(move || {
+            extract_keyframes(
+                &extract_tools,
+                &extract_meta,
+                &roi,
+                extract_fps,
+                extract_dedup,
+                &extract_dir,
+                &extract_store,
+                &extract_hooks,
+            )
+        })
+        .await
+        .map_err(|e| OcrError::Media(format!("抽帧任务异常：{e}")))??;
         stages.extract = started_extract.elapsed();
 
         if extraction.cancelled {
@@ -267,7 +279,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     let mut records: BTreeMap<u32, BatchRecord> = BTreeMap::new();
     let mut completed: HashSet<u32> = HashSet::new();
     for record in loaded {
-        if record_in_manifest(&record, &frames) {
+        if record_in_manifest(&record, &frames, batch_size, mode) {
             completed.insert(record.batch_index);
             records.insert(record.batch_index, record);
         } else {
@@ -311,11 +323,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         let client = if pending.is_empty() {
             None
         } else {
-            let stitch_cfg = StitchConfig {
-                width: manifest.stitch_width,
-                batch_size,
-                ..Default::default()
-            };
+            let stitch_cfg = StitchConfig::for_width(manifest.stitch_width, batch_size);
             Some(Arc::new(VlmClient::new(
                 cfg.api.clone(),
                 RetryConfig::default(),
@@ -325,7 +333,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
 
         let accumulated = Arc::new(Mutex::new(RecognitionState {
             done: completed.len(),
-            tokens: 0,
+            usage: Usage::default(),
             requests: 0,
             batch_errors: 0,
         }));
@@ -383,17 +391,24 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                     &chunk,
                     &outcome.segments,
                     &outcome.failures,
+                    outcome.requests,
                 );
                 {
                     let _guard = append_lock.lock().await;
-                    store.append_result(&record)?;
+                    let store = store.clone();
+                    let rec = record.clone();
+                    tokio::task::spawn_blocking(move || store.append_result(&rec))
+                        .await
+                        .map_err(|e| OcrError::Store(format!("写结果任务异常：{e}")))??;
                 }
                 let snapshot = {
                     let mut state = accumulated.lock().await;
                     state.done += 1;
-                    state.tokens += outcome.usage.total_tokens;
+                    state.usage.prompt_tokens += outcome.usage.prompt_tokens;
+                    state.usage.completion_tokens += outcome.usage.completion_tokens;
+                    state.usage.total_tokens += outcome.usage.total_tokens;
                     state.requests += outcome.requests;
-                    (state.done, state.tokens, state.requests)
+                    (state.done, state.usage.total_tokens, state.requests)
                 };
                 if let Some(cb) = &progress {
                     cb(&ProgressEvent {
@@ -429,7 +444,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
 
         let state = accumulated.lock().await;
         report.requests = state.requests;
-        report.usage.total_tokens = state.tokens;
+        report.usage = state.usage;
         report.batch_errors = state.batch_errors;
         report.batches_skipped = completed.len();
         // 实际新完成的批次数（取消/整批失败时小于调度数）。
@@ -457,14 +472,25 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
 
     // ---- 阶段四：合并 → <300ms 归并 → SRT 导出 ----
     let started_export = Instant::now();
-    let mut segments = build_segments(&frames, &records, &mut report);
+    let raw_segments = build_segments(&frames, &records, &mut report);
+    // 先按导出模式投影/过滤空条目，再做 <300ms 合并，条数按实际导出计算。
+    let mut segments = srt::project_for_export(&raw_segments, cfg.export);
     srt::merge_adjacent(&mut segments);
-    report.segments_exported = segments.len();
+    let body = srt::render_srt(&segments, cfg.export);
+    report.segments_exported = body.matches(" --> ").count();
 
     let output = cfg
         .output_path()
         .unwrap_or_else(|| manifest.video.path.with_extension("srt"));
-    srt::write_srt(&output, &segments, cfg.export, cfg.encoding)?;
+    {
+        let out = output.clone();
+        let segs = segments.clone();
+        let export = cfg.export;
+        let encoding = cfg.encoding;
+        tokio::task::spawn_blocking(move || srt::write_srt(&out, &segs, export, encoding))
+            .await
+            .map_err(|e| OcrError::Store(format!("导出任务异常：{e}")))??;
+    }
     stages.export = started_export.elapsed();
     report.output = Some(output.clone());
 
@@ -493,6 +519,7 @@ struct Extraction {
 }
 
 /// 同步抽帧（在 `run_with` 的当前线程执行；调用方负责放进异步运行时）。
+#[allow(clippy::too_many_arguments)]
 fn extract_keyframes(
     tools: &FfmpegTools,
     meta: &VideoMeta,
@@ -500,6 +527,7 @@ fn extract_keyframes(
     fps: f32,
     dedup_mode: crate::types::DedupMode,
     task_dir: &Path,
+    store: &TaskStore,
     hooks: &PipelineHooks,
 ) -> Result<Extraction> {
     let spec = FramePipeSpec::from_roi(&meta.path, roi, meta.width, meta.height, fps)?;
@@ -513,6 +541,9 @@ fn extract_keyframes(
     let mut extracted = 0u64;
     let mut last_ts = 0u64;
     let mut cancelled = false;
+    use std::io::Write as _;
+    let mut decisions = std::io::BufWriter::new(std::fs::File::create(store.decisions_path())?);
+    let threshold = dedup_cfg.similarity_threshold();
 
     loop {
         if hooks.cancelled() {
@@ -523,14 +554,32 @@ fn extract_keyframes(
             break;
         };
         let gray = GrayFrame::from_rgb24(&frame.data, frame.width, frame.height)?;
-        let verdict = stream.push(gray.clone(), frame.timestamp_ms);
-        match verdict.verdict {
-            FrameVerdict::NewSegment => {
-                collector.start_segment(frame.timestamp_ms, &gray)?;
-            }
-            FrameVerdict::SegmentEnd => collector.close_segment(verdict.timestamp_ms),
-            FrameVerdict::Blank | FrameVerdict::Duplicate => {}
+        let verdict = stream.push(gray, frame.timestamp_ms);
+        let keep = matches!(verdict.verdict, FrameVerdict::NewSegment);
+        if keep {
+            // 仅去重使用灰度；关键帧保留原始 RGB 色彩供预览与 VLM 使用。
+            collector.start_segment_rgb(
+                frame.timestamp_ms,
+                &frame.data,
+                frame.width,
+                frame.height,
+            )?;
+        } else if matches!(verdict.verdict, FrameVerdict::SegmentEnd) {
+            collector.close_segment(verdict.timestamp_ms);
         }
+        let decision = DedupDecision {
+            frame_index: frame.index as u32,
+            score: verdict.score,
+            threshold,
+            action: if keep {
+                DedupAction::Keep
+            } else {
+                DedupAction::Drop
+            },
+        };
+        serde_json::to_writer(&mut decisions, &decision)
+            .map_err(|e| OcrError::Store(format!("写入去重决策失败：{e}")))?;
+        decisions.write_all(b"\n")?;
         extracted += 1;
         last_ts = frame.timestamp_ms;
         if extracted % 50 == 0 {
@@ -545,6 +594,7 @@ fn extract_keyframes(
     }
 
     if cancelled {
+        let _ = decisions.flush();
         return Ok(Extraction {
             frames: Vec::new(),
             frames_extracted: extracted,
@@ -552,6 +602,9 @@ fn extract_keyframes(
         });
     }
 
+    // 非取消路径必须显式回收 FFmpeg 并校验退出码。
+    reader.finish()?;
+    decisions.flush()?;
     // 正常收尾：最后一段延伸到最后一帧之后一个采样周期。
     let tail_ms = (1000.0 / fps.max(0.001) as f64).round() as u64;
     collector.finish(last_ts + tail_ms)?;
@@ -605,20 +658,34 @@ pub fn load_and_validate_manifest(store: &TaskStore, task_dir: &Path) -> Result<
     Ok(manifest)
 }
 
-fn record_in_manifest(record: &BatchRecord, frames: &[FrameEntry]) -> bool {
-    if record.items.is_empty() {
+fn record_in_manifest(
+    record: &BatchRecord,
+    frames: &[FrameEntry],
+    batch_size: usize,
+    mode: crate::types::OcrMode,
+) -> bool {
+    if record.mode != mode || record.items.is_empty() || batch_size == 0 {
         return false;
     }
-    let first_ok = frames.iter().any(|f| f.id == record.first_id);
-    let last_ok = frames.iter().any(|f| f.id == record.last_id);
-    let ids_ok = record
-        .items
-        .iter()
-        .all(|item| frames.iter().any(|f| f.id == item.id));
-    first_ok && last_ok && ids_ok
+    let Some(chunk) = frames.chunks(batch_size).nth(record.batch_index as usize) else {
+        return false;
+    };
+    if record.first_id != chunk.first().map(|f| f.id).unwrap_or(0)
+        || record.last_id != chunk.last().map(|f| f.id).unwrap_or(0)
+    {
+        return false;
+    }
+    // 分片 id 集合必须与记录完全一致（数量与集合双重校验）。
+    if record.items.len() != chunk.len() {
+        return false;
+    }
+    let expected: HashSet<u32> = chunk.iter().map(|f| f.id).collect();
+    let actual: HashSet<u32> = record.items.iter().map(|i| i.id).collect();
+    expected == actual
 }
 
 /// 由模型输出构造可续跑的一行记录；`items.id` 使用全局帧 id。
+#[allow(clippy::too_many_arguments)]
 fn batch_record_from_outcome(
     batch_index: u32,
     first_id: u32,
@@ -627,6 +694,7 @@ fn batch_record_from_outcome(
     chunk: &[FrameEntry],
     segments: &[RecognizedSegment],
     failures: &[FailedRow],
+    requests: u32,
 ) -> BatchRecord {
     let mut by_id: BTreeMap<u32, (String, String)> = BTreeMap::new();
     for seg in segments {
@@ -654,7 +722,7 @@ fn batch_record_from_outcome(
         first_id,
         last_id,
         mode,
-        attempts: segments.len().max(1) as u32,
+        attempts: requests.max(1),
         items,
     }
 }
@@ -844,6 +912,62 @@ mod tests {
         assert_eq!(report.failed_rows, 1);
         assert_eq!(report.items_parsed, 1);
         assert_eq!(segments[1].zh, OCR_FAILED_MARKER);
+    }
+
+    #[test]
+    fn record_validation_rejects_misaligned_batches() {
+        let frames: Vec<FrameEntry> = (1..=40).map(frame).collect();
+        let good = record(0, 1, 18, "a");
+        assert!(record_in_manifest(&good, &frames, 18, OcrMode::Bilingual));
+
+        // 越界批次
+        let mut out_of_range = record(3, 37, 40, "d");
+        out_of_range.batch_index = 9;
+        assert!(!record_in_manifest(
+            &out_of_range,
+            &frames,
+            18,
+            OcrMode::Bilingual
+        ));
+
+        // first/last 与分片不符
+        let mut wrong_edges = good.clone();
+        wrong_edges.first_id = 2;
+        assert!(!record_in_manifest(
+            &wrong_edges,
+            &frames,
+            18,
+            OcrMode::Bilingual
+        ));
+
+        // items id 集合不完整
+        let mut missing = good.clone();
+        missing.items.pop();
+        assert!(!record_in_manifest(
+            &missing,
+            &frames,
+            18,
+            OcrMode::Bilingual
+        ));
+
+        // 错位 id（数量相同但集合不同）
+        let mut shifted = good.clone();
+        for (i, item) in shifted.items.iter_mut().enumerate() {
+            item.id = 2 + i as u32;
+        }
+        assert!(!record_in_manifest(
+            &shifted,
+            &frames,
+            18,
+            OcrMode::Bilingual
+        ));
+
+        // 模式不符
+        assert!(!record_in_manifest(&good, &frames, 18, OcrMode::Zh));
+
+        // 合法最后一批
+        let tail = record(2, 37, 40, "c");
+        assert!(record_in_manifest(&tail, &frames, 18, OcrMode::Bilingual));
     }
 
     #[test]

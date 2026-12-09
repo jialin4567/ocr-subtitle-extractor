@@ -7,7 +7,7 @@ use crate::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi};
 ///
 /// 支持环境变量回退：`OCR_API_BASE` / `OCR_API_KEY` / `OCR_MODEL`，
 /// 其次兼容 `OPENAI_BASE_URL` / `OPENAI_API_KEY`。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ApiConfig {
     /// 形如 `https://host/v1`；结束符 `/` 会被规整。
     pub base_url: String,
@@ -19,6 +19,19 @@ pub struct ApiConfig {
     pub timeout_secs: u64,
     /// 是否优先请求 `response_format: {"type":"json_object"}`（中转不支持时降级）。
     pub json_object: bool,
+}
+
+impl std::fmt::Debug for ApiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.masked_key())
+            .field("model", &self.model)
+            .field("concurrency", &self.concurrency)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("json_object", &self.json_object)
+            .finish()
+    }
 }
 
 impl Default for ApiConfig {
@@ -68,7 +81,8 @@ impl ApiConfig {
                 "缺少 API Base URL（--api-base 或 OCR_API_BASE）".into(),
             ));
         }
-        if !self.base_url.trim().starts_with("http") {
+        let base = self.base_url.trim().to_ascii_lowercase();
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
             return Err(OcrError::Config(format!(
                 "API Base URL 必须以 http(s):// 开头：{}",
                 self.base_url
@@ -96,10 +110,15 @@ impl ApiConfig {
     /// 脱敏展示，安全用于日志/`--help` 回显。
     pub fn masked_key(&self) -> String {
         let k = self.api_key.trim();
-        match k.len() {
+        let chars: Vec<char> = k.chars().collect();
+        match chars.len() {
             0 => "<未设置>".into(),
-            1..=8 => "*".repeat(k.len()),
-            _ => format!("{}***{}", &k[..4], &k[k.len() - 4..]),
+            1..=8 => "*".repeat(chars.len()),
+            n => {
+                let head: String = chars[..4].iter().collect();
+                let tail: String = chars[n - 4..].iter().collect();
+                format!("{head}***{tail}")
+            }
         }
     }
 }
@@ -286,4 +305,49 @@ impl RunConfig {
 /// 若 `--resume` 目录里已有 `manifest.json`，沿用其关键参数（CLI 显式值优先由调用方处理）。
 pub fn manifest_exists(dir: &Path) -> bool {
     dir.join(crate::MANIFEST_FILE).is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masked_key_is_char_safe() {
+        let mut api = ApiConfig {
+            api_key: "密钥密钥密钥密钥密钥密钥".into(),
+            ..Default::default()
+        };
+        let masked = api.masked_key();
+        assert_eq!(masked, "密钥密钥***密钥密钥");
+        // Debug 不得泄漏原文
+        let dbg = format!("{api:?}");
+        assert!(!dbg.contains("密钥密钥密钥密钥密钥密钥"), "{dbg}");
+        assert!(dbg.contains("***"), "{dbg}");
+
+        api.api_key = "short".into();
+        assert_eq!(api.masked_key(), "*****");
+        api.api_key = String::new();
+        assert_eq!(api.masked_key(), "<未设置>");
+    }
+
+    #[test]
+    fn validate_requires_real_http_scheme() {
+        let api = ApiConfig {
+            base_url: "httpfoo.example.com".into(),
+            api_key: "k".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        assert!(api.validate().is_err());
+        let api = ApiConfig {
+            base_url: "ftp://example.com".into(),
+            ..api
+        };
+        assert!(api.validate().is_err());
+        let api = ApiConfig {
+            base_url: "https://example.com/v1".into(),
+            ..api
+        };
+        assert!(api.validate().is_ok());
+    }
 }

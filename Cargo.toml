@@ -21,6 +21,7 @@ tokio = { version = "1", features = [
     "sync",
     "io-util",
     "net",
+    "signal",
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

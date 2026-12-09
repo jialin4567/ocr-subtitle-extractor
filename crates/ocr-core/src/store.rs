@@ -100,6 +100,9 @@ impl TaskStore {
     }
 
     /// 读取结果，容忍崩溃导致的半截末行（丢弃并统计），返回 `(有效记录, 丢弃行数)`。
+    ///
+    /// 按字节 `read_until(b'\n')` 切行，再 `from_utf8` 校验；这样半截多字节 UTF-8
+    /// 末行只会被当作损坏行丢弃，不会触发 `lines()` 的 UTF-8 解码错误。
     pub fn load_results(&self) -> Result<(Vec<BatchRecord>, usize)> {
         let path = self.results_path();
         if !path.is_file() {
@@ -107,18 +110,38 @@ impl TaskStore {
         }
         let file = File::open(&path)
             .map_err(|e| OcrError::Store(format!("打开 {} 失败：{e}", path.display())))?;
+        let mut reader = BufReader::new(file);
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .map_err(|e| OcrError::Store(format!("读取 {} 失败：{e}", path.display())))?;
+            if n == 0 {
+                break;
+            }
+            lines.push(buf.clone());
+        }
+
+        let last_non_empty = lines.iter().rposition(|l| !trim_ascii(l).is_empty());
+
         let mut records = Vec::new();
         let mut dropped = 0usize;
-        let lines: Vec<String> = BufReader::new(file)
-            .lines()
-            .collect::<std::io::Result<_>>()?;
-        let last_non_empty = lines.iter().rposition(|l| !l.trim().is_empty());
-        for (index, line) in lines.iter().enumerate() {
-            let t = line.trim();
-            if t.is_empty() {
+        for (index, raw) in lines.iter().enumerate() {
+            let trimmed = trim_ascii(raw);
+            if trimmed.is_empty() {
                 continue;
             }
-            match serde_json::from_str::<BatchRecord>(t) {
+            let text = match std::str::from_utf8(trimmed) {
+                Ok(t) => t,
+                Err(e) => {
+                    dropped += 1;
+                    tracing::warn!(line = index + 1, error = %e, "丢弃非 UTF-8 损坏行");
+                    continue;
+                }
+            };
+            match serde_json::from_str::<BatchRecord>(text) {
                 Ok(rec) => records.push(rec),
                 Err(e) => {
                     dropped += 1;
@@ -132,6 +155,19 @@ impl TaskStore {
         }
         Ok((records, dropped))
     }
+}
+
+/// 去掉行首尾的 ASCII 空白（含 `\r`/`\n`），保留内部字节。
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &bytes[start..end]
 }
 
 /// 若文件存在且末字节不是换行，追加一个换行，隔离崩溃遗留的半截行。
@@ -218,6 +254,40 @@ mod tests {
         let (records, dropped) = store.load_results().unwrap();
         assert_eq!(records.len(), 1, "已落盘批次必须保留");
         assert_eq!(dropped, 1, "半截末行应被丢弃");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn half_written_multibyte_utf8_is_tolerated() {
+        let dir = std::env::temp_dir().join(format!("ocr-store-utf8-{}", std::process::id()));
+        let store = TaskStore::open(&dir).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "完整".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+        // 模拟崩溃：末行在「中」的 3 字节 UTF-8 中间被截断。
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(store.results_path())
+            .unwrap();
+        let mut cut = b"{\"batch_index\":1,\"items\":[{\"id\":1,\"zh\":\"".to_vec();
+        cut.extend_from_slice(&"中".as_bytes()[..1]);
+        f.write_all(&cut).unwrap();
+        f.sync_all().unwrap();
+
+        let (records, dropped) = store.load_results().unwrap();
+        assert_eq!(records.len(), 1, "有效记录必须保留");
+        assert_eq!(dropped, 1, "非 UTF-8 截断行应被丢弃");
         let _ = fs::remove_dir_all(&dir);
     }
 

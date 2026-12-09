@@ -5,6 +5,7 @@ use cli::{ApiArgs, Cli, Command, ProbeArgs, RunArgs, SmokeArgs};
 use ocr_core::config::{ApiConfig, RunConfig};
 use ocr_core::error::{OcrError, Result};
 use ocr_core::stitch::StitchConfig;
+use ocr_core::store::TaskStore;
 use ocr_core::vlm::{RetryConfig, VlmClient};
 use ocr_core::{ffmpeg, pipeline, prompt, vlm};
 
@@ -64,7 +65,7 @@ fn cmd_run(
     ffmpeg_path: Option<std::path::PathBuf>,
     ffprobe_path: Option<std::path::PathBuf>,
 ) -> Result<()> {
-    let cfg = RunConfig {
+    let mut cfg = RunConfig {
         input: args.input,
         roi: args.roi,
         mode: args.mode,
@@ -84,6 +85,18 @@ fn cmd_run(
     };
 
     cfg.validate()?;
+    // 续跑：执行计划必须展示 manifest.json 中实际生效的参数，而非 CLI 默认值。
+    if let Some(dir) = cfg.resume_dir.clone() {
+        let store = TaskStore::open(&dir)?;
+        if store.has_manifest() {
+            let manifest = pipeline::load_and_validate_manifest(&store, &dir)?;
+            cfg.mode = manifest.mode;
+            cfg.fps = manifest.fps;
+            cfg.dedup_mode = manifest.dedup_mode;
+            cfg.stitch_width = manifest.stitch_width;
+            cfg.batch_size = manifest.batch_size;
+        }
+    }
     println!("执行计划：\n{}", cfg.plan_text());
 
     if cfg.dry_run {
@@ -93,25 +106,37 @@ fn cmd_run(
 
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| OcrError::Config(format!("初始化异步运行时失败：{e}")))?;
-    let hooks = pipeline::PipelineHooks::default().with_progress(|event| {
-        use pipeline::PipelineStage;
-        match event.stage {
-            PipelineStage::Extract if event.frames_extracted > 0 => eprintln!(
-                "[抽帧] 已读 {} 帧，保留 {} 关键帧",
-                event.frames_extracted, event.frames_kept
-            ),
-            PipelineStage::Recognize if event.batches_done > 0 && event.batches_done % 10 == 0 => {
-                eprintln!(
-                    "[识别] 批次 {}/{}，累计 tokens {}",
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal_flag = cancel.clone();
+    let hooks = pipeline::PipelineHooks::default()
+        .with_cancel(cancel)
+        .with_progress(|event| {
+            use pipeline::PipelineStage;
+            match event.stage {
+                PipelineStage::Extract if event.frames_extracted > 0 => eprintln!(
+                    "[抽帧] 已读 {} 帧，保留 {} 关键帧",
+                    event.frames_extracted, event.frames_kept
+                ),
+                PipelineStage::Recognize
+                    if event.batches_done > 0 && event.batches_done % 10 == 0 =>
+                {
+                    eprintln!(
+                        "[识别] 批次 {}/{}，累计 tokens {}",
+                        event.batches_done, event.batches_total, event.tokens
+                    )
+                }
+                PipelineStage::Export => {}
+                PipelineStage::Done => eprintln!(
+                    "[完成] 批次 {}/{}，tokens {}",
                     event.batches_done, event.batches_total, event.tokens
-                )
+                ),
+                _ => {}
             }
-            PipelineStage::Export => {}
-            PipelineStage::Done => eprintln!(
-                "[完成] 批次 {}/{}，tokens {}",
-                event.batches_done, event.batches_total, event.tokens
-            ),
-            _ => {}
+        });
+    rt.spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            signal_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            eprintln!("\n[取消] 收到 Ctrl-C，正在收尾已完成的批次…");
         }
     });
     let report = rt.block_on(pipeline::run_with(&cfg, hooks))?;
@@ -164,6 +189,17 @@ fn cmd_run(
         None => println!("SRT  : <未生成>"),
     }
     println!("任务 : {}", report.task_dir.display());
+    if report.batch_errors > 0 {
+        eprintln!(
+            "可用 --resume {} 重试失败的 {} 个批次",
+            report.task_dir.display(),
+            report.batch_errors
+        );
+        return Err(OcrError::Api(format!(
+            "{} 个批次整批失败（429/网络耗尽）",
+            report.batch_errors
+        )));
+    }
     Ok(())
 }
 

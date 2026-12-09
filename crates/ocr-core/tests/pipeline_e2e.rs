@@ -291,6 +291,34 @@ async fn full_run_exports_all_modes_and_bom() {
     assert_eq!(report.segments_exported, n, "每句唯一，不应被合并");
     assert_eq!(mock.hit_count(), report.batches_total);
     assert!(report.usage.total_tokens >= 120);
+    assert_eq!(report.usage.total_tokens, report.batches_total as u64 * 120);
+    assert_eq!(
+        report.usage.prompt_tokens,
+        report.batches_total as u64 * 100
+    );
+    assert_eq!(
+        report.usage.completion_tokens,
+        report.batches_total as u64 * 20
+    );
+
+    // 去重决策日志必须完整写出（每帧一行）。
+    let decisions = std::fs::read_to_string(task_dir.join("dedup_decisions.jsonl"))
+        .expect("存在 dedup_decisions.jsonl");
+    assert_eq!(decisions.lines().count() as u64, report.frames_extracted);
+    for (i, line) in decisions.lines().enumerate() {
+        let v: serde_json::Value = serde_json::from_str(line).expect("合法 JSON 行");
+        assert_eq!(v["frame_index"].as_u64().unwrap(), i as u64);
+        assert!(v["action"] == "keep" || v["action"] == "drop");
+    }
+    let records = TaskStore::open(&task_dir)
+        .unwrap()
+        .load_results()
+        .unwrap()
+        .0;
+    assert!(
+        records.iter().all(|r| r.attempts == 1),
+        "attempts 应为实际请求数"
+    );
 
     let output = report.output.clone().expect("已生成 SRT");
     let text = read_srt(&output);

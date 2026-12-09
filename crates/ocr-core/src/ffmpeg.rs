@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -29,13 +30,27 @@ impl FfmpegTools {
         Ok(Self { ffmpeg, ffprobe })
     }
 
-    /// 显式指定路径（阶段 2 设置页），任一项为 `None` 时回退自动探测。
+    /// 显式指定路径（阶段 2 设置页）：显式项必须可执行，绝不静默忽略；
+    /// 仅 `None` 时才回退自动探测。
     pub fn detect_with(ffmpeg: Option<PathBuf>, ffprobe: Option<PathBuf>) -> Result<Self> {
-        let auto = Self::detect()?;
-        Ok(Self {
-            ffmpeg: ffmpeg.filter(|p| is_executable(p)).unwrap_or(auto.ffmpeg),
-            ffprobe: ffprobe.filter(|p| is_executable(p)).unwrap_or(auto.ffprobe),
-        })
+        let ffmpeg = match ffmpeg {
+            Some(p) => require_executable(&p, "ffmpeg")?,
+            None => resolve_bin("ffmpeg", "OCR_FFMPEG_PATH").ok_or_else(|| {
+                OcrError::MissingDependency(
+                    "未找到 ffmpeg：请安装并加入 PATH，或设置 OCR_FFMPEG_PATH".into(),
+                )
+            })?,
+        };
+        let ffprobe = match ffprobe {
+            Some(p) => require_executable(&p, "ffprobe")?,
+            None => resolve_bin("ffprobe", "OCR_FFPROBE_PATH").ok_or_else(|| {
+                OcrError::MissingDependency(
+                    "未找到 ffprobe：通常与 ffmpeg 同目录，请一并安装或设置 OCR_FFPROBE_PATH"
+                        .into(),
+                )
+            })?,
+        };
+        Ok(Self { ffmpeg, ffprobe })
     }
 
     pub fn version(&self) -> Option<String> {
@@ -105,6 +120,17 @@ fn candidate_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
     None
 }
 
+fn require_executable(path: &Path, name: &str) -> Result<PathBuf> {
+    if is_executable(path) {
+        Ok(path.to_path_buf())
+    } else {
+        Err(OcrError::MissingDependency(format!(
+            "{name} 不可执行或不存在：{}",
+            path.display()
+        )))
+    }
+}
+
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -121,11 +147,12 @@ fn is_executable(path: &Path) -> bool {
 
 fn tail(text: &str, max: usize) -> String {
     let t = text.trim();
-    if t.len() <= max {
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() <= max {
         return t.to_string();
     }
-    let start = t.len() - max.min(t.len());
-    format!("…{}", &t[start..])
+    let start = chars.len() - max.min(chars.len());
+    format!("…{}", chars[start..].iter().collect::<String>())
 }
 
 // ---------------------------------------------------------------------------
@@ -150,6 +177,7 @@ pub fn probe_video(tools: &FfmpegTools, input: &Path) -> Result<VideoMeta> {
             "-show_format",
             "-show_streams",
         ])
+        .arg("-i")
         .arg(input)
         .output()
         .map_err(|e| OcrError::Media(format!("启动 ffprobe 失败：{e}")))?;
@@ -224,17 +252,28 @@ fn parse_ratio(text: &str) -> Option<f64> {
 /// 由像素格式推断位深（10-bit HEVC 等，用于偏色排查与日志）。
 pub fn bit_depth_from_pix_fmt(pix_fmt: &str) -> Option<u8> {
     let p = pix_fmt.to_ascii_lowercase();
-    if p.contains("16") {
-        Some(16)
-    } else if p.contains("12") {
-        Some(12)
-    } else if p.contains("10") {
-        Some(10)
-    } else if p.contains('9') || p.starts_with("p09") {
-        Some(9)
-    } else {
-        Some(8)
-    }
+    // 注意：nv12 / yuv410p 等格式名内含 "12"/"10"，但实际是 8-bit。
+    let high = [
+        ("16le", 16),
+        ("16be", 16),
+        ("p016", 16),
+        ("12le", 12),
+        ("12be", 12),
+        ("p012", 12),
+        ("p12", 12),
+        ("x2rgb10", 10),
+        ("10le", 10),
+        ("10be", 10),
+        ("p010", 10),
+        ("p10", 10),
+        ("p09", 9),
+        ("9le", 9),
+        ("9be", 9),
+    ];
+    high.iter()
+        .find(|(needle, _)| p.contains(needle))
+        .map(|(_, depth)| *depth)
+        .or(Some(8))
 }
 
 // ---------------------------------------------------------------------------
@@ -369,29 +408,34 @@ impl FramePipeSpec {
     }
 }
 
-/// 生成 ffmpeg 参数（不含可执行文件）。
-pub fn build_frame_pipe_args(spec: &FramePipeSpec) -> Vec<String> {
+/// 生成 ffmpeg 参数（不含可执行文件）；使用 `OsString` 保留非 UTF-8 路径。
+pub fn build_frame_pipe_args(spec: &FramePipeSpec) -> Vec<OsString> {
     let (x, y, w, h) = spec.crop;
-    let mut args: Vec<String> = vec!["-nostdin".into(), "-loglevel".into(), "error".into()];
+    let mut args: Vec<OsString> = Vec::new();
+    args.push("-nostdin".into());
+    args.push("-loglevel".into());
+    args.push("error".into());
     if let Some(hw) = spec.hwaccel.flag() {
-        args.extend(["-hwaccel".into(), hw.into()]);
+        args.push("-hwaccel".into());
+        args.push(hw.into());
     }
-    args.extend([
-        "-i".into(),
-        spec.input.display().to_string(),
-        "-an".into(),
-        "-sn".into(),
-        "-vf".into(),
+    args.push("-i".into());
+    args.push(spec.input.clone().into_os_string());
+    args.push("-an".into());
+    args.push("-sn".into());
+    args.push("-vf".into());
+    args.push(
         format!(
             "fps={},crop={w}:{h}:{x}:{y},format=rgb24",
             format_fps(spec.fps)
-        ),
-        "-f".into(),
-        "rawvideo".into(),
-        "-pix_fmt".into(),
-        "rgb24".into(),
-        "pipe:1".into(),
-    ]);
+        )
+        .into(),
+    );
+    args.push("-f".into());
+    args.push("rawvideo".into());
+    args.push("-pix_fmt".into());
+    args.push("rgb24".into());
+    args.push("pipe:1".into());
     args
 }
 
@@ -428,7 +472,10 @@ pub struct FrameReader {
     hwaccel: HwAccel,
     next_index: u64,
     pending: Option<Vec<u8>>,
-    finished: bool,
+    /// 输入流已到 EOF（不一定正常退出）。
+    eof: bool,
+    /// 子进程已被 `wait()` 回收，避免重复等待。
+    reaped: bool,
 }
 
 impl FrameReader {
@@ -510,7 +557,8 @@ impl FrameReader {
             hwaccel: spec.hwaccel,
             next_index: 0,
             pending: None,
-            finished: false,
+            eof: false,
+            reaped: false,
         })
     }
 
@@ -523,44 +571,65 @@ impl FrameReader {
             .stdout
             .as_mut()
             .ok_or_else(|| OcrError::Media("抽帧管道已关闭".into()))?;
-        let mut buf = vec![0u8; self.spec.frame_bytes()];
-        match stdout.read_exact(&mut buf) {
-            Ok(()) => Ok(Some(buf)),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
-            Err(e) => Err(OcrError::Media(format!("读取抽帧管道失败：{e}"))),
+        let want = self.spec.frame_bytes();
+        let mut buf = vec![0u8; want];
+        let mut filled = 0usize;
+        while filled < want {
+            match stdout.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(OcrError::Media(format!("读取抽帧管道失败：{e}"))),
+            }
         }
-    }
-
-    /// 读取下一帧；`Ok(None)` 表示视频正常结束。
-    pub fn read_frame(&mut self) -> Result<Option<TimedFrame>> {
-        if self.finished {
+        if filled == 0 {
             return Ok(None);
         }
-        let data = match self.pending.take() {
-            Some(first) => first,
-            None => match self.read_raw_frame()? {
-                Some(d) => d,
-                None => {
-                    self.finished = true;
-                    return Ok(None);
-                }
-            },
+        if filled < want {
+            return Err(OcrError::Media(format!(
+                "抽帧管道半帧 EOF：仅收到 {filled}/{want} 字节（FFmpeg 可能中途退出）"
+            )));
+        }
+        Ok(Some(buf))
+    }
+
+    /// 读取下一帧；`Ok(None)` 表示输入流结束（仍需 `finish()` 校验退出码）。
+    pub fn read_frame(&mut self) -> Result<Option<TimedFrame>> {
+        if let Some(first) = self.pending.take() {
+            return Ok(Some(self.timed_frame(first)));
+        }
+        if self.eof {
+            return Ok(None);
+        }
+        let data = match self.read_raw_frame()? {
+            Some(d) => d,
+            None => {
+                self.eof = true;
+                return Ok(None);
+            }
         };
+        Ok(Some(self.timed_frame(data)))
+    }
+
+    fn timed_frame(&mut self, data: Vec<u8>) -> TimedFrame {
         let index = self.next_index;
         self.next_index += 1;
-        Ok(Some(TimedFrame {
+        TimedFrame {
             index,
             timestamp_ms: self.spec.timestamp_ms(index),
             width: self.spec.crop.2,
             height: self.spec.crop.3,
             data,
-        }))
+        }
     }
 
     /// 提前终止并回收子进程，返回 stderr 尾部用于诊断。
     fn drain_stderr_after_exit(&mut self) -> String {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
         self.stdout.take();
         let tail_text = self
             .stderr_thread
@@ -575,17 +644,18 @@ impl FrameReader {
         }
     }
 
-    /// 正常结束：回收退出状态；非零退出码视为媒体错误。
+    /// 正常结束：显式 `wait()` 校验退出码；非零退出码视为媒体错误。
     pub fn finish(&mut self) -> Result<()> {
-        if self.finished {
+        if self.reaped {
             return Ok(());
         }
-        self.finished = true;
         self.stdout.take();
+        self.eof = true;
         let status = self
             .child
             .wait()
             .map_err(|e| OcrError::Media(format!("等待 ffmpeg 退出失败：{e}")))?;
+        self.reaped = true;
         let stderr_text = self
             .stderr_thread
             .take()
@@ -605,8 +675,11 @@ impl FrameReader {
 impl Drop for FrameReader {
     fn drop(&mut self) {
         self.stdout.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
@@ -645,7 +718,11 @@ mod tests {
             crop: (10, 20, 1920, 200),
             hwaccel: HwAccel::None,
         };
-        let args = build_frame_pipe_args(&spec).join(" ");
+        let args: Vec<String> = build_frame_pipe_args(&spec)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let args = args.join(" ");
         assert!(args.contains("fps=2,crop=1920:200:10:20,format=rgb24"));
         assert!(args.contains("-an"));
         assert!(args.contains("rawvideo"));
@@ -679,6 +756,75 @@ mod tests {
         assert_eq!(bit_depth_from_pix_fmt("yuv420p"), Some(8));
         assert_eq!(bit_depth_from_pix_fmt("p010le"), Some(10));
         assert_eq!(bit_depth_from_pix_fmt("yuv420p12le"), Some(12));
+        // 名字里含 12/10 但实际是 8-bit 的格式不能被误判。
+        assert_eq!(bit_depth_from_pix_fmt("nv12"), Some(8));
+        assert_eq!(bit_depth_from_pix_fmt("yuv410p"), Some(8));
+        assert_eq!(bit_depth_from_pix_fmt("nv21"), Some(8));
+    }
+
+    #[test]
+    fn tail_truncates_on_char_boundaries() {
+        let text = "中文字幕尾部".repeat(10);
+        let cut = tail(&text, 5);
+        assert_eq!(cut.chars().count(), 6, "5 个字 + 省略号");
+        assert!(cut.starts_with('…'));
+        // 不应 panic
+        let _ = tail("短", 10);
+    }
+
+    #[test]
+    fn detect_with_rejects_invalid_explicit_paths() {
+        let good = PathBuf::from("/bin/sh");
+        let tools = FfmpegTools::detect_with(Some(good.clone()), Some(good.clone())).unwrap();
+        assert_eq!(tools.ffmpeg, good);
+        assert_eq!(tools.ffprobe, good);
+
+        let err =
+            FfmpegTools::detect_with(Some(PathBuf::from("/no/such/ffmpeg")), None).unwrap_err();
+        assert!(matches!(err, OcrError::MissingDependency(_)), "实际：{err}");
+        let err =
+            FfmpegTools::detect_with(None, Some(PathBuf::from("/no/such/ffprobe"))).unwrap_err();
+        assert!(matches!(err, OcrError::MissingDependency(_)), "实际：{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frame_reader_reports_midstream_nonzero_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ocr-ffmpeg-fake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-ffmpeg.sh");
+        // 3x4 RGB24 = 36 字节；输出一帧后以非零码退出。
+        std::fs::write(&script, "#!/bin/sh\nhead -c 36 /dev/zero\nexit 1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = FfmpegTools {
+            ffmpeg: script,
+            ffprobe: PathBuf::from("/bin/true"),
+        };
+        let spec = FramePipeSpec {
+            input: PathBuf::from("in.mkv"),
+            fps: 1.0,
+            crop: (0, 0, 3, 4),
+            hwaccel: HwAccel::None,
+        };
+        let mut reader = FrameReader::open(&tools, &spec).unwrap();
+        assert!(reader.read_frame().unwrap().is_some());
+        assert!(reader.read_frame().unwrap().is_none());
+        let err = reader.finish().unwrap_err();
+        assert!(matches!(err, OcrError::Media(_)), "实际：{err}");
+
+        // 半帧 EOF：只有 10 字节（不足 36）必须报媒体错误。
+        let partial = dir.join("partial.sh");
+        std::fs::write(&partial, "#!/bin/sh\nhead -c 10 /dev/zero\nexit 1\n").unwrap();
+        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = FfmpegTools {
+            ffmpeg: partial,
+            ffprobe: PathBuf::from("/bin/true"),
+        };
+        // open() 会预读首帧，因此半帧在初始化阶段即报媒体错误。
+        let err = FrameReader::open(&tools, &spec).err().expect("半帧应失败");
+        assert!(matches!(err, OcrError::Media(_)), "实际：{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

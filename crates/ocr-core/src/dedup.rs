@@ -139,7 +139,12 @@ pub fn otsu_threshold(gray: &[u8]) -> u8 {
             best_t = t as u8;
         }
     }
-    best_t
+    // 无有效双峰（纯色 / 均匀 Y=16 / 纯灰 / 纯白）：返回 255，前景为空。
+    if best_var <= 0.0 {
+        255
+    } else {
+        best_t
+    }
 }
 
 /// 按 Otsu 自适应阈值二值化：白字（高亮）前景记为 `true`。
@@ -199,8 +204,24 @@ pub fn similarity(prev: &GrayFrame, cur: &GrayFrame, cfg: &DedupConfig) -> f32 {
 }
 
 /// 空白帧过滤（宁松勿严）：仅剔除几乎无高亮像素的纯背景帧。
+///
+/// 额外亮度/对比度底限用于挡住暗场噪点与极低动态范围背景，避免 Otsu
+/// 把微小噪声劈成「前景」；正常淡色小字（峰值高、范围足够）不会被误杀。
 pub fn is_blank(gray: &GrayFrame, min_fg_ratio: f32) -> bool {
     if gray.is_empty() {
+        return true;
+    }
+    let (mut min, mut max) = (255u8, 0u8);
+    for &v in &gray.data {
+        min = min.min(v);
+        max = max.max(v);
+    }
+    // 全黑/暗场：没有可辨识的亮字。
+    if max < 32 {
+        return true;
+    }
+    // 极低动态范围：基本是均匀背景（含 limited-range Y=16 与纯灰）。
+    if max.saturating_sub(min) < 12 {
         return true;
     }
     let t = otsu_threshold(&gray.data);
@@ -271,7 +292,8 @@ impl DedupStream {
             anchor: None,
             blank_run: 0,
             first_blank_ms: 0,
-            closed: false,
+            // 片头空白不应误发 SegmentEnd：初始视为「无未闭合字幕段」。
+            closed: true,
         }
     }
 
@@ -350,6 +372,26 @@ pub struct KeyframeMeta {
 pub fn encode_jpeg(gray: &GrayFrame, quality: u8) -> Result<Vec<u8>> {
     let img = image::GrayImage::from_raw(gray.width, gray.height, gray.data.clone())
         .ok_or_else(|| OcrError::Media("灰度帧尺寸与数据长度不匹配".into()))?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
+    encoder
+        .encode_image(&img)
+        .map_err(|e| OcrError::Media(format!("JPEG 编码失败：{e}")))?;
+    Ok(buf)
+}
+
+/// 用原始 `rgb24` 像素编码彩色 JPEG（保留预览所见色彩）。
+pub fn encode_rgb_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>> {
+    let expected = width as usize * height as usize * 3;
+    if rgb.len() != expected {
+        return Err(OcrError::Media(format!(
+            "RGB 帧尺寸与数据长度不匹配：{} != {expected}",
+            rgb.len()
+        )));
+    }
+    let img = image::RgbImage::from_raw(width, height, rgb.to_vec())
+        .ok_or_else(|| OcrError::Media("RGB 帧构造失败".into()))?;
     let mut buf: Vec<u8> = Vec::new();
     let mut encoder =
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
@@ -455,8 +497,8 @@ impl KeyframeBuffer {
                 let mut file = std::fs::File::create(&abs).map_err(|e| {
                     OcrError::Store(format!("写入关键帧失败 {}：{e}", abs.display()))
                 })?;
+                // 关键帧只做普通写；仅 manifest.json / results.jsonl 严控 fsync。
                 file.write_all(bytes)?;
-                file.sync_all()?;
                 moved.push((idx, rel));
             }
         }
@@ -537,15 +579,31 @@ impl KeyframeCollector {
         }
     }
 
-    /// 新字幕段开始：以上一段的 `end_ms` 收口，并保留当前帧。
+    /// 新字幕段开始：以上一段的 `end_ms` 收口，并保留当前帧（灰度编码，供单测/兼容）。
     pub fn start_segment(&mut self, start_ms: u64, frame: &GrayFrame) -> Result<u32> {
+        let jpeg = encode_jpeg(frame, self.quality)?;
+        self.push_keyframe(start_ms, jpeg)
+    }
+
+    /// 新字幕段开始：使用原始彩色 RGB24 编码关键帧（生产路径）。
+    pub fn start_segment_rgb(
+        &mut self,
+        start_ms: u64,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<u32> {
+        let jpeg = encode_rgb_jpeg(rgb, width, height, self.quality)?;
+        self.push_keyframe(start_ms, jpeg)
+    }
+
+    fn push_keyframe(&mut self, start_ms: u64, jpeg: Vec<u8>) -> Result<u32> {
         if self.finished {
             return Err(OcrError::Media("关键帧收集器已结束".into()));
         }
         if let Some(prev) = self.current.take() {
             self.buffer.set_end(prev, start_ms);
         }
-        let jpeg = encode_jpeg(frame, self.quality)?;
         let id = self.buffer.push(start_ms, jpeg)?;
         self.current = Some(id);
         Ok(id)
@@ -613,8 +671,8 @@ mod tests {
 
     #[test]
     fn different_frames_are_kept() {
-        let a = frame(&[0, 0, 0, 0, 0, 0, 0, 0]);
-        let b = frame(&[255, 255, 255, 255, 255, 255, 255, 255]);
+        let a = bar_frame(40, 10, 0, 5);
+        let b = bar_frame(40, 10, 30, 5);
         let cfg = DedupConfig::default();
         assert_eq!(decide(2, &a, &b, &cfg).action, DedupAction::Keep);
     }
@@ -624,6 +682,62 @@ mod tests {
         let black = bar_frame(40, 10, 0, 0);
         assert!(is_blank(&black, DEFAULT_MIN_FG_RATIO));
         assert!(!is_blank(&bar_frame(40, 10, 10, 4), DEFAULT_MIN_FG_RATIO));
+    }
+
+    #[test]
+    fn uniform_frames_are_blank_and_have_no_foreground() {
+        let y16 = GrayFrame::new(20, 10, vec![16; 200]);
+        assert_eq!(otsu_threshold(&y16.data), 255);
+        assert!(is_blank(&y16, DEFAULT_MIN_FG_RATIO));
+        let gray = GrayFrame::new(20, 10, vec![128; 200]);
+        assert_eq!(otsu_threshold(&gray.data), 255);
+        assert!(is_blank(&gray, DEFAULT_MIN_FG_RATIO));
+        let white = GrayFrame::new(20, 10, vec![255; 200]);
+        assert_eq!(otsu_threshold(&white.data), 255);
+        assert!(is_blank(&white, DEFAULT_MIN_FG_RATIO));
+    }
+
+    #[test]
+    fn low_contrast_background_is_blank_but_faint_text_is_kept() {
+        let mut low = vec![100u8; 400];
+        for (i, v) in low.iter_mut().enumerate() {
+            *v = if i % 3 == 0 { 103 } else { 98 };
+        }
+        assert!(is_blank(&GrayFrame::new(20, 20, low), DEFAULT_MIN_FG_RATIO));
+
+        // 暗背景 + 正常亮字：不得误杀。
+        let mut text = vec![20u8; 400];
+        for v in text.iter_mut().skip(40).take(20) {
+            *v = 200;
+        }
+        assert!(!is_blank(
+            &GrayFrame::new(20, 20, text),
+            DEFAULT_MIN_FG_RATIO
+        ));
+    }
+
+    #[test]
+    fn leading_blank_does_not_emit_segment_end() {
+        let mut stream = DedupStream::new(DedupConfig::default());
+        let blank = bar_frame(40, 10, 0, 0);
+        let text = bar_frame(40, 10, 10, 5);
+        assert_eq!(stream.push(blank.clone(), 0).verdict, FrameVerdict::Blank);
+        assert_eq!(stream.push(blank, 200).verdict, FrameVerdict::Blank);
+        assert_eq!(stream.push(text, 400).verdict, FrameVerdict::NewSegment);
+    }
+
+    #[test]
+    fn rgb_jpeg_keeps_color() {
+        let (w, h) = (8u32, 8u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for _ in 0..(w * h) {
+            rgb.extend_from_slice(&[220, 20, 20]);
+        }
+        let jpeg = encode_rgb_jpeg(&rgb, w, h, 95).unwrap();
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let img = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        let px = img.get_pixel(4, 4).0;
+        assert!(px[0] > 180 && px[1] < 90 && px[2] < 90, "颜色丢失：{px:?}");
     }
 
     #[test]

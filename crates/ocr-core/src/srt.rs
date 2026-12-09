@@ -1,5 +1,5 @@
 use crate::error::{OcrError, Result};
-use crate::types::{Encoding, ExportMode, Segment};
+use crate::types::{Encoding, ExportMode, Segment, OCR_FAILED_MARKER};
 
 /// 导出前合并阈值：相邻文本一致且间隔 < 300ms。
 pub const MERGE_GAP_MS: u64 = 300;
@@ -60,6 +60,30 @@ fn is_punctuation(c: char) -> bool {
     )
 }
 
+/// 按导出模式投影：单语模式先丢弃对应侧为空的条目，再做合并。
+/// `[OCR_FAILED]` 占位在任意模式下都保留。
+pub fn project_for_export(segments: &[Segment], mode: ExportMode) -> Vec<Segment> {
+    segments
+        .iter()
+        .filter_map(|seg| {
+            if seg.is_failure() {
+                return Some(seg.clone());
+            }
+            match mode {
+                ExportMode::Zh => (!clean(&seg.zh).is_empty()).then(|| Segment {
+                    en: String::new(),
+                    ..seg.clone()
+                }),
+                ExportMode::En => (!clean(&seg.en).is_empty()).then(|| Segment {
+                    zh: String::new(),
+                    ..seg.clone()
+                }),
+                ExportMode::Bilingual => Some(seg.clone()),
+            }
+        })
+        .collect()
+}
+
 fn same_text(a: &Segment, b: &Segment) -> bool {
     let zh_a = normalize_for_compare(&a.zh);
     let zh_b = normalize_for_compare(&b.zh);
@@ -78,7 +102,12 @@ pub fn merge_adjacent(segments: &mut Vec<Segment>) {
     for seg in segments.drain(..) {
         if let Some(last) = merged.last_mut() {
             let gap = seg.start_ms.saturating_sub(last.end_ms);
-            if same_text(last, &seg) && gap < MERGE_GAP_MS {
+            // 失败占位不参与任何合并，避免不同失败段被错误合并。
+            if !last.is_failure()
+                && !seg.is_failure()
+                && same_text(last, &seg)
+                && gap < MERGE_GAP_MS
+            {
                 last.end_ms = last.end_ms.max(seg.end_ms);
                 continue;
             }
@@ -90,6 +119,10 @@ pub fn merge_adjacent(segments: &mut Vec<Segment>) {
 
 /// 依据导出模式组装单条字幕正文（双语：中文在上、英文在下；空侧不留空行）。
 fn compose_body(seg: &Segment, mode: ExportMode) -> Option<String> {
+    // 任意导出模式下失败占位都保留时间轴与标记。
+    if seg.is_failure() {
+        return Some(OCR_FAILED_MARKER.to_string());
+    }
     let zh = clean(&seg.zh);
     let en = clean(&seg.en);
     match mode {
@@ -117,10 +150,18 @@ pub fn render_srt(segments: &[Segment], mode: ExportMode) -> String {
             "{index}\n{} --> {}\n{}\n\n",
             format_timestamp(seg.start_ms),
             format_timestamp(seg.end_ms),
-            body.replace("\r\n", "\n")
+            collapse_blank_lines(&body.replace("\r\n", "\n"))
         ));
     }
     out
+}
+
+/// 移除正文内的空行，避免提前终止 SRT 块（块间空行仍由渲染统一添加）。
+fn collapse_blank_lines(text: &str) -> String {
+    text.split('\n')
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// 编码落盘字节：UTF-8 或 UTF-8 with BOM。
@@ -274,6 +315,83 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("中文\n\nEnglish"));
+    }
+
+    #[test]
+    fn failure_marker_survives_every_export_mode() {
+        let segs = vec![Segment {
+            start_ms: 100,
+            end_ms: 400,
+            zh: OCR_FAILED_MARKER.into(),
+            en: String::new(),
+        }];
+        for mode in [ExportMode::Zh, ExportMode::En, ExportMode::Bilingual] {
+            let text = render_srt(&segs, mode);
+            assert!(
+                text.contains(OCR_FAILED_MARKER),
+                "模式 {mode:?} 丢失失败占位：{text}"
+            );
+            assert_eq!(text.matches(" --> ").count(), 1);
+        }
+    }
+
+    #[test]
+    fn single_language_projection_happens_before_merge() {
+        let segs = vec![
+            Segment {
+                start_ms: 0,
+                end_ms: 1000,
+                zh: "中文".into(),
+                en: String::new(),
+            },
+            Segment {
+                start_ms: 1100,
+                end_ms: 1500,
+                zh: "中文".into(),
+                en: String::new(),
+            },
+        ];
+        // 英文模式先投影为空，不得导出任何字幕。
+        let projected = project_for_export(&segs, ExportMode::En);
+        assert!(projected.is_empty());
+        // 中文模式投影后再合并。
+        let mut projected = project_for_export(&segs, ExportMode::Zh);
+        merge_adjacent(&mut projected);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].end_ms, 1500);
+    }
+
+    #[test]
+    fn body_blank_lines_are_collapsed() {
+        let segs = vec![Segment {
+            start_ms: 0,
+            end_ms: 500,
+            zh: "第一行\n\n\n第二行".into(),
+            en: String::new(),
+        }];
+        let text = render_srt(&segs, ExportMode::Zh);
+        assert!(text.contains("第一行\n第二行"), "{text}");
+        assert!(!text.contains("第一行\n\n第二行"), "{text}");
+    }
+
+    #[test]
+    fn encoding_serde_roundtrip_and_aliases() {
+        let s = serde_json::to_string(&Encoding::Utf8Bom).unwrap();
+        assert_eq!(s, "\"utf8bom\"");
+        assert_eq!(
+            serde_json::from_str::<Encoding>("\"utf8_bom\"").unwrap(),
+            Encoding::Utf8Bom
+        );
+        assert_eq!(
+            serde_json::from_str::<Encoding>("\"utf-8-bom\"").unwrap(),
+            Encoding::Utf8Bom
+        );
+        assert_eq!(
+            serde_json::from_str::<Encoding>("\"utf8\"").unwrap(),
+            Encoding::Utf8
+        );
+        assert_eq!("utf8bom".parse::<Encoding>().unwrap(), Encoding::Utf8Bom);
+        assert_eq!("utf-8-bom".parse::<Encoding>().unwrap(), Encoding::Utf8Bom);
     }
 
     #[test]
