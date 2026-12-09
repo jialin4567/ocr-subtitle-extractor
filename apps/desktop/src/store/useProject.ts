@@ -105,29 +105,36 @@ export const useProject = create<ProjectState>((set, get) => {
       }
     },
     addVideos: async (paths) => {
-      if (paths.length === 0) return { added: [], failed: [] };
+      // 同一次导入内的重复路径先按原顺序去重。
+      const unique = [...new Set(paths)];
+      if (unique.length === 0) return { added: [], failed: [] };
       set({ importing: true });
+      const existing = get().videos;
       const added: VideoMetaDto[] = [];
       const failed: ImportFailure[] = [];
-      for (const path of paths) {
+      for (const path of unique) {
         try {
           const meta = await ipc.probeVideo({ path });
-          if (!get().videos.some((v) => v.path === meta.path)) added.push(meta);
+          if (
+            !existing.some((v) => v.path === meta.path) &&
+            !added.some((v) => v.path === meta.path)
+          ) {
+            added.push(meta);
+          }
         } catch (err) {
           failed.push({ path, message: errorText(err) });
         }
       }
-      set((s) => ({
-        importing: false,
-        videos: [...s.videos, ...added.filter((a) => !s.videos.some((v) => v.path === a.path))],
-      }));
-      if (added.length > 1) {
-        // 批量导入时自动比较宽高比；只提示、不弹窗、不阻止开始提取。
+      const newOnes = added.filter((a) => !existing.some((v) => v.path === a.path));
+      set({ importing: false, videos: [...existing, ...newOnes] });
+      // 分批导入也必须以队列中第一个（基准）视频比较；只提示、不阻断。
+      const reference = existing[0] ?? newOnes[0];
+      const batch = (existing.length > 0 ? newOnes : newOnes.slice(1)).filter(
+        (v) => v.path !== reference?.path,
+      );
+      if (reference && batch.length > 0) {
         try {
-          const warnings = await ipc.checkAspectRatios({
-            reference: added[0],
-            batch: added.slice(1),
-          });
+          const warnings = await ipc.checkAspectRatios({ reference, batch });
           set((s) => {
             const merged = new Map(s.aspectWarnings.map((w) => [w.path, w]));
             for (const warning of warnings) merged.set(warning.path, warning);
@@ -137,8 +144,8 @@ export const useProject = create<ProjectState>((set, get) => {
           // 宽高比检查失败不影响导入。
         }
       }
-      if (added.length > 0) await loadVideo(added[0]);
-      return { added, failed };
+      if (newOnes.length > 0) await loadVideo(newOnes[0]);
+      return { added: newOnes, failed };
     },
     openVideo: async (path) => {
       const result = await get().addVideos([path]);

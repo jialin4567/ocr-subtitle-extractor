@@ -32,6 +32,18 @@ export function useRoiDrag({ roi, onChange, boundsRef, minSize = MIN_ROI }: UseR
   const [draft, setDraft] = useState<RoiDto | null>(null);
   const roiRef = useRef(roi);
   roiRef.current = roi;
+  const captureRef = useRef<{ element: HTMLElement; pointerId: number } | null>(null);
+
+  const releaseCapture = useCallback(() => {
+    const capture = captureRef.current;
+    captureRef.current = null;
+    if (!capture) return;
+    try {
+      capture.element.releasePointerCapture?.(capture.pointerId);
+    } catch {
+      // 指针已释放/元素已卸载时忽略。
+    }
+  }, []);
 
   const begin = useCallback(
     (mode: RoiDragMode, event: ReactPointerEvent<HTMLElement>) => {
@@ -40,6 +52,7 @@ export function useRoiDrag({ roi, onChange, boundsRef, minSize = MIN_ROI }: UseR
       event.stopPropagation();
       const capture = boundsRef.current ?? (event.currentTarget as HTMLElement | null);
       capture?.setPointerCapture?.(event.pointerId);
+      captureRef.current = capture ? { element: capture, pointerId: event.pointerId } : null;
       const rect = boundsRef.current?.getBoundingClientRect();
       let startRoi = roiRef.current;
       if (mode === "create" && rect && rect.width > 0 && rect.height > 0) {
@@ -58,6 +71,8 @@ export function useRoiDrag({ roi, onChange, boundsRef, minSize = MIN_ROI }: UseR
     },
     [boundsRef],
   );
+
+  useEffect(() => releaseCapture, [releaseCapture]);
 
   const move = useCallback(
     (event: ReactPointerEvent<HTMLElement>) => {
@@ -85,18 +100,20 @@ export function useRoiDrag({ roi, onChange, boundsRef, minSize = MIN_ROI }: UseR
   const end = useCallback(
     (event: ReactPointerEvent<HTMLElement>) => {
       if (!session || event.pointerId !== session.pointerId) return;
+      releaseCapture();
       setSession(null);
       setDraft(null);
     },
-    [session],
+    [releaseCapture, session],
   );
 
   const cancel = useCallback(() => {
     if (!session) return;
+    releaseCapture();
     onChange(session.startRoi);
     setSession(null);
     setDraft(null);
-  }, [onChange, session]);
+  }, [onChange, releaseCapture, session]);
 
   useEffect(() => {
     if (!session) return;
@@ -104,13 +121,14 @@ export function useRoiDrag({ roi, onChange, boundsRef, minSize = MIN_ROI }: UseR
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
+      releaseCapture();
       onChange(session.startRoi);
       setSession(null);
       setDraft(null);
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [onChange, session]);
+  }, [onChange, releaseCapture, session]);
 
   return {
     viewRoi: draft ?? roi,

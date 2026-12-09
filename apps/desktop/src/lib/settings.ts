@@ -17,8 +17,8 @@ export function validateRun(run: RunSettings): FieldErrors {
   if (!Number.isFinite(run.mad_threshold) || run.mad_threshold < 0 || run.mad_threshold > 0.1) {
     errors.mad_threshold = "MAD 阈值应在 0.000~0.100";
   }
-  if (!Number.isInteger(run.stitch_width) || run.stitch_width < 256 || run.stitch_width > 4096) {
-    errors.stitch_width = "拼图宽度应在 256~4096";
+  if (!Number.isInteger(run.stitch_width) || run.stitch_width < 512 || run.stitch_width > 4096) {
+    errors.stitch_width = "拼图宽度应在 512~4096";
   }
   return errors;
 }

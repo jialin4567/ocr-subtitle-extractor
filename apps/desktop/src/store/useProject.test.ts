@@ -4,6 +4,7 @@ vi.mock("../ipc/commands", () => ({
   detectFfmpeg: vi.fn(),
   probeVideo: vi.fn(),
   extractPreview: vi.fn(),
+  checkAspectRatios: vi.fn(),
 }));
 
 import * as ipc from "../ipc/commands";
@@ -86,5 +87,56 @@ describe("useProject 预览调度", () => {
     first.resolve(preview("A", 1_000));
     await vi.advanceTimersByTimeAsync(0);
     expect(useProject.getState().preview?.jpeg_base64).toBe("B");
+  });
+});
+
+describe("useProject 批量导入", () => {
+  const other: VideoMetaDto = {
+    path: "/tmp/other.mkv",
+    width: 640,
+    height: 480,
+    duration_ms: 60_000,
+    fps: 24,
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    vi.mocked(ipc.extractPreview).mockResolvedValue(preview("frame"));
+    vi.mocked(ipc.checkAspectRatios).mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it("同批重复路径只探测一次并去重", async () => {
+    useProject.setState({ videos: [], video: undefined, aspectWarnings: [] });
+    vi.mocked(ipc.probeVideo).mockResolvedValue(other);
+
+    const result = await useProject.getState().addVideos([other.path, other.path]);
+
+    expect(ipc.probeVideo).toHaveBeenCalledTimes(1);
+    expect(result.added.map((v) => v.path)).toEqual([other.path]);
+    expect(useProject.getState().videos.map((v) => v.path)).toEqual([other.path]);
+  });
+
+  it("追加导入时以队列首个视频为基准而不是首个新增视频", async () => {
+    useProject.setState({ videos: [video], video, aspectWarnings: [] });
+    vi.mocked(ipc.probeVideo).mockResolvedValue(other);
+    vi.mocked(ipc.checkAspectRatios).mockResolvedValue([
+      { path: other.path, deviation_percent: 25 },
+    ]);
+
+    await useProject.getState().addVideos([other.path]);
+
+    expect(ipc.checkAspectRatios).toHaveBeenCalledWith({
+      reference: video,
+      batch: [other],
+    });
+    expect(useProject.getState().aspectWarnings).toEqual([
+      { path: other.path, deviation_percent: 25 },
+    ]);
   });
 });

@@ -53,7 +53,7 @@ function stateAnnouncement(status: TaskStatus): string {
 export default function App() {
   const settings = useSettings((s) => s.settings);
   const loadSettings = useSettings((s) => s.load);
-  const saveSettings = useSettings((s) => s.save);
+  const flushSave = useSettings((s) => s.flushSave);
   const setAppearance = useSettings((s) => s.setAppearance);
 
   const detect = useProject((s) => s.detect);
@@ -99,6 +99,7 @@ export default function App() {
   }, [loadSettings, detect, refreshResumables, loadLogs]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void subscribeTaskEvents({
       onProgress: (p) => {
@@ -108,6 +109,7 @@ export default function App() {
           batches_done: p.batches_done,
           batches_total: p.batches_total,
           tokens: p.tokens,
+          ...(p.resumed_from !== undefined ? { resumed_from: p.resumed_from } : {}),
         });
       },
       onState: (s) => {
@@ -126,9 +128,14 @@ export default function App() {
       },
       onLog: appendLog,
     }).then((off) => {
-      unlisten = off;
+      // StrictMode 首挂载的 cleanup 会早于异步订阅完成：此时立即释放过期监听。
+      if (disposed) off();
+      else unlisten = off;
     });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [patchProgress, setStatus, appendLog, loadTasks]);
 
   useEffect(() => {
@@ -189,8 +196,8 @@ export default function App() {
   const cycleAppearance = () => {
     const next: Appearance =
       settings.appearance === "system" ? "light" : settings.appearance === "light" ? "dark" : "system";
+    // 统一由 useSettings 的 300ms 防抖持久化，避免双写。
     setAppearance(next);
-    void saveSettings({ ...settings, appearance: next });
   };
 
   const startHint = !ffmpegReady
@@ -220,6 +227,8 @@ export default function App() {
       return;
     }
     setStarting(true);
+    // 确保 300ms 防抖内的最新设置已落盘，后端流水线读取到的是新值。
+    await flushSave();
     await startQueue(
       videos.map((v) => v.path),
       roi,
@@ -230,7 +239,7 @@ export default function App() {
     const error = useQueue.getState().error;
     if (error) toast.error("开始提取失败", error);
     else toast.success(`已加入队列：${videos.length} 个视频`);
-  }, [ffmpegReady, roi, roiReady, settings.api, settings.export, settings.run, startHint, startQueue, videos]);
+  }, [ffmpegReady, flushSave, roi, roiReady, settings.api, settings.export, settings.run, startHint, startQueue, videos]);
 
   const selectTask = useCallback(
     async (task: TaskDto) => {
@@ -257,7 +266,10 @@ export default function App() {
     onStart: () => void start(),
     onEscape: () => {
       if (logsOpen) setLogsOpen(false);
-      else if (settingsOpen) setSettingsOpen(false);
+      else if (settingsOpen) {
+        // Esc 直接关抽屉时也要先 flush，不能静默丢弃 300ms 内的修改。
+        void flushSave().finally(() => setSettingsOpen(false));
+      }
     },
   });
 
@@ -300,7 +312,7 @@ export default function App() {
                 <Timeline
                   timeMs={timeMs}
                   durationMs={video.duration_ms}
-                  disabled={!preview}
+                  disabled={video.duration_ms <= 0}
                   onSeek={(ms) => void seek(ms)}
                 />
                 <div className={styles.metaRow}>

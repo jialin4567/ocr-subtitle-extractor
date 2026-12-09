@@ -155,6 +155,8 @@ export interface ProgressPayload {
   batches_done: number;
   batches_total: number;
   tokens: number;
+  /** 续跑首事件携带：本次开始前已完成的批次数。 */
+  resumed_from?: number;
   message?: string;
 }
 

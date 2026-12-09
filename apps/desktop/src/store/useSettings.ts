@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import * as ipc from "../ipc/commands";
+import { validateRun } from "../lib/settings";
 import type { ApiSettings, ExportSettings, RunSettings, Settings } from "../ipc/types";
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -36,6 +37,8 @@ interface SettingsState {
   error?: string;
   load: () => Promise<void>;
   save: (next?: Settings) => Promise<void>;
+  /** 立即清空防抖并等待最新设置落盘；开始/继续/关闭抽屉前调用。 */
+  flushSave: () => Promise<void>;
   setApi: (patch: Partial<ApiSettings>) => void;
   setRun: (patch: Partial<RunSettings>) => void;
   setExport: (patch: Partial<ExportSettings>) => void;
@@ -45,36 +48,122 @@ interface SettingsState {
   resetRun: () => void;
 }
 
-export const useSettings = create<SettingsState>((set, get) => ({
-  settings: DEFAULT_SETTINGS,
-  loaded: false,
-  saving: false,
-  load: async () => {
-    try {
-      const settings = await ipc.loadSettings();
-      set({ settings, loaded: true, error: undefined });
-    } catch (err) {
-      set({ loaded: true, error: String((err as { message?: string })?.message ?? err) });
+const SAVE_DEBOUNCE_MS = 300;
+
+function signature(settings: Settings): string {
+  return JSON.stringify(settings);
+}
+
+function hasRunErrors(settings: Settings): boolean {
+  return Object.keys(validateRun(settings.run)).length > 0;
+}
+
+export const useSettings = create<SettingsState>((set, get) => {
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let saveChain: Promise<void> = Promise.resolve();
+  let saveSeq = 0;
+  let lastSaved = "";
+
+  const clearDebounce = () => {
+    if (debounceTimer !== undefined) {
+      clearTimeout(debounceTimer);
+      debounceTimer = undefined;
     }
-  },
-  save: async (next) => {
-    const settings = next ?? get().settings;
-    set({ saving: true });
-    try {
-      const saved = await ipc.saveSettings(settings);
-      set({ settings: saved, saving: false, error: undefined });
-    } catch (err) {
-      set({ saving: false, error: String((err as { message?: string })?.message ?? err) });
-    }
-  },
-  setApi: (patch) =>
-    set((s) => ({ settings: { ...s.settings, api: { ...s.settings.api, ...patch } } })),
-  setRun: (patch) =>
-    set((s) => ({ settings: { ...s.settings, run: { ...s.settings.run, ...patch } } })),
-  setExport: (patch) =>
-    set((s) => ({ settings: { ...s.settings, export: { ...s.settings.export, ...patch } } })),
-  setAppearance: (appearance) => set((s) => ({ settings: { ...s.settings, appearance } })),
-  setOutputPolicy: (output_policy) => set((s) => ({ settings: { ...s.settings, output_policy } })),
-  setFfmpegPaths: (paths) => set((s) => ({ settings: { ...s.settings, ...paths } })),
-  resetRun: () => set((s) => ({ settings: { ...s.settings, run: { ...DEFAULT_SETTINGS.run } } })),
-}));
+  };
+
+  const enqueueSave = (snapshot: Settings): Promise<void> => {
+    const seq = ++saveSeq;
+    saveChain = saveChain.then(async () => {
+      set({ saving: true });
+      try {
+        const saved = await ipc.saveSettings(snapshot);
+        // 仅最新一次请求允许回写，避免旧响应覆盖用户后续输入。
+        if (seq === saveSeq) {
+          const current = get().settings;
+          if (signature(current) === signature(snapshot)) {
+            set({ settings: saved, saving: false, error: undefined });
+          } else {
+            set({ saving: false, error: undefined });
+          }
+          lastSaved = signature(snapshot);
+        }
+      } catch (err) {
+        if (seq === saveSeq) {
+          set({ saving: false, error: String((err as { message?: string })?.message ?? err) });
+        }
+      }
+    });
+    return saveChain;
+  };
+
+  const scheduleSave = () => {
+    if (!get().loaded) return;
+    const current = get().settings;
+    if (hasRunErrors(current)) return;
+    if (signature(current) === lastSaved) return;
+    clearDebounce();
+    debounceTimer = setTimeout(() => {
+      debounceTimer = undefined;
+      const snapshot = get().settings;
+      if (hasRunErrors(snapshot) || signature(snapshot) === lastSaved) return;
+      void enqueueSave(snapshot);
+    }, SAVE_DEBOUNCE_MS);
+  };
+
+  return {
+    settings: DEFAULT_SETTINGS,
+    loaded: false,
+    saving: false,
+    load: async () => {
+      try {
+        const settings = await ipc.loadSettings();
+        lastSaved = signature(settings);
+        set({ settings, loaded: true, error: undefined });
+      } catch (err) {
+        set({ loaded: true, error: String((err as { message?: string })?.message ?? err) });
+      }
+    },
+    save: async (next) => {
+      clearDebounce();
+      const snapshot = next ?? get().settings;
+      await enqueueSave(snapshot);
+    },
+    flushSave: async () => {
+      clearDebounce();
+      const snapshot = get().settings;
+      if (!get().loaded || hasRunErrors(snapshot) || signature(snapshot) === lastSaved) {
+        await saveChain;
+        return;
+      }
+      await enqueueSave(snapshot);
+    },
+    setApi: (patch) => {
+      set((s) => ({ settings: { ...s.settings, api: { ...s.settings.api, ...patch } } }));
+      scheduleSave();
+    },
+    setRun: (patch) => {
+      set((s) => ({ settings: { ...s.settings, run: { ...s.settings.run, ...patch } } }));
+      scheduleSave();
+    },
+    setExport: (patch) => {
+      set((s) => ({ settings: { ...s.settings, export: { ...s.settings.export, ...patch } } }));
+      scheduleSave();
+    },
+    setAppearance: (appearance) => {
+      set((s) => ({ settings: { ...s.settings, appearance } }));
+      scheduleSave();
+    },
+    setOutputPolicy: (output_policy) => {
+      set((s) => ({ settings: { ...s.settings, output_policy } }));
+      scheduleSave();
+    },
+    setFfmpegPaths: (paths) => {
+      set((s) => ({ settings: { ...s.settings, ...paths } }));
+      scheduleSave();
+    },
+    resetRun: () => {
+      set((s) => ({ settings: { ...s.settings, run: { ...DEFAULT_SETTINGS.run } } }));
+      scheduleSave();
+    },
+  };
+});

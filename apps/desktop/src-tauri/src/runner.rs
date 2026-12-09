@@ -1,12 +1,12 @@
 //! 任务执行器：对接 `ocr_core::pipeline::run_with`，负责进度节流、日志、状态落库。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ocr_core::config::RunConfig;
-use ocr_core::pipeline::{PipelineHooks, PipelineStage, ProgressEvent};
+use ocr_core::pipeline::{count_valid_batches, PipelineHooks, PipelineStage, ProgressEvent};
 use ocr_core::store::TaskStore;
 use tauri::{AppHandle, Emitter};
 
@@ -46,13 +46,18 @@ fn sanitize(name: &str) -> String {
     }
 }
 
-/// 新任务目录：`<root>/<视频名>-<毫秒时间戳>`。
+static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 新任务目录：`<root>/<毫秒时间戳>-<全局序号>-<视频名>`。
+///
+/// 时间戳在前保证按 `task_id` 字典序即入队顺序；全局序号消除同毫秒冲突。
 pub fn task_dir_for(root: &Path, input: &Path) -> PathBuf {
     let stem = input
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "task".into());
-    root.join(format!("{}-{}", sanitize(&stem), now_ms()))
+    let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+    root.join(format!("{:013}-{seq:06}-{}", now_ms(), sanitize(&stem)))
 }
 
 pub fn task_name(input: &Path) -> String {
@@ -192,14 +197,8 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
         let batch_size = manifest.batch_size.max(1) as usize;
         let frames = manifest.frames.len();
         let batches_total = frames.div_ceil(batch_size);
-        let mut done: Vec<u32> = records
-            .iter()
-            .map(|r| r.batch_index)
-            .filter(|i| (*i as usize) < batches_total)
-            .collect();
-        done.sort_unstable();
-        done.dedup();
-        let batches_done = done.len();
+        // 与 ocr-core 续跑判定完全一致：模式/items/首尾 id 均匹配才算已完成。
+        let batches_done = count_valid_batches(&manifest, &records);
         if frames == 0 || batches_done >= batches_total {
             continue;
         }
@@ -235,27 +234,50 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
 /// 队列调度：空闲且允许自动推进时，串行启动下一条等待任务。
 /// 任务结束（完成/失败/暂停）后由 `run_task` 再次调用，实现自动推进。
 pub fn pump(app: &AppHandle, state: &Arc<AppState>) {
-    let Some(task) = state.claim_next_waiting() else {
+    let Some((task, run_id)) = state.claim_next_waiting() else {
         return;
     };
     let settings = state.settings_snapshot();
-    let cfg = cfg_from_task(&task, &settings, false);
+    let cfg = cfg_for_queued_task(&task, &settings);
     let app2 = app.clone();
     let state2 = state.clone();
     let id = task.task_id.clone();
     tauri::async_runtime::spawn(async move {
-        run_task(app2, state2, id, cfg).await;
+        run_task(app2, state2, id, run_id, cfg).await;
     });
 }
 
+/// 队列任务配置：任务目录已有完整 manifest 即走断点续跑。
+///
+/// 重启恢复任务可能没有 ROI；只有 manifest 存在时 `resume_dir` 才能让
+/// `RunConfig::validate` 跳过 input/roi 校验，因此这里必须以磁盘状态为准。
+pub fn cfg_for_queued_task(task: &TaskDto, settings: &Settings) -> RunConfig {
+    let has_manifest = Path::new(&task.task_dir)
+        .join(ocr_core::MANIFEST_FILE)
+        .is_file();
+    cfg_from_task(task, settings, has_manifest)
+}
+
 /// 在后台任务中执行一次流水线，结束后清空 active 并推进队列。
-pub async fn run_task(app: AppHandle, state: Arc<AppState>, task_id: String, cfg: RunConfig) {
-    run_task_inner(&app, &state, &task_id, cfg).await;
+pub async fn run_task(
+    app: AppHandle,
+    state: Arc<AppState>,
+    task_id: String,
+    run_id: u64,
+    cfg: RunConfig,
+) {
+    run_task_inner(&app, &state, &task_id, run_id, cfg).await;
     state.clear_active(&task_id);
     pump(&app, &state);
 }
 
-async fn run_task_inner(app: &AppHandle, state: &Arc<AppState>, task_id: &str, cfg: RunConfig) {
+async fn run_task_inner(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    task_id: &str,
+    run_id: u64,
+    cfg: RunConfig,
+) {
     let Some(cancel) = state.cancel_flag(task_id) else {
         return;
     };
@@ -267,20 +289,19 @@ async fn run_task_inner(app: &AppHandle, state: &Arc<AppState>, task_id: &str, c
         Ok(permit) => permit,
         Err(_) => return,
     };
+    // 等信号量期间可能已被暂停/继续（run_id 变化）：取消或过期都不再执行。
+    if cancel.load(Ordering::SeqCst) || state.run_id(task_id) != Some(run_id) {
+        return;
+    }
 
     let resume_from = cfg.resume_dir.as_ref().and_then(|dir| {
-        TaskStore::open(dir)
-            .ok()
-            .and_then(|s| s.load_results().ok().map(|(r, _)| r))
-            .map(|records| {
-                let mut idx: Vec<u32> = records.iter().map(|r| r.batch_index).collect();
-                idx.sort_unstable();
-                idx.dedup();
-                idx.len()
-            })
+        let store = TaskStore::open(dir).ok()?;
+        let manifest = store.load_manifest().ok()?;
+        let records = store.load_results().ok()?.0;
+        Some(count_valid_batches(&manifest, &records))
     });
     if let Some(n) = resume_from {
-        state.update_task(task_id, |t| t.progress.resumed_from = Some(n));
+        state.update_task_if(task_id, run_id, |t| t.progress.resumed_from = Some(n));
     }
     let resumed_from = resume_from.unwrap_or(0);
     let resumed_opt = (resumed_from > 0).then_some(resumed_from);
@@ -289,11 +310,19 @@ async fn run_task_inner(app: &AppHandle, state: &Arc<AppState>, task_id: &str, c
     let progress_app = app.clone();
     let progress_state = state.clone();
     let progress_task = task_id.to_string();
+    let progress_cancel = cancel.clone();
     let hooks = PipelineHooks {
         progress: Some(Arc::new(move |ev: &ProgressEvent| {
+            // 暂停后、或任务已被移除/继续（run_id 变化）时，旧执行器不得再改状态或发事件。
+            if progress_cancel.load(Ordering::SeqCst)
+                || progress_state.run_id(&progress_task) != Some(run_id)
+            {
+                return;
+            }
             let stage = ev.stage.as_str();
-            progress_state.update_progress(
+            progress_state.update_progress_if(
                 &progress_task,
+                run_id,
                 TaskProgress {
                     frames_extracted: ev.frames_extracted,
                     frames_kept: ev.frames_kept as u64,
@@ -304,7 +333,7 @@ async fn run_task_inner(app: &AppHandle, state: &Arc<AppState>, task_id: &str, c
                 },
             );
             if ev.stage != PipelineStage::Done {
-                progress_state.set_status(&progress_task, status_for_stage(ev.stage));
+                progress_state.set_status_if(&progress_task, run_id, status_for_stage(ev.stage));
             }
             let emit = throttle
                 .lock()
@@ -319,6 +348,7 @@ async fn run_task_inner(app: &AppHandle, state: &Arc<AppState>, task_id: &str, c
                     batches_done: ev.batches_done,
                     batches_total: ev.batches_total,
                     tokens: ev.tokens,
+                    resumed_from: resumed_opt,
                     message: ev.message.clone(),
                 };
                 let _ = progress_app.emit(EVENT_PROGRESS, &payload);
@@ -327,6 +357,9 @@ async fn run_task_inner(app: &AppHandle, state: &Arc<AppState>, task_id: &str, c
         cancel: Some(cancel),
     };
 
+    if state.run_id(task_id) != Some(run_id) {
+        return;
+    }
     log(app, state, "info", Some(task_id), Some("task"), "开始执行");
     if resumed_from > 0 {
         log(
@@ -340,15 +373,21 @@ async fn run_task_inner(app: &AppHandle, state: &Arc<AppState>, task_id: &str, c
     }
 
     let result = ocr_core::pipeline::run_with(&cfg, hooks).await;
+    // 旧执行器收尾（例如用户已暂停后继续）不得覆写新条目。
+    if state.run_id(task_id) != Some(run_id) {
+        return;
+    }
     match result {
         Ok(report) => {
             let dto = report_to_dto(&report);
-            state.finish_with_report(task_id, dto.clone());
+            if !state.finish_with_report_if(task_id, run_id, dto.clone()) {
+                return;
+            }
+            let done = dto.batches_done();
             let text = if report.cancelled {
                 format!(
                     "已暂停：完成 {}/{} 批，可随时续跑",
-                    report.batches_total.saturating_sub(report.batches_skipped),
-                    report.batches_total
+                    done, report.batches_total
                 )
             } else if report.batch_errors > 0 {
                 format!(
@@ -370,15 +409,19 @@ async fn run_task_inner(app: &AppHandle, state: &Arc<AppState>, task_id: &str, c
                     stage: "done".into(),
                     frames_extracted: report.frames_extracted,
                     frames_kept: report.frames_kept,
-                    batches_done: report.batches_total.saturating_sub(report.batches_skipped),
+                    batches_done: done,
                     batches_total: report.batches_total,
                     tokens: report.usage.total_tokens,
+                    resumed_from: resumed_opt,
                     message: Some(text),
                 },
             );
         }
         Err(err) => {
             let ipc = IpcError::from(err);
+            if !state.finish_with_error_if(task_id, run_id, ipc.clone()) {
+                return;
+            }
             log(
                 app,
                 state,
@@ -387,7 +430,6 @@ async fn run_task_inner(app: &AppHandle, state: &Arc<AppState>, task_id: &str, c
                 Some("task"),
                 &format!("执行失败：{ipc}"),
             );
-            state.finish_with_error(task_id, ipc);
             emit_state(app, state, task_id);
         }
     }
@@ -418,7 +460,8 @@ pub fn log(
         level: level.to_string(),
         task_id: task_id.map(str::to_string),
         stage: stage.map(str::to_string),
-        text: text.to_string(),
+        // 统一在日志出口脱敏，避免第三方错误体回显明文 api_key。
+        text: crate::dto::redact_secret(text, &state.settings_snapshot().api.api_key),
     };
     state.push_log(entry.clone());
     let _ = app.emit(EVENT_LOG, &entry);
@@ -463,16 +506,102 @@ pub fn cfg_from_task(task: &TaskDto, settings: &Settings, resume: bool) -> RunCo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ocr_core::types::{FrameEntry, Manifest, OcrMode, Roi, VideoMeta};
+    use crate::dto::{ExportSettings, RoiDto, RunSettings};
+    use ocr_core::types::{
+        BatchRecord, FrameEntry, Manifest, OcrMode, Roi, SubtitleItem, VideoMeta,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "ocr-runner-{tag}-{}-{}",
+            "ocr-runner-{tag}-{}-{}-{}",
             std::process::id(),
-            now_ms()
+            now_ms(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn manifest_with(batch_size: usize, frames: usize) -> Manifest {
+        let entries: Vec<FrameEntry> = (1..=frames as u32)
+            .map(|id| FrameEntry {
+                id,
+                start_ms: id as u64 * 1000,
+                end_ms: (id as u64 + 1) * 1000,
+                image: PathBuf::from(format!("frames/{id:06}.jpg")),
+            })
+            .collect();
+        Manifest::new(
+            VideoMeta {
+                path: PathBuf::from("/videos/ep1.mp4"),
+                width: 1920,
+                height: 1080,
+                duration_ms: 60_000,
+                fps: 30.0,
+                bit_depth: Some(8),
+                codec: Some("h264".into()),
+                pix_fmt: Some("yuv420p".into()),
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            ocr_core::types::DedupMode::Iou,
+            1280,
+            batch_size as u32,
+            entries,
+        )
+    }
+
+    /// 构造与 core `record_in_manifest` 完全匹配的有效记录。
+    fn valid_record(manifest: &Manifest, index: usize) -> BatchRecord {
+        let chunk: Vec<&FrameEntry> = manifest
+            .frames
+            .chunks(manifest.batch_size.max(1) as usize)
+            .nth(index)
+            .map(|c| c.iter().collect())
+            .unwrap_or_default();
+        BatchRecord {
+            batch_index: index as u32,
+            first_id: chunk.first().map(|f| f.id).unwrap_or(0),
+            last_id: chunk.last().map(|f| f.id).unwrap_or(0),
+            mode: manifest.mode,
+            attempts: 1,
+            items: chunk
+                .iter()
+                .map(|f| SubtitleItem {
+                    id: f.id,
+                    zh: format!("第{}行", f.id),
+                    en: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn task_for(dir: &Path, roi: Option<RoiDto>) -> TaskDto {
+        TaskDto {
+            task_id: dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            path: "/videos/ep1.mp4".into(),
+            name: "ep1.mp4".into(),
+            status: TaskStatus::Waiting,
+            task_dir: dir.display().to_string(),
+            roi,
+            run: RunSettings::default(),
+            export: ExportSettings::default(),
+            progress: TaskProgress::default(),
+            aspect_deviation_percent: None,
+            srt_path: None,
+            subtitle_count: None,
+            failed_rows: None,
+            batch_errors: None,
+            error: None,
+            resumable: false,
+        }
     }
 
     #[test]
@@ -491,89 +620,97 @@ mod tests {
     fn task_dir_is_sanitized_and_unique() {
         let root = temp_dir("dirs");
         let a = task_dir_for(&root, Path::new("/videos/第一集:01?.mp4"));
+        let b = task_dir_for(&root, Path::new("/videos/第一集:01?.mp4"));
         let name = a.file_name().unwrap().to_string_lossy().to_string();
-        assert!(name.starts_with("第一集_01_-"), "{name}");
+        assert!(name.ends_with("-第一集_01_"), "{name}");
         assert!(!name.contains('/'));
         assert!(a.starts_with(&root));
+        // 同毫秒批量导入也不得冲突（全局序号兜底）。
+        assert_ne!(a, b);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn resumable_scan_reads_manifest_and_results() {
-        let root = temp_dir("resume");
-        let dir = root.join("ep1-1000");
-        std::fs::create_dir_all(&dir).unwrap();
+    fn queued_task_uses_manifest_to_decide_resume() {
+        let root = temp_dir("resume-config");
+        let dir = root.join("1700000000000-000001-ep1");
         let store = TaskStore::open(&dir).unwrap();
-        let video = VideoMeta {
-            path: PathBuf::from("/videos/ep1.mp4"),
-            width: 1920,
-            height: 1080,
-            duration_ms: 60_000,
-            fps: 30.0,
-            bit_depth: Some(8),
-            codec: Some("h264".into()),
-            pix_fmt: Some("yuv420p".into()),
-        };
-        let frames: Vec<FrameEntry> = (1..=40)
-            .map(|id| FrameEntry {
-                id,
-                start_ms: id as u64 * 1000,
-                end_ms: (id as u64 + 1) * 1000,
-                image: PathBuf::from(format!("frames/{id:06}.jpg")),
-            })
-            .collect();
-        let manifest = Manifest::new(
-            video,
-            Roi::new(0.1, 0.8, 0.8, 0.1),
-            OcrMode::Bilingual,
-            2.0,
-            ocr_core::types::DedupMode::Iou,
-            1280,
-            18,
-            frames,
-        );
+        let manifest = manifest_with(18, 40);
         store.save_manifest(&manifest).unwrap();
-        store
-            .append_result(&ocr_core::types::BatchRecord {
-                batch_index: 0,
-                first_id: 1,
-                last_id: 18,
-                mode: OcrMode::Bilingual,
-                attempts: 1,
-                items: vec![],
-            })
-            .unwrap();
-        store
-            .append_result(&ocr_core::types::BatchRecord {
-                batch_index: 1,
-                first_id: 19,
-                last_id: 36,
-                mode: OcrMode::Bilingual,
-                attempts: 1,
-                items: vec![],
-            })
-            .unwrap();
+
+        // 重启恢复任务没有 ROI：有 manifest 时必须走续跑，否则 validate 必败。
+        let task = task_for(&dir, None);
+        let cfg = cfg_for_queued_task(&task, &Settings::default());
+        assert_eq!(cfg.resume_dir.as_deref(), Some(dir.as_path()));
+        assert!(cfg.input.is_none());
+        assert!(cfg.roi.is_none());
+        cfg.validate().expect("manifest 续跑配置应通过校验");
+
+        // 同会话暂停任务带 ROI，也必须以磁盘 manifest 为准走续跑，避免重抽帧。
+        let task_with_roi = task_for(
+            &dir,
+            Some(RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }),
+        );
+        let cfg = cfg_for_queued_task(&task_with_roi, &Settings::default());
+        assert_eq!(cfg.resume_dir.as_deref(), Some(dir.as_path()));
+        assert!(cfg.roi.is_none());
+
+        // 尚无 manifest（抽帧中途暂停）：只能新跑，保留 input/roi。
+        let fresh = root.join("1700000000001-000002-fresh");
+        let task = task_for(
+            &fresh,
+            Some(RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }),
+        );
+        let cfg = cfg_for_queued_task(&task, &Settings::default());
+        assert!(cfg.resume_dir.is_none());
+        assert!(cfg.input.is_some());
+        assert!(cfg.roi.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resumable_scan_counts_only_valid_batches() {
+        let root = temp_dir("resume");
+        let dir = root.join("1700000000000-000001-ep1");
+        let store = TaskStore::open(&dir).unwrap();
+        let manifest = manifest_with(18, 40);
+        store.save_manifest(&manifest).unwrap();
+        store.append_result(&valid_record(&manifest, 0)).unwrap();
+        // 空 items / 模式不符 / 越界记录均不得计入进度。
+        let mut empty = valid_record(&manifest, 1);
+        empty.items.clear();
+        store.append_result(&empty).unwrap();
+        let mut wrong_mode = valid_record(&manifest, 1);
+        wrong_mode.mode = OcrMode::Zh;
+        store.append_result(&wrong_mode).unwrap();
+        let mut out_of_range = valid_record(&manifest, 1);
+        out_of_range.batch_index = 99;
+        store.append_result(&out_of_range).unwrap();
 
         let list = read_resumable(&root);
         assert_eq!(list.len(), 1, "{list:?}");
         let item = &list[0];
-        assert_eq!(item.batches_done, 2);
+        assert_eq!(item.batches_done, 1);
         assert_eq!(item.batches_total, 3);
         assert_eq!(item.frames_kept, 40);
         assert_eq!(item.name, "ep1.mp4");
         assert_eq!(item.status, TaskStatus::Paused);
 
-        // 全部批次完成的任务不作为可续跑项。
-        store
-            .append_result(&ocr_core::types::BatchRecord {
-                batch_index: 2,
-                first_id: 37,
-                last_id: 40,
-                mode: OcrMode::Bilingual,
-                attempts: 1,
-                items: vec![],
-            })
-            .unwrap();
+        // 补齐剩余有效批次后，不再出现在可续跑列表。
+        store.append_result(&valid_record(&manifest, 1)).unwrap();
+        assert_eq!(read_resumable(&root)[0].batches_done, 2);
+        store.append_result(&valid_record(&manifest, 2)).unwrap();
         assert!(read_resumable(&root).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }

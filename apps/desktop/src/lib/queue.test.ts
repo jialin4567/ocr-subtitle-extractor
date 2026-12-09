@@ -31,6 +31,19 @@ describe("队列自动推进", () => {
     expect(nextWaitingTask(tasks)?.task_id).toBe("a-1");
   });
 
+  it("时间戳+序号前缀保证按入队顺序而非文件名字典序推进", () => {
+    const tasks = [
+      task("1700000000002-000002-zzz", "waiting"),
+      task("1700000000001-000001-aaa", "waiting"),
+      task("1700000000001-000010-bbb", "waiting"),
+    ];
+    expect(sortQueue(tasks).map((t) => t.task_id)).toEqual([
+      "1700000000001-000001-aaa",
+      "1700000000001-000010-bbb",
+      "1700000000002-000002-zzz",
+    ]);
+  });
+
   it("已有运行中任务时不再并行启动", () => {
     const tasks = [task("a-1", "recognizing"), task("b-2", "waiting")];
     expect(nextWaitingTask(tasks)).toBeUndefined();

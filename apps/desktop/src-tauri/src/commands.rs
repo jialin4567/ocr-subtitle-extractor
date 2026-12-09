@@ -135,6 +135,7 @@ pub async fn check_aspect_ratios(req: AspectRequest) -> IpcResult<Vec<AspectWarn
 
 #[tauri::command]
 pub async fn load_settings(state: State<'_, Arc<AppState>>) -> IpcResult<Settings> {
+    let _guard = state.settings_save_lock.lock().await;
     let dir = state.config_path.clone();
     let settings = tauri::async_runtime::spawn_blocking(move || config_store::load_from(&dir))
         .await
@@ -149,6 +150,8 @@ pub async fn save_settings(
     settings: Settings,
 ) -> IpcResult<Settings> {
     settings.validate()?;
+    // 写盘与内存更新必须在同一把锁内完成，避免并发保存乱序/半截状态。
+    let _guard = state.settings_save_lock.lock().await;
     let dir = state.config_path.clone();
     let to_save = settings.clone();
     tauri::async_runtime::spawn_blocking(move || config_store::save_to(&dir, &to_save))
@@ -161,6 +164,7 @@ pub async fn save_settings(
 #[tauri::command]
 pub async fn test_connection(req: SmokeRequest) -> IpcResult<SmokeResultDto> {
     req.api.validate()?;
+    let api_key = req.api.api_key.clone();
     let jpeg = match &req.preview_jpeg_base64 {
         Some(b64) if !b64.trim().is_empty() => base64::engine::general_purpose::STANDARD
             .decode(b64.trim())
@@ -175,14 +179,17 @@ pub async fn test_connection(req: SmokeRequest) -> IpcResult<SmokeResultDto> {
     })
     .await
     .map_err(|e| IpcError::new("io", format!("构造客户端异常：{e}")))??;
-    let smoke = result.smoke(&jpeg, 1, mode).await.map_err(IpcError::from)?;
+    let smoke = result
+        .smoke(&jpeg, 1, mode)
+        .await
+        .map_err(|e| redact_ipc_error(IpcError::from(e), &api_key))?;
     Ok(SmokeResultDto {
         ok: smoke.parse_error.is_none(),
         latency_ms: smoke.latency.as_millis() as u64,
         parsed_n: smoke.parsed.as_ref().map(|p| p.items.len()),
         tokens: smoke.usage.total_tokens,
-        parse_error: smoke.parse_error,
-        content_excerpt: truncate_chars(&smoke.content, 240),
+        parse_error: smoke.parse_error.map(|text| redact_secret(&text, &api_key)),
+        content_excerpt: redact_secret(&truncate_chars(&smoke.content, 240), &api_key),
     })
 }
 
@@ -258,8 +265,7 @@ pub async fn start_task(
         return Err(IpcError::new("config", "没有选择视频文件"));
     }
     req.run.validate()?;
-    let state_arc = state.inner().clone();
-    let mut created = Vec::new();
+    // 先整体校验，避免部分路径无效时留下已插入但未调度的孤儿任务。
     for path in &req.paths {
         if !path.is_file() {
             return Err(IpcError::new(
@@ -267,6 +273,10 @@ pub async fn start_task(
                 format!("视频不存在或不是文件：{}", path.display()),
             ));
         }
+    }
+    let state_arc = state.inner().clone();
+    let mut created = Vec::new();
+    for path in &req.paths {
         let task_dir = runner::task_dir_for(&state_arc.tasks_root, path);
         let task_id = task_dir
             .file_name()
@@ -305,6 +315,13 @@ pub async fn pause_task(
     state: State<'_, Arc<AppState>>,
     req: TaskIdRequest,
 ) -> IpcResult<TaskDto> {
+    let task = state
+        .task(&req.task_id)
+        .ok_or_else(|| IpcError::new("config", "任务不存在"))?;
+    // 仅运行中的任务可暂停，避免把已完成任务误改回 Paused。
+    if !task.status.is_running() {
+        return Err(IpcError::new("config", "任务未在运行，无法暂停"));
+    }
     if !state.request_cancel(&req.task_id) {
         return Err(IpcError::new("config", "任务不存在"));
     }
@@ -373,16 +390,36 @@ pub async fn remove_task(
     state: State<'_, Arc<AppState>>,
     req: RemoveTaskRequest,
 ) -> IpcResult<()> {
-    let removed = state
+    let task = state
+        .task(&req.task_id)
+        .ok_or_else(|| IpcError::new("config", "任务不存在"))?;
+    // 运行中任务先取消并等待执行器退出，避免边写边删/删除后仍有幽灵事件。
+    if task.status.is_running() {
+        state.request_cancel(&req.task_id);
+        state.wait_inactive(&req.task_id).await;
+    }
+    let dir = PathBuf::from(&task.task_dir);
+    if req.delete_dir && dir.exists() && !within_root(&state.tasks_root, &dir) {
+        return Err(IpcError::new(
+            "config",
+            format!("拒绝删除任务目录之外的路径：{}", dir.display()),
+        ));
+    }
+    state
         .remove_task(&req.task_id)
         .ok_or_else(|| IpcError::new("config", "任务不存在"))?;
     if req.delete_dir {
-        let dir = PathBuf::from(&removed.task_dir);
-        if !within_root(&state.tasks_root, &dir) {
-            return Err(IpcError::new(
-                "config",
-                format!("拒绝删除任务目录之外的路径：{}", dir.display()),
-            ));
+        // 目录尚未创建（等待任务）视为无需删除，而不是报错导致前后端失步。
+        if !dir.exists() {
+            runner::log(
+                &app,
+                &state,
+                "info",
+                None,
+                Some("task"),
+                "任务目录尚未创建，已从队列移除",
+            );
+            return Ok(());
         }
         tauri::async_runtime::spawn_blocking(move || std::fs::remove_dir_all(&dir))
             .await
@@ -424,6 +461,30 @@ pub async fn clear_logs(state: State<'_, Arc<AppState>>) -> IpcResult<()> {
     Ok(())
 }
 
+/// 导出日志仅允许写入 `.txt`/`.log`，且不得覆盖配置目录。
+fn validate_log_export_path(path: &Path, config_dir: &Path) -> IpcResult<()> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if !matches!(ext.as_deref(), Some("txt") | Some("log")) {
+        return Err(IpcError::new("config", "日志只能导出为 .txt 或 .log 文件"));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| IpcError::new("config", "日志路径缺少父目录"))?;
+    let parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    let config = config_dir
+        .canonicalize()
+        .unwrap_or_else(|_| config_dir.to_path_buf());
+    if parent.starts_with(&config) {
+        return Err(IpcError::new("config", "禁止将日志写入配置目录"));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn export_logs(
     state: State<'_, Arc<AppState>>,
@@ -431,6 +492,7 @@ pub async fn export_logs(
 ) -> IpcResult<String> {
     let text = state.logs.lock().unwrap().to_text();
     let path = req.path;
+    validate_log_export_path(&path, &state.config_path)?;
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -476,7 +538,18 @@ pub async fn read_output(state: State<'_, Arc<AppState>>, req: TaskIdRequest) ->
 }
 
 #[tauri::command]
-pub async fn reveal_in_folder(app: AppHandle, path: String) -> IpcResult<()> {
+pub async fn reveal_in_folder(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: TaskIdRequest,
+) -> IpcResult<()> {
+    // 不接受任意路径：只定位当前受管任务已产生的字幕文件。
+    let task = state
+        .task(&req.task_id)
+        .ok_or_else(|| IpcError::new("config", "任务不存在"))?;
+    let path = task
+        .srt_path
+        .ok_or_else(|| IpcError::new("config", "该任务还没有导出字幕"))?;
     app.opener()
         .reveal_item_in_dir(path)
         .map_err(|e| IpcError::new("io", format!("打开目录失败：{e}")))
@@ -500,4 +573,35 @@ pub async fn open_task_dir(
 #[tauri::command]
 pub async fn validate_settings(settings: Settings) -> IpcResult<()> {
     settings.validate()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-commands-{tag}-{}-{}",
+            std::process::id(),
+            runner::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn log_export_rejects_bad_extension_and_config_dir() {
+        let root = temp_dir("logs");
+        let config = root.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+
+        assert!(validate_log_export_path(&root.join("run.txt"), &config).is_ok());
+        assert!(validate_log_export_path(&root.join("run.LOG"), &config).is_ok());
+        assert!(validate_log_export_path(&root.join("run.json"), &config).is_err());
+        assert!(validate_log_export_path(&root.join("run"), &config).is_err());
+        // 配置目录内的 .txt 也必须拒绝，避免覆盖 settings 同级敏感文件。
+        assert!(validate_log_export_path(&config.join("settings.txt"), &config).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -3,10 +3,34 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::dto::{IpcError, IpcResult, Settings};
 
 pub const SETTINGS_FILE: &str = "settings.json";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_path(config_dir: &Path) -> PathBuf {
+    // 唯一临时名：并发保存不会互相覆盖临时文件。
+    config_dir.join(format!(
+        "{SETTINGS_FILE}.{}.{}.tmp",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn create_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // 含明文 api_key，仅允许当前用户读写。
+        options.mode(0o600);
+    }
+    options.open(path)
+}
 
 pub fn settings_path(config_dir: &Path) -> PathBuf {
     config_dir.join(SETTINGS_FILE)
@@ -45,12 +69,12 @@ pub fn save_to(config_dir: &Path, settings: &Settings) -> IpcResult<()> {
         )
     })?;
     let path = settings_path(config_dir);
-    let tmp = config_dir.join(format!("{SETTINGS_FILE}.tmp"));
+    let tmp = temp_path(config_dir);
     let data = serde_json::to_vec_pretty(settings)
         .map_err(|e| IpcError::new("config", format!("序列化设置失败：{e}")))?;
 
-    {
-        let mut file = fs::File::create(&tmp)
+    let write_result = (|| -> IpcResult<()> {
+        let mut file = create_private(&tmp)
             .map_err(|e| IpcError::new("io", format!("创建临时设置文件失败：{e}")))?;
         file.write_all(&data)
             .map_err(|e| IpcError::new("io", format!("写入设置失败：{e}")))?;
@@ -58,6 +82,11 @@ pub fn save_to(config_dir: &Path, settings: &Settings) -> IpcResult<()> {
             .map_err(|e| IpcError::new("io", format!("写入设置失败：{e}")))?;
         file.sync_all()
             .map_err(|e| IpcError::new("io", format!("同步设置失败：{e}")))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
     fs::rename(&tmp, &path).map_err(|e| IpcError::new("io", format!("替换设置文件失败：{e}")))?;
     // 目录项也落盘，避免掉电后 rename 丢失。
@@ -116,8 +145,20 @@ mod tests {
         let loaded = load_from(&dir).unwrap();
         assert_eq!(loaded.run.fps, 3.0);
         assert_eq!(loaded.api.api_key, "sk-secret-123456");
-        // 不得残留 tmp 文件。
-        assert!(!dir.join("settings.json.tmp").exists());
+        // 不得残留任何 tmp 文件。
+        assert!(!fs::read_dir(&dir).unwrap().any(|e| {
+            e.map(|e| e.file_name().to_string_lossy().contains(".tmp"))
+                .unwrap_or(false)
+        }));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(settings_path(&dir))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "含明文密钥的设置文件应仅本人可读写");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

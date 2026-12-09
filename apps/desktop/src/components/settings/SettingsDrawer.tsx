@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 
-import { validateRun } from "../../lib/settings";
 import { useSettings } from "../../store/useSettings";
 import { Drawer } from "../ui/Drawer";
 import { AdvancedSection } from "./AdvancedSection";
@@ -29,36 +28,11 @@ function Group({ title, defaultOpen, children }: { title: string; defaultOpen?: 
   );
 }
 
-function hasErrors(settings: ReturnType<typeof useSettings.getState>["settings"]): boolean {
-  // API 未配置时仍允许保存运行/导出等设置；后端 Settings::validate 也不校验 API。
-  return Object.keys(validateRun(settings.run)).length > 0;
-}
-
-/** 设置抽屉：接口 / 识别与导出 / 高级 / FFmpeg；300ms 防抖原子持久化。 */
+/** 设置抽屉：接口 / 识别与导出 / 高级 / FFmpeg；防抖与 flush 统一由 store 负责。 */
 export function SettingsDrawer({ open, onClose, focusField }: SettingsDrawerProps) {
-  const settings = useSettings((s) => s.settings);
-  const loaded = useSettings((s) => s.loaded);
   const saving = useSettings((s) => s.saving);
   const error = useSettings((s) => s.error);
-  const save = useSettings((s) => s.save);
-  const lastSaved = useRef<string>("");
-
-  useEffect(() => {
-    if (!open) return;
-    lastSaved.current = JSON.stringify(useSettings.getState().settings);
-  }, [open]);
-
-  useEffect(() => {
-    if (!open || !loaded) return;
-    if (hasErrors(settings)) return;
-    const signature = JSON.stringify(settings);
-    if (signature === lastSaved.current) return;
-    const timer = window.setTimeout(async () => {
-      await save(settings);
-      lastSaved.current = JSON.stringify(useSettings.getState().settings);
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [loaded, open, save, settings]);
+  const flushSave = useSettings((s) => s.flushSave);
 
   useEffect(() => {
     if (!open || !focusField) return;
@@ -69,11 +43,8 @@ export function SettingsDrawer({ open, onClose, focusField }: SettingsDrawerProp
   }, [focusField, open]);
 
   const close = () => {
-    const current = useSettings.getState().settings;
-    if (!hasErrors(current) && JSON.stringify(current) !== lastSaved.current) {
-      void save(current);
-    }
-    onClose();
+    // 关闭前等待最新设置落盘；即使校验失败也不能静默丢弃。
+    void flushSave().finally(onClose);
   };
 
   return (

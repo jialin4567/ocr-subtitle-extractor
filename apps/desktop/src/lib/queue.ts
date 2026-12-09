@@ -6,7 +6,10 @@ export function isRunningTask(task: TaskDto): boolean {
   return RUNNING.includes(task.status);
 }
 
-/** 按 task_id（含时间戳）稳定排序，保证队列推进顺序与创建顺序一致。 */
+/**
+ * 按 task_id 稳定排序。
+ * 新 id 形如 `<毫秒时间戳>-<全局序号>-<词干>`，字典序即入队顺序。
+ */
 export function sortQueue(tasks: TaskDto[]): TaskDto[] {
   return [...tasks].sort((a, b) => a.task_id.localeCompare(b.task_id));
 }

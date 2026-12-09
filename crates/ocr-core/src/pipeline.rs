@@ -659,7 +659,7 @@ pub fn load_and_validate_manifest(store: &TaskStore, task_dir: &Path) -> Result<
     Ok(manifest)
 }
 
-fn record_in_manifest(
+pub fn record_in_manifest(
     record: &BatchRecord,
     frames: &[FrameEntry],
     batch_size: usize,
@@ -683,6 +683,20 @@ fn record_in_manifest(
     let expected: HashSet<u32> = chunk.iter().map(|f| f.id).collect();
     let actual: HashSet<u32> = record.items.iter().map(|i| i.id).collect();
     expected == actual
+}
+
+/// 统计 `results.jsonl` 中与 manifest 完全匹配的有效批次数（去重）。
+///
+/// 桌面端续跑进度必须复用同一套校验，避免模式不符/空 items/错位记录虚高效率。
+pub fn count_valid_batches(manifest: &Manifest, records: &[BatchRecord]) -> usize {
+    let batch_size = manifest.batch_size.max(1) as usize;
+    let mut done: HashSet<u32> = HashSet::new();
+    for record in records {
+        if record_in_manifest(record, &manifest.frames, batch_size, manifest.mode) {
+            done.insert(record.batch_index);
+        }
+    }
+    done.len()
 }
 
 /// 由模型输出构造可续跑的一行记录；`items.id` 使用全局帧 id。

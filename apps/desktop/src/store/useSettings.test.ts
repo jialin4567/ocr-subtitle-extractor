@@ -1,0 +1,85 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../ipc/commands", () => ({
+  loadSettings: vi.fn(),
+  saveSettings: vi.fn(),
+}));
+
+import * as ipc from "../ipc/commands";
+import type { Settings } from "../ipc/types";
+import { DEFAULT_SETTINGS, useSettings } from "./useSettings";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function withKey(api_key: string): Settings {
+  return { ...DEFAULT_SETTINGS, api: { ...DEFAULT_SETTINGS.api, base_url: "https://x/v1", model: "m", api_key } };
+}
+
+describe("useSettings 防抖与 flush", () => {
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: false, saving: false, error: undefined });
+    vi.mocked(ipc.loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    await useSettings.getState().load();
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it("300ms 内连续输入只保存一次", async () => {
+    vi.mocked(ipc.saveSettings).mockImplementation(async (s) => s);
+    useSettings.getState().setApi({ api_key: "sk-aaaaaaaaaaaa" });
+    useSettings.getState().setApi({ api_key: "sk-bbbbbbbbbbbb" });
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(299);
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ipc.saveSettings).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(ipc.saveSettings).mock.calls[0][0].api.api_key).toBe("sk-bbbbbbbbbbbb");
+  });
+
+  it("flushSave 立即清空防抖并等待落盘", async () => {
+    vi.mocked(ipc.saveSettings).mockImplementation(async (s) => s);
+    useSettings.getState().setApi({ api_key: "sk-cccccccccccc" });
+
+    await useSettings.getState().flushSave();
+    expect(ipc.saveSettings).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(ipc.saveSettings).mock.calls[0][0].api.api_key).toBe("sk-cccccccccccc");
+
+    // 已落盘的签名不会重复保存。
+    await useSettings.getState().flushSave();
+    expect(ipc.saveSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("旧保存响应不得回滚用户后续输入", async () => {
+    const first = deferred<Settings>();
+    const second = deferred<Settings>();
+    vi.mocked(ipc.saveSettings)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+
+    useSettings.getState().setApi({ api_key: "sk-AAAAAAAAAAAA" });
+    const flushA = useSettings.getState().flushSave();
+    useSettings.getState().setApi({ api_key: "sk-BBBBBBBBBBBB" });
+    const flushB = useSettings.getState().flushSave();
+
+    first.resolve(withKey("sk-AAAAAAAAAAAA"));
+    await flushA;
+    // 旧响应迟到时，内存仍保留用户最新的 B。
+    expect(useSettings.getState().settings.api.api_key).toBe("sk-BBBBBBBBBBBB");
+
+    second.resolve(withKey("sk-BBBBBBBBBBBB"));
+    await flushB;
+    expect(useSettings.getState().settings.api.api_key).toBe("sk-BBBBBBBBBBBB");
+  });
+});

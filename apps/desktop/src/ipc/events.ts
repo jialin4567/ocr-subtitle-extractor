@@ -16,16 +16,24 @@ export async function subscribeTaskEvents(handlers: TaskEventHandlers): Promise<
     return () => {};
   }
   const unlisteners: UnlistenFn[] = [];
-  if (handlers.onProgress) {
-    unlisteners.push(await listen<ProgressPayload>("task://progress", (e) => handlers.onProgress?.(e.payload)));
-  }
-  if (handlers.onState) {
-    unlisteners.push(await listen<TaskStatePayload>("task://state", (e) => handlers.onState?.(e.payload)));
-  }
-  if (handlers.onLog) {
-    unlisteners.push(await listen<LogPayload>("task://log", (e) => handlers.onLog?.(e.payload)));
-  }
-  return () => {
+  const cleanup = () => {
     for (const off of unlisteners) off();
+    unlisteners.length = 0;
   };
+  try {
+    if (handlers.onProgress) {
+      unlisteners.push(await listen<ProgressPayload>("task://progress", (e) => handlers.onProgress?.(e.payload)));
+    }
+    if (handlers.onState) {
+      unlisteners.push(await listen<TaskStatePayload>("task://state", (e) => handlers.onState?.(e.payload)));
+    }
+    if (handlers.onLog) {
+      unlisteners.push(await listen<LogPayload>("task://log", (e) => handlers.onLog?.(e.payload)));
+    }
+  } catch (err) {
+    // 注册中途失败时释放已成功监听，避免泄漏。
+    cleanup();
+    throw err;
+  }
+  return cleanup;
 }

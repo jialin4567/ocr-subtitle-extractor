@@ -11,6 +11,7 @@ import type {
   TaskProgress,
   TaskStatus,
 } from "../ipc/types";
+import { useSettings } from "./useSettings";
 
 function errorText(err: unknown): string {
   const e = err as { message?: string; hint?: string };
@@ -83,6 +84,8 @@ export const useQueue = create<QueueState>((set, get) => ({
   start: async (paths, roi, run, exp) => {
     set({ busy: true, error: undefined });
     try {
+      // 保证后端流水线读到最新设置（防抖可能尚未落盘）。
+      await useSettings.getState().flushSave();
       const created = await ipc.startTask({ paths, roi, run, export: exp });
       set((s) => ({ tasks: created.reduce(upsert, s.tasks), busy: false }));
     } catch (err) {
@@ -99,6 +102,8 @@ export const useQueue = create<QueueState>((set, get) => ({
   },
   resume: async (taskId) => {
     try {
+      // 继续任务会立即读设置，先 flush 防抖中的修改。
+      await useSettings.getState().flushSave();
       const task = await ipc.resumeTask({ task_id: taskId });
       set((s) => ({ tasks: upsert(s.tasks, task) }));
     } catch (err) {
@@ -156,7 +161,8 @@ export const useQueue = create<QueueState>((set, get) => ({
       return;
     }
     try {
-      await ipc.revealInFolder(task.srt_path);
+      // 只传任务 id，后端从受管任务读取 srt_path，避免任意路径定位。
+      await ipc.revealInFolder(taskId);
     } catch (err) {
       set({ error: errorText(err) });
     }

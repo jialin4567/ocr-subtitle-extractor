@@ -110,8 +110,8 @@ export const readOutput = (req: TaskIdRequest) =>
 export const openTaskDir = (req: TaskIdRequest) =>
   call<void>("open_task_dir", { req });
 
-export const revealInFolder = (path: string) =>
-  call<void>("reveal_in_folder", { path });
+export const revealInFolder = (taskId: string) =>
+  call<void>("reveal_in_folder", { req: { task_id: taskId } });
 
 export const validateSettings = (settings: Settings) =>
   call<void>("validate_settings", { settings });

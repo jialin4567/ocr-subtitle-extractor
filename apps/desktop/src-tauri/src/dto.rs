@@ -280,6 +280,24 @@ pub fn masked_key(key: &str) -> String {
     }
 }
 
+/// 把文本中出现的明文密钥替换为脱敏值，供日志/错误体出口统一使用。
+pub fn redact_secret(text: &str, key: &str) -> String {
+    let key = key.trim();
+    if key.chars().count() < 6 || !text.contains(key) {
+        return text.to_string();
+    }
+    text.replace(key, &masked_key(key))
+}
+
+/// 对 IPC 错误的消息与提示做脱敏，避免第三方 401 响应体回显密钥。
+pub fn redact_ipc_error(mut err: IpcError, key: &str) -> IpcError {
+    err.message = redact_secret(&err.message, key);
+    if let Some(hint) = err.hint.as_mut() {
+        *hint = redact_secret(hint, key);
+    }
+    err
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Appearance {
@@ -329,8 +347,8 @@ impl RunSettings {
         if !(0.0..=0.1).contains(&self.mad_threshold) || !self.mad_threshold.is_finite() {
             return Err(IpcError::new("config", "MAD 阈值应在 0.000~0.100"));
         }
-        if self.stitch_width < 256 {
-            return Err(IpcError::new("config", "拼图宽度不应小于 256px"));
+        if !(512..=4096).contains(&self.stitch_width) {
+            return Err(IpcError::new("config", "拼图宽度应在 512~4096"));
         }
         Ok(())
     }
@@ -470,7 +488,7 @@ pub struct TaskDto {
     pub resumable: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PipelineReportDto {
     pub total_ms: u64,
     pub probe_ms: u64,
@@ -496,6 +514,15 @@ pub struct PipelineReportDto {
     pub batch_errors: usize,
 }
 
+impl PipelineReportDto {
+    /// 已完成批次 = 本次开始前已完成 + 本次新完成，且不超过总批次数。
+    pub fn batches_done(&self) -> usize {
+        self.batches_skipped
+            .saturating_add(self.batches_run)
+            .min(self.batches_total)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgressPayload {
     pub task_id: String,
@@ -505,6 +532,9 @@ pub struct ProgressPayload {
     pub batches_done: usize,
     pub batches_total: usize,
     pub tokens: u64,
+    /// 续跑首事件携带：本次开始前已完成的批次数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -680,6 +710,47 @@ mod tests {
         run = RunSettings::default();
         run.batch_size = 21;
         assert!(run.validate().is_err());
+        // 与 ocr-core 的 512..=4096 对齐。
+        run = RunSettings::default();
+        run.stitch_width = 256;
+        assert!(run.validate().is_err());
+        run.stitch_width = 512;
+        assert!(run.validate().is_ok());
+        run.stitch_width = 4097;
+        assert!(run.validate().is_err());
+    }
+
+    #[test]
+    fn report_batches_done_uses_skipped_plus_run() {
+        let cases = [
+            (0, 2, 10, 2),  // 新跑中途暂停
+            (6, 4, 10, 10), // 续跑完成
+            (0, 8, 10, 8),  // 部分失败
+            (8, 5, 10, 10), // 上限保护
+        ];
+        for (skipped, run, total, expected) in cases {
+            let report = PipelineReportDto {
+                batches_total: total,
+                batches_skipped: skipped,
+                batches_run: run,
+                ..Default::default()
+            };
+            assert_eq!(report.batches_done(), expected, "{skipped}+{run}/{total}");
+        }
+    }
+
+    #[test]
+    fn secrets_are_redacted_from_logs_and_errors() {
+        let key = "sk-1234567890abcdef";
+        let text = format!("HTTP 401：{{\"error\":\"invalid key {key}\"}}");
+        let redacted = redact_secret(&text, key);
+        assert!(!redacted.contains(key), "{redacted}");
+        assert!(redacted.contains("sk-1***cdef"), "{redacted}");
+
+        let err = redact_ipc_error(IpcError::new("api", text.clone()), key);
+        assert!(!err.message.contains(key), "{err:?}");
+        // 空/过短密钥不参与替换，避免误伤普通文本。
+        assert_eq!(redact_secret("abc", "abc"), "abc");
     }
 
     #[test]

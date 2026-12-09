@@ -49,12 +49,13 @@ export function Drawer({ open, onClose, title, children, footer, labelledBy }: D
         <h2 className={styles.title} id={labelledBy}>
           {title}
         </h2>
-        <button type="button" className={styles.close} aria-label="关闭设置" onClick={onClose}>
+        <button type="button" className={styles.close} aria-label={`关闭${title}`} onClick={onClose}>
           ×
         </button>
       </div>
-      <div className={styles.body}>{children}</div>
-      {footer && <div className={styles.footer}>{footer}</div>}
+      {/* 关闭时卸载内容：避免 API Key 明文态等局部状态跨次打开残留。 */}
+      {open && <div className={styles.body}>{children}</div>}
+      {open && footer && <div className={styles.footer}>{footer}</div>}
     </dialog>
   );
 }

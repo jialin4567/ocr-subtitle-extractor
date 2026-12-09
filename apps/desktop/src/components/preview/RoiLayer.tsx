@@ -69,6 +69,7 @@ export function RoiLayer({ roi, onChange }: RoiLayerProps) {
       onPointerMove={move}
       onPointerUp={end}
       onPointerCancel={end}
+      onLostPointerCapture={end}
       onKeyDown={moveWhole}
     >
       {!active && (
