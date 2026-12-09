@@ -23,9 +23,10 @@ fn main() {
 }
 
 fn dispatch(cli: Cli) -> Result<()> {
+    let tools = || ffmpeg::FfmpegTools::detect_with(cli.ffmpeg.clone(), cli.ffprobe.clone());
     match cli.command {
         Command::Run(args) => cmd_run(args),
-        Command::Probe(args) => cmd_probe(args),
+        Command::Probe(args) => cmd_probe(args, tools()?),
         Command::Smoke(args) => cmd_smoke(args),
     }
 }
@@ -91,34 +92,44 @@ fn cmd_run(args: RunArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_probe(args: ProbeArgs) -> Result<()> {
+fn cmd_probe(args: ProbeArgs, tools: ffmpeg::FfmpegTools) -> Result<()> {
     if !args.input.is_file() {
         return Err(OcrError::Config(format!(
             "输入视频不存在：{}",
             args.input.display()
         )));
     }
-    let tools = ffmpeg::FfmpegTools::detect()?;
     let version = tools.version().unwrap_or_else(|| "<未知>".into());
+    let meta = ffmpeg::probe_video(&tools, &args.input)?;
 
     if args.json {
         let payload = serde_json::json!({
             "ffmpeg": tools.ffmpeg,
             "ffprobe": tools.ffprobe,
             "version": version,
-            "input": args.input,
-            "probe": null,
-            "note": "ffprobe 元数据解析将在下一步接入",
+            "meta": meta,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
         return Ok(());
     }
 
-    println!("ffmpeg  : {}", tools.ffmpeg.display());
-    println!("ffprobe : {}", tools.ffprobe.display());
-    println!("version : {version}");
-    println!("input   : {}", args.input.display());
-    println!("提示    : 元数据探针（ffprobe）将在下一步接入。");
+    println!("ffmpeg    : {} ({version})", tools.ffmpeg.display());
+    println!("ffprobe   : {}", tools.ffprobe.display());
+    println!("输入      : {}", meta.path.display());
+    println!(
+        "分辨率    : {}x{}（宽高比 {:.3}）",
+        meta.width,
+        meta.height,
+        meta.aspect_ratio()
+    );
+    println!("时长      : {} ms", meta.duration_ms);
+    println!("帧率      : {:.3}", meta.fps);
+    println!(
+        "编码/像素 : {} / {}（{} bit）",
+        meta.codec.as_deref().unwrap_or("?"),
+        meta.pix_fmt.as_deref().unwrap_or("?"),
+        meta.bit_depth.map(|b| b.to_string()).unwrap_or_else(|| "?".into())
+    );
     Ok(())
 }
 

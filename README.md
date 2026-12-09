@@ -7,11 +7,12 @@
 ```
 Cargo.toml            # workspace
 crates/ocr-core/      # 核心引擎（不依赖 clap / Tauri，阶段 2 直接复用）
+  tests/ffmpeg_media.rs # 用动态生成的测试视频做探针/预览/抽帧/去重集成测试
   src/types.rs        # ROI / VideoMeta / Manifest / FrameEntry / OcrResponse / Segment
   src/config.rs       # ApiConfig（OpenAI 兼容）/ RunConfig（校验与计划）
   src/prompt.rs       # §4 定稿 System / User Prompt
-  src/ffmpeg.rs       # 外部 ffmpeg 探测、抽帧参数、探针与预览（stub）
-  src/dedup.rs        # Otsu 二值化 + 前景 IoU（MAD 对照）、空白帧过滤
+  src/ffmpeg.rs       # ffmpeg 发现、ffprobe 探针、单帧预览、硬解抽帧管道（含静默回退）
+  src/dedup.rs        # Otsu+前景 IoU（MAD 对照）、空白帧过滤、关键帧内存/磁盘切换与区间收集
   src/stitch.rs       # 纵向拼图批次规划与编号映射（渲染 stub）
   src/vlm.rs          # 请求体构造、``` 剥离、id 集合严格校验（HTTP stub）
   src/store.rs        # manifest 原子写 / results.jsonl 追加 fsync / 半截行容忍
@@ -50,6 +51,13 @@ cargo run -- probe movie.mkv
 
 ## 当前进度
 
-- [x] 阶段 1 ①：workspace 骨架、CLI 参数（文档 §5 全量）、数据结构、Prompt 模板、去重/SRT/存储纯逻辑单测
-- [ ] 阶段 1 ②：Prompt 冒烟测试（需真实中转站凭据）
-- [ ] 阶段 1 ③：ffprobe/抽帧/拼图/VLM 并发/端到端基准
+- [x] 阶段 1 ①：workspace 骨架、CLI 参数（文档 §5 全量）、数据结构、Prompt 模板
+- [x] 阶段 1 ②：ffprobe 探针 + 单帧预览 + 硬解抽帧管道（自动回退 CPU）+ 去重/关键帧落盘
+- [ ] 阶段 1 ③：纵向拼图、VLM 并发与退避、二分拆图、端到端基准
+
+## 本地测试用 FFmpeg（不入库）
+
+```bash
+# 已安装在 ~/.local/ffmpeg（静态构建），scripts/dev-env.sh 会注入 PATH；
+# 也可通过 --ffmpeg/--ffprobe 或 OCR_FFMPEG_PATH/OCR_FFPROBE_PATH 显式指定。
+```

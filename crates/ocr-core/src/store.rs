@@ -123,6 +123,8 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 duration_ms: 7_200_000,
+                fps: 23.976,
+                bit_depth: Some(10),
                 codec: Some("hevc".into()),
                 pix_fmt: Some("yuv420p10le".into()),
             },

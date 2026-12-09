@@ -1,66 +1,105 @@
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::thread::JoinHandle;
 
 use crate::error::{OcrError, Result};
-use crate::types::VideoMeta;
+use crate::types::{Roi, VideoMeta};
 
-/// 外部 FFmpeg 工具位置（文档：不内置，优先 PATH，其次 macOS Homebrew 路径）。
-#[derive(Debug, Clone, PartialEq)]
+/// 外部 FFmpeg 工具位置（文档：不内置，优先 PATH，其次常见安装目录）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfmpegTools {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
 }
 
 impl FfmpegTools {
-    /// 探测 ffmpeg / ffprobe；缺失时返回 `MissingDependency`（退出码 3）。
+    /// 默认探测顺序：`OCR_FFMPEG_PATH`/`OCR_FFPROBE_PATH` → PATH → 常见目录。
     pub fn detect() -> Result<Self> {
-        let ffmpeg = find_in_path("ffmpeg").ok_or_else(|| {
+        let ffmpeg = resolve_bin("ffmpeg", "OCR_FFMPEG_PATH").ok_or_else(|| {
             OcrError::MissingDependency(
-                "未找到 ffmpeg：请安装并加入 PATH，或在阶段 2 设置页手动指定路径".into(),
+                "未找到 ffmpeg：请安装并加入 PATH，或设置 OCR_FFMPEG_PATH".into(),
             )
         })?;
-        let ffprobe = find_in_path("ffprobe").ok_or_else(|| {
+        let ffprobe = resolve_bin("ffprobe", "OCR_FFPROBE_PATH").ok_or_else(|| {
             OcrError::MissingDependency(
-                "未找到 ffprobe：通常与 ffmpeg 同目录，请一并安装".into(),
+                "未找到 ffprobe：通常与 ffmpeg 同目录，请一并安装或设置 OCR_FFPROBE_PATH".into(),
             )
         })?;
         Ok(Self { ffmpeg, ffprobe })
     }
 
+    /// 显式指定路径（阶段 2 设置页），任一项为 `None` 时回退自动探测。
+    pub fn detect_with(ffmpeg: Option<PathBuf>, ffprobe: Option<PathBuf>) -> Result<Self> {
+        let auto = Self::detect()?;
+        Ok(Self {
+            ffmpeg: ffmpeg.filter(|p| is_executable(p)).unwrap_or(auto.ffmpeg),
+            ffprobe: ffprobe.filter(|p| is_executable(p)).unwrap_or(auto.ffprobe),
+        })
+    }
+
     pub fn version(&self) -> Option<String> {
-        let out = Command::new(&self.ffmpeg).arg("-version").output().ok()?;
+        let out = self.command(&self.ffmpeg).arg("-version").output().ok()?;
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .next()
             .map(str::trim)
             .map(ToString::to_string)
     }
+
+    /// 统一的子进程构造：禁用 stdin，Windows 下附加 `CREATE_NO_WINDOW` 防黑框。
+    pub fn command(&self, program: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.stdin(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
 }
 
-/// 跨平台可执行文件查找；Windows 追加 `.exe`，macOS 兼容 Homebrew 前缀。
-fn find_in_path(bin: &str) -> Option<PathBuf> {
+fn resolve_bin(bin: &str, env_key: &str) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(env_key).map(PathBuf::from) {
+        if is_executable(&p) {
+            return Some(p);
+        }
+    }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(bin);
-            if is_executable(&candidate) {
-                return Some(candidate);
-            }
-            #[cfg(windows)]
-            {
-                let exe = dir.join(format!("{bin}.exe"));
-                if is_executable(&exe) {
-                    return Some(exe);
-                }
+            if let Some(found) = candidate_in_dir(&dir, bin) {
+                return Some(found);
             }
         }
     }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut extras: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+    ];
+    if let Some(home) = home {
+        extras.push(home.join(".local/bin"));
+        extras.push(home.join(".local/ffmpeg"));
+        extras.push(home.join(".local/gtool/usr/bin"));
+    }
+    extras
+        .into_iter()
+        .find_map(|dir| candidate_in_dir(&dir, bin))
+}
 
-    if cfg!(target_os = "macos") {
-        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            let candidate = Path::new(dir).join(bin);
-            if is_executable(&candidate) {
-                return Some(candidate);
-            }
+fn candidate_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
+    let direct = dir.join(bin);
+    if is_executable(&direct) {
+        return Some(direct);
+    }
+    #[cfg(windows)]
+    {
+        let exe = dir.join(format!("{bin}.exe"));
+        if is_executable(&exe) {
+            return Some(exe);
         }
     }
     None
@@ -80,33 +119,166 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// 阶段一：ffprobe 探针（下一步实现，复用 `-show_streams -show_format -of json`）。
-pub fn probe_video(tools: &FfmpegTools, input: &Path) -> Result<VideoMeta> {
-    let _ = (tools, input);
-    Err(OcrError::NotImplemented("ffmpeg::probe_video（ffprobe JSON 解析）"))
+fn tail(text: &str, max: usize) -> String {
+    let t = text.trim();
+    if t.len() <= max {
+        return t.to_string();
+    }
+    let start = t.len() - max.min(t.len());
+    format!("…{}", &t[start..])
 }
 
-/// 阶段一：输入式 seek 抽单帧 JPEG（下一步实现，`-ss` 置于 `-i` 之前）。
+// ---------------------------------------------------------------------------
+// ffprobe
+// ---------------------------------------------------------------------------
+
+/// 解析视频宽高、时长、帧率、像素格式/位深、编码器。
+pub fn probe_video(tools: &FfmpegTools, input: &Path) -> Result<VideoMeta> {
+    if !input.is_file() {
+        return Err(OcrError::Config(format!(
+            "输入视频不存在：{}",
+            input.display()
+        )));
+    }
+    let output = tools
+        .command(&tools.ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(input)
+        .output()
+        .map_err(|e| OcrError::Media(format!("启动 ffprobe 失败：{e}")))?;
+
+    if !output.status.success() {
+        return Err(OcrError::Media(format!(
+            "ffprobe 解析失败：{}",
+            tail(&String::from_utf8_lossy(&output.stderr), 400)
+        )));
+    }
+
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| OcrError::Media(format!("ffprobe 输出不是合法 JSON：{e}")))?;
+
+    let stream = json["streams"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s["codec_type"] == "video"))
+        .ok_or_else(|| OcrError::Media("文件中未找到视频流".into()))?;
+
+    let width = stream["width"].as_u64().unwrap_or(0) as u32;
+    let height = stream["height"].as_u64().unwrap_or(0) as u32;
+    if width == 0 || height == 0 {
+        return Err(OcrError::Media("ffprobe 未返回有效分辨率".into()));
+    }
+
+    let duration_ms = json["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| stream["duration"].as_str().and_then(|s| s.parse::<f64>().ok()))
+        .map(|secs| (secs * 1000.0).round() as u64)
+        .unwrap_or(0);
+
+    let fps = effective_fps(stream);
+    let pix_fmt = stream["pix_fmt"].as_str().map(ToString::to_string);
+    let bit_depth = pix_fmt.as_deref().and_then(bit_depth_from_pix_fmt);
+
+    Ok(VideoMeta {
+        path: input.to_path_buf(),
+        width,
+        height,
+        duration_ms,
+        fps,
+        bit_depth,
+        codec: stream["codec_name"].as_str().map(ToString::to_string),
+        pix_fmt,
+    })
+}
+
+fn effective_fps(stream: &serde_json::Value) -> f64 {
+    ["avg_frame_rate", "r_frame_rate"]
+        .iter()
+        .filter_map(|key| stream[*key].as_str())
+        .find_map(parse_ratio)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn parse_ratio(text: &str) -> Option<f64> {
+    if let Some((num, den)) = text.split_once('/') {
+        let num: f64 = num.parse().ok()?;
+        let den: f64 = den.parse().ok()?;
+        (den != 0.0).then(|| num / den)
+    } else {
+        text.parse().ok()
+    }
+}
+
+/// 由像素格式推断位深（10-bit HEVC 等，用于偏色排查与日志）。
+pub fn bit_depth_from_pix_fmt(pix_fmt: &str) -> Option<u8> {
+    let p = pix_fmt.to_ascii_lowercase();
+    if p.contains("16") {
+        Some(16)
+    } else if p.contains("12") {
+        Some(12)
+    } else if p.contains("10") {
+        Some(10)
+    } else if p.contains('9') || p.starts_with("p09") {
+        Some(9)
+    } else {
+        Some(8)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单帧预览
+// ---------------------------------------------------------------------------
+
+/// 输入式 seek（`-ss` 置于 `-i` 之前）抽单帧，输出 MJPEG 字节。
+///
+/// 强制 `format=rgb24` 显式转换，规避 10-bit HDR 片源发灰/偏色。
 pub fn extract_preview_jpeg(
     tools: &FfmpegTools,
     input: &Path,
     at_ms: u64,
-    scale_width: u32,
+    scale_width: Option<u32>,
 ) -> Result<Vec<u8>> {
-    let _ = (tools, input, at_ms, scale_width);
-    Err(OcrError::NotImplemented(
-        "ffmpeg::extract_preview_jpeg（单帧预览）",
-    ))
+    let vf = match scale_width {
+        Some(w) if w > 0 => format!("scale={w}:-2,format=rgb24"),
+        _ => "format=rgb24".to_string(),
+    };
+    let output = tools
+        .command(&tools.ffmpeg)
+        .args(["-nostdin", "-loglevel", "error"])
+        .arg("-ss")
+        .arg(format!("{:.3}", at_ms as f64 / 1000.0))
+        .arg("-i")
+        .arg(input)
+        .args(["-frames:v", "1", "-vf"])
+        .arg(vf)
+        .args(["-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "2", "pipe:1"])
+        .output()
+        .map_err(|e| OcrError::Media(format!("启动 ffmpeg 预览失败：{e}")))?;
+
+    let bytes = output.stdout;
+    if !output.status.success() || bytes.is_empty() {
+        return Err(OcrError::Media(format!(
+            "单帧预览失败：{}",
+            tail(&String::from_utf8_lossy(&output.stderr), 400)
+        )));
+    }
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return Err(OcrError::Media("单帧预览输出不是 JPEG".into()));
+    }
+    Ok(bytes)
 }
 
-/// 阶段二：硬解 + 裁剪 + rgb24 原始像素管道的启动参数（下一步实现）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FramePipeSpec {
-    pub input: PathBuf,
-    pub fps: u32,
-    pub crop: (u32, u32, u32, u32),
-    pub hwaccel: HwAccel,
-}
+// ---------------------------------------------------------------------------
+// 抽帧管道
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HwAccel {
@@ -118,7 +290,7 @@ pub enum HwAccel {
 }
 
 impl HwAccel {
-    /// 文档 §3/§7：macOS 优先 videotoolbox，Windows 优先 d3d11va（可选 cuda），失败回退 CPU。
+    /// macOS 优先 videotoolbox，Windows 优先 d3d11va（可选 cuda），其余 CPU。
     pub fn preferred() -> Self {
         if cfg!(target_os = "macos") {
             HwAccel::VideoToolbox
@@ -128,17 +300,71 @@ impl HwAccel {
             HwAccel::None
         }
     }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            HwAccel::VideoToolbox => "videotoolbox",
+            HwAccel::D3d11va => "d3d11va",
+            HwAccel::Cuda => "cuda",
+            HwAccel::Auto | HwAccel::None => "cpu",
+        }
+    }
+
+    fn flag(&self) -> Option<&'static str> {
+        match self {
+            HwAccel::VideoToolbox => Some("videotoolbox"),
+            HwAccel::D3d11va => Some("d3d11va"),
+            HwAccel::Cuda => Some("cuda"),
+            HwAccel::Auto | HwAccel::None => None,
+        }
+    }
 }
 
-/// 依据 `FramePipeSpec` 生成 ffmpeg 参数（不含可执行文件本身）。
+/// 抽帧规格：fps 采样 + ROI 裁剪在 FFmpeg 侧完成，输出 rgb24 裸流。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FramePipeSpec {
+    pub input: PathBuf,
+    /// 目标采样帧率（文档 1~5）。
+    pub fps: f32,
+    /// 已换算并偶数对齐的像素裁剪 `(x, y, w, h)`。
+    pub crop: (u32, u32, u32, u32),
+    /// 期望使用的硬解；`Auto` 表示按平台首选。
+    pub hwaccel: HwAccel,
+}
+
+impl FramePipeSpec {
+    pub fn from_roi(input: impl Into<PathBuf>, roi: &Roi, frame_w: u32, frame_h: u32, fps: f32) -> Result<Self> {
+        roi.validate()?;
+        let crop = roi.to_pixels(frame_w, frame_h);
+        if crop.2 < 2 || crop.3 < 2 {
+            return Err(OcrError::Config(format!(
+                "裁剪区域过小（{}x{} px），请检查 --roi",
+                crop.2, crop.3
+            )));
+        }
+        Ok(Self {
+            input: input.into(),
+            fps,
+            crop,
+            hwaccel: HwAccel::preferred(),
+        })
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        (self.crop.2 as usize) * (self.crop.3 as usize) * 3
+    }
+
+    pub fn timestamp_ms(&self, index: u64) -> u64 {
+        ((index as f64 * 1000.0) / self.fps.max(0.001) as f64).round() as u64
+    }
+}
+
+/// 生成 ffmpeg 参数（不含可执行文件）。
 pub fn build_frame_pipe_args(spec: &FramePipeSpec) -> Vec<String> {
     let (x, y, w, h) = spec.crop;
-    let mut args: Vec<String> = Vec::new();
-    match spec.hwaccel {
-        HwAccel::VideoToolbox => args.extend(["-hwaccel".into(), "videotoolbox".into()]),
-        HwAccel::D3d11va => args.extend(["-hwaccel".into(), "d3d11va".into()]),
-        HwAccel::Cuda => args.extend(["-hwaccel".into(), "cuda".into()]),
-        HwAccel::Auto | HwAccel::None => {}
+    let mut args: Vec<String> = vec!["-nostdin".into(), "-loglevel".into(), "error".into()];
+    if let Some(hw) = spec.hwaccel.flag() {
+        args.extend(["-hwaccel".into(), hw.into()]);
     }
     args.extend([
         "-i".into(),
@@ -146,7 +372,10 @@ pub fn build_frame_pipe_args(spec: &FramePipeSpec) -> Vec<String> {
         "-an".into(),
         "-sn".into(),
         "-vf".into(),
-        format!("fps={},crop={w}:{h}:{x}:{y},format=rgb24", spec.fps),
+        format!(
+            "fps={},crop={w}:{h}:{x}:{y},format=rgb24",
+            format_fps(spec.fps)
+        ),
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
@@ -156,20 +385,300 @@ pub fn build_frame_pipe_args(spec: &FramePipeSpec) -> Vec<String> {
     args
 }
 
+fn format_fps(fps: f32) -> String {
+    let mut s = format!("{fps}");
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    s
+}
+
+/// 一帧原始 rgb24 数据 + 精确时间戳。
+#[derive(Debug, Clone)]
+pub struct TimedFrame {
+    pub index: u64,
+    pub timestamp_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    /// `width * height * 3` 字节。
+    pub data: Vec<u8>,
+}
+
+/// 抽帧管道读取器：按定长 `read_exact` 读帧，独立线程排空 stderr 防死锁。
+pub struct FrameReader {
+    child: Child,
+    stdout: Option<ChildStdout>,
+    stderr_thread: Option<JoinHandle<String>>,
+    spec: FramePipeSpec,
+    hwaccel: HwAccel,
+    next_index: u64,
+    pending: Option<Vec<u8>>,
+    finished: bool,
+}
+
+impl FrameReader {
+    /// 尝试硬解，初始化/首帧失败时静默回退 CPU 并 `warn` 记录。
+    pub fn open(tools: &FfmpegTools, spec: &FramePipeSpec) -> Result<Self> {
+        let preferred = match spec.hwaccel {
+            HwAccel::Auto => HwAccel::preferred(),
+            hw => hw,
+        };
+        let mut candidates = vec![preferred];
+        if preferred != HwAccel::None {
+            candidates.push(HwAccel::None);
+        }
+
+        let mut last_err: Option<OcrError> = None;
+        for (attempt, hw) in candidates.iter().enumerate() {
+            let mut attempt_spec = spec.clone();
+            attempt_spec.hwaccel = *hw;
+            match Self::spawn(tools, &attempt_spec) {
+                Ok(mut reader) => {
+                    match reader.read_raw_frame() {
+                        Ok(Some(first)) => {
+                            reader.pending = Some(first);
+                            if attempt > 0 {
+                                tracing::warn!(
+                                    from = preferred.label(),
+                                    to = "cpu",
+                                    "硬解不可用，已回退纯 CPU 解码"
+                                );
+                            }
+                            return Ok(reader);
+                        }
+                        Ok(None) => {
+                            let detail = reader.drain_stderr_after_exit();
+                            last_err = Some(OcrError::Media(format!(
+                                "抽帧管道未产生任何帧{detail}"
+                            )));
+                        }
+                        Err(e) => {
+                            let detail = reader.drain_stderr_after_exit();
+                            last_err = Some(match e {
+                                OcrError::Media(m) => OcrError::Media(format!("{m}{detail}")),
+                                other => other,
+                            });
+                        }
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+            if *hw == HwAccel::None {
+                break;
+            }
+            tracing::warn!(hwaccel = hw.label(), "硬解抽帧失败，尝试回退 CPU");
+        }
+        Err(last_err.unwrap_or_else(|| OcrError::Media("抽帧管道启动失败".into())))
+    }
+
+    fn spawn(tools: &FfmpegTools, spec: &FramePipeSpec) -> Result<Self> {
+        let mut cmd = tools.command(&tools.ffmpeg);
+        cmd.args(build_frame_pipe_args(spec));
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| OcrError::Media(format!("启动 ffmpeg 抽帧失败：{e}")))?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| OcrError::Media("无法获取 ffmpeg stdout".into()))?;
+        let stderr_thread = child.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = stderr.read_to_string(&mut buf);
+                buf
+            })
+        });
+
+        Ok(Self {
+            child,
+            stdout: Some(stdout),
+            stderr_thread,
+            spec: spec.clone(),
+            hwaccel: spec.hwaccel,
+            next_index: 0,
+            pending: None,
+            finished: false,
+        })
+    }
+
+    pub fn hwaccel(&self) -> HwAccel {
+        self.hwaccel
+    }
+
+    fn read_raw_frame(&mut self) -> Result<Option<Vec<u8>>> {
+        let stdout = self
+            .stdout
+            .as_mut()
+            .ok_or_else(|| OcrError::Media("抽帧管道已关闭".into()))?;
+        let mut buf = vec![0u8; self.spec.frame_bytes()];
+        match stdout.read_exact(&mut buf) {
+            Ok(()) => Ok(Some(buf)),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(OcrError::Media(format!("读取抽帧管道失败：{e}"))),
+        }
+    }
+
+    /// 读取下一帧；`Ok(None)` 表示视频正常结束。
+    pub fn read_frame(&mut self) -> Result<Option<TimedFrame>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let data = match self.pending.take() {
+            Some(first) => first,
+            None => match self.read_raw_frame()? {
+                Some(d) => d,
+                None => {
+                    self.finished = true;
+                    return Ok(None);
+                }
+            },
+        };
+        let index = self.next_index;
+        self.next_index += 1;
+        Ok(Some(TimedFrame {
+            index,
+            timestamp_ms: self.spec.timestamp_ms(index),
+            width: self.spec.crop.2,
+            height: self.spec.crop.3,
+            data,
+        }))
+    }
+
+    /// 提前终止并回收子进程，返回 stderr 尾部用于诊断。
+    fn drain_stderr_after_exit(&mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.stdout.take();
+        let tail_text = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .map(|s| tail(&s, 400))
+            .unwrap_or_default();
+        if tail_text.is_empty() {
+            String::new()
+        } else {
+            format!("（stderr：{tail_text}）")
+        }
+    }
+
+    /// 正常结束：回收退出状态；非零退出码视为媒体错误。
+    pub fn finish(&mut self) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.stdout.take();
+        let status = self
+            .child
+            .wait()
+            .map_err(|e| OcrError::Media(format!("等待 ffmpeg 退出失败：{e}")))?;
+        let stderr_text = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            return Err(OcrError::Media(format!(
+                "ffmpeg 抽帧异常退出（{:?}）：{}",
+                status.code(),
+                tail(&stderr_text, 400)
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FrameReader {
+    fn drop(&mut self) {
+        self.stdout.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 便捷封装：一次性读完整个视频的所有帧（阶段 1 小片段测试用）。
+pub fn collect_frames(tools: &FfmpegTools, spec: &FramePipeSpec) -> Result<Vec<TimedFrame>> {
+    let mut reader = FrameReader::open(tools, spec)?;
+    let mut frames = Vec::new();
+    while let Some(frame) = reader.read_frame()? {
+        frames.push(frame);
+    }
+    reader.finish()?;
+    Ok(frames)
+}
+
+/// 测试/调试：把原始帧写成 PPM，便于人工比对裁剪结果。
+pub fn write_ppm(path: &Path, frame: &TimedFrame) -> Result<()> {
+    let mut f = std::fs::File::create(path)?;
+    write!(f, "P6\n{} {}\n255\n", frame.width, frame.height)?;
+    f.write_all(&frame.data)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Roi;
 
     #[test]
     fn frame_pipe_args_contain_crop_and_rgb24() {
         let spec = FramePipeSpec {
             input: PathBuf::from("movie.mkv"),
-            fps: 2,
+            fps: 2.0,
             crop: (10, 20, 1920, 200),
             hwaccel: HwAccel::None,
         };
         let args = build_frame_pipe_args(&spec).join(" ");
         assert!(args.contains("fps=2,crop=1920:200:10:20,format=rgb24"));
         assert!(args.contains("-an"));
+        assert!(args.contains("rawvideo"));
+    }
+
+    #[test]
+    fn frame_bytes_and_timestamps_are_exact() {
+        let spec = FramePipeSpec {
+            input: PathBuf::from("m.mkv"),
+            fps: 2.5,
+            crop: (0, 0, 160, 40),
+            hwaccel: HwAccel::None,
+        };
+        assert_eq!(spec.frame_bytes(), 160 * 40 * 3);
+        assert_eq!(spec.timestamp_ms(0), 0);
+        assert_eq!(spec.timestamp_ms(1), 400);
+        assert_eq!(spec.timestamp_ms(3), 1200);
+    }
+
+    #[test]
+    fn roi_crop_is_even_aligned() {
+        let roi = Roi::new(0.1, 0.8, 0.33, 0.11);
+        let spec = FramePipeSpec::from_roi("x.mkv", &roi, 1919, 1079, 2.0).unwrap();
+        assert_eq!(spec.crop.2 % 2, 0);
+        assert_eq!(spec.crop.3 % 2, 0);
+    }
+
+    #[test]
+    fn bit_depth_is_inferred() {
+        assert_eq!(bit_depth_from_pix_fmt("yuv420p10le"), Some(10));
+        assert_eq!(bit_depth_from_pix_fmt("yuv420p"), Some(8));
+        assert_eq!(bit_depth_from_pix_fmt("p010le"), Some(10));
+        assert_eq!(bit_depth_from_pix_fmt("yuv420p12le"), Some(12));
+    }
+
+    #[test]
+    fn fps_formatting_trims_noise() {
+        assert_eq!(format_fps(2.0), "2");
+        assert_eq!(format_fps(2.5), "2.5");
+        assert_eq!(format_fps(29.97), "29.97");
     }
 }

@@ -90,6 +90,12 @@ pub struct VideoMeta {
     pub width: u32,
     pub height: u32,
     pub duration_ms: u64,
+    /// 平均帧率（`r_frame_rate` 优先，退化到 `avg_frame_rate`）。
+    #[serde(default)]
+    pub fps: f64,
+    /// 位深，由 `pix_fmt` 推断；未知时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -396,7 +402,16 @@ mod tests {
 
     #[test]
     fn aspect_deviation_is_relative() {
-        let a = VideoMeta { path: "a".into(), width: 1920, height: 800, duration_ms: 0, codec: None, pix_fmt: None };
+        let a = VideoMeta {
+            path: "a".into(),
+            width: 1920,
+            height: 800,
+            duration_ms: 0,
+            fps: 24.0,
+            bit_depth: Some(8),
+            codec: None,
+            pix_fmt: None,
+        };
         let b = VideoMeta { width: 1920, height: 818, ..a.clone() };
         assert!(aspect_deviation_percent(&a, &b) > 2.0);
     }

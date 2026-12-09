@@ -12,6 +12,12 @@ use ocr_core::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi};
 #[derive(Debug, Parser)]
 #[command(name = "ocr", version, about, propagate_version = true)]
 pub struct Cli {
+    /// 显式指定 ffmpeg 路径（默认自动探测 PATH / 常见目录）
+    #[arg(long, global = true, value_name = "PATH")]
+    pub ffmpeg: Option<std::path::PathBuf>,
+    /// 显式指定 ffprobe 路径
+    #[arg(long, global = true, value_name = "PATH")]
+    pub ffprobe: Option<std::path::PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
