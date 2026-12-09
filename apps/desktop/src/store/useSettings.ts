@@ -15,6 +15,8 @@ export const DEFAULT_SETTINGS: Settings = {
   run: {
     fps: 2,
     dedup_mode: "iou",
+    iou_threshold: 0.8,
+    mad_threshold: 0.02,
     stitch_width: 1280,
     batch_size: 18,
     mode: "bilingual",
@@ -24,6 +26,7 @@ export const DEFAULT_SETTINGS: Settings = {
     encoding: "utf8",
   },
   appearance: "system",
+  output_policy: "video_dir",
 };
 
 interface SettingsState {
@@ -37,6 +40,7 @@ interface SettingsState {
   setRun: (patch: Partial<RunSettings>) => void;
   setExport: (patch: Partial<ExportSettings>) => void;
   setAppearance: (appearance: Settings["appearance"]) => void;
+  setOutputPolicy: (policy: Settings["output_policy"]) => void;
   setFfmpegPaths: (paths: { ffmpeg_path?: string; ffprobe_path?: string }) => void;
   resetRun: () => void;
 }
@@ -70,6 +74,7 @@ export const useSettings = create<SettingsState>((set, get) => ({
   setExport: (patch) =>
     set((s) => ({ settings: { ...s.settings, export: { ...s.settings.export, ...patch } } })),
   setAppearance: (appearance) => set((s) => ({ settings: { ...s.settings, appearance } })),
+  setOutputPolicy: (output_policy) => set((s) => ({ settings: { ...s.settings, output_policy } })),
   setFfmpegPaths: (paths) => set((s) => ({ settings: { ...s.settings, ...paths } })),
   resetRun: () => set((s) => ({ settings: { ...s.settings, run: { ...DEFAULT_SETTINGS.run } } })),
 }));

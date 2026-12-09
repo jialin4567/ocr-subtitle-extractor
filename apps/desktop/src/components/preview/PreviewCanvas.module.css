@@ -1,0 +1,79 @@
+.canvas {
+  position: relative;
+  flex: 1;
+  min-height: 240px;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.frame {
+  position: absolute;
+  overflow: hidden;
+}
+
+.image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+  user-select: none;
+}
+
+.placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  color: var(--canvas-text-2);
+  font-size: var(--fs-small);
+}
+
+.loading {
+  position: absolute;
+  top: var(--sp-2);
+  right: var(--sp-2);
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 2px var(--sp-2);
+  border-radius: var(--r-sm);
+  background: var(--tooltip-bg);
+  color: var(--tooltip-text);
+  font-size: var(--fs-small);
+  opacity: 0.9;
+}
+
+.error {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  padding: var(--sp-4);
+  background: var(--bg-canvas);
+  color: var(--canvas-text);
+  text-align: center;
+}
+
+.errorTitle {
+  margin: 0;
+  font-size: var(--fs-title);
+}
+
+.errorText {
+  margin: 0;
+  max-width: 360px;
+  color: var(--canvas-text-2);
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}

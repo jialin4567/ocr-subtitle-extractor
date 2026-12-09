@@ -5,6 +5,7 @@ export type OcrMode = "bilingual" | "zh" | "en";
 export type ExportMode = "bilingual" | "zh" | "en";
 export type Encoding = "utf8" | "utf8bom";
 export type Appearance = "system" | "light" | "dark";
+export type OutputPolicy = "video_dir" | "task_dir";
 
 export interface IpcError {
   code: string;
@@ -62,6 +63,8 @@ export interface ApiSettings {
 export interface RunSettings {
   fps: number;
   dedup_mode: DedupMode;
+  iou_threshold: number;
+  mad_threshold: number;
   stitch_width: number;
   batch_size: number;
   mode: OcrMode;
@@ -77,6 +80,7 @@ export interface Settings {
   run: RunSettings;
   export: ExportSettings;
   appearance: Appearance;
+  output_policy: OutputPolicy;
   ffmpeg_path?: string;
   ffprobe_path?: string;
 }

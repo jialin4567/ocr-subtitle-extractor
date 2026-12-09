@@ -12,12 +12,25 @@
   --text-2: #6e6e73;
   --accent: #0a84ff;
   --accent-weak: rgba(10, 132, 255, 0.14);
+  --on-accent: #ffffff;
   --ok: #248a3d;
   --warn: #b25000;
   --danger: #d70015;
   --roi-stroke: #0a84ff;
   --roi-mask: rgba(0, 0, 0, 0.45);
   --shadow-dialog: 0 8px 28px rgba(0, 0, 0, 0.22);
+  --scrim: rgba(0, 0, 0, 0.35);
+  --warn-weak: rgba(178, 80, 0, 0.12);
+  --danger-weak: rgba(215, 0, 21, 0.1);
+  --ok-weak: rgba(36, 138, 61, 0.1);
+  --roi-inner: rgba(255, 255, 255, 0.92);
+  --handle-fill: #ffffff;
+  --canvas-text: rgba(255, 255, 255, 0.8);
+  --canvas-text-2: rgba(255, 255, 255, 0.55);
+  --tooltip-bg: #1d1d1f;
+  --tooltip-text: #f5f5f7;
+  --handle-hit: 16px;
+  --handle-size: 8px;
 
   /* 字体 */
   --font-sans: -apple-system, "SF Pro Text", "Segoe UI Variable", "PingFang SC",
@@ -61,11 +74,18 @@
   --text-2: #a1a1a6;
   --accent: #0a84ff;
   --accent-weak: rgba(10, 132, 255, 0.22);
+  --on-accent: #ffffff;
   --ok: #30d158;
   --warn: #ff9f0a;
   --danger: #ff453a;
   --roi-stroke: #0a84ff;
   --roi-mask: rgba(0, 0, 0, 0.55);
+  --scrim: rgba(0, 0, 0, 0.5);
+  --warn-weak: rgba(255, 159, 10, 0.16);
+  --danger-weak: rgba(255, 69, 58, 0.16);
+  --ok-weak: rgba(48, 209, 88, 0.16);
+  --tooltip-bg: #f5f5f7;
+  --tooltip-text: #1d1d1f;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -85,5 +105,18 @@
     --danger: #ff453a;
     --roi-stroke: #0a84ff;
     --roi-mask: rgba(0, 0, 0, 0.55);
+    --scrim: rgba(0, 0, 0, 0.5);
+    --warn-weak: rgba(255, 159, 10, 0.16);
+    --danger-weak: rgba(255, 69, 58, 0.16);
+    --ok-weak: rgba(48, 209, 88, 0.16);
+    --tooltip-bg: #f5f5f7;
+    --tooltip-text: #1d1d1f;
+  }
+}
+
+@media (max-width: 900px) {
+  :root {
+    --handle-hit: 24px;
+    --drawer-w: 100vw;
   }
 }

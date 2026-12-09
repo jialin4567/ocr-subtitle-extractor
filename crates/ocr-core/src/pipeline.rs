@@ -211,7 +211,12 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         let extract_dir = task_dir.clone();
         let extract_hooks = hooks.clone();
         let extract_fps = cfg.fps;
-        let extract_dedup = cfg.dedup_mode;
+        let extract_dedup = DedupConfig {
+            mode: cfg.dedup_mode,
+            iou_threshold: cfg.dedup_iou_threshold.unwrap_or(0.80),
+            mad_threshold: cfg.dedup_mad_threshold.unwrap_or(0.02),
+            ..Default::default()
+        };
         let extraction = tokio::task::spawn_blocking(move || {
             extract_keyframes(
                 &extract_tools,
@@ -525,16 +530,12 @@ fn extract_keyframes(
     meta: &VideoMeta,
     roi: &crate::types::Roi,
     fps: f32,
-    dedup_mode: crate::types::DedupMode,
+    dedup_cfg: DedupConfig,
     task_dir: &Path,
     store: &TaskStore,
     hooks: &PipelineHooks,
 ) -> Result<Extraction> {
     let spec = FramePipeSpec::from_roi(&meta.path, roi, meta.width, meta.height, fps)?;
-    let dedup_cfg = DedupConfig {
-        mode: dedup_mode,
-        ..Default::default()
-    };
     let mut reader = FrameReader::open(tools, &spec)?;
     let mut stream = DedupStream::new(dedup_cfg);
     let mut collector = KeyframeCollector::new(task_dir);

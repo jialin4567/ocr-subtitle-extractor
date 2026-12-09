@@ -17,25 +17,44 @@ use crate::dto::*;
 use crate::runner;
 use crate::state::AppState;
 
+/// 只指定 ffmpeg 时，优先使用同目录的 ffprobe，避免手动选择两次。
+fn with_sibling_ffprobe(
+    ffmpeg: Option<PathBuf>,
+    ffprobe: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let ffprobe = ffprobe.or_else(|| {
+        let name = if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        };
+        ffmpeg
+            .as_ref()
+            .map(|p| p.with_file_name(name))
+            .filter(|p| p.is_file())
+    });
+    (ffmpeg, ffprobe)
+}
+
 fn detect_tools(
     ffmpeg_path: Option<PathBuf>,
     ffprobe_path: Option<PathBuf>,
 ) -> IpcResult<FfmpegTools> {
-    FfmpegTools::detect_with(ffmpeg_path, ffprobe_path).map_err(IpcError::from)
+    let (ffmpeg, ffprobe) = with_sibling_ffprobe(ffmpeg_path, ffprobe_path);
+    FfmpegTools::detect_with(ffmpeg, ffprobe).map_err(IpcError::from)
 }
 
 #[tauri::command]
 pub async fn detect_ffmpeg(req: Option<DetectFfmpegRequest>) -> IpcResult<DetectFfmpegResult> {
     let req = req.unwrap_or_default();
-    let ffmpeg = req.ffmpeg_path.clone();
-    let ffprobe = req.ffprobe_path.clone();
+    let (ffmpeg, ffprobe) = with_sibling_ffprobe(req.ffmpeg_path, req.ffprobe_path);
     let source = if ffmpeg.is_some() || ffprobe.is_some() {
         "manual"
     } else {
         "path"
     };
     tauri::async_runtime::spawn_blocking(move || {
-        detect_tools(req.ffmpeg_path, req.ffprobe_path).map(|tools| {
+        detect_tools(ffmpeg, ffprobe).map(|tools| {
             let version = tools.version();
             DetectFfmpegResult {
                 ok: true,
@@ -55,10 +74,17 @@ pub async fn detect_ffmpeg(req: Option<DetectFfmpegRequest>) -> IpcResult<Detect
 }
 
 #[tauri::command]
-pub async fn probe_video(req: ProbeVideoRequest) -> IpcResult<VideoMetaDto> {
+pub async fn probe_video(
+    state: State<'_, Arc<AppState>>,
+    req: ProbeVideoRequest,
+) -> IpcResult<VideoMetaDto> {
+    let settings = state.settings_snapshot();
+    let ffmpeg_path = req.ffmpeg_path.or_else(|| settings.ffmpeg_pathbuf());
+    let ffprobe_path = req.ffprobe_path.or_else(|| settings.ffprobe_pathbuf());
+    let path = req.path;
     tauri::async_runtime::spawn_blocking(move || {
-        let tools = detect_tools(req.ffmpeg_path, req.ffprobe_path)?;
-        ffmpeg::probe_video(&tools, &req.path)
+        let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+        ffmpeg::probe_video(&tools, &path)
             .map(VideoMetaDto::from)
             .map_err(IpcError::from)
     })
@@ -67,10 +93,19 @@ pub async fn probe_video(req: ProbeVideoRequest) -> IpcResult<VideoMetaDto> {
 }
 
 #[tauri::command]
-pub async fn extract_preview(req: PreviewFrameRequest) -> IpcResult<PreviewFrameDto> {
+pub async fn extract_preview(
+    state: State<'_, Arc<AppState>>,
+    req: PreviewFrameRequest,
+) -> IpcResult<PreviewFrameDto> {
+    let settings = state.settings_snapshot();
+    let ffmpeg_path = req.ffmpeg_path.or_else(|| settings.ffmpeg_pathbuf());
+    let ffprobe_path = req.ffprobe_path.or_else(|| settings.ffprobe_pathbuf());
+    let path = req.path;
+    let time_ms = req.time_ms;
+    let max_width = req.max_width;
     tauri::async_runtime::spawn_blocking(move || {
-        let tools = detect_tools(req.ffmpeg_path, req.ffprobe_path)?;
-        let jpeg = ffmpeg::extract_preview_jpeg(&tools, &req.path, req.time_ms, req.max_width)
+        let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+        let jpeg = ffmpeg::extract_preview_jpeg(&tools, &path, time_ms, max_width)
             .map_err(IpcError::from)?;
         let img = image::load_from_memory(&jpeg)
             .map_err(|e| IpcError::new("media", format!("预览解码失败：{e}")))?;
@@ -78,7 +113,7 @@ pub async fn extract_preview(req: PreviewFrameRequest) -> IpcResult<PreviewFrame
             jpeg_base64: base64::engine::general_purpose::STANDARD.encode(&jpeg),
             width: img.width(),
             height: img.height(),
-            time_ms: req.time_ms,
+            time_ms,
         })
     })
     .await
@@ -220,6 +255,10 @@ pub async fn start_task(
         state_arc.insert_task(info.clone(), Arc::new(AtomicBool::new(false)));
         created.push(info.clone());
 
+        let output = match settings.output_policy {
+            OutputPolicy::VideoDir => None,
+            OutputPolicy::TaskDir => Some(task_dir.join("output.srt")),
+        };
         let cfg = runner::build_run_config(
             Some(path.clone()),
             req.roi.as_ref().map(|r| r.to_roi()),
@@ -228,6 +267,7 @@ pub async fn start_task(
             &settings.api,
             Some(task_dir),
             None,
+            output,
             settings.ffmpeg_pathbuf(),
             settings.ffprobe_pathbuf(),
         );

@@ -1,0 +1,117 @@
+import { Monitor, Moon, Play, Plus, ScrollText, Settings, Sun } from "lucide-react";
+
+import type { Appearance, VideoMetaDto } from "../ipc/types";
+import { Button } from "./ui/Button";
+import { Tooltip } from "./ui/Tooltip";
+import styles from "./TopBar.module.css";
+
+export interface TopBarProps {
+  appearance: Appearance;
+  onCycleAppearance: () => void;
+  onAdd: () => void;
+  addDisabled?: boolean;
+  addHint?: string;
+  onOpenLogs: () => void;
+  onOpenSettings: () => void;
+  onStart: () => void;
+  canStart: boolean;
+  startHint?: string;
+  starting?: boolean;
+  selected?: VideoMetaDto;
+}
+
+function baseName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+const APPEARANCE_LABEL: Record<Appearance, string> = {
+  system: "跟随系统",
+  light: "浅色",
+  dark: "深色",
+};
+
+export function TopBar({
+  appearance,
+  onCycleAppearance,
+  onAdd,
+  addDisabled,
+  addHint,
+  onOpenLogs,
+  onOpenSettings,
+  onStart,
+  canStart,
+  startHint,
+  starting,
+  selected,
+}: TopBarProps) {
+  const AppearanceIcon = appearance === "system" ? Monitor : appearance === "light" ? Sun : Moon;
+
+  return (
+    <header className={styles.bar}>
+      <strong className={styles.brand}>OCR 字幕提取</strong>
+
+      <Tooltip label={addHint ?? "导入视频 · Ctrl/⌘ + O"}>
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={<Plus size={14} aria-hidden="true" />}
+          onClick={onAdd}
+          disabled={addDisabled}
+        >
+          添加视频
+        </Button>
+      </Tooltip>
+
+      <span className={styles.video} title={selected?.path}>
+        {selected ? baseName(selected.path) : "未选择视频"}
+      </span>
+
+      <span className={styles.spacer} />
+
+      <Tooltip label={`外观：${APPEARANCE_LABEL[appearance]}`}>
+        <Button
+          size="sm"
+          variant="ghost"
+          iconOnly
+          aria-label={`切换外观，当前${APPEARANCE_LABEL[appearance]}`}
+          onClick={onCycleAppearance}
+          icon={<AppearanceIcon size={15} aria-hidden="true" />}
+        />
+      </Tooltip>
+      <Tooltip label="日志 · Ctrl/⌘ + L">
+        <Button
+          size="sm"
+          variant="ghost"
+          iconOnly
+          aria-label="打开日志"
+          onClick={onOpenLogs}
+          icon={<ScrollText size={15} aria-hidden="true" />}
+        />
+      </Tooltip>
+      <Tooltip label="设置 · Ctrl/⌘ + ,">
+        <Button
+          size="sm"
+          variant="ghost"
+          iconOnly
+          aria-label="打开设置"
+          onClick={onOpenSettings}
+          icon={<Settings size={15} aria-hidden="true" />}
+        />
+      </Tooltip>
+
+      <Tooltip label={canStart ? "开始提取 · Ctrl/⌘ + Enter" : (startHint ?? "无法开始提取")}>
+        <Button
+          variant="primary"
+          size="sm"
+          loading={starting}
+          onClick={onStart}
+          disabled={!canStart}
+          icon={<Play size={13} aria-hidden="true" />}
+        >
+          开始提取
+        </Button>
+      </Tooltip>
+    </header>
+  );
+}

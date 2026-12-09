@@ -10,8 +10,8 @@ use ocr_core::store::TaskStore;
 use tauri::{AppHandle, Emitter};
 
 use crate::dto::{
-    IpcError, LogPayload, PipelineReportDto, ProgressPayload, ResumableTaskDto, TaskDto,
-    TaskProgress, TaskStatus,
+    IpcError, LogPayload, OutputPolicy, PipelineReportDto, ProgressPayload, ResumableTaskDto,
+    Settings, TaskDto, TaskProgress, TaskStatus,
 };
 use crate::state::AppState;
 
@@ -71,6 +71,7 @@ pub fn build_run_config(
     api: &crate::dto::ApiSettings,
     task_dir: Option<PathBuf>,
     resume_dir: Option<PathBuf>,
+    output: Option<PathBuf>,
     ffmpeg: Option<PathBuf>,
     ffprobe: Option<PathBuf>,
 ) -> RunConfig {
@@ -80,11 +81,13 @@ pub fn build_run_config(
         mode: run.mode,
         fps: run.fps,
         dedup_mode: run.dedup_mode,
+        dedup_iou_threshold: Some(run.iou_threshold),
+        dedup_mad_threshold: Some(run.mad_threshold),
         stitch_width: run.stitch_width,
         batch_size: run.batch_size,
         export: export.mode,
         encoding: export.encoding,
-        output: None,
+        output,
         resume_dir,
         task_dir,
         api: api.to_api_config(),
@@ -402,7 +405,12 @@ pub fn log(
 }
 
 /// 由任务信息构造新的执行配置（resume 时只带目录与设置）。
-pub fn cfg_from_task(task: &TaskDto, settings: &crate::dto::Settings, resume: bool) -> RunConfig {
+pub fn cfg_from_task(task: &TaskDto, settings: &Settings, resume: bool) -> RunConfig {
+    let task_dir = PathBuf::from(&task.task_dir);
+    let output = match settings.output_policy {
+        OutputPolicy::VideoDir => None,
+        OutputPolicy::TaskDir => Some(task_dir.join("output.srt")),
+    };
     if resume {
         build_run_config(
             None,
@@ -411,7 +419,8 @@ pub fn cfg_from_task(task: &TaskDto, settings: &crate::dto::Settings, resume: bo
             &task.export,
             &settings.api,
             None,
-            Some(PathBuf::from(&task.task_dir)),
+            Some(task_dir.clone()),
+            output.clone(),
             settings.ffmpeg_pathbuf(),
             settings.ffprobe_pathbuf(),
         )
@@ -422,8 +431,9 @@ pub fn cfg_from_task(task: &TaskDto, settings: &crate::dto::Settings, resume: bo
             &task.run,
             &task.export,
             &settings.api,
-            Some(PathBuf::from(&task.task_dir)),
+            Some(task_dir.clone()),
             None,
+            output,
             settings.ffmpeg_pathbuf(),
             settings.ffprobe_pathbuf(),
         )

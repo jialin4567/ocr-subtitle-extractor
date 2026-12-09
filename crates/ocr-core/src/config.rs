@@ -137,6 +137,9 @@ pub struct RunConfig {
     pub mode: OcrMode,
     pub fps: f32,
     pub dedup_mode: DedupMode,
+    /// 覆盖去重阈值（None 使用引擎默认：IoU 0.80 / MAD 0.02）。
+    pub dedup_iou_threshold: Option<f32>,
+    pub dedup_mad_threshold: Option<f32>,
     pub stitch_width: u32,
     pub batch_size: u32,
     pub export: ExportMode,
@@ -161,6 +164,8 @@ impl Default for RunConfig {
             mode: OcrMode::Bilingual,
             fps: 2.0,
             dedup_mode: DedupMode::Iou,
+            dedup_iou_threshold: None,
+            dedup_mad_threshold: None,
             stitch_width: 1280,
             batch_size: 18,
             export: ExportMode::Bilingual,
@@ -222,6 +227,20 @@ impl RunConfig {
                 "--batch-size 应在 15~20，实际 {}",
                 self.batch_size
             )));
+        }
+        if let Some(v) = self.dedup_iou_threshold {
+            if !(0.5..=0.99).contains(&v) {
+                return Err(OcrError::Config(format!(
+                    "IoU 阈值应在 0.50~0.99，实际 {v}"
+                )));
+            }
+        }
+        if let Some(v) = self.dedup_mad_threshold {
+            if !(0.0..=0.1).contains(&v) {
+                return Err(OcrError::Config(format!(
+                    "MAD 阈值应在 0.000~0.100，实际 {v}"
+                )));
+            }
         }
         if self.stitch_width < 512 || self.stitch_width > 4096 {
             return Err(OcrError::Config(format!(

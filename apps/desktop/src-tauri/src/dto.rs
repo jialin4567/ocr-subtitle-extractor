@@ -293,6 +293,9 @@ pub enum Appearance {
 pub struct RunSettings {
     pub fps: f32,
     pub dedup_mode: DedupMode,
+    /// 相似度阈值：IoU 越大越严格，MAD 均值差上限越大越宽松。
+    pub iou_threshold: f32,
+    pub mad_threshold: f32,
     pub stitch_width: u32,
     pub batch_size: u32,
     pub mode: OcrMode,
@@ -303,6 +306,8 @@ impl Default for RunSettings {
         Self {
             fps: 2.0,
             dedup_mode: DedupMode::Iou,
+            iou_threshold: 0.80,
+            mad_threshold: 0.02,
             stitch_width: 1280,
             batch_size: 18,
             mode: OcrMode::Bilingual,
@@ -317,6 +322,12 @@ impl RunSettings {
         }
         if !(15..=20).contains(&self.batch_size) {
             return Err(IpcError::new("config", "每批行数应在 15~20"));
+        }
+        if !(0.5..=0.99).contains(&self.iou_threshold) || !self.iou_threshold.is_finite() {
+            return Err(IpcError::new("config", "IoU 阈值应在 0.50~0.99"));
+        }
+        if !(0.0..=0.1).contains(&self.mad_threshold) || !self.mad_threshold.is_finite() {
+            return Err(IpcError::new("config", "MAD 阈值应在 0.000~0.100"));
         }
         if self.stitch_width < 256 {
             return Err(IpcError::new("config", "拼图宽度不应小于 256px"));
@@ -340,6 +351,16 @@ impl Default for ExportSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputPolicy {
+    /// 与视频同目录的同名 `.srt`（core 默认）。
+    #[default]
+    VideoDir,
+    /// 写入任务目录 `output.srt`。
+    TaskDir,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -350,6 +371,8 @@ pub struct Settings {
     pub export: ExportSettings,
     #[serde(default)]
     pub appearance: Appearance,
+    #[serde(default)]
+    pub output_policy: OutputPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffmpeg_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,84 +1,156 @@
 import { create } from "zustand";
 
 import * as ipc from "../ipc/commands";
-import type { DetectFfmpegResult, PreviewFrameDto, RoiDto, VideoMetaDto } from "../ipc/types";
+import type {
+  DetectFfmpegRequest,
+  DetectFfmpegResult,
+  PreviewFrameDto,
+  RoiDto,
+  VideoMetaDto,
+} from "../ipc/types";
+
+export interface ImportFailure {
+  path: string;
+  message: string;
+}
+
+export interface ImportResult {
+  added: VideoMetaDto[];
+  failed: ImportFailure[];
+}
 
 interface ProjectState {
+  videos: VideoMetaDto[];
   video?: VideoMetaDto;
   preview?: PreviewFrameDto;
   previewLoading: boolean;
   previewError?: string;
+  importing: boolean;
   roi: RoiDto;
   timeMs: number;
   ffmpeg?: DetectFfmpegResult;
   detecting: boolean;
   /** 预览请求序号：丢弃过期响应。 */
   requestId: number;
-  detect: () => Promise<void>;
+  detect: (overrides?: DetectFfmpegRequest) => Promise<DetectFfmpegResult | undefined>;
+  addVideos: (paths: string[]) => Promise<ImportResult>;
   openVideo: (path: string) => Promise<void>;
-  seek: (timeMs: number, debounce?: boolean) => Promise<void>;
+  selectVideo: (path: string) => Promise<void>;
+  seek: (timeMs: number) => Promise<void>;
+  retryPreview: () => Promise<void>;
   setRoi: (roi: RoiDto) => void;
   clear: () => void;
 }
 
 let pending: number | undefined;
 
-export const useProject = create<ProjectState>((set, get) => ({
-  previewLoading: false,
-  roi: { x: 0.05, y: 0.8, w: 0.9, h: 0.12 },
-  timeMs: 0,
-  detecting: false,
-  requestId: 0,
-  detect: async () => {
-    set({ detecting: true });
-    try {
-      const result = await ipc.detectFfmpeg();
-      set({ ffmpeg: result, detecting: false });
-    } catch (err) {
-      set({
-        detecting: false,
-        ffmpeg: { ok: false, source: "missing", version: String((err as Error)?.message ?? err) },
-      });
-    }
-  },
-  openVideo: async (path) => {
-    try {
-      const video = await ipc.probeVideo({ path });
-      set({ video, timeMs: Math.floor(video.duration_ms * 0.1), previewError: undefined });
-      await get().seek(Math.floor(video.duration_ms * 0.1));
-    } catch (err) {
-      set({ previewError: String((err as { message?: string })?.message ?? err) });
-    }
-  },
-  seek: async (timeMs) => {
-    const video = get().video;
-    if (!video) return;
+function errorText(err: unknown): string {
+  const e = err as { message?: string; hint?: string };
+  if (e?.hint) return `${e.message ?? "操作失败"}（${e.hint}）`;
+  return String(e?.message ?? err);
+}
+
+export const useProject = create<ProjectState>((set, get) => {
+  const requestPreview = async (video: VideoMetaDto, timeMs: number): Promise<void> => {
     const requestId = get().requestId + 1;
-    set({ timeMs, requestId });
+    set({ timeMs, requestId, previewLoading: true });
+    try {
+      const preview = await ipc.extractPreview({
+        path: video.path,
+        time_ms: timeMs,
+        max_width: 1280,
+      });
+      if (get().requestId === requestId) {
+        set({ preview, previewLoading: false, previewError: undefined });
+      }
+    } catch (err) {
+      if (get().requestId === requestId) {
+        set({ previewLoading: false, previewError: errorText(err) });
+      }
+    }
+  };
+
+  const loadVideo = async (video: VideoMetaDto): Promise<void> => {
+    const timeMs = Math.min(video.duration_ms, Math.floor(video.duration_ms * 0.1));
+    set({ video, timeMs, preview: undefined, previewError: undefined, requestId: get().requestId + 1 });
     if (pending !== undefined) window.clearTimeout(pending);
-    const run = async () => {
-      set({ previewLoading: true });
+    await requestPreview(video, timeMs);
+  };
+
+  return {
+    videos: [],
+    previewLoading: false,
+    importing: false,
+    roi: { x: 0.05, y: 0.8, w: 0.9, h: 0.12 },
+    timeMs: 0,
+    detecting: false,
+    requestId: 0,
+    detect: async (overrides) => {
+      set({ detecting: true });
       try {
-        const preview = await ipc.extractPreview({
-          path: video.path,
-          time_ms: timeMs,
-          max_width: 1280,
-        });
-        // 过期响应直接丢弃。
-        if (get().requestId === requestId) {
-          set({ preview, previewLoading: false, previewError: undefined });
-        }
+        const result = await ipc.detectFfmpeg(overrides ?? {});
+        set({ ffmpeg: result, detecting: false });
+        return result;
       } catch (err) {
-        if (get().requestId === requestId) {
-          set({
-            previewLoading: false,
-            previewError: String((err as { message?: string })?.message ?? err),
-          });
+        const message = errorText(err);
+        set({
+          detecting: false,
+          ffmpeg: { ok: false, source: "missing", version: message },
+        });
+        return undefined;
+      }
+    },
+    addVideos: async (paths) => {
+      if (paths.length === 0) return { added: [], failed: [] };
+      set({ importing: true });
+      const added: VideoMetaDto[] = [];
+      const failed: ImportFailure[] = [];
+      for (const path of paths) {
+        try {
+          const meta = await ipc.probeVideo({ path });
+          if (!get().videos.some((v) => v.path === meta.path)) added.push(meta);
+        } catch (err) {
+          failed.push({ path, message: errorText(err) });
         }
       }
-    };
-    pending = window.setTimeout(run, 150);
-  },
-  setRoi: (roi) => set({ roi }),
-  clear: () => set({ video: undefined, preview: undefined, previewError: undefined, timeMs: 0 }),
-}));
+      set((s) => ({
+        importing: false,
+        videos: [...s.videos, ...added.filter((a) => !s.videos.some((v) => v.path === a.path))],
+      }));
+      if (added.length > 0) await loadVideo(added[0]);
+      return { added, failed };
+    },
+    openVideo: async (path) => {
+      const result = await get().addVideos([path]);
+      if (result.failed.length > 0) {
+        set({ previewError: result.failed[0].message });
+      }
+    },
+    selectVideo: async (path) => {
+      const existing = get().videos.find((v) => v.path === path);
+      await loadVideo(existing ?? (await ipc.probeVideo({ path })));
+    },
+    seek: async (timeMs) => {
+      const video = get().video;
+      if (!video) return;
+      const target = Math.max(0, Math.min(video.duration_ms, Math.round(timeMs)));
+      const requestId = get().requestId + 1;
+      set({ timeMs: target, requestId });
+      if (pending !== undefined) window.clearTimeout(pending);
+      // 150ms 防抖；真正的请求在防抖结束后发出，过期响应由 requestId 丢弃。
+      pending = window.setTimeout(() => {
+        pending = undefined;
+        if (get().requestId === requestId) {
+          void requestPreview(video, target);
+        }
+      }, 150);
+    },
+    retryPreview: async () => {
+      const video = get().video;
+      if (!video) return;
+      await requestPreview(video, get().timeMs);
+    },
+    setRoi: (roi) => set({ roi }),
+    clear: () => set({ video: undefined, preview: undefined, previewError: undefined, timeMs: 0 }),
+  };
+});

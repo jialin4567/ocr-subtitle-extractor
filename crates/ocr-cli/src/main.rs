@@ -71,6 +71,8 @@ fn cmd_run(
         mode: args.mode,
         fps: args.fps,
         dedup_mode: args.dedup_mode,
+        dedup_iou_threshold: None,
+        dedup_mad_threshold: None,
         stitch_width: args.stitch_width,
         batch_size: args.batch_size,
         export: args.export,

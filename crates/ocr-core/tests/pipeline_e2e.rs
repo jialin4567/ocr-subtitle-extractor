@@ -132,6 +132,8 @@ fn run_cfg(api: ApiConfig, video: Option<PathBuf>, task_dir: PathBuf) -> RunConf
         mode: OcrMode::Bilingual,
         fps: SAMPLE_FPS,
         dedup_mode: DedupMode::Iou,
+        dedup_iou_threshold: None,
+        dedup_mad_threshold: None,
         stitch_width: 512,
         batch_size: BATCH,
         export: ExportMode::Bilingual,
