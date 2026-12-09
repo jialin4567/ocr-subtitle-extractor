@@ -77,3 +77,9 @@
   overflow: hidden;
   white-space: nowrap;
 }
+
+@media (max-height: 620px) {
+  .canvas {
+    min-height: 120px;
+  }
+}

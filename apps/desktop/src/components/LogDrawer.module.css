@@ -1,0 +1,119 @@
+.content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  height: 100%;
+  min-height: 0;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.search {
+  position: relative;
+  flex: 1;
+  min-width: 120px;
+}
+
+.searchIcon {
+  position: absolute;
+  left: var(--sp-2);
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-2);
+  pointer-events: none;
+}
+
+.search input {
+  width: 100%;
+  padding-left: 26px;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+}
+
+.list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-1) 0;
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  line-height: 1.55;
+}
+
+.empty {
+  margin: var(--sp-4) 0;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-small);
+  text-align: center;
+}
+
+.line {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-1);
+  padding: 1px 0;
+  word-break: break-word;
+}
+
+.time {
+  flex: none;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.level {
+  flex: none;
+  width: 44px;
+  color: var(--text-2);
+}
+
+.line[data-level="warn"] .level {
+  color: var(--warn);
+}
+
+.line[data-level="error"] .level {
+  color: var(--danger);
+}
+
+.line[data-level="error"] .text {
+  color: var(--danger);
+}
+
+.text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-1);
+}
+
+.task {
+  color: var(--accent);
+}
+
+.stage {
+  color: var(--text-2);
+}
+
+.footer {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 900px) {
+  .level {
+    width: 40px;
+  }
+}

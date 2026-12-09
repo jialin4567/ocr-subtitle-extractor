@@ -160,3 +160,9 @@
     border-top: 1px solid var(--border);
   }
 }
+
+@media (max-height: 620px) {
+  .emptyWrap {
+    min-height: 120px;
+  }
+}

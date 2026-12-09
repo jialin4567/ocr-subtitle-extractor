@@ -5,7 +5,7 @@ import type { LogPayload } from "../ipc/types";
 
 export const LOG_LIMIT = 2000;
 
-export type LevelFilter = "all" | "warn" | "error";
+export type LevelFilter = "all" | "info" | "warn" | "error";
 
 interface LogState {
   entries: LogPayload[];
@@ -64,6 +64,20 @@ export const useLog = create<LogState>((set) => ({
 export function visibleLogs(entries: LogPayload[], level: LevelFilter): LogPayload[] {
   if (level === "all") return entries;
   return entries.filter((e) => e.level.toLowerCase() === level);
+}
+
+/** 级别 + 关键词组合筛选；关键词匹配文本、任务与阶段。 */
+export function filterLogs(
+  entries: LogPayload[],
+  level: LevelFilter,
+  keyword: string,
+): LogPayload[] {
+  const list = visibleLogs(entries, level);
+  const term = keyword.trim().toLowerCase();
+  if (!term) return list;
+  return list.filter((e) =>
+    [e.text, e.task_id ?? "", e.stage ?? ""].some((v) => v.toLowerCase().includes(term)),
+  );
 }
 
 export function formatLogTime(ts: number): string {

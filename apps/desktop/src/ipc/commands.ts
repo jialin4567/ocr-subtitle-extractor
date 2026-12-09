@@ -104,6 +104,9 @@ export const exportLogs = (req: ExportLogsRequest) =>
 export const openOutput = (req: TaskIdRequest) =>
   call<void>("open_output", { req });
 
+export const readOutput = (req: TaskIdRequest) =>
+  call<string>("read_output", { req });
+
 export const openTaskDir = (req: TaskIdRequest) =>
   call<void>("open_task_dir", { req });
 

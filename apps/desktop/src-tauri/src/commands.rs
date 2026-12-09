@@ -199,9 +199,48 @@ pub async fn list_resumable_tasks(
     state: State<'_, Arc<AppState>>,
 ) -> IpcResult<Vec<ResumableTaskDto>> {
     let root = state.tasks_root.clone();
-    tauri::async_runtime::spawn_blocking(move || runner::read_resumable(&root))
+    let list = tauri::async_runtime::spawn_blocking(move || runner::read_resumable(&root))
         .await
-        .map_err(|e| IpcError::new("io", format!("扫描任务异常：{e}")))
+        .map_err(|e| IpcError::new("io", format!("扫描任务异常：{e}")))?;
+
+    // 把重启前未完成的任务恢复进内存队列：直接携带 x/y 批进度，前端不归零。
+    let state_arc = state.inner().clone();
+    for item in &list {
+        if state_arc.task(&item.task_id).is_some() {
+            continue;
+        }
+        let run = RunSettings {
+            mode: item.mode,
+            ..RunSettings::default()
+        };
+        let info = TaskDto {
+            task_id: item.task_id.clone(),
+            path: item.video_path.clone(),
+            name: item.name.clone(),
+            status: TaskStatus::Paused,
+            task_dir: item.task_dir.clone(),
+            roi: None,
+            run,
+            export: ExportSettings::default(),
+            progress: TaskProgress {
+                frames_extracted: 0,
+                frames_kept: item.frames_kept as u64,
+                batches_done: item.batches_done,
+                batches_total: item.batches_total,
+                tokens: 0,
+                resumed_from: (item.batches_done > 0).then_some(item.batches_done),
+            },
+            aspect_deviation_percent: None,
+            srt_path: None,
+            subtitle_count: None,
+            failed_rows: None,
+            batch_errors: None,
+            error: None,
+            resumable: true,
+        };
+        state_arc.insert_task(info, Arc::new(AtomicBool::new(false)));
+    }
+    Ok(list)
 }
 
 #[tauri::command]
@@ -219,7 +258,6 @@ pub async fn start_task(
         return Err(IpcError::new("config", "没有选择视频文件"));
     }
     req.run.validate()?;
-    let settings = state.settings_snapshot();
     let state_arc = state.inner().clone();
     let mut created = Vec::new();
     for path in &req.paths {
@@ -253,31 +291,11 @@ pub async fn start_task(
             resumable: false,
         };
         state_arc.insert_task(info.clone(), Arc::new(AtomicBool::new(false)));
-        created.push(info.clone());
-
-        let output = match settings.output_policy {
-            OutputPolicy::VideoDir => None,
-            OutputPolicy::TaskDir => Some(task_dir.join("output.srt")),
-        };
-        let cfg = runner::build_run_config(
-            Some(path.clone()),
-            req.roi.as_ref().map(|r| r.to_roi()),
-            &req.run,
-            &req.export,
-            &settings.api,
-            Some(task_dir),
-            None,
-            output,
-            settings.ffmpeg_pathbuf(),
-            settings.ffprobe_pathbuf(),
-        );
-        let app2 = app.clone();
-        let state2 = state_arc.clone();
-        let id2 = task_id.clone();
-        tauri::async_runtime::spawn(async move {
-            runner::run_task(app2, state2, id2, cfg).await;
-        });
+        created.push(info);
     }
+    // 用户主动开始提取时恢复自动推进，任务按队列串行执行。
+    state_arc.set_auto_advance(true);
+    runner::pump(&app, &state_arc);
     Ok(created)
 }
 
@@ -291,6 +309,8 @@ pub async fn pause_task(
         return Err(IpcError::new("config", "任务不存在"));
     }
     state.set_status(&req.task_id, TaskStatus::Paused);
+    // 手动暂停当前任务：不再自动启动后续等待任务。
+    state.set_auto_advance(false);
     runner::log(
         &app,
         &state,
@@ -321,10 +341,9 @@ pub async fn resume_task(
     task.error = None;
     task.resumable = false;
     state.insert_task(task.clone(), Arc::new(AtomicBool::new(false)));
-    let settings = state.settings_snapshot();
-    let cfg = runner::cfg_from_task(&task, &settings, true);
     let state_arc = state.inner().clone();
-    let id2 = req.task_id.clone();
+    // 继续任务即恢复自动推进。
+    state.set_auto_advance(true);
     runner::log(
         &app,
         &state,
@@ -334,9 +353,7 @@ pub async fn resume_task(
         "继续任务（读取任务目录断点）",
     );
     runner::emit_state(&app, &state, &req.task_id);
-    tauri::async_runtime::spawn(async move {
-        runner::run_task(app.clone(), state_arc, id2, cfg).await;
-    });
+    runner::pump(&app, &state_arc);
     Ok(task)
 }
 
@@ -442,6 +459,20 @@ pub async fn open_output(
     app.opener()
         .open_path(path, None::<&str>)
         .map_err(|e| IpcError::new("io", format!("打开字幕失败：{e}")))
+}
+
+#[tauri::command]
+pub async fn read_output(state: State<'_, Arc<AppState>>, req: TaskIdRequest) -> IpcResult<String> {
+    let task = state
+        .task(&req.task_id)
+        .ok_or_else(|| IpcError::new("config", "任务不存在"))?;
+    let path = task
+        .srt_path
+        .ok_or_else(|| IpcError::new("config", "该任务还没有导出字幕"))?;
+    tauri::async_runtime::spawn_blocking(move || std::fs::read_to_string(&path))
+        .await
+        .map_err(|e| IpcError::new("io", format!("读取字幕任务异常：{e}")))?
+        .map_err(|e| IpcError::new("io", format!("读取字幕失败：{e}")))
 }
 
 #[tauri::command]

@@ -3,6 +3,8 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 import { EmptyDropzone } from "./components/EmptyDropzone";
 import { FfmpegBanner } from "./components/FfmpegBanner";
+import { LogDrawer } from "./components/LogDrawer";
+import { QueuePanel } from "./components/queue/QueuePanel";
 import { TopBar } from "./components/TopBar";
 import { PreviewCanvas } from "./components/preview/PreviewCanvas";
 import { RoiPresets } from "./components/preview/RoiPresets";
@@ -10,9 +12,10 @@ import { Timeline } from "./components/preview/Timeline";
 import { VideoInfoBar } from "./components/preview/VideoInfoBar";
 import { SettingsDrawer } from "./components/settings/SettingsDrawer";
 import { ToastViewport } from "./components/ui/Toast";
+import { useHotkeys } from "./hooks/useHotkeys";
 import { isTauriRuntime } from "./ipc/commands";
 import { subscribeTaskEvents } from "./ipc/events";
-import type { Appearance } from "./ipc/types";
+import type { Appearance, TaskDto, TaskStatus } from "./ipc/types";
 import { formatRoi, hasRoi } from "./lib/roi";
 import { firstMissingApiField, validateRun } from "./lib/settings";
 import { useLog } from "./store/useLog";
@@ -23,12 +26,28 @@ import { toast } from "./store/useToast";
 import styles from "./App.module.css";
 
 const VIDEO_EXTENSIONS = ["mkv", "mp4", "mov", "avi", "webm", "flv", "ts", "m4v"];
+const TERMINAL: TaskStatus[] = ["done", "partial", "error", "paused"];
 
 type FocusField = "base_url" | "model" | "api_key";
 
 function baseName(path: string): string {
   const parts = path.split(/[\\/]/);
   return parts[parts.length - 1] || path;
+}
+
+function stateAnnouncement(status: TaskStatus): string {
+  switch (status) {
+    case "done":
+      return "已完成";
+    case "partial":
+      return "部分失败，可续跑";
+    case "paused":
+      return "已暂停，可继续";
+    case "error":
+      return "执行失败";
+    default:
+      return "状态已更新";
+  }
 }
 
 export default function App() {
@@ -63,20 +82,21 @@ export default function App() {
   const loadLogs = useLog((s) => s.load);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
   const [focusField, setFocusField] = useState<FocusField | undefined>();
   const [starting, setStarting] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
 
   useEffect(() => {
     void (async () => {
-      // 先读设置，再用已保存的手动 FFmpeg 路径做首次检测。
+      // 启动顺序：设置 → FFmpeg 检测 → 恢复断点任务（含准确 x/y 批进度）→ 日志。
       await loadSettings();
       const saved = useSettings.getState().settings;
       await detect({ ffmpeg_path: saved.ffmpeg_path, ffprobe_path: saved.ffprobe_path });
+      await refreshResumables();
+      await loadLogs();
     })();
-    void loadTasks();
-    void refreshResumables();
-    void loadLogs();
-  }, [loadSettings, detect, loadTasks, refreshResumables, loadLogs]);
+  }, [loadSettings, detect, refreshResumables, loadLogs]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -90,13 +110,26 @@ export default function App() {
           tokens: p.tokens,
         });
       },
-      onState: (s) => setStatus(s.task_id, s.status),
+      onState: (s) => {
+        setStatus(s.task_id, s.status);
+        const task = useQueue.getState().tasks.find((t) => t.task_id === s.task_id);
+        if (TERMINAL.includes(s.status)) {
+          // 拉取完整 DTO（srt_path / 失败条数 / 断点信息）。
+          void loadTasks();
+          const label = task?.name ?? s.task_id;
+          setAnnouncement(`任务「${label}」${stateAnnouncement(s.status)}`);
+          if (s.status === "done") toast.success(`任务完成：${label}`);
+          else if (s.status === "partial") toast.error(`任务部分失败：${label}`, "可一键续跑补齐失败批次");
+          else if (s.status === "error") toast.error(`任务失败：${label}`, s.error?.message);
+          else if (s.status === "paused") toast.info(`任务已暂停：${label}`);
+        }
+      },
       onLog: appendLog,
     }).then((off) => {
       unlisten = off;
     });
     return () => unlisten?.();
-  }, [patchProgress, setStatus, appendLog]);
+  }, [patchProgress, setStatus, appendLog, loadTasks]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -199,31 +232,34 @@ export default function App() {
     else toast.success(`已加入队列：${videos.length} 个视频`);
   }, [ffmpegReady, roi, roiReady, settings.api, settings.export, settings.run, startHint, startQueue, videos]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
+  const selectTask = useCallback(
+    async (task: TaskDto) => {
+      const existing = useProject.getState().videos.find((v) => v.path === task.path);
+      if (existing) {
+        await selectVideo(task.path);
         return;
       }
-      const mod = event.metaKey || event.ctrlKey;
-      if (mod && event.key.toLowerCase() === "o") {
-        event.preventDefault();
-        void browseVideos();
-      } else if (mod && event.key === ",") {
-        event.preventDefault();
-        setFocusField(undefined);
-        setSettingsOpen(true);
-      } else if (mod && event.key.toLowerCase() === "l") {
-        event.preventDefault();
-        toast.info("日志抽屉将在下一步接入");
-      } else if (mod && event.key === "Enter") {
-        event.preventDefault();
-        void start();
+      const result = await addVideos([task.path]);
+      if (result.failed.length > 0) {
+        toast.error("无法打开任务视频", result.failed[0].message);
       }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [browseVideos, start]);
+    },
+    [addVideos, selectVideo],
+  );
+
+  useHotkeys({
+    onOpenFiles: () => void browseVideos(),
+    onOpenSettings: () => {
+      setFocusField(undefined);
+      setSettingsOpen(true);
+    },
+    onOpenLogs: () => setLogsOpen(true),
+    onStart: () => void start(),
+    onEscape: () => {
+      if (logsOpen) setLogsOpen(false);
+      else if (settingsOpen) setSettingsOpen(false);
+    },
+  });
 
   return (
     <div className={styles.app}>
@@ -233,7 +269,7 @@ export default function App() {
         onAdd={() => void browseVideos()}
         addDisabled={!ffmpegReady || importing}
         addHint={!ffmpegReady ? "请先安装或指定 FFmpeg" : "导入视频 · Ctrl/⌘ + O"}
-        onOpenLogs={() => toast.info("日志抽屉将在下一步接入")}
+        onOpenLogs={() => setLogsOpen(true)}
         onOpenSettings={() => {
           setFocusField(undefined);
           setSettingsOpen(true);
@@ -288,35 +324,11 @@ export default function App() {
           )}
         </main>
 
-        <aside className={styles.rail} aria-label="任务队列">
-          <div className={styles.railHead}>
-            <strong>视频队列</strong>
-            <span className={styles.count}>{videos.length}</span>
-          </div>
-          {videos.length === 0 ? (
-            <p className={styles.railEmpty}>还没有视频。导入后可在这里切换预览。</p>
-          ) : (
-            <ul className={styles.videoList}>
-              {videos.map((item) => (
-                <li key={item.path}>
-                  <button
-                    type="button"
-                    className={styles.videoItem}
-                    data-active={item.path === video?.path || undefined}
-                    title={item.path}
-                    onClick={() => void selectVideo(item.path)}
-                  >
-                    <span className={styles.videoName}>{baseName(item.path)}</span>
-                    <span className={styles.videoMeta}>
-                      {item.width}×{item.height}
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <p className={styles.railNote}>完整队列与运行进度将在下一步接入。</p>
-        </aside>
+        <QueuePanel
+          onSelectTask={(task) => void selectTask(task)}
+          onSelectVideo={(path) => void selectVideo(path)}
+          onOpenLogs={() => setLogsOpen(true)}
+        />
       </div>
 
       <SettingsDrawer
@@ -324,7 +336,11 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
         focusField={focusField}
       />
+      <LogDrawer open={logsOpen} onClose={() => setLogsOpen(false)} />
       <ToastViewport />
+      <div className="sr-only" aria-live="polite">
+        {announcement}
+      </div>
     </div>
   );
 }

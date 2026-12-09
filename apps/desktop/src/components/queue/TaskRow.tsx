@@ -1,0 +1,209 @@
+import {
+  Check,
+  Clipboard,
+  Clock,
+  FolderOpen,
+  Loader2,
+  Pause,
+  PauseCircle,
+  Play,
+  RotateCcw,
+  ScrollText,
+  Trash2,
+  TriangleAlert,
+  XCircle,
+} from "lucide-react";
+
+import * as ipc from "../../ipc/commands";
+import type { TaskDto, TaskStatus } from "../../ipc/types";
+import { formatTokens } from "../../lib/format";
+import { copyText } from "../../lib/clipboard";
+import { toast } from "../../store/useToast";
+import { AspectBadge } from "./AspectBadge";
+import { ProgressBar } from "./ProgressBar";
+import styles from "./TaskRow.module.css";
+
+export interface TaskRowProps {
+  task: TaskDto;
+  selected?: boolean;
+  aspectDeviation?: number;
+  onSelect?: (task: TaskDto) => void;
+  onPause?: (taskId: string) => void;
+  onResume?: (taskId: string) => void;
+  onRemove?: (task: TaskDto) => void;
+  onOpenOutput?: (taskId: string) => void;
+  onReveal?: (taskId: string) => void;
+  onShowAspect?: () => void;
+  onOpenLogs?: () => void;
+}
+
+type Tone = "muted" | "active" | "warn" | "ok" | "danger";
+
+interface StatusMeta {
+  label: string;
+  tone: Tone;
+  Icon: typeof Clock;
+  spin?: boolean;
+}
+
+export const STATUS_META: Record<TaskStatus, StatusMeta> = {
+  waiting: { label: "等待", tone: "muted", Icon: Clock },
+  probing: { label: "读取信息", tone: "active", Icon: Loader2, spin: true },
+  extracting: { label: "抽帧中", tone: "active", Icon: Loader2, spin: true },
+  recognizing: { label: "识别中", tone: "active", Icon: Loader2, spin: true },
+  paused: { label: "已暂停", tone: "warn", Icon: PauseCircle },
+  partial: { label: "部分失败", tone: "warn", Icon: TriangleAlert },
+  done: { label: "完成", tone: "ok", Icon: Check },
+  error: { label: "失败", tone: "danger", Icon: XCircle },
+};
+
+export function isRunning(status: TaskStatus): boolean {
+  return status === "probing" || status === "extracting" || status === "recognizing";
+}
+
+export function isResumable(status: TaskStatus): boolean {
+  return status === "paused" || status === "partial" || status === "error";
+}
+
+export function TaskRow({
+  task,
+  selected,
+  aspectDeviation,
+  onSelect,
+  onPause,
+  onResume,
+  onRemove,
+  onOpenOutput,
+  onReveal,
+  onShowAspect,
+  onOpenLogs,
+}: TaskRowProps) {
+  const meta = STATUS_META[task.status];
+  const Icon = meta.Icon;
+  const running = isRunning(task.status);
+  const { batches_done, batches_total, frames_kept, tokens, resumed_from } = task.progress;
+  const indeterminate = task.status === "extracting" || (running && batches_total === 0);
+  const resumed = (resumed_from ?? 0) > 0 && task.status !== "done";
+
+  const copySrt = async () => {
+    try {
+      const text = await ipc.readOutput({ task_id: task.task_id });
+      if (await copyText(text)) toast.success("已复制 SRT 内容");
+      else toast.error("复制失败", "请打开字幕文件手动复制");
+    } catch (err) {
+      toast.error("读取字幕失败", String((err as { message?: string })?.message ?? err));
+    }
+  };
+
+  return (
+    <li
+      className={styles.row}
+      data-selected={selected || undefined}
+      data-tone={meta.tone}
+      onClick={() => onSelect?.(task)}
+    >
+      <div className={styles.head}>
+        <span className={styles.status}>
+          <Icon
+            size={13}
+            className={meta.spin ? styles.spin : undefined}
+            aria-hidden="true"
+          />
+          <span>{meta.label}</span>
+        </span>
+        {aspectDeviation !== undefined && (
+          <AspectBadge deviation={aspectDeviation} onClick={onShowAspect} />
+        )}
+        <span className={styles.name} title={task.path}>
+          {task.name}
+        </span>
+        <span className={styles.id} title={task.task_dir}>
+          {task.task_id.split("-").pop()}
+        </span>
+      </div>
+
+      <ProgressBar
+        done={batches_done}
+        total={batches_total}
+        indeterminate={indeterminate}
+        label={`${task.name} 进度`}
+      />
+
+      <div className={styles.meta}>
+        <span>关键帧 {frames_kept}</span>
+        <span>
+          批次 {batches_done} / {batches_total || "—"}
+        </span>
+        <span>本次 Token {formatTokens(tokens)}</span>
+        {resumed && <span className={styles.resumed}>已从第 {resumed_from} 批续接</span>}
+      </div>
+
+      {task.status === "partial" && (
+        <p className={styles.warnLine}>
+          失败 {task.failed_rows ?? 0} 行
+          {task.batch_errors ? ` · ${task.batch_errors} 批` : ""}，可续跑补齐
+        </p>
+      )}
+
+      {task.status === "error" && task.error && (
+        <p className={styles.errorLine} title={task.error.message}>
+          <span className={styles.errorText}>{task.error.message}</span>
+          {onOpenLogs && (
+            <button type="button" className={styles.link} onClick={onOpenLogs}>
+              详情
+            </button>
+          )}
+        </p>
+      )}
+
+      <div className={styles.actions} onClick={(event) => event.stopPropagation()}>
+        {running && (
+          <button type="button" className={styles.action} onClick={() => onPause?.(task.task_id)}>
+            <Pause size={12} aria-hidden="true" /> 暂停
+          </button>
+        )}
+        {isResumable(task.status) && (
+          <button type="button" className={styles.action} onClick={() => onResume?.(task.task_id)}>
+            {task.status === "error" ? (
+              <RotateCcw size={12} aria-hidden="true" />
+            ) : (
+              <Play size={12} aria-hidden="true" />
+            )}
+            继续
+          </button>
+        )}
+        {task.status === "done" && task.srt_path && (
+          <>
+            <button
+              type="button"
+              className={styles.action}
+              onClick={() => onOpenOutput?.(task.task_id)}
+            >
+              <ScrollText size={12} aria-hidden="true" /> 打开 SRT
+            </button>
+            <button type="button" className={styles.action} onClick={() => void copySrt()}>
+              <Clipboard size={12} aria-hidden="true" /> 复制
+            </button>
+            <button
+              type="button"
+              className={styles.action}
+              onClick={() => onReveal?.(task.task_id)}
+            >
+              <FolderOpen size={12} aria-hidden="true" /> 文件夹
+            </button>
+          </>
+        )}
+        <span className={styles.spacer} />
+        <button
+          type="button"
+          className={styles.iconAction}
+          aria-label={`移除 ${task.name}`}
+          title="从队列移除"
+          onClick={() => onRemove?.(task)}
+        >
+          <Trash2 size={13} aria-hidden="true" />
+        </button>
+      </div>
+    </li>
+  );
+}

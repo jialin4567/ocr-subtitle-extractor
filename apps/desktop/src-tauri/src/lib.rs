@@ -48,6 +48,7 @@ pub fn run() {
             commands::clear_logs,
             commands::export_logs,
             commands::open_output,
+            commands::read_output,
             commands::reveal_in_folder,
             commands::open_task_dir,
             commands::validate_settings,

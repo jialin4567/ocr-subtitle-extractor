@@ -2,6 +2,7 @@ import { create } from "zustand";
 
 import * as ipc from "../ipc/commands";
 import type {
+  AspectWarningDto,
   DetectFfmpegRequest,
   DetectFfmpegResult,
   PreviewFrameDto,
@@ -26,6 +27,8 @@ interface ProjectState {
   previewLoading: boolean;
   previewError?: string;
   importing: boolean;
+  /** 批量导入时的宽高比偏差（>5% 才返回），不阻断流程。 */
+  aspectWarnings: AspectWarningDto[];
   roi: RoiDto;
   timeMs: number;
   ffmpeg?: DetectFfmpegResult;
@@ -81,6 +84,7 @@ export const useProject = create<ProjectState>((set, get) => {
     videos: [],
     previewLoading: false,
     importing: false,
+    aspectWarnings: [],
     roi: { x: 0.05, y: 0.8, w: 0.9, h: 0.12 },
     timeMs: 0,
     detecting: false,
@@ -117,6 +121,22 @@ export const useProject = create<ProjectState>((set, get) => {
         importing: false,
         videos: [...s.videos, ...added.filter((a) => !s.videos.some((v) => v.path === a.path))],
       }));
+      if (added.length > 1) {
+        // 批量导入时自动比较宽高比；只提示、不弹窗、不阻止开始提取。
+        try {
+          const warnings = await ipc.checkAspectRatios({
+            reference: added[0],
+            batch: added.slice(1),
+          });
+          set((s) => {
+            const merged = new Map(s.aspectWarnings.map((w) => [w.path, w]));
+            for (const warning of warnings) merged.set(warning.path, warning);
+            return { aspectWarnings: [...merged.values()] };
+          });
+        } catch {
+          // 宽高比检查失败不影响导入。
+        }
+      }
       if (added.length > 0) await loadVideo(added[0]);
       return { added, failed };
     },

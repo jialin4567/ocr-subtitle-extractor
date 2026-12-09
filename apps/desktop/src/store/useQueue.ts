@@ -20,6 +20,8 @@ function errorText(err: unknown): string {
 interface QueueState {
   tasks: TaskDto[];
   resumables: ResumableTaskDto[];
+  /** 本地已清理的已完成任务，避免后续刷新重新出现。 */
+  dismissedIds: string[];
   selectedId?: string;
   busy: boolean;
   error?: string;
@@ -35,6 +37,7 @@ interface QueueState {
   pause: (taskId: string) => Promise<void>;
   resume: (taskId: string) => Promise<void>;
   remove: (taskId: string, deleteDir: boolean) => Promise<void>;
+  dismissCompleted: () => void;
   patchProgress: (taskId: string, progress: TaskProgress) => void;
   setStatus: (taskId: string, status: TaskStatus) => void;
   openOutput: (taskId: string) => Promise<void>;
@@ -54,11 +57,13 @@ function upsert(tasks: TaskDto[], task: TaskDto): TaskDto[] {
 export const useQueue = create<QueueState>((set, get) => ({
   tasks: [],
   resumables: [],
+  dismissedIds: [],
   busy: false,
   loadTasks: async () => {
     try {
       const tasks = await ipc.listTasks();
-      set({ tasks });
+      const dismissed = get().dismissedIds;
+      set({ tasks: tasks.filter((t) => !dismissed.includes(t.task_id)) });
     } catch (err) {
       set({ error: errorText(err) });
     }
@@ -66,7 +71,10 @@ export const useQueue = create<QueueState>((set, get) => ({
   refreshResumables: async () => {
     try {
       const resumables = await ipc.listResumableTasks();
-      set({ resumables });
+      // 后端会把可续跑任务恢复进内存队列；随后拉取完整任务列表。
+      const tasks = await ipc.listTasks();
+      const dismissed = get().dismissedIds;
+      set({ resumables, tasks: tasks.filter((t) => !dismissed.includes(t.task_id)) });
     } catch (err) {
       set({ error: errorText(err) });
     }
@@ -102,15 +110,26 @@ export const useQueue = create<QueueState>((set, get) => ({
       await ipc.removeTask({ task_id: taskId, delete_dir: deleteDir });
       set((s) => ({
         tasks: s.tasks.filter((t) => t.task_id !== taskId),
+        dismissedIds: [...s.dismissedIds, taskId],
         selectedId: s.selectedId === taskId ? undefined : s.selectedId,
       }));
     } catch (err) {
       set({ error: errorText(err) });
     }
   },
+  dismissCompleted: () =>
+    set((s) => {
+      const done = s.tasks.filter((t) => t.status === "done").map((t) => t.task_id);
+      return {
+        tasks: s.tasks.filter((t) => t.status !== "done"),
+        dismissedIds: [...s.dismissedIds, ...done],
+      };
+    }),
   patchProgress: (taskId, progress) =>
     set((s) => ({
-      tasks: s.tasks.map((t) => (t.task_id === taskId ? { ...t, progress } : t)),
+      tasks: s.tasks.map((t) =>
+        t.task_id === taskId ? { ...t, progress: { ...t.progress, ...progress } } : t,
+      ),
     })),
   setStatus: (taskId, status) =>
     set((s) => ({

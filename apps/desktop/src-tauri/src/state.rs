@@ -101,6 +101,10 @@ pub struct AppState {
     pub tasks_root: PathBuf,
     /// 单任务/批量统一串行执行。
     pub queue: Arc<Semaphore>,
+    /// 当前正在执行的任务；`None` 表示空闲，可调度下一条等待任务。
+    pub active: Mutex<Option<String>>,
+    /// 用户手动暂停后置为 false，阻止队列自动推进；继续/新任务开始时恢复。
+    pub auto_advance: AtomicBool,
 }
 
 impl AppState {
@@ -112,7 +116,55 @@ impl AppState {
             config_path,
             tasks_root,
             queue: Arc::new(Semaphore::new(1)),
+            active: Mutex::new(None),
+            auto_advance: AtomicBool::new(true),
         }
+    }
+
+    pub fn auto_advance(&self) -> bool {
+        self.auto_advance.load(Ordering::SeqCst)
+    }
+
+    pub fn set_auto_advance(&self, on: bool) {
+        self.auto_advance.store(on, Ordering::SeqCst);
+    }
+
+    /// 标记当前执行任务结束；只有仍在执行该任务时才清空。
+    pub fn clear_active(&self, task_id: &str) {
+        let mut active = self.active.lock().unwrap();
+        if active.as_deref() == Some(task_id) {
+            *active = None;
+        }
+    }
+
+    /// 队列调度：在允许自动推进且空闲时，原子地认领下一条等待任务。
+    pub fn claim_next_waiting(&self) -> Option<TaskDto> {
+        if !self.auto_advance() {
+            return None;
+        }
+        let mut active = self.active.lock().unwrap();
+        if active.is_some() {
+            return None;
+        }
+        let mut tasks: Vec<TaskDto> = self
+            .tasks
+            .lock()
+            .unwrap()
+            .values()
+            .map(|t| t.info.clone())
+            .collect();
+        tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        let mut task = tasks
+            .into_iter()
+            .find(|t| t.status == TaskStatus::Waiting)?;
+        // 认领即标记为运行态，避免同一任务被重复调度。
+        task.status = TaskStatus::Probing;
+        let task_id = task.task_id.clone();
+        if let Some(entry) = self.tasks.lock().unwrap().get_mut(&task_id) {
+            entry.info.status = TaskStatus::Probing;
+        }
+        *active = Some(task_id);
+        Some(task)
     }
 
     pub fn settings_snapshot(&self) -> Settings {
@@ -332,6 +384,28 @@ mod tests {
         assert!(st.request_cancel("t1"));
         assert!(flag.load(Ordering::SeqCst));
         assert!(!st.request_cancel("nope"));
+    }
+
+    #[test]
+    fn scheduler_claims_one_waiting_task_and_respects_pause() {
+        let st = state();
+        for id in ["t1", "t2"] {
+            st.insert_task(task(id), Arc::new(AtomicBool::new(false)));
+        }
+        let first = st.claim_next_waiting().expect("应认领第一条等待任务");
+        assert_eq!(first.task_id, "t1");
+        // 已有执行中的任务，不能重复认领。
+        assert!(st.claim_next_waiting().is_none());
+        st.clear_active("t1");
+        let second = st.claim_next_waiting().expect("结束后应认领下一条");
+        assert_eq!(second.task_id, "t2");
+        st.clear_active("t2");
+
+        // 手动暂停后不再自动推进。
+        st.set_auto_advance(false);
+        assert!(st.claim_next_waiting().is_none());
+        st.set_auto_advance(true);
+        assert!(st.auto_advance());
     }
 
     #[test]

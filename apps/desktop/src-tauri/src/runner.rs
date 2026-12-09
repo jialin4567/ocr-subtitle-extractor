@@ -1,6 +1,7 @@
 //! 任务执行器：对接 `ocr_core::pipeline::run_with`，负责进度节流、日志、状态落库。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -231,11 +232,37 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
     out
 }
 
-/// 在后台任务中执行一次流水线。调用方负责确保 `task_id` 已插入状态表。
-pub async fn run_task(app: AppHandle, state: Arc<AppState>, task_id: String, cfg: RunConfig) {
-    let Some(cancel) = state.cancel_flag(&task_id) else {
+/// 队列调度：空闲且允许自动推进时，串行启动下一条等待任务。
+/// 任务结束（完成/失败/暂停）后由 `run_task` 再次调用，实现自动推进。
+pub fn pump(app: &AppHandle, state: &Arc<AppState>) {
+    let Some(task) = state.claim_next_waiting() else {
         return;
     };
+    let settings = state.settings_snapshot();
+    let cfg = cfg_from_task(&task, &settings, false);
+    let app2 = app.clone();
+    let state2 = state.clone();
+    let id = task.task_id.clone();
+    tauri::async_runtime::spawn(async move {
+        run_task(app2, state2, id, cfg).await;
+    });
+}
+
+/// 在后台任务中执行一次流水线，结束后清空 active 并推进队列。
+pub async fn run_task(app: AppHandle, state: Arc<AppState>, task_id: String, cfg: RunConfig) {
+    run_task_inner(&app, &state, &task_id, cfg).await;
+    state.clear_active(&task_id);
+    pump(&app, &state);
+}
+
+async fn run_task_inner(app: &AppHandle, state: &Arc<AppState>, task_id: &str, cfg: RunConfig) {
+    let Some(cancel) = state.cancel_flag(task_id) else {
+        return;
+    };
+    // 认领后、真正执行前被暂停：直接结束，保留断点。
+    if cancel.load(Ordering::SeqCst) {
+        return;
+    }
     let _permit = match state.queue.clone().acquire_owned().await {
         Ok(permit) => permit,
         Err(_) => return,
@@ -253,7 +280,7 @@ pub async fn run_task(app: AppHandle, state: Arc<AppState>, task_id: String, cfg
             })
     });
     if let Some(n) = resume_from {
-        state.update_task(&task_id, |t| t.progress.resumed_from = Some(n));
+        state.update_task(task_id, |t| t.progress.resumed_from = Some(n));
     }
     let resumed_from = resume_from.unwrap_or(0);
     let resumed_opt = (resumed_from > 0).then_some(resumed_from);
@@ -261,7 +288,7 @@ pub async fn run_task(app: AppHandle, state: Arc<AppState>, task_id: String, cfg
     let throttle = Arc::new(Mutex::new(Throttle::new()));
     let progress_app = app.clone();
     let progress_state = state.clone();
-    let progress_task = task_id.clone();
+    let progress_task = task_id.to_string();
     let hooks = PipelineHooks {
         progress: Some(Arc::new(move |ev: &ProgressEvent| {
             let stage = ev.stage.as_str();
@@ -300,20 +327,13 @@ pub async fn run_task(app: AppHandle, state: Arc<AppState>, task_id: String, cfg
         cancel: Some(cancel),
     };
 
-    log(
-        &app,
-        &state,
-        "info",
-        Some(&task_id),
-        Some("task"),
-        "开始执行",
-    );
+    log(app, state, "info", Some(task_id), Some("task"), "开始执行");
     if resumed_from > 0 {
         log(
-            &app,
-            &state,
+            app,
+            state,
             "info",
-            Some(&task_id),
+            Some(task_id),
             Some("task"),
             &format!("检测到断点，已从第 {resumed_from} 批之后续接"),
         );
@@ -323,7 +343,7 @@ pub async fn run_task(app: AppHandle, state: Arc<AppState>, task_id: String, cfg
     match result {
         Ok(report) => {
             let dto = report_to_dto(&report);
-            state.finish_with_report(&task_id, dto.clone());
+            state.finish_with_report(task_id, dto.clone());
             let text = if report.cancelled {
                 format!(
                     "已暂停：完成 {}/{} 批，可随时续跑",
@@ -341,12 +361,12 @@ pub async fn run_task(app: AppHandle, state: Arc<AppState>, task_id: String, cfg
                     report.segments_exported, report.usage.total_tokens
                 )
             };
-            log(&app, &state, "info", Some(&task_id), Some("task"), &text);
-            emit_state(&app, &state, &task_id);
+            log(app, state, "info", Some(task_id), Some("task"), &text);
+            emit_state(app, state, task_id);
             let _ = app.emit(
                 EVENT_PROGRESS,
                 &ProgressPayload {
-                    task_id: task_id.clone(),
+                    task_id: task_id.to_string(),
                     stage: "done".into(),
                     frames_extracted: report.frames_extracted,
                     frames_kept: report.frames_kept,
@@ -360,15 +380,15 @@ pub async fn run_task(app: AppHandle, state: Arc<AppState>, task_id: String, cfg
         Err(err) => {
             let ipc = IpcError::from(err);
             log(
-                &app,
-                &state,
+                app,
+                state,
                 "error",
-                Some(&task_id),
+                Some(task_id),
                 Some("task"),
                 &format!("执行失败：{ipc}"),
             );
-            state.finish_with_error(&task_id, ipc);
-            emit_state(&app, &state, &task_id);
+            state.finish_with_error(task_id, ipc);
+            emit_state(app, state, task_id);
         }
     }
 }

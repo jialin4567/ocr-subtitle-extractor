@@ -60,6 +60,7 @@ cargo run -- probe movie.mkv
 - [ ] 阶段 1 ⑤：8 类测试集基准实测（CER / Token / 耗时）
 - [x] 阶段 2 ①：`apps/desktop` Tauri v2 工程、完整 Rust IPC 后端、样式 Token/IPC/Store 层
 - [x] 阶段 2 ②：基础 UI 控件、单帧预览 + 8 点 ROI 框选、时间轴与设置抽屉（API / 运行 / 导出 / 高级）
+- [x] 阶段 2 ③：任务队列/断点进度、宽高比告警、实时日志抽屉、全局快捷键与启动恢复
 
 ## 桌面端（阶段 2）
 
