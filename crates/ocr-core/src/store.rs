@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{OcrError, Result};
@@ -16,9 +16,8 @@ impl TaskStore {
     /// 新建（或复用）任务目录。
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
-        fs::create_dir_all(&dir).map_err(|e| {
-            OcrError::Store(format!("无法创建任务目录 {}：{e}", dir.display()))
-        })?;
+        fs::create_dir_all(&dir)
+            .map_err(|e| OcrError::Store(format!("无法创建任务目录 {}：{e}", dir.display())))?;
         Ok(Self { dir })
     }
 
@@ -63,6 +62,18 @@ impl TaskStore {
             .map_err(|e| OcrError::Store(format!("解析 {} 失败：{e}", path.display())))
     }
 
+    /// 新跑时清空上一次的逐批结果（避免复用任务目录时误判已完成批次）。
+    pub fn reset_results(&self) -> Result<()> {
+        match fs::remove_file(self.results_path()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(OcrError::Store(format!(
+                "清理 {} 失败：{e}",
+                self.results_path().display()
+            ))),
+        }
+    }
+
     /// 每批完成后追加一行并 fsync（断点续跑的一致性基础）。
     pub fn append_result(&self, record: &BatchRecord) -> Result<()> {
         self.append_jsonl(&self.results_path(), record)
@@ -73,6 +84,8 @@ impl TaskStore {
     }
 
     fn append_jsonl<T: serde::Serialize>(&self, path: &Path, value: &T) -> Result<()> {
+        // 崩溃可能留下无换行的半截末行；先补一个换行，避免下一条记录被拼接破坏。
+        ensure_trailing_newline(path)?;
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -121,6 +134,28 @@ impl TaskStore {
     }
 }
 
+/// 若文件存在且末字节不是换行，追加一个换行，隔离崩溃遗留的半截行。
+fn ensure_trailing_newline(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    let mut append = OpenOptions::new().append(true).open(path)?;
+    append.write_all(b"\n")?;
+    append.sync_all()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,7 +199,11 @@ mod tests {
                 last_id: 18,
                 mode: OcrMode::Bilingual,
                 attempts: 1,
-                items: vec![SubtitleItem { id: 1, zh: "第一".into(), en: String::new() }],
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "第一".into(),
+                    en: String::new(),
+                }],
             })
             .unwrap();
         // 模拟崩溃：追加半截 JSON（无换行）
@@ -172,7 +211,8 @@ mod tests {
             .append(true)
             .open(store.results_path())
             .unwrap();
-        f.write_all(b"{\"batch_index\":1,\"first_id\":19,\"ite").unwrap();
+        f.write_all(b"{\"batch_index\":1,\"first_id\":19,\"ite")
+            .unwrap();
         f.sync_all().unwrap();
 
         let (records, dropped) = store.load_results().unwrap();
@@ -207,7 +247,11 @@ mod tests {
                 last_id: 1,
                 mode: OcrMode::Bilingual,
                 attempts: 1,
-                items: vec![SubtitleItem { id: 1, zh: "你好".into(), en: String::new() }],
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "你好".into(),
+                    en: String::new(),
+                }],
             })
             .unwrap();
         let (records, dropped) = store.load_results().unwrap();

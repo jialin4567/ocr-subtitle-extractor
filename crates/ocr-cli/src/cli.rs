@@ -89,6 +89,9 @@ pub struct RunArgs {
     /// 从指定任务目录断点续跑
     #[arg(long, value_name = "DIR")]
     pub resume: Option<PathBuf>,
+    /// 显式任务目录（默认 ./tasks/<视频名>-<时间戳>）
+    #[arg(long, value_name = "DIR")]
+    pub task_dir: Option<PathBuf>,
     /// 仅校验参数并打印执行计划，不触碰媒体与网络
     #[arg(long)]
     pub dry_run: bool,

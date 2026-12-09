@@ -124,7 +124,12 @@ pub struct RunConfig {
     pub encoding: Encoding,
     pub output: Option<PathBuf>,
     pub resume_dir: Option<PathBuf>,
+    /// 显式任务目录（新跑时使用；默认 `./tasks/<视频名>-<时间戳>`）。
+    pub task_dir: Option<PathBuf>,
     pub api: ApiConfig,
+    /// 显式指定的 ffmpeg / ffprobe（None 时自动探测）。
+    pub ffmpeg_path: Option<PathBuf>,
+    pub ffprobe_path: Option<PathBuf>,
     /// 只做参数校验与计划展示，不触碰媒体与网络。
     pub dry_run: bool,
 }
@@ -143,7 +148,10 @@ impl Default for RunConfig {
             encoding: Encoding::Utf8,
             output: None,
             resume_dir: None,
+            task_dir: None,
             api: ApiConfig::default(),
+            ffmpeg_path: None,
+            ffprobe_path: None,
             dry_run: false,
         }
     }
@@ -229,7 +237,10 @@ impl RunConfig {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<续跑>".into());
-        let roi = self.roi.map(|r| r.to_string()).unwrap_or_else(|| "<续跑>".into());
+        let roi = self
+            .roi
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| "<续跑>".into());
         let output = self
             .output_path()
             .map(|p| p.display().to_string())
@@ -252,11 +263,22 @@ impl RunConfig {
         s.push_str(&format!(
             "API         : {} model={} concurrency={} json_object={}\n",
             self.api.normalized_base(),
-            if self.api.model.is_empty() { "<未设置>" } else { &self.api.model },
+            if self.api.model.is_empty() {
+                "<未设置>"
+            } else {
+                &self.api.model
+            },
             self.api.concurrency,
             self.api.json_object
         ));
-        s.push_str(&format!("输出        : {output}"));
+        s.push_str(&format!("输出        : {output}\n"));
+        let task = self
+            .resume_dir
+            .clone()
+            .or_else(|| self.task_dir.clone())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<自动>".into());
+        s.push_str(&format!("任务目录    : {task}"));
         s
     }
 }

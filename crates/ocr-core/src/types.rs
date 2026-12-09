@@ -45,8 +45,12 @@ impl Roi {
     pub fn to_pixels(&self, frame_w: u32, frame_h: u32) -> (u32, u32, u32, u32) {
         let x = (self.x * frame_w as f32).round().clamp(0.0, frame_w as f32) as u32;
         let y = (self.y * frame_h as f32).round().clamp(0.0, frame_h as f32) as u32;
-        let w = (self.w * frame_w as f32).round().clamp(2.0, (frame_w - x) as f32) as u32;
-        let h = (self.h * frame_h as f32).round().clamp(2.0, (frame_h - y) as f32) as u32;
+        let w = (self.w * frame_w as f32)
+            .round()
+            .clamp(2.0, (frame_w - x) as f32) as u32;
+        let h = (self.h * frame_h as f32)
+            .round()
+            .clamp(2.0, (frame_h - y) as f32) as u32;
         (x, y, w & !1, h & !1)
     }
 }
@@ -385,8 +389,14 @@ mod tests {
     fn id_set_must_be_exact() {
         let resp = OcrResponse {
             items: vec![
-                SubtitleItem { id: 1, ..Default::default() },
-                SubtitleItem { id: 3, ..Default::default() },
+                SubtitleItem {
+                    id: 1,
+                    ..Default::default()
+                },
+                SubtitleItem {
+                    id: 3,
+                    ..Default::default()
+                },
             ],
         };
         assert!(resp.validate_ids(2).is_err());
@@ -412,7 +422,11 @@ mod tests {
             codec: None,
             pix_fmt: None,
         };
-        let b = VideoMeta { width: 1920, height: 818, ..a.clone() };
+        let b = VideoMeta {
+            width: 1920,
+            height: 818,
+            ..a.clone()
+        };
         assert!(aspect_deviation_percent(&a, &b) > 2.0);
     }
 }

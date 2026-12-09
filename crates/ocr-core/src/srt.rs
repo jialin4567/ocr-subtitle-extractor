@@ -168,17 +168,51 @@ mod tests {
 
     #[test]
     fn bilingual_body_puts_zh_first() {
-        let seg = Segment { start_ms: 1000, end_ms: 2000, zh: "你好".into(), en: "Hello".into() };
-        assert_eq!(compose_body(&seg, ExportMode::Bilingual).unwrap(), "你好\nHello");
-        assert_eq!(compose_body(&Segment { start_ms: 0, end_ms: 1, zh: String::new(), en: "Hi".into() }, ExportMode::Zh), None);
+        let seg = Segment {
+            start_ms: 1000,
+            end_ms: 2000,
+            zh: "你好".into(),
+            en: "Hello".into(),
+        };
+        assert_eq!(
+            compose_body(&seg, ExportMode::Bilingual).unwrap(),
+            "你好\nHello"
+        );
+        assert_eq!(
+            compose_body(
+                &Segment {
+                    start_ms: 0,
+                    end_ms: 1,
+                    zh: String::new(),
+                    en: "Hi".into()
+                },
+                ExportMode::Zh
+            ),
+            None
+        );
     }
 
     #[test]
     fn merge_closes_small_gaps_only() {
         let mut segs = vec![
-            Segment { start_ms: 0, end_ms: 1000, zh: "你好".into(), en: String::new() },
-            Segment { start_ms: 1200, end_ms: 1500, zh: "你好".into(), en: String::new() },
-            Segment { start_ms: 5000, end_ms: 6000, zh: "再见".into(), en: String::new() },
+            Segment {
+                start_ms: 0,
+                end_ms: 1000,
+                zh: "你好".into(),
+                en: String::new(),
+            },
+            Segment {
+                start_ms: 1200,
+                end_ms: 1500,
+                zh: "你好".into(),
+                en: String::new(),
+            },
+            Segment {
+                start_ms: 5000,
+                end_ms: 6000,
+                zh: "再见".into(),
+                en: String::new(),
+            },
         ];
         merge_adjacent(&mut segs);
         assert_eq!(segs.len(), 2);
@@ -188,9 +222,24 @@ mod tests {
     #[test]
     fn punctuation_only_difference_merges_but_boundary_does_not() {
         let mut segs = vec![
-            Segment { start_ms: 0, end_ms: 1000, zh: "你好，世界".into(), en: String::new() },
-            Segment { start_ms: 1299, end_ms: 1500, zh: "你好世界".into(), en: String::new() },
-            Segment { start_ms: 1800, end_ms: 1900, zh: "你好世界！".into(), en: String::new() },
+            Segment {
+                start_ms: 0,
+                end_ms: 1000,
+                zh: "你好，世界".into(),
+                en: String::new(),
+            },
+            Segment {
+                start_ms: 1299,
+                end_ms: 1500,
+                zh: "你好世界".into(),
+                en: String::new(),
+            },
+            Segment {
+                start_ms: 1800,
+                end_ms: 1900,
+                zh: "你好世界！".into(),
+                en: String::new(),
+            },
         ];
         merge_adjacent(&mut segs);
         // 第一条与第二条（间隔 299ms、仅标点差异）合并；第三条间隔 300ms 不合并
@@ -202,23 +251,52 @@ mod tests {
     #[test]
     fn bilingual_drops_missing_side_without_blank_line() {
         let segs = vec![
-            Segment { start_ms: 0, end_ms: 500, zh: "中文".into(), en: String::new() },
-            Segment { start_ms: 600, end_ms: 900, zh: String::new(), en: "English".into() },
+            Segment {
+                start_ms: 0,
+                end_ms: 500,
+                zh: "中文".into(),
+                en: String::new(),
+            },
+            Segment {
+                start_ms: 600,
+                end_ms: 900,
+                zh: String::new(),
+                en: "English".into(),
+            },
         ];
         let text = render_srt(&segs, ExportMode::Bilingual);
-        assert!(text.contains("1\n00:00:00,000 --> 00:00:00,500\n中文\n\n"), "{text}");
-        assert!(text.contains("2\n00:00:00,600 --> 00:00:00,900\nEnglish\n\n"), "{text}");
+        assert!(
+            text.contains("1\n00:00:00,000 --> 00:00:00,500\n中文\n\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2\n00:00:00,600 --> 00:00:00,900\nEnglish\n\n"),
+            "{text}"
+        );
         assert!(!text.contains("中文\n\nEnglish"));
     }
 
     #[test]
     fn bom_and_index_are_correct() {
         let segs = vec![
-            Segment { start_ms: 0, end_ms: 500, zh: "a".into(), en: String::new() },
-            Segment { start_ms: 600, end_ms: 900, zh: String::new(), en: String::new() },
+            Segment {
+                start_ms: 0,
+                end_ms: 500,
+                zh: "a".into(),
+                en: String::new(),
+            },
+            Segment {
+                start_ms: 600,
+                end_ms: 900,
+                zh: String::new(),
+                en: String::new(),
+            },
         ];
         let text = render_srt(&segs, ExportMode::Zh);
         assert!(text.starts_with("1\n00:00:00,000 --> 00:00:00,500\na\n"));
-        assert_eq!(&encode_text("x", Encoding::Utf8Bom)[..3], &[0xEF, 0xBB, 0xBF]);
+        assert_eq!(
+            &encode_text("x", Encoding::Utf8Bom)[..3],
+            &[0xEF, 0xBB, 0xBF]
+        );
     }
 }

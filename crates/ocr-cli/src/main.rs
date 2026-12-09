@@ -3,16 +3,15 @@ mod cli;
 use clap::Parser;
 use cli::{ApiArgs, Cli, Command, ProbeArgs, RunArgs, SmokeArgs};
 use ocr_core::config::{ApiConfig, RunConfig};
+use ocr_core::error::{OcrError, Result};
 use ocr_core::stitch::StitchConfig;
 use ocr_core::vlm::{RetryConfig, VlmClient};
-use ocr_core::error::{OcrError, Result};
 use ocr_core::{ffmpeg, pipeline, prompt, vlm};
 
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_target(false)
         .init();
@@ -25,10 +24,14 @@ fn main() {
 }
 
 fn dispatch(cli: Cli) -> Result<()> {
-    let tools = || ffmpeg::FfmpegTools::detect_with(cli.ffmpeg.clone(), cli.ffprobe.clone());
+    let ffmpeg_path = cli.ffmpeg.clone();
+    let ffprobe_path = cli.ffprobe.clone();
     match cli.command {
-        Command::Run(args) => cmd_run(args),
-        Command::Probe(args) => cmd_probe(args, tools()?),
+        Command::Run(args) => cmd_run(args, ffmpeg_path, ffprobe_path),
+        Command::Probe(args) => {
+            let tools = ffmpeg::FfmpegTools::detect_with(ffmpeg_path, ffprobe_path)?;
+            cmd_probe(args, tools)
+        }
         Command::Smoke(args) => cmd_smoke(args),
     }
 }
@@ -56,7 +59,11 @@ fn merge_api(args: &ApiArgs) -> ApiConfig {
     api
 }
 
-fn cmd_run(args: RunArgs) -> Result<()> {
+fn cmd_run(
+    args: RunArgs,
+    ffmpeg_path: Option<std::path::PathBuf>,
+    ffprobe_path: Option<std::path::PathBuf>,
+) -> Result<()> {
     let cfg = RunConfig {
         input: args.input,
         roi: args.roi,
@@ -69,7 +76,10 @@ fn cmd_run(args: RunArgs) -> Result<()> {
         encoding: args.encoding,
         output: args.output,
         resume_dir: args.resume,
+        task_dir: args.task_dir,
         api: merge_api(&args.api),
+        ffmpeg_path,
+        ffprobe_path,
         dry_run: args.dry_run,
     };
 
@@ -83,14 +93,77 @@ fn cmd_run(args: RunArgs) -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| OcrError::Config(format!("初始化异步运行时失败：{e}")))?;
-    let summary = rt.block_on(pipeline::run(&cfg))?;
-    println!(
-        "完成：帧 {} / 批次 {}/{} / 条目 {}",
-        summary.frames_kept,
-        summary.batches_done,
-        summary.batches_total,
-        summary.items_parsed
+    let hooks = pipeline::PipelineHooks::default().with_progress(|event| {
+        use pipeline::PipelineStage;
+        match event.stage {
+            PipelineStage::Extract if event.frames_extracted > 0 => eprintln!(
+                "[抽帧] 已读 {} 帧，保留 {} 关键帧",
+                event.frames_extracted, event.frames_kept
+            ),
+            PipelineStage::Recognize if event.batches_done > 0 && event.batches_done % 10 == 0 => {
+                eprintln!(
+                    "[识别] 批次 {}/{}，累计 tokens {}",
+                    event.batches_done, event.batches_total, event.tokens
+                )
+            }
+            PipelineStage::Export => {}
+            PipelineStage::Done => eprintln!(
+                "[完成] 批次 {}/{}，tokens {}",
+                event.batches_done, event.batches_total, event.tokens
+            ),
+            _ => {}
+        }
+    });
+    let report = rt.block_on(pipeline::run_with(&cfg, hooks))?;
+
+    if report.cancelled {
+        if report.frames_kept == 0 {
+            eprintln!("已取消：抽帧尚未完成，未写入 manifest，请重新运行。");
+        } else {
+            eprintln!(
+                "已取消：完成批次 {}/{} 已写入 results.jsonl，可用 --resume {} 继续",
+                report.batches_skipped + report.batches_run,
+                report.batches_total,
+                report.task_dir.display()
+            );
+        }
+        return Ok(());
+    }
+
+    eprintln!(
+        "汇总：关键帧 {}（读取 {}）/ 批次 新跑 {} 跳过 {} 共 {} / 请求 {} / tokens {} / 失败行 {}",
+        report.frames_kept,
+        report.frames_extracted,
+        report.batches_run,
+        report.batches_skipped,
+        report.batches_total,
+        report.requests,
+        report.usage.total_tokens,
+        report.failed_rows
     );
+    eprintln!(
+        "耗时：总计 {} ms（探针 {} / 抽帧 {} / 识别 {} / 导出 {}）",
+        report.total.as_millis(),
+        report.stages.probe.as_millis(),
+        report.stages.extract.as_millis(),
+        report.stages.recognize.as_millis(),
+        report.stages.export.as_millis()
+    );
+    if report.batch_errors > 0 {
+        eprintln!(
+            "注意：{} 个批次整批失败（429/网络耗尽），相关条目未导出",
+            report.batch_errors
+        );
+    }
+    match &report.output {
+        Some(path) => println!(
+            "SRT  : {}（{} 条字幕）",
+            path.display(),
+            report.segments_exported
+        ),
+        None => println!("SRT  : <未生成>"),
+    }
+    println!("任务 : {}", report.task_dir.display());
     Ok(())
 }
 
@@ -130,7 +203,9 @@ fn cmd_probe(args: ProbeArgs, tools: ffmpeg::FfmpegTools) -> Result<()> {
         "编码/像素 : {} / {}（{} bit）",
         meta.codec.as_deref().unwrap_or("?"),
         meta.pix_fmt.as_deref().unwrap_or("?"),
-        meta.bit_depth.map(|b| b.to_string()).unwrap_or_else(|| "?".into())
+        meta.bit_depth
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "?".into())
     );
     Ok(())
 }
@@ -148,7 +223,11 @@ fn cmd_smoke_send(args: &SmokeArgs, api: ApiConfig) -> Result<()> {
         )));
     }
     let client = VlmClient::new(api, RetryConfig::default(), StitchConfig::default())?;
-    println!("endpoint: {}\n发送 {args} 行的一次真实请求…", client.endpoint(), args = args.rows);
+    println!(
+        "endpoint: {}\n发送 {args} 行的一次真实请求…",
+        client.endpoint(),
+        args = args.rows
+    );
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| OcrError::Config(format!("初始化异步运行时失败：{e}")))?;
     let result = rt.block_on(client.smoke(&jpeg, args.rows, args.mode))?;
@@ -161,11 +240,18 @@ fn cmd_smoke_send(args: &SmokeArgs, api: ApiConfig) -> Result<()> {
         result.usage.total_tokens
     );
     match (&result.parsed, &result.parse_error) {
-        (Some(resp), _) => println!("校验   : 通过，items={}（id 集合与 1..={} 完全一致）", resp.items.len(), args.rows),
+        (Some(resp), _) => println!(
+            "校验   : 通过，items={}（id 集合与 1..={} 完全一致）",
+            resp.items.len(),
+            args.rows
+        ),
         (None, Some(err)) => println!("校验   : 失败（{}）", err),
         _ => {}
     }
-    println!("----- 模型原文（截断）-----\n{}", truncate_text(&result.content, 600));
+    println!(
+        "----- 模型原文（截断）-----\n{}",
+        truncate_text(&result.content, 600)
+    );
     Ok(())
 }
 
@@ -187,7 +273,10 @@ fn cmd_smoke(args: SmokeArgs) -> Result<()> {
         let meta = std::fs::metadata(img)
             .map_err(|e| OcrError::Config(format!("拼图不可读 {}：{e}", img.display())))?;
         if !meta.is_file() || meta.len() == 0 {
-            return Err(OcrError::Config(format!("拼图为空或不是文件：{}", img.display())));
+            return Err(OcrError::Config(format!(
+                "拼图为空或不是文件：{}",
+                img.display()
+            )));
         }
         println!("拼图    : {} ({} 字节)", img.display(), meta.len());
     } else {
@@ -209,13 +298,23 @@ fn cmd_smoke(args: SmokeArgs) -> Result<()> {
     } else {
         api.chat_completions_url()
     };
-    let model = if api.model.trim().is_empty() { "<未设置>".to_string() } else { api.model.clone() };
+    let model = if api.model.trim().is_empty() {
+        "<未设置>".to_string()
+    } else {
+        api.model.clone()
+    };
     println!(
         "endpoint: {endpoint}\nkey     : {}\nmodel   : {model}\n",
         api.masked_key()
     );
-    println!("----- PROMPT -----\n{}", prompt::preview(args.rows, args.mode));
-    println!("\n----- REQUEST BODY -----\n{}", serde_json::to_string_pretty(&body).unwrap());
+    println!(
+        "----- PROMPT -----\n{}",
+        prompt::preview(args.rows, args.mode)
+    );
+    println!(
+        "\n----- REQUEST BODY -----\n{}",
+        serde_json::to_string_pretty(&body).unwrap()
+    );
     println!("\n提示    : 本命令只做本地渲染与校验，不发网络请求。");
     Ok(())
 }

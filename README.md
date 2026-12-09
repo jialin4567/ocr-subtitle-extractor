@@ -17,8 +17,10 @@ crates/ocr-core/      # 核心引擎（不依赖 clap / Tauri，阶段 2 直接�
   src/vlm.rs          # OpenAI 兼容调用、信号量并发、429/网络退避、有界二分拆图
   src/store.rs        # manifest 原子写 / results.jsonl 追加 fsync / 半截行容忍
   src/srt.rs          # 时间轴合并、双语排版、UTF-8(BOM) 导出
-  src/pipeline.rs     # 四段式流水线编排入口
+  src/pipeline.rs     # 四段式流水线：进度回调/取消钩子、逐批落盘、断点续跑、导出
+  tests/pipeline_e2e.rs # 真 FFmpeg + mock API：完整 run / resume / 取消恢复
 crates/ocr-cli/       # CLI 入口（run / probe / smoke）
+  tests/cli_e2e.rs    # 实测 ocr run / --resume / smoke --send 与退出码
 scripts/dev-env.sh    # 本机无 root 工具链的环境变量
 ```
 
@@ -54,7 +56,8 @@ cargo run -- probe movie.mkv
 - [x] 阶段 1 ①：workspace 骨架、CLI 参数（文档 §5 全量）、数据结构、Prompt 模板
 - [x] 阶段 1 ②：ffprobe 探针 + 单帧预览 + 硬解抽帧管道（自动回退 CPU）+ 去重/关键帧落盘
 - [x] 阶段 1 ③：纵向拼图、VLM 并发/退避/二分拆图、原子 manifest 与 JSONL 续跑、SRT 导出
-- [ ] 阶段 1 ④：pipeline 串联 + 8 类测试集基准（CER/Token/耗时）
+- [x] 阶段 1 ④：pipeline 串联（真断点续跑/取消/逐批 fsync）+ 端到端 CLI 测试
+- [ ] 阶段 1 ⑤：8 类测试集基准实测（CER / Token / 耗时）
 
 ## 本地测试用 FFmpeg（不入库）
 

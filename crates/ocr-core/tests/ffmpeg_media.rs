@@ -6,9 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use ocr_core::dedup::{
-    DedupConfig, DedupStream, FrameVerdict, GrayFrame, KeyframeCollector,
-};
+use ocr_core::dedup::{DedupConfig, DedupStream, FrameVerdict, GrayFrame, KeyframeCollector};
 use ocr_core::ffmpeg::{
     collect_frames, extract_preview_jpeg, probe_video, FfmpegTools, FramePipeSpec, FrameReader,
     HwAccel,
@@ -105,7 +103,12 @@ fn generate_video(tools: &FfmpegTools, dir: &Path) -> PathBuf {
 }
 
 fn subtitle_roi() -> Roi {
-    Roi::new(80.0 / W as f32, 180.0 / H as f32, 160.0 / W as f32, 40.0 / H as f32)
+    Roi::new(
+        80.0 / W as f32,
+        180.0 / H as f32,
+        160.0 / W as f32,
+        40.0 / H as f32,
+    )
 }
 
 #[test]
@@ -119,7 +122,11 @@ fn probe_reports_metadata() {
 
     let meta = probe_video(&tools, &video).expect("ffprobe 探针");
     assert_eq!((meta.width, meta.height), (W, H));
-    assert!((3_800..=4_200).contains(&meta.duration_ms), "duration={}", meta.duration_ms);
+    assert!(
+        (3_800..=4_200).contains(&meta.duration_ms),
+        "duration={}",
+        meta.duration_ms
+    );
     assert!((meta.fps - FPS as f64).abs() < 0.2, "fps={}", meta.fps);
     assert_eq!(meta.bit_depth, Some(8));
     assert_eq!(meta.pix_fmt.as_deref(), Some("yuv420p"));
@@ -138,7 +145,11 @@ fn preview_returns_jpeg_bytes() {
     let video = generate_video(&tools, &dir);
 
     let jpeg = extract_preview_jpeg(&tools, &video, 1_500, Some(640)).expect("单帧预览");
-    assert!(jpeg.starts_with(&[0xFF, 0xD8]), "不是 JPEG：{:x?}", &jpeg[..4.min(jpeg.len())]);
+    assert!(
+        jpeg.starts_with(&[0xFF, 0xD8]),
+        "不是 JPEG：{:x?}",
+        &jpeg[..4.min(jpeg.len())]
+    );
     assert!(jpeg.len() > 1_000, "JPEG 过小：{}", jpeg.len());
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -178,7 +178,11 @@ pub fn probe_video(tools: &FfmpegTools, input: &Path) -> Result<VideoMeta> {
     let duration_ms = json["format"]["duration"]
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| stream["duration"].as_str().and_then(|s| s.parse::<f64>().ok()))
+        .or_else(|| {
+            stream["duration"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+        })
         .map(|secs| (secs * 1000.0).round() as u64)
         .unwrap_or(0);
 
@@ -333,7 +337,13 @@ pub struct FramePipeSpec {
 }
 
 impl FramePipeSpec {
-    pub fn from_roi(input: impl Into<PathBuf>, roi: &Roi, frame_w: u32, frame_h: u32, fps: f32) -> Result<Self> {
+    pub fn from_roi(
+        input: impl Into<PathBuf>,
+        roi: &Roi,
+        frame_w: u32,
+        frame_h: u32,
+        fps: f32,
+    ) -> Result<Self> {
         roi.validate()?;
         let crop = roi.to_pixels(frame_w, frame_h);
         if crop.2 < 2 || crop.3 < 2 {
@@ -438,34 +448,30 @@ impl FrameReader {
             let mut attempt_spec = spec.clone();
             attempt_spec.hwaccel = *hw;
             match Self::spawn(tools, &attempt_spec) {
-                Ok(mut reader) => {
-                    match reader.read_raw_frame() {
-                        Ok(Some(first)) => {
-                            reader.pending = Some(first);
-                            if attempt > 0 {
-                                tracing::warn!(
-                                    from = preferred.label(),
-                                    to = "cpu",
-                                    "硬解不可用，已回退纯 CPU 解码"
-                                );
-                            }
-                            return Ok(reader);
+                Ok(mut reader) => match reader.read_raw_frame() {
+                    Ok(Some(first)) => {
+                        reader.pending = Some(first);
+                        if attempt > 0 {
+                            tracing::warn!(
+                                from = preferred.label(),
+                                to = "cpu",
+                                "硬解不可用，已回退纯 CPU 解码"
+                            );
                         }
-                        Ok(None) => {
-                            let detail = reader.drain_stderr_after_exit();
-                            last_err = Some(OcrError::Media(format!(
-                                "抽帧管道未产生任何帧{detail}"
-                            )));
-                        }
-                        Err(e) => {
-                            let detail = reader.drain_stderr_after_exit();
-                            last_err = Some(match e {
-                                OcrError::Media(m) => OcrError::Media(format!("{m}{detail}")),
-                                other => other,
-                            });
-                        }
+                        return Ok(reader);
                     }
-                }
+                    Ok(None) => {
+                        let detail = reader.drain_stderr_after_exit();
+                        last_err = Some(OcrError::Media(format!("抽帧管道未产生任何帧{detail}")));
+                    }
+                    Err(e) => {
+                        let detail = reader.drain_stderr_after_exit();
+                        last_err = Some(match e {
+                            OcrError::Media(m) => OcrError::Media(format!("{m}{detail}")),
+                            other => other,
+                        });
+                    }
+                },
                 Err(e) => last_err = Some(e),
             }
             if *hw == HwAccel::None {

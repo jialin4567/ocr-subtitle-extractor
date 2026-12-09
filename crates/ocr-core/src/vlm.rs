@@ -58,8 +58,8 @@ pub fn strip_code_fence(raw: &str) -> &str {
 /// 解析并校验一批模型输出；失败交由上层触发有界二分拆图。
 pub fn parse_ocr_response(raw: &str, expected_n: usize) -> Result<OcrResponse> {
     let body = strip_code_fence(raw);
-    let resp: OcrResponse = serde_json::from_str(body)
-        .map_err(|e| OcrError::Parse(format!("JSON 解析失败：{e}")))?;
+    let resp: OcrResponse =
+        serde_json::from_str(body).map_err(|e| OcrError::Parse(format!("JSON 解析失败：{e}")))?;
     resp.validate_ids(expected_n)?;
     Ok(resp)
 }
@@ -149,6 +149,27 @@ impl Usage {
     }
 }
 
+/// 识别成功的一条字幕（按全局帧 id 对齐）。
+#[derive(Debug, Clone)]
+pub struct RecognizedSegment {
+    pub global_id: u32,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub zh: String,
+    pub en: String,
+}
+
+impl RecognizedSegment {
+    pub fn to_segment(&self) -> Segment {
+        Segment {
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+            zh: self.zh.clone(),
+            en: self.en.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FailedRow {
     pub global_id: u32,
@@ -160,7 +181,7 @@ pub struct FailedRow {
 
 #[derive(Debug, Clone, Default)]
 pub struct BatchOutcome {
-    pub segments: Vec<Segment>,
+    pub segments: Vec<RecognizedSegment>,
     pub failures: Vec<FailedRow>,
     pub usage: Usage,
     pub requests: u32,
@@ -196,7 +217,7 @@ enum ChunkError {
 /// 全片识别汇总（并发批次合并后）。
 #[derive(Debug, Clone, Default)]
 pub struct RecognizeReport {
-    pub segments: Vec<Segment>,
+    pub segments: Vec<RecognizedSegment>,
     pub failures: Vec<FailedRow>,
     pub usage: Usage,
     pub requests: u32,
@@ -263,8 +284,7 @@ impl VlmClient {
 
         let mut finished: Vec<(usize, Result<BatchOutcome>)> = Vec::new();
         while let Some(joined) = set.join_next().await {
-            let item = joined
-                .map_err(|e| OcrError::Api(format!("识别任务异常终止：{e}")))?;
+            let item = joined.map_err(|e| OcrError::Api(format!("识别任务异常终止：{e}")))?;
             finished.push(item);
         }
         finished.sort_by_key(|(index, _)| *index);
@@ -312,11 +332,7 @@ impl VlmClient {
                         let (left, right) = chunk.split_at(mid);
                         queue.push_front(right.to_vec());
                         queue.push_front(left.to_vec());
-                        tracing::warn!(
-                            reason,
-                            from = chunk.len(),
-                            "解析失败，触发二分拆图"
-                        );
+                        tracing::warn!(reason, from = chunk.len(), "解析失败，触发二分拆图");
                     } else {
                         let row = &chunk[0];
                         outcome.failures.push(FailedRow {
@@ -351,7 +367,7 @@ impl VlmClient {
         chunk: &[SpriteRow],
         mode: OcrMode,
         outcome: &mut BatchOutcome,
-    ) -> std::result::Result<Vec<Segment>, ChunkError> {
+    ) -> std::result::Result<Vec<RecognizedSegment>, ChunkError> {
         let sprite = stitch::render_sprite(chunk, &self.stitch_cfg)
             .map_err(|e| ChunkError::Http(format!("拼图渲染失败：{e}")))?;
         let n = chunk.len();
@@ -359,14 +375,15 @@ impl VlmClient {
         outcome.usage.merge(usage);
         outcome.requests += requests;
 
-        let parsed = parse_ocr_response(&content, n)
-            .map_err(|e| ChunkError::Parse(e.to_string()))?;
+        let parsed =
+            parse_ocr_response(&content, n).map_err(|e| ChunkError::Parse(e.to_string()))?;
 
         Ok(parsed
             .items
             .into_iter()
             .zip(chunk)
-            .map(|(item, row)| Segment {
+            .map(|(item, row)| RecognizedSegment {
+                global_id: row.global_id,
                 start_ms: row.start_ms,
                 end_ms: row.end_ms,
                 zh: item.zh,
@@ -415,7 +432,9 @@ impl VlmClient {
                             .and_then(|v| parse_retry_after(v, SystemTime::now()));
                         let delay = header.unwrap_or_else(|| {
                             jittered(
-                                self.retry.rate_limit_base.mul_f64(2f64.powi(rate_attempt as i32)),
+                                self.retry
+                                    .rate_limit_base
+                                    .mul_f64(2f64.powi(rate_attempt as i32)),
                                 self.retry.jitter_ratio,
                             )
                         });
@@ -430,7 +449,9 @@ impl VlmClient {
                             return Err(ChunkError::Network(format!("HTTP {status}")));
                         }
                         let delay = jittered(
-                            self.retry.network_base.mul_f64(2f64.powi(net_attempt as i32)),
+                            self.retry
+                                .network_base
+                                .mul_f64(2f64.powi(net_attempt as i32)),
                             self.retry.jitter_ratio,
                         );
                         tracing::warn!(?delay, %status, "5xx，退避重试");
@@ -467,7 +488,9 @@ impl VlmClient {
                         return Err(ChunkError::Network(e.to_string()));
                     }
                     let delay = jittered(
-                        self.retry.network_base.mul_f64(2f64.powi(net_attempt as i32)),
+                        self.retry
+                            .network_base
+                            .mul_f64(2f64.powi(net_attempt as i32)),
                         self.retry.jitter_ratio,
                     );
                     tracing::warn!(?delay, error = %e, "网络错误，退避重试");
@@ -507,7 +530,9 @@ impl VlmClient {
                         .and_then(|v| parse_retry_after(v, SystemTime::now()));
                     let delay = header.unwrap_or_else(|| {
                         jittered(
-                            self.retry.rate_limit_base.mul_f64(2f64.powi(rate_attempt as i32)),
+                            self.retry
+                                .rate_limit_base
+                                .mul_f64(2f64.powi(rate_attempt as i32)),
                             self.retry.jitter_ratio,
                         )
                     });
@@ -520,7 +545,9 @@ impl VlmClient {
                         return Err(OcrError::Api(format!("HTTP {}", r.status())));
                     }
                     let delay = jittered(
-                        self.retry.network_base.mul_f64(2f64.powi(net_attempt as i32)),
+                        self.retry
+                            .network_base
+                            .mul_f64(2f64.powi(net_attempt as i32)),
                         self.retry.jitter_ratio,
                     );
                     tokio::time::sleep(delay).await;
@@ -548,7 +575,9 @@ impl VlmClient {
                         return Err(OcrError::Api(format!("网络错误：{e}")));
                     }
                     let delay = jittered(
-                        self.retry.network_base.mul_f64(2f64.powi(net_attempt as i32)),
+                        self.retry
+                            .network_base
+                            .mul_f64(2f64.powi(net_attempt as i32)),
                         self.retry.jitter_ratio,
                     );
                     tokio::time::sleep(delay).await;
@@ -782,7 +811,11 @@ mod tests {
     #[tokio::test]
     async fn success_parses_items_and_usage() {
         let server = start_mock(|_, body| {
-            let n = if body.contains("本批共 2 行") { 2 } else { 1 };
+            let n = if body.contains("本批共 2 行") {
+                2
+            } else {
+                1
+            };
             let items = if n == 2 {
                 r#"[{"id":1,"zh":"你好","en":""},{"id":2,"zh":"再见","en":""}]"#
             } else {
@@ -795,11 +828,18 @@ mod tests {
         let client = VlmClient::new(
             api_for(&server.base),
             RetryConfig::fast(),
-            StitchConfig { width: 480, label_width: 60, ..Default::default() },
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
         )
         .unwrap();
         let rows = rows(2, &dir);
-        let outcome = client.recognize_batch(&rows, OcrMode::Bilingual).await.unwrap();
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
         assert_eq!(outcome.segments.len(), 2);
         assert_eq!(outcome.segments[0].zh, "你好");
         assert_eq!(outcome.segments[0].start_ms, 0);
@@ -825,11 +865,18 @@ mod tests {
         let client = VlmClient::new(
             api_for(&server.base),
             RetryConfig::fast(),
-            StitchConfig { width: 480, label_width: 60, ..Default::default() },
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
         )
         .unwrap();
         let rows = rows(2, &dir);
-        let outcome = client.recognize_batch(&rows, OcrMode::Bilingual).await.unwrap();
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
         assert_eq!(outcome.segments.len(), 2);
         // 若被拆图，请求数会明显多于 3
         assert_eq!(outcome.requests, 3, "429 后不得拆图");
@@ -843,7 +890,11 @@ mod tests {
             if index == 1 {
                 (200, vec![], chat_response("not-json-at-all", 5))
             } else {
-                let n = if body.contains("本批共 1 行") { 1 } else { 2 };
+                let n = if body.contains("本批共 1 行") {
+                    1
+                } else {
+                    2
+                };
                 let items = if n == 1 {
                     r#"[{"id":1,"zh":"单","en":""}]"#
                 } else {
@@ -857,11 +908,18 @@ mod tests {
         let client = VlmClient::new(
             api_for(&server.base),
             RetryConfig::fast(),
-            StitchConfig { width: 480, label_width: 60, ..Default::default() },
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
         )
         .unwrap();
         let rows = rows(2, &dir);
-        let outcome = client.recognize_batch(&rows, OcrMode::Bilingual).await.unwrap();
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
         assert_eq!(outcome.segments.len(), 2);
         assert_eq!(outcome.requests, 3, "1 次整批 + 2 次半批");
         assert_eq!(outcome.failures.len(), 0);
@@ -886,11 +944,18 @@ mod tests {
         let client = VlmClient::new(
             api_for(&server.base),
             RetryConfig::fast(),
-            StitchConfig { width: 480, label_width: 60, ..Default::default() },
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
         )
         .unwrap();
         let rows = rows(2, &dir);
-        let outcome = client.recognize_batch(&rows, OcrMode::Bilingual).await.unwrap();
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
         assert_eq!(outcome.requests, 3);
         assert_eq!(outcome.segments.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
@@ -903,11 +968,18 @@ mod tests {
         let client = VlmClient::new(
             api_for(&server.base),
             RetryConfig::fast(),
-            StitchConfig { width: 480, label_width: 60, ..Default::default() },
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
         )
         .unwrap();
         let rows = rows(1, &dir);
-        let outcome = client.recognize_batch(&rows, OcrMode::Bilingual).await.unwrap();
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
         assert_eq!(outcome.failures.len(), 1);
         assert_eq!(outcome.failures[0].marker, OCR_FAILED_MARKER);
         assert_eq!(outcome.failures[0].global_id, 10);
@@ -937,7 +1009,10 @@ mod tests {
         )
         .unwrap();
         let rows = rows(3, &dir);
-        let report = client.recognize_all(&rows, OcrMode::Bilingual).await.unwrap();
+        let report = client
+            .recognize_all(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
         assert_eq!(report.batches_total, 3);
         assert_eq!(report.segments.len(), 3);
         assert_eq!(report.requests, 3);
@@ -959,7 +1034,10 @@ mod tests {
 
     #[test]
     fn request_carries_data_url_and_json_mode() {
-        let api = ApiConfig { model: "m".into(), ..Default::default() };
+        let api = ApiConfig {
+            model: "m".into(),
+            ..Default::default()
+        };
         let body = build_chat_request(&api, 2, OcrMode::Zh, &[0xFF, 0xD8, 0xFF]);
         let url = body["messages"][1]["content"][1]["image_url"]["url"]
             .as_str()

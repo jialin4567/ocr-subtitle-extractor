@@ -24,7 +24,11 @@ pub struct GrayFrame {
 impl GrayFrame {
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Self {
         debug_assert_eq!(data.len(), (width as usize) * (height as usize));
-        Self { width, height, data }
+        Self {
+            width,
+            height,
+            data,
+        }
     }
 
     /// 由 ffmpeg 管道输出的 rgb24 裸数据转换（BT.601 亮度权重）。
@@ -38,8 +42,8 @@ impl GrayFrame {
         }
         let mut data = Vec::with_capacity((width as usize) * (height as usize));
         for px in rgb.chunks_exact(3) {
-            let y = (px[0] as f32 * 0.299 + px[1] as f32 * 0.587 + px[2] as f32 * 0.114)
-                .round() as u8;
+            let y =
+                (px[0] as f32 * 0.299 + px[1] as f32 * 0.587 + px[2] as f32 * 0.114).round() as u8;
             data.push(y);
         }
         Ok(Self {
@@ -205,7 +209,12 @@ pub fn is_blank(gray: &GrayFrame, min_fg_ratio: f32) -> bool {
 }
 
 /// 输出该帧的保留/丢弃决策与可调参日志字段。
-pub fn decide(frame_index: u32, prev: &GrayFrame, cur: &GrayFrame, cfg: &DedupConfig) -> DedupDecision {
+pub fn decide(
+    frame_index: u32,
+    prev: &GrayFrame,
+    cur: &GrayFrame,
+    cfg: &DedupConfig,
+) -> DedupDecision {
     let score = similarity(prev, cur, cfg);
     let threshold = cfg.similarity_threshold();
     let is_dup = score >= threshold;
@@ -213,7 +222,11 @@ pub fn decide(frame_index: u32, prev: &GrayFrame, cur: &GrayFrame, cfg: &DedupCo
         frame_index,
         score,
         threshold,
-        action: if is_dup { DedupAction::Drop } else { DedupAction::Keep },
+        action: if is_dup {
+            DedupAction::Drop
+        } else {
+            DedupAction::Keep
+        },
     }
 }
 
@@ -417,7 +430,11 @@ impl KeyframeBuffer {
 
     /// 将内存中的全部图片写入磁盘（拼图前或收尾时调用）。
     pub fn flush(&mut self) -> Result<()> {
-        if self.metas.iter().any(|m| matches!(m.image, ImageRef::Memory(_))) {
+        if self
+            .metas
+            .iter()
+            .any(|m| matches!(m.image, ImageRef::Memory(_)))
+        {
             self.spill_all()?;
         }
         Ok(())
@@ -671,10 +688,20 @@ mod tests {
 
         let entries = collector.entries();
         assert_eq!(entries.len(), 2);
-        assert_eq!((entries[0].id, entries[0].start_ms, entries[0].end_ms), (1, 1000, 3000));
-        assert_eq!((entries[1].id, entries[1].start_ms, entries[1].end_ms), (2, 3000, 5000));
+        assert_eq!(
+            (entries[0].id, entries[0].start_ms, entries[0].end_ms),
+            (1, 1000, 3000)
+        );
+        assert_eq!(
+            (entries[1].id, entries[1].start_ms, entries[1].end_ms),
+            (2, 3000, 5000)
+        );
         assert!(!collector.buffer().is_spilled());
-        assert!(collector.buffer().image_bytes(1).unwrap().starts_with(&[0xFF, 0xD8]));
+        assert!(collector
+            .buffer()
+            .image_bytes(1)
+            .unwrap()
+            .starts_with(&[0xFF, 0xD8]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
