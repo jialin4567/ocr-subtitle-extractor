@@ -142,6 +142,10 @@ npm test             # vitest
 npm run tauri build  # 生成当前平台安装包
 ```
 
+Linux / Windows 打包会分别合并 `apps/desktop/src-tauri/tauri.linux.conf.json` 与
+`tauri.windows.conf.json`，将 `productName` 覆盖为 ASCII，避免中文包名导致 `.deb` 的 `Package`
+字段非法或 Windows 安装包文件名/快捷方式出现编码问题；窗口标题与界面仍保持中文。
+
 `source scripts/dev-env.sh` 会为无 root 的本机开发环境注入本地 rustc/webkit/ffmpeg 路径；
 CI 与常规环境无需执行。
 
@@ -154,6 +158,9 @@ Release 构建启用 `strip + thin LTO + codegen-units=1`，进一步压缩体�
   并在 macOS / Windows 上做全仓 `cargo check`（覆盖 Windows `CREATE_NO_WINDOW` 分支）。
 - `.github/workflows/release.yml`：推送 `v*.*.*` tag 或手动触发，构建 macOS（arm64/x86_64）与
   Windows x64 安装包，并附带 `ocr-<tag>-<target>.tar.gz|zip` CLI 压缩包，自动上传 GitHub Release。
+- `.github/workflows/windows-test-build.yml`：仅 `workflow_dispatch` 手动触发的 Windows 内部测试构建，
+  上传 `ocr.exe`、`ocr-desktop.exe` 与 NSIS/MSI 安装包为 Actions Artifact（保留 14 天），不创建 Release。
+  在仓库 Actions 页面选择该工作流点击 “Run workflow” 即可，产物在对应 run 页面底部下载。
 
 ## License
 
