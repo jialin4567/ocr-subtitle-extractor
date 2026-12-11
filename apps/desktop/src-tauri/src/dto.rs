@@ -206,6 +206,16 @@ pub struct ApiSettings {
     pub concurrency: u8,
     pub timeout_secs: u64,
     pub json_object: bool,
+    /// 关闭模型思考/推理输出；旧 settings.json 缺省为 true。
+    #[serde(default = "default_true")]
+    pub disable_thinking: bool,
+    /// 合并到请求体顶层的额外字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl std::fmt::Debug for ApiSettings {
@@ -217,6 +227,15 @@ impl std::fmt::Debug for ApiSettings {
             .field("concurrency", &self.concurrency)
             .field("timeout_secs", &self.timeout_secs)
             .field("json_object", &self.json_object)
+            .field("disable_thinking", &self.disable_thinking)
+            .field(
+                "extra_body_keys",
+                &self
+                    .extra_body
+                    .as_ref()
+                    .map(|m| m.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            )
             .finish()
     }
 }
@@ -230,6 +249,8 @@ impl Default for ApiSettings {
             concurrency: 4,
             timeout_secs: 120,
             json_object: true,
+            disable_thinking: true,
+            extra_body: None,
         }
     }
 }
@@ -243,6 +264,8 @@ impl ApiSettings {
             concurrency: self.concurrency,
             timeout_secs: self.timeout_secs,
             json_object: self.json_object,
+            disable_thinking: self.disable_thinking,
+            extra_body: self.extra_body.clone(),
         }
     }
 
@@ -395,6 +418,15 @@ pub struct Settings {
     pub ffmpeg_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffprobe_path: Option<String>,
+    /// 自定义任务缓存根目录；空/None 时走便携模式或系统应用数据目录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_cache_dir: Option<String>,
+    /// 任务完全成功后自动删除 `frames/`（保留 manifest/results）。
+    #[serde(default)]
+    pub auto_clean_frames: bool,
+    /// 每百万 token 的价格（元），供前端预估费用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_million_tokens: Option<f64>,
 }
 
 impl Settings {
@@ -408,6 +440,12 @@ impl Settings {
         if let Some(p) = &self.ffprobe_path {
             if p.trim().is_empty() {
                 return Err(IpcError::new("config", "ffprobe 路径为空"));
+            }
+        }
+        // 空字符串按“未设置”处理，解析缓存根目录时自动回退便携/默认目录。
+        if let Some(cost) = self.cost_per_million_tokens {
+            if !cost.is_finite() || cost < 0.0 {
+                return Err(IpcError::new("config", "每百万 token 价格应为非负有限数值"));
             }
         }
         Ok(())
@@ -426,9 +464,10 @@ impl Settings {
 // 任务 / 进度
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
+    #[default]
     Waiting,
     Probing,
     Extracting,
@@ -458,6 +497,16 @@ pub struct TaskProgress {
     /// 续跑首事件携带：已完成批次数，前端用于「已从第 N 批续接」提示。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_from: Option<usize>,
+    /// 整批失败数与失败批次 0-based 索引（前端进度条标橙）。
+    #[serde(default)]
+    pub failed_batches: usize,
+    #[serde(default)]
+    pub failed_batch_indices: Vec<usize>,
+    /// 当前使用模型与实际生效解码器，供状态卡展示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,6 +561,8 @@ pub struct PipelineReportDto {
     pub task_dir: String,
     pub cancelled: bool,
     pub batch_errors: usize,
+    #[serde(default)]
+    pub failed_batch_indices: Vec<usize>,
 }
 
 impl PipelineReportDto {
@@ -527,6 +578,9 @@ impl PipelineReportDto {
 pub struct ProgressPayload {
     pub task_id: String,
     pub stage: String,
+    /// 与 stage 同步的状态，前端可据此即时更新任务状态卡。
+    #[serde(default)]
+    pub status: TaskStatus,
     pub frames_extracted: u64,
     pub frames_kept: u64,
     pub batches_done: usize,
@@ -537,6 +591,14 @@ pub struct ProgressPayload {
     pub resumed_from: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default)]
+    pub failed_batches: usize,
+    #[serde(default)]
+    pub failed_batch_indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,6 +620,9 @@ pub struct TaskStatePayload {
     pub report: Option<PipelineReportDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<IpcError>,
+    /// 当前进度快照，状态切换时前端可一次性对齐，避免只更新状态导致数字滞后。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<TaskProgress>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -617,6 +682,53 @@ pub struct PreviewFrameRequest {
     pub ffmpeg_path: Option<PathBuf>,
     #[serde(default)]
     pub ffprobe_path: Option<PathBuf>,
+}
+
+/// 单帧试识别：按时间点抽帧 + ROI 裁剪，复用当前 VLM 配置发 1 行拼图请求。
+#[derive(Debug, Clone, Deserialize)]
+pub struct PreviewOcrFrameRequest {
+    pub path: PathBuf,
+    pub timestamp_sec: f64,
+    pub roi: RoiDto,
+    /// 语言模式，缺省使用当前设置。
+    #[serde(default)]
+    pub mode: Option<OcrMode>,
+    /// 覆盖当前 API 设置；缺省读取全局设置。
+    #[serde(default)]
+    pub api: Option<ApiSettings>,
+    /// 覆盖拼图宽度；缺省读取当前设置。
+    #[serde(default)]
+    pub stitch_width: Option<u32>,
+    #[serde(default)]
+    pub ffmpeg_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ffprobe_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewOcrResultDto {
+    pub text: String,
+    pub secondary_text: String,
+    pub elapsed_ms: u64,
+    pub total_tokens: u64,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheDirInfoDto {
+    pub path: String,
+    pub is_portable: bool,
+    pub is_custom: bool,
+    pub size_bytes: u64,
+    pub task_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClearCacheResultDto {
+    pub freed_bytes: u64,
+    pub removed_count: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -756,5 +868,41 @@ mod tests {
     #[test]
     fn builtin_sample_is_jpeg() {
         assert!(BUILTIN_SAMPLE_JPEG.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn legacy_settings_json_keeps_defaults_for_new_fields() {
+        // 模拟升级前写下的 settings.json：只含旧字段。
+        let legacy = serde_json::json!({
+            "api": {
+                "base_url": "https://example.com/v1",
+                "api_key": "sk-legacy-123456",
+                "model": "old-model",
+                "concurrency": 4,
+                "timeout_secs": 120,
+                "json_object": true
+            }
+        });
+        let settings: Settings = serde_json::from_value(legacy).unwrap();
+        assert!(settings.api.disable_thinking, "旧配置应默认关闭思考");
+        assert!(settings.api.extra_body.is_none());
+        assert!(settings.custom_cache_dir.is_none());
+        assert!(!settings.auto_clean_frames);
+        assert!(settings.cost_per_million_tokens.is_none());
+
+        // 旧版进度事件缺少新字段时也必须能反序列化。
+        let payload: ProgressPayload = serde_json::from_value(serde_json::json!({
+            "task_id": "t1",
+            "stage": "recognize",
+            "frames_extracted": 10,
+            "frames_kept": 8,
+            "batches_done": 2,
+            "batches_total": 4,
+            "tokens": 100
+        }))
+        .unwrap();
+        assert_eq!(payload.status, TaskStatus::Waiting);
+        assert_eq!(payload.failed_batches, 0);
+        assert!(payload.failed_batch_indices.is_empty());
     }
 }

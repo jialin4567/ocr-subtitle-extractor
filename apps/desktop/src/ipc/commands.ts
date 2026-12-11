@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AspectRequest,
   AspectWarningDto,
+  CacheDirInfoDto,
+  ClearCacheResultDto,
   DetectFfmpegRequest,
   DetectFfmpegResult,
   EnqueueTasksRequest,
@@ -11,6 +13,8 @@ import type {
   LogsRequest,
   PreviewFrameDto,
   PreviewFrameRequest,
+  PreviewOcrFrameRequest,
+  PreviewOcrResultDto,
   ProbeVideoRequest,
   RemoveTaskRequest,
   ResumableTaskDto,
@@ -115,3 +119,13 @@ export const revealInFolder = (taskId: string) =>
 
 export const validateSettings = (settings: Settings) =>
   call<void>("validate_settings", { settings });
+
+export const getCacheDirInfo = () => call<CacheDirInfoDto>("get_cache_dir_info");
+
+export const openCacheDir = () => call<null>("open_cache_dir");
+
+export const clearCompletedCache = () =>
+  call<ClearCacheResultDto>("clear_completed_cache");
+
+export const previewOcrFrame = (req: PreviewOcrFrameRequest) =>
+  call<PreviewOcrResultDto>("preview_ocr_frame", { req });

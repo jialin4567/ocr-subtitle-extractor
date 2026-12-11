@@ -7,16 +7,18 @@ import { LogDrawer } from "./components/LogDrawer";
 import { QueuePanel } from "./components/queue/QueuePanel";
 import { TopBar } from "./components/TopBar";
 import { PreviewCanvas } from "./components/preview/PreviewCanvas";
+import { PreviewOcrBar } from "./components/preview/PreviewOcrBar";
 import { RoiPresets } from "./components/preview/RoiPresets";
 import { Timeline } from "./components/preview/Timeline";
 import { VideoInfoBar } from "./components/preview/VideoInfoBar";
 import { SettingsDrawer } from "./components/settings/SettingsDrawer";
 import { ToastViewport } from "./components/ui/Toast";
+import { Tooltip } from "./components/ui/Tooltip";
 import { useHotkeys } from "./hooks/useHotkeys";
 import { isTauriRuntime } from "./ipc/commands";
 import { subscribeTaskEvents } from "./ipc/events";
 import type { Appearance, TaskDto, TaskStatus } from "./ipc/types";
-import { formatRoi, hasRoi } from "./lib/roi";
+import { describeRoi, formatRoi, hasRoi } from "./lib/roi";
 import { firstMissingApiField, validateRun } from "./lib/settings";
 import { useLog } from "./store/useLog";
 import { useProject } from "./store/useProject";
@@ -27,6 +29,12 @@ import styles from "./App.module.css";
 
 const VIDEO_EXTENSIONS = ["mkv", "mp4", "mov", "avi", "webm", "flv", "ts", "m4v"];
 const TERMINAL: TaskStatus[] = ["done", "partial", "error", "paused"];
+/** 兼容旧后端：progress 事件缺少 status 时按 stage 推导运行态。 */
+const STAGE_STATUS: Partial<Record<string, TaskStatus>> = {
+  probe: "probing",
+  extract: "extracting",
+  recognize: "recognizing",
+};
 
 type FocusField = "base_url" | "model" | "api_key";
 
@@ -58,6 +66,7 @@ export default function App() {
 
   const detect = useProject((s) => s.detect);
   const ffmpeg = useProject((s) => s.ffmpeg);
+  const detecting = useProject((s) => s.detecting);
   const videos = useProject((s) => s.videos);
   const video = useProject((s) => s.video);
   const preview = useProject((s) => s.preview);
@@ -103,17 +112,27 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     void subscribeTaskEvents({
       onProgress: (p) => {
+        // progress 事件自带状态与失败批次：先对齐数字，再同步状态，避免运行中仍显示「等待」。
         patchProgress(p.task_id, {
           frames_extracted: p.frames_extracted,
           frames_kept: p.frames_kept,
           batches_done: p.batches_done,
           batches_total: p.batches_total,
           tokens: p.tokens,
+          failed_batches: p.failed_batches ?? 0,
+          failed_batch_indices: p.failed_batch_indices ?? [],
           ...(p.resumed_from !== undefined ? { resumed_from: p.resumed_from } : {}),
+          ...(p.model ? { model: p.model } : {}),
+          ...(p.decoder ? { decoder: p.decoder } : {}),
         });
+        // 状态优先取事件字段；旧后端缺省时按阶段推导，避免运行中仍显示「等待」。
+        const nextStatus = p.status ?? STAGE_STATUS[p.stage];
+        if (nextStatus) setStatus(p.task_id, nextStatus);
       },
       onState: (s) => {
         setStatus(s.task_id, s.status);
+        // 状态切换时携带的进度快照一次性覆盖，避免只更新状态导致数字滞后。
+        if (s.progress) patchProgress(s.task_id, s.progress);
         const task = useQueue.getState().tasks.find((t) => t.task_id === s.task_id);
         if (TERMINAL.includes(s.status)) {
           // 拉取完整 DTO（srt_path / 失败条数 / 断点信息）。
@@ -146,6 +165,24 @@ export default function App() {
 
   const ffmpegReady = Boolean(ffmpeg?.ok);
   const roiReady = hasRoi(roi);
+
+  const checkEnvironment = useCallback(async () => {
+    const saved = useSettings.getState().settings;
+    const result = await detect({
+      ffmpeg_path: saved.ffmpeg_path,
+      ffprobe_path: saved.ffprobe_path,
+    });
+    if (result?.ok) {
+      const version = result.version ? `（${result.version}）` : "";
+      toast.success("环境检测通过", `FFmpeg 可用${version}`);
+    } else {
+      toast.error(
+        "环境检测未通过",
+        result?.version ??
+          "未找到可用的 FFmpeg：Windows 可从 gyan.dev/ffmpeg/builds 下载，或执行 winget install Gyan.FFmpeg；也可在设置中指定路径",
+      );
+    }
+  }, [detect]);
 
   const handlePaths = useCallback(
     async (paths: string[]) => {
@@ -291,6 +328,14 @@ export default function App() {
         startHint={startHint}
         starting={starting}
         selected={video}
+        environmentReady={ffmpeg?.ok}
+        environmentLabel={
+          ffmpegReady
+            ? `环境/硬件检测：FFmpeg ${ffmpeg?.version ?? "已就绪"} · 点击重新检测`
+            : "环境/硬件检测：未检测到 FFmpeg · 点击重试"
+        }
+        environmentBusy={detecting}
+        onCheckEnvironment={() => void checkEnvironment()}
       />
 
       <FfmpegBanner />
@@ -317,11 +362,23 @@ export default function App() {
                 />
                 <div className={styles.metaRow}>
                   <VideoInfoBar video={video} />
-                  <span className={styles.roiValue} title={formatRoi(roi)}>
-                    ROI {formatRoi(roi)}
-                  </span>
+                  <Tooltip label={`精确坐标：${formatRoi(roi)}`} side="top" align="start">
+                    <span className={styles.roiValue}>ROI {describeRoi(roi)}</span>
+                  </Tooltip>
                   <RoiPresets roi={roi} onChange={setRoi} />
                 </div>
+                <PreviewOcrBar
+                  path={video.path}
+                  timeMs={timeMs}
+                  roi={roi}
+                  mode={settings.run.mode}
+                  hasRoi={roiReady}
+                  api={settings.api}
+                  stitchWidth={settings.run.stitch_width}
+                  ffmpegPath={settings.ffmpeg_path}
+                  ffprobePath={settings.ffprobe_path}
+                  onFlushSettings={flushSave}
+                />
               </div>
             </>
           ) : (

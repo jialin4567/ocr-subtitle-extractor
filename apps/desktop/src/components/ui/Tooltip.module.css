@@ -4,41 +4,75 @@
   align-items: center;
 }
 
-.wrap::after {
-  content: attr(data-tip);
+.tip {
   position: absolute;
+  top: calc(100% + 6px);
   left: 50%;
-  z-index: 60;
-  transform: translateX(-50%) translateY(2px);
-  max-width: 260px;
+  z-index: 200;
+  transform: translateX(-50%);
+  /* 长文案自动换行，且不超出窗口左右边界。 */
+  width: max-content;
+  max-width: min(280px, calc(100vw - var(--sp-4)));
   padding: var(--sp-1) var(--sp-2);
   border-radius: var(--r-sm);
   background: var(--tooltip-bg);
   color: var(--tooltip-text);
   font-size: var(--fs-small);
   line-height: 1.35;
-  white-space: nowrap;
-  opacity: 0;
+  white-space: normal;
   pointer-events: none;
-  transition: opacity var(--motion-fast) var(--ease), transform var(--motion-fast) var(--ease);
+  animation: tooltip-in var(--motion-fast) var(--ease);
 }
 
-.wrap[data-side="bottom"]::after {
-  top: calc(100% + 6px);
-}
-
-.wrap[data-side="top"]::after {
+.wrap[data-side="top"] .tip {
+  top: auto;
   bottom: calc(100% + 6px);
 }
 
-.wrap:hover::after,
-.wrap:focus-within::after {
-  opacity: 1;
-  transform: translateX(-50%) translateY(0);
+/* 最右侧按钮靠右对齐，Tooltip 向窗口内展开，不会被右边界裁切。 */
+.wrap[data-align="start"] .tip {
+  left: 0;
+  transform: none;
+  text-align: left;
+}
+
+.wrap[data-align="end"] .tip {
+  right: 0;
+  left: auto;
+  transform: none;
+  text-align: left;
+}
+
+@keyframes tooltip-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
+/* 非居中对齐不需要位移，单独覆盖动画，避免结束帧把 left/right 对齐拉偏。 */
+.wrap[data-align="start"] .tip,
+.wrap[data-align="end"] .tip {
+  animation: tooltip-in-flat var(--motion-fast) var(--ease);
+}
+
+@keyframes tooltip-in-flat {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .wrap::after {
-    transition: none;
+  .tip {
+    animation: none;
   }
 }

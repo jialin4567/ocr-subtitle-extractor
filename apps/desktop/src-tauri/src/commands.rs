@@ -205,7 +205,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 pub async fn list_resumable_tasks(
     state: State<'_, Arc<AppState>>,
 ) -> IpcResult<Vec<ResumableTaskDto>> {
-    let root = state.tasks_root.clone();
+    let root = state.tasks_root();
     let list = tauri::async_runtime::spawn_blocking(move || runner::read_resumable(&root))
         .await
         .map_err(|e| IpcError::new("io", format!("扫描任务异常：{e}")))?;
@@ -236,6 +236,7 @@ pub async fn list_resumable_tasks(
                 batches_total: item.batches_total,
                 tokens: 0,
                 resumed_from: (item.batches_done > 0).then_some(item.batches_done),
+                ..Default::default()
             },
             aspect_deviation_percent: None,
             srt_path: None,
@@ -245,7 +246,7 @@ pub async fn list_resumable_tasks(
             error: None,
             resumable: true,
         };
-        state_arc.insert_task(info, Arc::new(AtomicBool::new(false)));
+        let _ = state_arc.try_insert_task(info, Arc::new(AtomicBool::new(false)));
     }
     Ok(list)
 }
@@ -275,9 +276,9 @@ pub async fn start_task(
         }
     }
     let state_arc = state.inner().clone();
-    let mut created = Vec::new();
+    let mut created: Vec<TaskDto> = Vec::new();
     for path in &req.paths {
-        let task_dir = runner::task_dir_for(&state_arc.tasks_root, path);
+        let task_dir = runner::task_dir_for(&state_arc.tasks_root(), path);
         let task_id = task_dir
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -300,13 +301,24 @@ pub async fn start_task(
             error: None,
             resumable: false,
         };
-        state_arc.insert_task(info.clone(), Arc::new(AtomicBool::new(false)));
+        if let Err(err) = state_arc.try_insert_task(info.clone(), Arc::new(AtomicBool::new(false)))
+        {
+            for prev in &created {
+                let _ = state_arc.remove_task(&prev.task_id);
+            }
+            return Err(err);
+        }
         created.push(info);
     }
     // 用户主动开始提取时恢复自动推进，任务按队列串行执行。
     state_arc.set_auto_advance(true);
     runner::pump(&app, &state_arc);
-    Ok(created)
+    // pump 已认领首个任务并切到 probing；返回最新快照，避免前端 upsert 用
+    // 旧 `waiting` 覆盖已经收到的状态事件。
+    Ok(created
+        .iter()
+        .map(|t| state_arc.task(&t.task_id).unwrap_or_else(|| t.clone()))
+        .collect())
 }
 
 #[tauri::command]
@@ -348,16 +360,7 @@ pub async fn resume_task(
     state: State<'_, Arc<AppState>>,
     req: TaskIdRequest,
 ) -> IpcResult<TaskDto> {
-    let mut task = state
-        .task(&req.task_id)
-        .ok_or_else(|| IpcError::new("config", "任务不存在"))?;
-    if task.status.is_running() {
-        return Err(IpcError::new("config", "任务仍在运行"));
-    }
-    task.status = TaskStatus::Waiting;
-    task.error = None;
-    task.resumable = false;
-    state.insert_task(task.clone(), Arc::new(AtomicBool::new(false)));
+    let task = state.try_resume_task(&req.task_id)?;
     let state_arc = state.inner().clone();
     // 继续任务即恢复自动推进。
     state.set_auto_advance(true);
@@ -371,7 +374,8 @@ pub async fn resume_task(
     );
     runner::emit_state(&app, &state, &req.task_id);
     runner::pump(&app, &state_arc);
-    Ok(task)
+    // pump 可能已把任务认领为 probing；返回最新快照避免前端回写成 waiting。
+    Ok(state.task(&req.task_id).unwrap_or(task))
 }
 
 fn within_root(root: &Path, dir: &Path) -> bool {
@@ -399,7 +403,7 @@ pub async fn remove_task(
         state.wait_inactive(&req.task_id).await;
     }
     let dir = PathBuf::from(&task.task_dir);
-    if req.delete_dir && dir.exists() && !within_root(&state.tasks_root, &dir) {
+    if req.delete_dir && dir.exists() && !within_root(&state.tasks_root(), &dir) {
         return Err(IpcError::new(
             "config",
             format!("拒绝删除任务目录之外的路径：{}", dir.display()),
@@ -569,6 +573,190 @@ pub async fn open_task_dir(
         .map_err(|e| IpcError::new("io", format!("打开任务目录失败：{e}")))
 }
 
+/// 递归统计目录占用（任务缓存大小展示用）。
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return total;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => total += dir_size(&p),
+            Ok(t) if t.is_file() => {
+                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+#[tauri::command]
+pub async fn get_cache_dir_info(state: State<'_, Arc<AppState>>) -> IpcResult<CacheDirInfoDto> {
+    let root = state.cache_root();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut task_count = 0usize;
+        let mut size_bytes = 0u64;
+        if let Ok(entries) = std::fs::read_dir(&root.path) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    task_count += 1;
+                    size_bytes += dir_size(&path);
+                }
+            }
+        }
+        CacheDirInfoDto {
+            path: root.path.display().to_string(),
+            is_portable: root.is_portable,
+            is_custom: root.is_custom,
+            size_bytes,
+            task_count,
+        }
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("统计缓存目录异常：{e}")))
+}
+
+#[tauri::command]
+pub async fn open_cache_dir(app: AppHandle, state: State<'_, Arc<AppState>>) -> IpcResult<()> {
+    let path = state.cache_root().path;
+    std::fs::create_dir_all(&path)
+        .map_err(|e| IpcError::new("io", format!("创建缓存目录失败：{e}")))?;
+    app.opener()
+        .open_path(path.display().to_string(), None::<&str>)
+        .map_err(|e| IpcError::new("io", format!("打开缓存目录失败：{e}")))
+}
+
+/// 严格白名单清理已完成任务目录：仅清理存在 `.completed` 标记且不在活跃/等待/暂停任务中的目录；
+/// 删除期间通过 `cleaning_dirs` 阻止竞态启动/续跑/认领，且仅在 `remove_dir_all` 成功后才计入统计。
+pub fn clear_completed_cache_sync(state: &AppState, root: &Path) -> ClearCacheResultDto {
+    let mut candidates = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join(runner::COMPLETED_MARKER).is_file() {
+                candidates.push(path);
+            }
+        }
+    }
+
+    let guard = state.begin_cache_cleanup(candidates);
+    let mut freed_bytes = 0u64;
+    let mut removed_count = 0usize;
+    for path in guard.dirs() {
+        if !path.join(runner::COMPLETED_MARKER).is_file() {
+            continue;
+        }
+        let size = dir_size(path);
+        if std::fs::remove_dir_all(path).is_ok() {
+            freed_bytes += size;
+            removed_count += 1;
+        }
+    }
+    drop(guard);
+
+    ClearCacheResultDto {
+        freed_bytes,
+        removed_count,
+    }
+}
+
+/// 清理已完成任务（保留可续跑、运行中、等待中及未标记完成的目录），返回释放字节与清理任务数。
+#[tauri::command]
+pub async fn clear_completed_cache(
+    state: State<'_, Arc<AppState>>,
+) -> IpcResult<ClearCacheResultDto> {
+    let root = state.cache_root().path;
+    let state_arc = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || clear_completed_cache_sync(&state_arc, &root))
+        .await
+        .map_err(|e| IpcError::new("io", format!("清理缓存任务异常：{e}")))
+}
+
+/// 预览帧裁剪 ROI 并编码为 JPEG。
+fn crop_preview_jpeg(jpeg: &[u8], roi: &ocr_core::types::Roi) -> IpcResult<Vec<u8>> {
+    roi.validate().map_err(IpcError::from)?;
+    let img = image::load_from_memory(jpeg)
+        .map_err(|e| IpcError::new("media", format!("预览帧解码失败：{e}")))?
+        .to_rgb8();
+    let (frame_w, frame_h) = (img.width(), img.height());
+    let (x, y, w, h) = roi.to_pixels(frame_w, frame_h);
+    if w < 2 || h < 2 || x >= frame_w || y >= frame_h {
+        return Err(IpcError::new("media", "ROI 裁剪尺寸非法"));
+    }
+    let cropped =
+        image::imageops::crop_imm(&img, x, y, w.min(frame_w - x), h.min(frame_h - y)).to_image();
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92);
+    encoder
+        .encode_image(&cropped)
+        .map_err(|e| IpcError::new("media", format!("预览帧编码失败：{e}")))?;
+    Ok(out)
+}
+
+/// 单帧试识别：抽帧 + ROI 裁剪 + 1 行拼图请求，不写任务目录。
+#[tauri::command]
+pub async fn preview_ocr_frame(
+    state: State<'_, Arc<AppState>>,
+    req: PreviewOcrFrameRequest,
+) -> IpcResult<PreviewOcrResultDto> {
+    let started = std::time::Instant::now();
+    if !req.timestamp_sec.is_finite() || req.timestamp_sec < 0.0 {
+        return Err(IpcError::new("config", "时间点非法"));
+    }
+    let settings = state.settings_snapshot();
+    let api_settings = req.api.unwrap_or_else(|| settings.api.clone());
+    api_settings.validate()?;
+    let api_key = api_settings.api_key.clone();
+    let api = api_settings.to_api_config();
+    let model = api.model.clone();
+    let mode = req.mode.unwrap_or(settings.run.mode);
+    let stitch_width = req.stitch_width.unwrap_or(settings.run.stitch_width);
+    let stitch_cfg = StitchConfig::for_width(stitch_width, 1);
+    let roi = req.roi.to_roi();
+    let ffmpeg_path = req.ffmpeg_path.or_else(|| settings.ffmpeg_pathbuf());
+    let ffprobe_path = req.ffprobe_path.or_else(|| settings.ffprobe_pathbuf());
+    let path = req.path;
+    let time_ms = (req.timestamp_sec * 1000.0).round() as u64;
+
+    let sprite = tauri::async_runtime::spawn_blocking(move || {
+        let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+        let frame =
+            ffmpeg::extract_preview_jpeg(&tools, &path, time_ms, None).map_err(IpcError::from)?;
+        let cropped = crop_preview_jpeg(&frame, &roi)?;
+        ocr_core::stitch::render_single_jpeg(&cropped, &stitch_cfg).map_err(IpcError::from)
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("预览抽帧任务异常：{e}")))??;
+
+    let client = tauri::async_runtime::spawn_blocking(move || {
+        VlmClient::new(api, RetryConfig::default(), stitch_cfg).map_err(IpcError::from)
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("构造客户端异常：{e}")))??;
+
+    let smoke = client
+        .smoke(&sprite.jpeg, 1, mode)
+        .await
+        .map_err(|e| redact_ipc_error(IpcError::from(e), &api_key))?;
+    let (text, secondary_text) = smoke
+        .parsed
+        .as_ref()
+        .and_then(|parsed| parsed.items.first())
+        .map(|item| (item.zh.clone(), item.en.clone()))
+        .unwrap_or_default();
+    Ok(PreviewOcrResultDto {
+        text,
+        secondary_text,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        total_tokens: smoke.usage.total_tokens,
+        model,
+        parse_error: smoke.parse_error.map(|text| redact_secret(&text, &api_key)),
+    })
+}
+
 /// 设置预览（不落盘、不请求网络），供无任务时检查 ROI 配置合法性。
 #[tauri::command]
 pub async fn validate_settings(settings: Settings) -> IpcResult<()> {
@@ -602,6 +790,118 @@ mod tests {
         // 配置目录内的 .txt 也必须拒绝，避免覆盖 settings 同级敏感文件。
         assert!(validate_log_export_path(&config.join("settings.txt"), &config).is_err());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_state(root: &Path) -> AppState {
+        AppState::new(
+            Settings::default(),
+            root.join("config"),
+            root.to_path_buf(),
+            root.join("exe"),
+        )
+    }
+
+    fn task_with_status(id: &str, dir: &Path, status: TaskStatus) -> TaskDto {
+        TaskDto {
+            task_id: id.into(),
+            path: "/videos/a.mp4".into(),
+            name: "a.mp4".into(),
+            status,
+            task_dir: dir.display().to_string(),
+            roi: None,
+            run: RunSettings::default(),
+            export: ExportSettings::default(),
+            progress: TaskProgress::default(),
+            aspect_deviation_percent: None,
+            srt_path: None,
+            subtitle_count: None,
+            failed_rows: None,
+            batch_errors: None,
+            error: None,
+            resumable: false,
+        }
+    }
+
+    #[test]
+    fn clear_completed_cache_uses_strict_whitelist_and_preserves_unmarked() {
+        let root = temp_dir("clear-cache-whitelist");
+        let st = make_state(&root);
+
+        // 1) 有 .completed 标记且在内存中为 Done -> 应被清理并精确统计大小。
+        let done_dir = root.join("done-task");
+        std::fs::create_dir_all(&done_dir).unwrap();
+        std::fs::write(done_dir.join(runner::COMPLETED_MARKER), b"completed\n").unwrap();
+        std::fs::write(done_dir.join("data.bin"), vec![1u8; 128]).unwrap();
+        let expected_size = dir_size(&done_dir);
+        st.insert_task(
+            task_with_status("done-task", &done_dir, TaskStatus::Done),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // 2) 有 .completed 但任务处于 Waiting / Paused -> 必须保留。
+        let waiting_dir = root.join("waiting-task");
+        std::fs::create_dir_all(&waiting_dir).unwrap();
+        std::fs::write(waiting_dir.join(runner::COMPLETED_MARKER), b"completed\n").unwrap();
+        st.insert_task(
+            task_with_status("waiting-task", &waiting_dir, TaskStatus::Waiting),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // 3) 损坏 manifest（无 .completed）-> 一律保留。
+        let corrupt_dir = root.join("corrupt-manifest");
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        std::fs::write(corrupt_dir.join(ocr_core::MANIFEST_FILE), b"{broken json").unwrap();
+
+        // 4) 有完整 manifest 但无 .completed（例如导出失败或未知状态）-> 一律保留。
+        let unmarked_dir = root.join("unmarked-task");
+        std::fs::create_dir_all(&unmarked_dir).unwrap();
+        std::fs::write(unmarked_dir.join(ocr_core::MANIFEST_FILE), b"{}").unwrap();
+        std::fs::write(unmarked_dir.join("payload.bin"), b"keep-me").unwrap();
+
+        let res = clear_completed_cache_sync(&st, &root);
+        assert_eq!(res.removed_count, 1);
+        assert_eq!(res.freed_bytes, expected_size);
+        assert!(!done_dir.exists());
+        assert!(waiting_dir.is_dir());
+        assert!(corrupt_dir.is_dir());
+        assert!(unmarked_dir.is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_completed_cache_does_not_count_bytes_when_remove_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("clear-cache-fail");
+        let st = make_state(&root);
+
+        let locked_dir = root.join("locked-done");
+        let child_dir = locked_dir.join("inner");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        std::fs::write(locked_dir.join(runner::COMPLETED_MARKER), b"completed\n").unwrap();
+        std::fs::write(child_dir.join("file.bin"), vec![7u8; 256]).unwrap();
+
+        // 把 locked_dir 设为只读不可写（0o555），使非 root 用户 remove_dir_all 无法删掉其子项。
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let res = clear_completed_cache_sync(&st, &root);
+        // 若当前进程以 root 运行（能绕过 chmod 555），跳过失败断言但仍验证清理状态收敛。
+        let removed = !locked_dir.exists();
+        if !removed {
+            assert_eq!(res.removed_count, 0);
+            assert_eq!(res.freed_bytes, 0);
+        } else {
+            assert_eq!(res.removed_count, 1);
+            assert!(res.freed_bytes > 0);
+        }
+        assert!(!st.is_cleaning_dir(&locked_dir));
+
+        if locked_dir.exists() {
+            let _ = std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

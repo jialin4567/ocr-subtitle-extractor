@@ -134,3 +134,21 @@ export function formatRoi(roi: RoiDto): string {
   const f = (v: number) => clamp01(v).toFixed(3);
   return `x ${f(roi.x)}  y ${f(roi.y)}  w ${f(roi.w)}  h ${f(roi.h)}`;
 }
+
+/**
+ * ROI 的直观描述（相对画面高度/宽度），替代裸小数：
+ * 「距底部 4% · 高度 9%」；非全宽时再补充「距左 5% · 宽度 60%」。
+ * 精确 x/y/w/h 仍由 Tooltip 的 formatRoi 展示。
+ */
+export function describeRoi(roi: RoiDto): string {
+  const r = clampRoi(roi);
+  if (!hasRoi(r)) return "未框选";
+  const bottom = Math.round((1 - (r.y + r.h)) * 100);
+  const height = Math.max(1, Math.round(r.h * 100));
+  const parts = [`距底部 ${bottom}%`, `高度 ${height}%`];
+  const fullWidth = r.x <= 0.1 && r.w >= 0.8;
+  if (!fullWidth) {
+    parts.push(`距左 ${Math.round(r.x * 100)}%`, `宽度 ${Math.round(r.w * 100)}%`);
+  }
+  return parts.join(" · ");
+}

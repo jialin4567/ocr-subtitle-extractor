@@ -1,10 +1,13 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 
+import { getCacheDirInfo } from "../../ipc/commands";
+import type { CacheDirInfoDto } from "../../ipc/types";
 import { useSettings } from "../../store/useSettings";
 import { Drawer } from "../ui/Drawer";
 import { AdvancedSection } from "./AdvancedSection";
 import { ApiSection } from "./ApiSection";
+import { CacheSection } from "./CacheSection";
 import { ExportSection } from "./ExportSection";
 import { RunSection } from "./RunSection";
 import styles from "./settings.module.css";
@@ -33,6 +36,30 @@ export function SettingsDrawer({ open, onClose, focusField }: SettingsDrawerProp
   const saving = useSettings((s) => s.saving);
   const error = useSettings((s) => s.error);
   const flushSave = useSettings((s) => s.flushSave);
+
+  const [cacheInfo, setCacheInfo] = useState<CacheDirInfoDto | undefined>();
+  const [cacheLoading, setCacheLoading] = useState(false);
+  const [cacheError, setCacheError] = useState<string | undefined>();
+
+  const refreshCache = useCallback(async () => {
+    setCacheLoading(true);
+    try {
+      const info = await getCacheDirInfo();
+      setCacheInfo(info);
+      setCacheError(undefined);
+    } catch (err) {
+      setCacheInfo(undefined);
+      const e = err as { message?: string; hint?: string };
+      setCacheError(`${e?.message ?? String(err)}${e?.hint ? `（${e.hint}）` : ""}`);
+    } finally {
+      setCacheLoading(false);
+    }
+  }, []);
+
+  // 打开抽屉时立即读取缓存目录信息（路径、模式、任务数与占用）。
+  useEffect(() => {
+    if (open) void refreshCache();
+  }, [open, refreshCache]);
 
   useEffect(() => {
     if (!open || !focusField) return;
@@ -69,6 +96,14 @@ export function SettingsDrawer({ open, onClose, focusField }: SettingsDrawerProp
           <RunSection />
           <div className={styles.divider} />
           <ExportSection />
+        </Group>
+        <Group title="缓存" defaultOpen>
+          <CacheSection
+            info={cacheInfo}
+            loading={cacheLoading}
+            error={cacheError}
+            onRefresh={refreshCache}
+          />
         </Group>
         <Group title="高级">
           <AdvancedSection />

@@ -19,6 +19,8 @@ use crate::state::AppState;
 pub const EVENT_PROGRESS: &str = "task://progress";
 pub const EVENT_LOG: &str = "task://log";
 pub const EVENT_STATE: &str = "task://state";
+/// 完整成功导出 SRT 后写入任务目录的白名单标记文件名。
+pub const COMPLETED_MARKER: &str = ".completed";
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -126,6 +128,7 @@ pub fn report_to_dto(report: &ocr_core::pipeline::PipelineReport) -> PipelineRep
         task_dir: report.task_dir.display().to_string(),
         cancelled: report.cancelled,
         batch_errors: report.batch_errors,
+        failed_batch_indices: report.failed_batch_indices.clone(),
     }
 }
 
@@ -181,7 +184,7 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        if !dir.is_dir() {
+        if !dir.is_dir() || dir.join(COMPLETED_MARKER).is_file() {
             continue;
         }
         let Ok(store) = TaskStore::open(&dir) else {
@@ -239,6 +242,8 @@ pub fn pump(app: &AppHandle, state: &Arc<AppState>) {
     };
     let settings = state.settings_snapshot();
     let cfg = cfg_for_queued_task(&task, &settings);
+    // 认领即进入 probing：立即推送状态，避免前端在首个进度事件前一直显示「等待」。
+    emit_state(app, state, &task.task_id);
     let app2 = app.clone();
     let state2 = state.clone();
     let id = task.task_id.clone();
@@ -267,8 +272,10 @@ pub async fn run_task(
     cfg: RunConfig,
 ) {
     run_task_inner(&app, &state, &task_id, run_id, cfg).await;
-    state.clear_active(&task_id);
-    pump(&app, &state);
+    // 旧执行器（暂停后已继续）不得清空新执行器的 active，也不得重复推进队列。
+    if state.clear_active_if(&task_id, run_id) {
+        pump(&app, &state);
+    }
 }
 
 async fn run_task_inner(
@@ -306,7 +313,11 @@ async fn run_task_inner(
     let resumed_from = resume_from.unwrap_or(0);
     let resumed_opt = (resumed_from > 0).then_some(resumed_from);
 
+    let model = cfg.api.model.clone();
+    let model_for_events = model.clone();
     let throttle = Arc::new(Mutex::new(Throttle::new()));
+    let last_decoder = Arc::new(Mutex::new(None::<String>));
+    let last_status = Arc::new(Mutex::new(None::<TaskStatus>));
     let progress_app = app.clone();
     let progress_state = state.clone();
     let progress_task = task_id.to_string();
@@ -320,6 +331,13 @@ async fn run_task_inner(
                 return;
             }
             let stage = ev.stage.as_str();
+            let decoder = {
+                let mut last = last_decoder.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(value) = &ev.decoder {
+                    *last = Some(value.clone());
+                }
+                last.clone()
+            };
             progress_state.update_progress_if(
                 &progress_task,
                 run_id,
@@ -330,19 +348,76 @@ async fn run_task_inner(
                     batches_total: ev.batches_total,
                     tokens: ev.tokens,
                     resumed_from: resumed_opt,
+                    failed_batches: ev.failed_batches,
+                    failed_batch_indices: ev.failed_batch_indices.clone(),
+                    model: Some(model_for_events.clone()),
+                    decoder: decoder.clone(),
                 },
             );
+            // 阶段切换立即同步状态，避免前端在「等待」上停留。
             if ev.stage != PipelineStage::Done {
-                progress_state.set_status_if(&progress_task, run_id, status_for_stage(ev.stage));
+                let status = status_for_stage(ev.stage);
+                progress_state.set_status_if(&progress_task, run_id, status);
+                let changed = {
+                    let mut last = last_status.lock().unwrap_or_else(|e| e.into_inner());
+                    if *last != Some(status) {
+                        *last = Some(status);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    emit_state(&progress_app, &progress_state, &progress_task);
+                }
+            }
+            // 结构化实时日志：阶段摘要 + 每批完成/失败/重试。
+            if let Some(message) = &ev.message {
+                let level = if ev.batch_failed { "error" } else { "info" };
+                log(
+                    &progress_app,
+                    &progress_state,
+                    level,
+                    Some(&progress_task),
+                    Some(stage),
+                    message,
+                );
+                if !ev.batch_failed
+                    && ev.batch_requests.unwrap_or(1) > 1
+                    && ev.batch_index.is_some()
+                {
+                    log(
+                        &progress_app,
+                        &progress_state,
+                        "warn",
+                        Some(&progress_task),
+                        Some(stage),
+                        &format!(
+                            "批次 #{} 经 {} 次请求（含重试）成功",
+                            ev.batch_index.unwrap_or(0) + 1,
+                            ev.batch_requests.unwrap_or(1)
+                        ),
+                    );
+                }
             }
             let emit = throttle
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .check(stage);
             if emit {
+                let payload_status = if ev.stage == PipelineStage::Done {
+                    if ev.failed_batches > 0 {
+                        TaskStatus::Partial
+                    } else {
+                        TaskStatus::Done
+                    }
+                } else {
+                    status_for_stage(ev.stage)
+                };
                 let payload = ProgressPayload {
                     task_id: progress_task.clone(),
                     stage: stage.to_string(),
+                    status: payload_status,
                     frames_extracted: ev.frames_extracted,
                     frames_kept: ev.frames_kept as u64,
                     batches_done: ev.batches_done,
@@ -350,6 +425,10 @@ async fn run_task_inner(
                     tokens: ev.tokens,
                     resumed_from: resumed_opt,
                     message: ev.message.clone(),
+                    failed_batches: ev.failed_batches,
+                    failed_batch_indices: ev.failed_batch_indices.clone(),
+                    model: Some(model_for_events.clone()),
+                    decoder,
                 };
                 let _ = progress_app.emit(EVENT_PROGRESS, &payload);
             }
@@ -360,7 +439,23 @@ async fn run_task_inner(
     if state.run_id(task_id) != Some(run_id) {
         return;
     }
-    log(app, state, "info", Some(task_id), Some("task"), "开始执行");
+    let video_name = state
+        .task(task_id)
+        .map(|t| t.name)
+        .unwrap_or_else(|| task_id.to_string());
+    let decode_plan = ocr_core::ffmpeg::HwAccel::candidates()
+        .iter()
+        .map(|hw| hw.label())
+        .collect::<Vec<_>>()
+        .join(" → ");
+    log(
+        app,
+        state,
+        "info",
+        Some(task_id),
+        Some("task"),
+        &format!("开始执行：{video_name}，模型 {model}，解码器策略 {decode_plan}"),
+    );
     if resumed_from > 0 {
         log(
             app,
@@ -370,6 +465,11 @@ async fn run_task_inner(
             Some("task"),
             &format!("检测到断点，已从第 {resumed_from} 批之后续接"),
         );
+    }
+
+    // 清理可能残留的旧完成标记（例如同一目录重新运行/续跑）。
+    if let Some(dir) = cfg.resume_dir.as_ref().or(cfg.task_dir.as_ref()) {
+        let _ = std::fs::remove_file(dir.join(COMPLETED_MARKER));
     }
 
     let result = ocr_core::pipeline::run_with(&cfg, hooks).await;
@@ -383,30 +483,63 @@ async fn run_task_inner(
             if !state.finish_with_report_if(task_id, run_id, dto.clone()) {
                 return;
             }
+            // 仅当完整导出 SRT 成功且无批/行级失败时，写入 `.completed` 标记并按开关清理 `frames/`。
+            let report_for_finalize = report.clone();
+            let auto_clean = state.settings_snapshot().auto_clean_frames;
+            if let Ok((_, info_msg, warn_msg)) = tokio::task::spawn_blocking(move || {
+                finalize_completed_dir(&report_for_finalize, auto_clean)
+            })
+            .await
+            {
+                if let Some(msg) = info_msg {
+                    log(app, state, "info", Some(task_id), Some("task"), &msg);
+                }
+                if let Some(msg) = warn_msg {
+                    log(app, state, "warn", Some(task_id), Some("task"), &msg);
+                }
+            }
             let done = dto.batches_done();
+            let output = report
+                .output
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<未生成>".into());
             let text = if report.cancelled {
                 format!(
-                    "已暂停：完成 {}/{} 批，可随时续跑",
+                    "已暂停：完成 {}/{} 批，已保留已完成批次，可随时续跑",
                     done, report.batches_total
                 )
             } else if report.batch_errors > 0 {
                 format!(
-                    "完成但有 {} 批失败（可续跑补齐），导出 {} 条字幕",
-                    report.batch_errors, report.segments_exported
+                    "部分失败：{} 批失败（可续跑补齐），导出 {} 条字幕，{} token，总耗时 {} ms，输出 {}",
+                    report.batch_errors,
+                    report.segments_exported,
+                    report.usage.total_tokens,
+                    report.total.as_millis(),
+                    output
                 )
             } else {
                 format!(
-                    "完成：{} 条字幕，{} token",
-                    report.segments_exported, report.usage.total_tokens
+                    "完成：{} 条字幕，{} token，总耗时 {} ms，输出 {}",
+                    report.segments_exported,
+                    report.usage.total_tokens,
+                    report.total.as_millis(),
+                    output
                 )
             };
             log(app, state, "info", Some(task_id), Some("task"), &text);
             emit_state(app, state, task_id);
+            let final_status = state
+                .task(task_id)
+                .map(|t| t.status)
+                .unwrap_or(TaskStatus::Done);
+            let final_decoder = state.task(task_id).and_then(|t| t.progress.decoder);
             let _ = app.emit(
                 EVENT_PROGRESS,
                 &ProgressPayload {
                     task_id: task_id.to_string(),
                     stage: "done".into(),
+                    status: final_status,
                     frames_extracted: report.frames_extracted,
                     frames_kept: report.frames_kept,
                     batches_done: done,
@@ -414,6 +547,10 @@ async fn run_task_inner(
                     tokens: report.usage.total_tokens,
                     resumed_from: resumed_opt,
                     message: Some(text),
+                    failed_batches: report.batch_errors,
+                    failed_batch_indices: report.failed_batch_indices.clone(),
+                    model: Some(model),
+                    decoder: final_decoder,
                 },
             );
         }
@@ -442,6 +579,7 @@ pub fn emit_state(app: &AppHandle, state: &AppState, task_id: &str) {
             status: task.status,
             report: None,
             error: task.error,
+            progress: Some(task.progress),
         };
         let _ = app.emit(EVENT_STATE, &payload);
     }
@@ -465,6 +603,48 @@ pub fn log(
     };
     state.push_log(entry.clone());
     let _ = app.emit(EVENT_LOG, &entry);
+}
+
+/// 判断流水线是否完全成功：未取消、无整批失败、无单行失败且已生成 SRT 文件。
+pub fn is_fully_succeeded(report: &ocr_core::pipeline::PipelineReport) -> bool {
+    !report.cancelled
+        && report.batch_errors == 0
+        && report.failed_rows == 0
+        && report.output.as_ref().is_some_and(|p| p.is_file())
+}
+
+/// 完全成功后写入 `.completed` 标记；仅在完全成功且 `auto_clean_frames == true` 时清理 `frames/`。
+pub fn finalize_completed_dir(
+    report: &ocr_core::pipeline::PipelineReport,
+    auto_clean_frames: bool,
+) -> (bool, Option<String>, Option<String>) {
+    if !is_fully_succeeded(report) {
+        return (false, None, None);
+    }
+    let mut warn_msg = std::fs::write(report.task_dir.join(COMPLETED_MARKER), b"completed\n")
+        .err()
+        .map(|e| format!("写入完成标记失败：{e}"));
+    let mut info_msg = None;
+    if auto_clean_frames {
+        let frames_dir = report.task_dir.join("frames");
+        if frames_dir.is_dir() {
+            match std::fs::remove_dir_all(&frames_dir) {
+                Ok(()) => {
+                    info_msg = Some(
+                        "已自动清理关键帧缓存（保留 manifest.json / results.jsonl）".to_string(),
+                    );
+                }
+                Err(e) => {
+                    let msg = format!("自动清理关键帧失败：{e}");
+                    warn_msg = Some(match warn_msg {
+                        Some(prev) => format!("{prev}；{msg}"),
+                        None => msg,
+                    });
+                }
+            }
+        }
+    }
+    (true, info_msg, warn_msg)
 }
 
 /// 由任务信息构造新的执行配置（resume 时只带目录与设置）。
@@ -713,5 +893,75 @@ mod tests {
         store.append_result(&valid_record(&manifest, 2)).unwrap();
         assert!(read_resumable(&root).is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_completed_dir_requires_zero_errors_and_exported_srt() {
+        use ocr_core::pipeline::PipelineReport;
+
+        let setup_dir = |tag: &str| {
+            let dir = temp_dir(tag);
+            let frames = dir.join("frames");
+            std::fs::create_dir_all(&frames).unwrap();
+            std::fs::write(frames.join("000001.jpg"), b"img").unwrap();
+            let srt = dir.join("out.srt");
+            std::fs::write(&srt, b"1\n00:00:01,000 --> 00:00:02,000\nhi\n").unwrap();
+            (dir, frames, srt)
+        };
+
+        // 1) 完全成功且开启 auto_clean_frames：写入 .completed 并删除 frames/。
+        let (dir1, frames1, srt1) = setup_dir("ok-clean");
+        let ok_report = PipelineReport {
+            task_dir: dir1.clone(),
+            output: Some(srt1),
+            ..Default::default()
+        };
+        let (marked, info, warn) = finalize_completed_dir(&ok_report, true);
+        assert!(marked);
+        assert!(info.is_some());
+        assert!(warn.is_none());
+        assert!(dir1.join(COMPLETED_MARKER).is_file());
+        assert!(!frames1.exists());
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2) failed_rows > 0：不得写入 .completed，也不得删除 frames/。
+        let (dir2, frames2, srt2) = setup_dir("failed-rows");
+        let failed_rows_report = PipelineReport {
+            task_dir: dir2.clone(),
+            output: Some(srt2),
+            failed_rows: 1,
+            ..Default::default()
+        };
+        let (marked, _, _) = finalize_completed_dir(&failed_rows_report, true);
+        assert!(!marked);
+        assert!(!dir2.join(COMPLETED_MARKER).exists());
+        assert!(frames2.is_dir());
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 3) batch_errors > 0：不得写入 .completed，也不得删除 frames/。
+        let (dir3, frames3, srt3) = setup_dir("batch-err");
+        let batch_err_report = PipelineReport {
+            task_dir: dir3.clone(),
+            output: Some(srt3),
+            batch_errors: 1,
+            ..Default::default()
+        };
+        let (marked, _, _) = finalize_completed_dir(&batch_err_report, true);
+        assert!(!marked);
+        assert!(!dir3.join(COMPLETED_MARKER).exists());
+        assert!(frames3.is_dir());
+        let _ = std::fs::remove_dir_all(&dir3);
+
+        // 4) cancelled 或缺少导出 SRT 文件：不得写入 .completed，也不得删除 frames/。
+        let (dir4, frames4, _) = setup_dir("no-srt");
+        let missing_srt_report = PipelineReport {
+            task_dir: dir4.clone(),
+            output: Some(dir4.join("missing.srt")),
+            ..Default::default()
+        };
+        assert!(!finalize_completed_dir(&missing_srt_report, true).0);
+        assert!(!dir4.join(COMPLETED_MARKER).exists());
+        assert!(frames4.is_dir());
+        let _ = std::fs::remove_dir_all(&dir4);
     }
 }

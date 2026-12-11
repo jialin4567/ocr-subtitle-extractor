@@ -1,8 +1,8 @@
-import { render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { TaskDto, TaskStatus } from "../../ipc/types";
-import { DEFAULT_SETTINGS } from "../../store/useSettings";
+import { DEFAULT_SETTINGS, useSettings } from "../../store/useSettings";
 import { TaskRow } from "./TaskRow";
 
 function task(patch: Partial<TaskDto> & { status?: TaskStatus } = {}): TaskDto {
@@ -27,6 +27,62 @@ function task(patch: Partial<TaskDto> & { status?: TaskStatus } = {}): TaskDto {
 }
 
 describe("TaskRow", () => {
+  afterEach(() => {
+    cleanup();
+    useSettings.setState({ settings: DEFAULT_SETTINGS });
+  });
+
+  it("抽帧中优先展示已采样帧，并显示模型、解码器与预估费用", () => {
+    useSettings.setState({
+      settings: { ...DEFAULT_SETTINGS, cost_per_million_tokens: 10 },
+    });
+    render(
+      <TaskRow
+        task={task({
+          status: "recognizing",
+          progress: {
+            frames_extracted: 120,
+            frames_kept: 0,
+            batches_done: 2,
+            batches_total: 18,
+            tokens: 150_000,
+            model: "qwen-vl-max",
+            decoder: "cuda",
+          },
+        })}
+      />,
+    );
+
+    expect(screen.getByText("已采样 120 帧")).toBeInTheDocument();
+    expect(screen.getByText("qwen-vl-max")).toBeInTheDocument();
+    expect(screen.getByText("cuda")).toBeInTheDocument();
+    expect(screen.getByText("≈ ¥1.50")).toBeInTheDocument();
+  });
+
+  it("旧任务 failed_batches 为 0 时回退 batch_errors 标出失败批次", () => {
+    render(
+      <TaskRow
+        task={task({
+          status: "partial",
+          batch_errors: 2,
+          failed_rows: 6,
+          progress: {
+            frames_extracted: 90,
+            frames_kept: 80,
+            batches_done: 18,
+            batches_total: 18,
+            tokens: 1000,
+            failed_batches: 0,
+            failed_batch_indices: [],
+          },
+        })}
+      />,
+    );
+
+    expect(screen.getAllByTestId("progress-failed")).toHaveLength(2);
+    expect(screen.getByText(/· 2 批/)).toBeInTheDocument();
+  });
+
   it("续跑任务显示已从第 N 批续接与准确批次", () => {
     render(
       <TaskRow
@@ -66,7 +122,7 @@ describe("TaskRow", () => {
     );
     expect(screen.getByText(/失败 3 行/)).toBeInTheDocument();
     expect(screen.getByText(/1 批/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "继续" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "继续补齐" })).toBeInTheDocument();
   });
 
   it("完成后提供打开、复制与文件夹操作", () => {

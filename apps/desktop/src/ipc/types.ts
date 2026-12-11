@@ -58,6 +58,10 @@ export interface ApiSettings {
   concurrency: number;
   timeout_secs: number;
   json_object: boolean;
+  /** 关闭模型思考/推理输出；旧配置缺省为 true。 */
+  disable_thinking: boolean;
+  /** 合并到请求体顶层的额外字段。 */
+  extra_body?: Record<string, unknown>;
 }
 
 export interface RunSettings {
@@ -83,6 +87,12 @@ export interface Settings {
   output_policy: OutputPolicy;
   ffmpeg_path?: string;
   ffprobe_path?: string;
+  /** 自定义任务缓存根目录；空/缺省时走便携模式或系统应用数据目录。 */
+  custom_cache_dir?: string;
+  /** 任务完全成功后自动删除 `frames/`（保留 manifest/results）。 */
+  auto_clean_frames: boolean;
+  /** 每百万 token 的价格（元），供前端预估费用。 */
+  cost_per_million_tokens?: number;
 }
 
 export type TaskStatus =
@@ -102,6 +112,14 @@ export interface TaskProgress {
   batches_total: number;
   tokens: number;
   resumed_from?: number;
+  /** 整批失败数；进度条据此标出橙色失败段。 */
+  failed_batches?: number;
+  /** 失败批次 0-based 索引。 */
+  failed_batch_indices?: number[];
+  /** 当前使用模型，供状态卡展示。 */
+  model?: string;
+  /** 实际生效解码器（cuda / d3d11va / videotoolbox / cpu）。 */
+  decoder?: string;
 }
 
 export interface TaskDto {
@@ -145,11 +163,14 @@ export interface PipelineReportDto {
   task_dir: string;
   cancelled: boolean;
   batch_errors: number;
+  failed_batch_indices?: number[];
 }
 
 export interface ProgressPayload {
   task_id: string;
   stage: "probe" | "extract" | "recognize" | "export" | "done";
+  /** 与 stage 同步的状态，前端据此即时更新任务状态卡。 */
+  status?: TaskStatus;
   frames_extracted: number;
   frames_kept: number;
   batches_done: number;
@@ -158,6 +179,10 @@ export interface ProgressPayload {
   /** 续跑首事件携带：本次开始前已完成的批次数。 */
   resumed_from?: number;
   message?: string;
+  failed_batches?: number;
+  failed_batch_indices?: number[];
+  model?: string;
+  decoder?: string;
 }
 
 export interface LogPayload {
@@ -173,6 +198,8 @@ export interface TaskStatePayload {
   status: TaskStatus;
   report?: PipelineReportDto;
   error?: IpcError;
+  /** 当前进度快照，状态切换时一次性对齐数字。 */
+  progress?: TaskProgress;
 }
 
 export interface SmokeResultDto {
@@ -194,6 +221,45 @@ export interface ResumableTaskDto {
   batches_total: number;
   frames_kept: number;
   status: TaskStatus;
+}
+
+/** 缓存目录信息（`get_cache_dir_info`）。 */
+export interface CacheDirInfoDto {
+  path: string;
+  is_portable: boolean;
+  is_custom: boolean;
+  size_bytes: number;
+  task_count: number;
+}
+
+/** 清理已完成缓存结果（`clear_completed_cache`）。 */
+export interface ClearCacheResultDto {
+  freed_bytes: number;
+  removed_count: number;
+}
+
+/** 单帧试识别入参（`preview_ocr_frame`）。 */
+export interface PreviewOcrFrameRequest {
+  path: string;
+  timestamp_sec: number;
+  roi: RoiDto;
+  mode?: OcrMode;
+  /** 覆盖当前 API 设置；缺省读取全局设置。 */
+  api?: ApiSettings;
+  /** 覆盖拼图宽度；缺省读取当前设置。 */
+  stitch_width?: number;
+  ffmpeg_path?: string;
+  ffprobe_path?: string;
+}
+
+/** 单帧试识别结果（`preview_ocr_frame`）。 */
+export interface PreviewOcrResultDto {
+  text: string;
+  secondary_text: string;
+  elapsed_ms: number;
+  total_tokens: number;
+  model: string;
+  parse_error?: string;
 }
 
 export interface DetectFfmpegRequest {

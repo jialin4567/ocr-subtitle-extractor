@@ -1,4 +1,4 @@
-import { Monitor, Moon, Play, Plus, ScrollText, Settings, Sun } from "lucide-react";
+import { Cpu, Monitor, Moon, Play, Plus, ScrollText, Settings, Sun } from "lucide-react";
 
 import type { Appearance, VideoMetaDto } from "../ipc/types";
 import { Button } from "./ui/Button";
@@ -18,6 +18,11 @@ export interface TopBarProps {
   startHint?: string;
   starting?: boolean;
   selected?: VideoMetaDto;
+  /** 环境/硬件检测：FFmpeg 是否就绪与最近一次检测结果。 */
+  environmentReady?: boolean;
+  environmentLabel?: string;
+  environmentBusy?: boolean;
+  onCheckEnvironment?: () => void;
 }
 
 function baseName(path: string): string {
@@ -44,14 +49,18 @@ export function TopBar({
   startHint,
   starting,
   selected,
+  environmentReady,
+  environmentLabel,
+  environmentBusy,
+  onCheckEnvironment,
 }: TopBarProps) {
   const AppearanceIcon = appearance === "system" ? Monitor : appearance === "light" ? Sun : Moon;
 
   return (
     <header className={styles.bar}>
-      <strong className={styles.brand}>OCR 字幕提取</strong>
+      <strong className={styles.brand}>OCR 字幕</strong>
 
-      <Tooltip label={addHint ?? "导入视频 · Ctrl/⌘ + O"}>
+      <Tooltip label={addHint ?? "添加视频 · Ctrl/⌘ + O"}>
         <Button
           size="sm"
           variant="secondary"
@@ -64,12 +73,10 @@ export function TopBar({
       </Tooltip>
 
       <span className={styles.video} title={selected?.path}>
-        {selected ? baseName(selected.path) : "未选择视频"}
+        {selected ? baseName(selected.path) : "未选择"}
       </span>
 
-      <span className={styles.spacer} />
-
-      <Tooltip label={`外观：${APPEARANCE_LABEL[appearance]}`}>
+      <Tooltip label={`外观：${APPEARANCE_LABEL[appearance]} · 点击切换`}>
         <Button
           size="sm"
           variant="ghost"
@@ -79,7 +86,30 @@ export function TopBar({
           icon={<AppearanceIcon size={15} aria-hidden="true" />}
         />
       </Tooltip>
-      <Tooltip label="日志 · Ctrl/⌘ + L">
+
+      <span className={styles.spacer} />
+
+      {/* 右上角三个图标：环境/硬件检测、日志、设置。靠右对齐，避免 Tooltip 被窗口右边界裁切。 */}
+      <Tooltip label={environmentLabel ?? "环境/硬件检测"} align="end">
+        <Button
+          size="sm"
+          variant="ghost"
+          iconOnly
+          aria-label="环境与硬件检测"
+          className={
+            environmentReady === undefined
+              ? undefined
+              : environmentReady
+                ? styles.envOk
+                : styles.envBad
+          }
+          loading={environmentBusy}
+          disabled={!onCheckEnvironment || environmentBusy}
+          onClick={onCheckEnvironment}
+          icon={<Cpu size={15} aria-hidden="true" />}
+        />
+      </Tooltip>
+      <Tooltip label="日志 · Ctrl/⌘ + L" align="end">
         <Button
           size="sm"
           variant="ghost"
@@ -89,7 +119,7 @@ export function TopBar({
           icon={<ScrollText size={15} aria-hidden="true" />}
         />
       </Tooltip>
-      <Tooltip label="设置 · Ctrl/⌘ + ,">
+      <Tooltip label="设置 · Ctrl/⌘ + ," align="end">
         <Button
           size="sm"
           variant="ghost"
@@ -100,7 +130,10 @@ export function TopBar({
         />
       </Tooltip>
 
-      <Tooltip label={canStart ? "开始提取 · Ctrl/⌘ + Enter" : (startHint ?? "无法开始提取")}>
+      <Tooltip
+        label={canStart ? "开始提取 · Ctrl/⌘ + Enter" : (startHint ?? "无法开始提取")}
+        align="end"
+      >
         <Button
           variant="primary"
           size="sm"

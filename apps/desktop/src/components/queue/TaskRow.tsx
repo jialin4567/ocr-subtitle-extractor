@@ -16,8 +16,9 @@ import {
 
 import * as ipc from "../../ipc/commands";
 import type { TaskDto, TaskStatus } from "../../ipc/types";
-import { formatTokens } from "../../lib/format";
+import { formatCost, formatTokens } from "../../lib/format";
 import { copyText } from "../../lib/clipboard";
+import { useSettings } from "../../store/useSettings";
 import { toast } from "../../store/useToast";
 import { AspectBadge } from "./AspectBadge";
 import { ProgressBar } from "./ProgressBar";
@@ -81,9 +82,33 @@ export function TaskRow({
   const meta = STATUS_META[task.status];
   const Icon = meta.Icon;
   const running = isRunning(task.status);
-  const { batches_done, batches_total, frames_kept, tokens, resumed_from } = task.progress;
+  const {
+    batches_done,
+    batches_total,
+    frames_extracted,
+    frames_kept,
+    tokens,
+    resumed_from,
+    failed_batches,
+    failed_batch_indices,
+    model,
+    decoder,
+  } = task.progress;
   const indeterminate = task.status === "extracting" || (running && batches_total === 0);
   const resumed = (resumed_from ?? 0) > 0 && task.status !== "done";
+  // 抽帧阶段 frames_kept 仍为 0 时，先用已抽帧数，避免状态卡看起来没动静。
+  const sampledFrames = frames_kept > 0 ? frames_kept : frames_extracted;
+  // 旧任务或事件缺省时回退到 DTO 的 batch_errors，避免部分失败没有橙色段。
+  const failedBatches =
+    failed_batches && failed_batches > 0 ? failed_batches : (task.batch_errors ?? 0);
+  const failedIndices = failed_batch_indices ?? [];
+  const costRate = useSettings((s) => s.settings.cost_per_million_tokens);
+  const settingsModel = useSettings((s) => s.settings.api.model);
+  const modelName = model ?? settingsModel;
+  const estimatedCost =
+    typeof costRate === "number" && Number.isFinite(costRate) && tokens > 0
+      ? formatCost(tokens, costRate)
+      : undefined;
 
   const copySrt = async () => {
     try {
@@ -126,22 +151,39 @@ export function TaskRow({
         done={batches_done}
         total={batches_total}
         indeterminate={indeterminate}
+        failedIndices={failedIndices}
+        failedBatches={failedBatches}
         label={`${task.name} 进度`}
       />
 
       <div className={styles.meta}>
-        <span>关键帧 {frames_kept}</span>
+        <span>已采样 {sampledFrames} 帧</span>
         <span>
           批次 {batches_done} / {batches_total || "—"}
         </span>
         <span>本次 Token {formatTokens(tokens)}</span>
+        {modelName && (
+          <span className={styles.model} title={`模型：${modelName}`}>
+            {modelName}
+          </span>
+        )}
+        {decoder && (
+          <span className={styles.decoder} title={`解码器：${decoder}`}>
+            {decoder}
+          </span>
+        )}
+        {estimatedCost !== undefined && (
+          <span className={styles.cost} title="按设置中的每百万 token 单价估算">
+            ≈ ¥{estimatedCost}
+          </span>
+        )}
         {resumed && <span className={styles.resumed}>已从第 {resumed_from} 批续接</span>}
       </div>
 
       {task.status === "partial" && (
         <p className={styles.warnLine}>
           失败 {task.failed_rows ?? 0} 行
-          {task.batch_errors ? ` · ${task.batch_errors} 批` : ""}，可续跑补齐
+          {failedBatches > 0 ? ` · ${failedBatches} 批` : ""}，可继续补齐
         </p>
       )}
 
@@ -163,13 +205,21 @@ export function TaskRow({
           </button>
         )}
         {isResumable(task.status) && (
-          <button type="button" className={styles.action} onClick={() => onResume?.(task.task_id)}>
+          <button
+            type="button"
+            className={
+              task.status === "partial"
+                ? `${styles.action} ${styles.resumePrimary}`
+                : styles.action
+            }
+            onClick={() => onResume?.(task.task_id)}
+          >
             {task.status === "error" ? (
               <RotateCcw size={12} aria-hidden="true" />
             ) : (
               <Play size={12} aria-hidden="true" />
             )}
-            继续
+            {task.status === "partial" ? "继续补齐" : "继续"}
           </button>
         )}
         {task.status === "done" && task.srt_path && (

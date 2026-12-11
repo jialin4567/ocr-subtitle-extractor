@@ -1,7 +1,7 @@
 //! 全局应用状态：设置、任务表、日志环形缓冲、串行队列信号量。
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -12,6 +12,117 @@ use crate::dto::{
 };
 
 pub const LOG_CAPACITY: usize = 2000;
+
+/// 便携模式标记文件（放在可执行文件同目录）。
+pub const PORTABLE_MARKER: &str = "portable";
+
+/// 任务缓存根目录解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheRoot {
+    pub path: PathBuf,
+    pub is_portable: bool,
+    pub is_custom: bool,
+}
+
+/// 规范化目录路径（尽量解析符号链接/相对段），用于 `cleaning_dirs` 精确匹配。
+pub fn normalize_dir_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = parent.canonicalize() {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// 系统安装目录不启用便携模式，避免把数据写进只读或受保护位置。
+pub fn is_system_install_dir(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let lower = dir.to_string_lossy().to_ascii_lowercase();
+        if lower.contains("program files") {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        if dir == Path::new("/usr") || dir.starts_with("/usr") {
+            return true;
+        }
+        if dir == Path::new("/opt") || dir.starts_with("/opt") {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(
+        ".ocr-write-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 便携模式：非系统安装目录，且存在 `portable` 标记或目录可写。
+pub fn is_portable_install(exe_dir: &Path) -> bool {
+    if is_system_install_dir(exe_dir) {
+        return false;
+    }
+    exe_dir.join(PORTABLE_MARKER).is_file() || dir_is_writable(exe_dir)
+}
+
+/// 解析任务缓存根目录：自定义目录优先，其次便携模式，最后系统应用数据目录。
+///
+/// `allow_portable` 在 `cargo test` 下由调用方传 false，防止污染项目目录。
+pub fn resolve_cache_root(
+    settings: &Settings,
+    exe_dir: &Path,
+    default_root: &Path,
+    allow_portable: bool,
+) -> CacheRoot {
+    if let Some(custom) = settings
+        .custom_cache_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return CacheRoot {
+            path: PathBuf::from(custom),
+            is_portable: false,
+            is_custom: true,
+        };
+    }
+    if allow_portable && is_portable_install(exe_dir) {
+        return CacheRoot {
+            path: exe_dir.join("data").join("tasks"),
+            is_portable: true,
+            is_custom: false,
+        };
+    }
+    CacheRoot {
+        path: default_root.to_path_buf(),
+        is_portable: false,
+        is_custom: false,
+    }
+}
 
 pub struct TaskEntry {
     pub info: TaskDto,
@@ -100,35 +211,63 @@ pub struct AppState {
     pub tasks: Mutex<HashMap<String, TaskEntry>>,
     pub logs: Mutex<LogBuffer>,
     pub config_path: PathBuf,
-    pub tasks_root: PathBuf,
+    /// 系统应用数据目录下的默认任务根目录。
+    pub default_tasks_root: PathBuf,
+    /// 可执行文件所在目录，用于便携模式判定。
+    pub exe_dir: PathBuf,
     /// 单任务/批量统一串行执行。
     pub queue: Arc<Semaphore>,
-    /// 当前正在执行的任务；`None` 表示空闲，可调度下一条等待任务。
-    pub active: Mutex<Option<String>>,
+    /// 当前正在执行的任务与执行序号；`None` 表示空闲，可调度下一条等待任务。
+    pub active: Mutex<Option<(String, u64)>>,
     /// 用户手动暂停后置为 false，阻止队列自动推进；继续/新任务开始时恢复。
     pub auto_advance: AtomicBool,
     /// 串行化 `save_settings` 的磁盘写入与内存更新，避免并发乱序。
     pub settings_save_lock: AsyncMutex<()>,
     /// 当前任务结束（`active` 清空）时通知删除等待者。
     pub inactive: Notify,
+    /// 正在执行缓存清理的任务目录集合（锁顺序始终位于 `active`、`tasks` 之后）。
+    cleaning_dirs: Mutex<HashSet<PathBuf>>,
     run_seq: AtomicU64,
 }
 
 impl AppState {
-    pub fn new(settings: Settings, config_path: PathBuf, tasks_root: PathBuf) -> Self {
+    pub fn new(
+        settings: Settings,
+        config_path: PathBuf,
+        default_tasks_root: PathBuf,
+        exe_dir: PathBuf,
+    ) -> Self {
         Self {
             settings: RwLock::new(settings),
             tasks: Mutex::new(HashMap::new()),
             logs: Mutex::new(LogBuffer::new(LOG_CAPACITY)),
             config_path,
-            tasks_root,
+            default_tasks_root,
+            exe_dir,
             queue: Arc::new(Semaphore::new(1)),
             active: Mutex::new(None),
             auto_advance: AtomicBool::new(true),
             settings_save_lock: AsyncMutex::new(()),
             inactive: Notify::new(),
+            cleaning_dirs: Mutex::new(HashSet::new()),
             run_seq: AtomicU64::new(1),
         }
+    }
+
+    /// 当前设置下解析出的缓存根目录（含便携/自定义标记）。
+    pub fn cache_root(&self) -> CacheRoot {
+        let settings = self.settings_snapshot();
+        resolve_cache_root(
+            &settings,
+            &self.exe_dir,
+            &self.default_tasks_root,
+            cfg!(not(test)),
+        )
+    }
+
+    /// 当前任务缓存根目录路径。任务目录在入队时固化，修改设置只影响新任务。
+    pub fn tasks_root(&self) -> PathBuf {
+        self.cache_root().path
     }
 
     fn next_run_id(&self) -> u64 {
@@ -136,7 +275,11 @@ impl AppState {
     }
 
     pub fn active_task(&self) -> Option<String> {
-        self.active.lock().unwrap().clone()
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(task_id, _)| task_id.clone())
     }
 
     /// 等待指定任务从 `active` 中清除；调用方应已请求取消。
@@ -162,7 +305,7 @@ impl AppState {
     pub fn clear_active(&self, task_id: &str) {
         let cleared = {
             let mut active = self.active.lock().unwrap();
-            if active.as_deref() == Some(task_id) {
+            if active.as_ref().map(|(id, _)| id.as_str()) == Some(task_id) {
                 *active = None;
                 true
             } else {
@@ -174,8 +317,31 @@ impl AppState {
         }
     }
 
+    /// 仅当 `active` 仍由同一次执行（`task_id` + `run_id`）持有时才清空，
+    /// 避免旧执行器收尾时清掉新执行器的认领，导致队列重复调度或卡死。
+    pub fn clear_active_if(&self, task_id: &str, run_id: u64) -> bool {
+        let cleared = {
+            let mut active = self.active.lock().unwrap();
+            if active
+                .as_ref()
+                .map(|(id, active_run)| id == task_id && *active_run == run_id)
+                == Some(true)
+            {
+                *active = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.inactive.notify_waiters();
+        }
+        cleared
+    }
+
     /// 队列调度：在允许自动推进且空闲时，单临界区认领下一条等待任务。
     ///
+    /// 跳过正处于缓存清理保护中的目录，避免认领到正在删除的任务目录。
     /// 返回 `(任务快照, run_id)`；`run_id` 用于丢弃旧执行器迟到的状态/进度写入。
     pub fn claim_next_waiting(&self) -> Option<(TaskDto, u64)> {
         if !self.auto_advance() {
@@ -186,9 +352,13 @@ impl AppState {
             return None;
         }
         let mut tasks = self.tasks.lock().unwrap();
+        let cleaning = self.cleaning_dirs.lock().unwrap();
         let task_id = tasks
             .values()
-            .filter(|e| e.info.status == TaskStatus::Waiting)
+            .filter(|e| {
+                e.info.status == TaskStatus::Waiting
+                    && !cleaning.contains(&normalize_dir_path(Path::new(&e.info.task_dir)))
+            })
             .map(|e| e.info.task_id.clone())
             .min()?;
         let entry = tasks.get_mut(&task_id)?;
@@ -196,8 +366,57 @@ impl AppState {
         entry.info.status = TaskStatus::Probing;
         let task = entry.info.clone();
         let run_id = entry.run_id;
-        *active = Some(task_id);
+        *active = Some((task_id, run_id));
         Some((task, run_id))
+    }
+
+    pub fn is_cleaning_dir(&self, dir: &Path) -> bool {
+        let norm = normalize_dir_path(dir);
+        self.cleaning_dirs.lock().unwrap().contains(&norm)
+    }
+
+    /// 原子登记待清理目录：在状态锁内排除 `waiting`/运行中/暂停中/部分失败/出错及 `active` 任务的目录，
+    /// 并将其余候选目录加入 `cleaning_dirs`（返回 RAII 守卫，结束或异常时自动移除）。
+    pub fn begin_cache_cleanup(&self, candidates: Vec<PathBuf>) -> CacheCleanupGuard<'_> {
+        let active = self.active.lock().unwrap();
+        let tasks = self.tasks.lock().unwrap();
+        let mut cleaning = self.cleaning_dirs.lock().unwrap();
+
+        let mut protected: HashSet<PathBuf> = tasks
+            .values()
+            .filter(|e| e.info.status != TaskStatus::Done)
+            .map(|e| normalize_dir_path(Path::new(&e.info.task_dir)))
+            .collect();
+        if let Some((active_id, _)) = active.as_ref() {
+            if let Some(entry) = tasks.get(active_id) {
+                protected.insert(normalize_dir_path(Path::new(&entry.info.task_dir)));
+            }
+        }
+
+        let mut claimed = Vec::new();
+        for dir in candidates {
+            let norm = normalize_dir_path(&dir);
+            if protected.contains(&norm) || cleaning.contains(&norm) {
+                continue;
+            }
+            cleaning.insert(norm.clone());
+            claimed.push((dir, norm));
+        }
+
+        CacheCleanupGuard {
+            state: self,
+            claimed,
+        }
+    }
+
+    pub fn finish_cache_cleanup(&self, norms: &[PathBuf]) {
+        if norms.is_empty() {
+            return;
+        }
+        let mut cleaning = self.cleaning_dirs.lock().unwrap();
+        for norm in norms {
+            cleaning.remove(norm);
+        }
     }
 
     pub fn settings_snapshot(&self) -> Settings {
@@ -234,6 +453,48 @@ impl AppState {
                 run_id,
             },
         );
+    }
+
+    /// 原子校验 `cleaning_dirs` 并插入新任务；若目录正在清理缓存则拒绝。
+    pub fn try_insert_task(&self, info: TaskDto, cancel: Arc<AtomicBool>) -> Result<(), IpcError> {
+        let norm = normalize_dir_path(Path::new(&info.task_dir));
+        let mut tasks = self.tasks.lock().unwrap();
+        let cleaning = self.cleaning_dirs.lock().unwrap();
+        if cleaning.contains(&norm) {
+            return Err(IpcError::new("config", "任务目录正在清理缓存，请稍后再试"));
+        }
+        let run_id = self.next_run_id();
+        tasks.insert(
+            info.task_id.clone(),
+            TaskEntry {
+                info,
+                cancel,
+                run_id,
+            },
+        );
+        Ok(())
+    }
+
+    /// 原子校验运行态与 `cleaning_dirs` 后把任务重新置为 `Waiting` 并分配新 `run_id`。
+    pub fn try_resume_task(&self, task_id: &str) -> Result<TaskDto, IpcError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let cleaning = self.cleaning_dirs.lock().unwrap();
+        let entry = tasks
+            .get_mut(task_id)
+            .ok_or_else(|| IpcError::new("config", "任务不存在"))?;
+        if entry.info.status.is_running() {
+            return Err(IpcError::new("config", "任务仍在运行"));
+        }
+        let norm = normalize_dir_path(Path::new(&entry.info.task_dir));
+        if cleaning.contains(&norm) {
+            return Err(IpcError::new("config", "任务目录正在清理缓存，请稍后再试"));
+        }
+        entry.info.status = TaskStatus::Waiting;
+        entry.info.error = None;
+        entry.info.resumable = false;
+        entry.cancel = Arc::new(AtomicBool::new(false));
+        entry.run_id = self.next_run_id();
+        Ok(entry.info.clone())
     }
 
     pub fn run_id(&self, task_id: &str) -> Option<u64> {
@@ -335,6 +596,10 @@ impl AppState {
             batches_total: report.batches_total,
             tokens: report.total_tokens,
             resumed_from: t.progress.resumed_from,
+            failed_batches: report.batch_errors,
+            failed_batch_indices: report.failed_batch_indices.clone(),
+            model: t.progress.model.clone(),
+            decoder: t.progress.decoder.clone(),
         };
         t.srt_path = report.output.clone();
         t.subtitle_count = Some(report.segments_exported);
@@ -384,6 +649,25 @@ impl AppState {
     }
 }
 
+/// 缓存清理 RAII 守卫：持有已登记的待清理目录，离开作用域时无论成功/失败/panic 均移出 `cleaning_dirs`。
+pub struct CacheCleanupGuard<'a> {
+    state: &'a AppState,
+    claimed: Vec<(PathBuf, PathBuf)>,
+}
+
+impl CacheCleanupGuard<'_> {
+    pub fn dirs(&self) -> impl Iterator<Item = &Path> {
+        self.claimed.iter().map(|(raw, _)| raw.as_path())
+    }
+}
+
+impl Drop for CacheCleanupGuard<'_> {
+    fn drop(&mut self) {
+        let norms: Vec<PathBuf> = self.claimed.iter().map(|(_, norm)| norm.clone()).collect();
+        self.state.finish_cache_cleanup(&norms);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +688,7 @@ mod tests {
             Settings::default(),
             PathBuf::from("/tmp/settings.json"),
             PathBuf::from("/tmp/tasks"),
+            PathBuf::from("/tmp/ocr-exe"),
         )
     }
 
@@ -503,6 +788,28 @@ mod tests {
     }
 
     #[test]
+    fn stale_run_cannot_clear_newer_active_claim() {
+        let st = state();
+        st.insert_task(task("t1"), Arc::new(AtomicBool::new(false)));
+        let (_, run1) = st.claim_next_waiting().expect("首次认领");
+        // 正常收尾：旧执行器释放自己的认领。
+        assert!(st.clear_active_if("t1", run1));
+        assert!(st.active_task().is_none());
+
+        // 模拟暂停后继续：重新插入并认领，产生新的 run_id。
+        let mut resumed = st.task("t1").unwrap();
+        resumed.status = TaskStatus::Waiting;
+        st.insert_task(resumed, Arc::new(AtomicBool::new(false)));
+        let (_, run2) = st.claim_next_waiting().expect("继续后重新认领");
+        assert_ne!(run1, run2);
+
+        // 旧执行器迟到收尾不得清掉新认领。
+        assert!(!st.clear_active_if("t1", run1));
+        assert_eq!(st.active_task().as_deref(), Some("t1"));
+        assert!(st.clear_active_if("t1", run2));
+    }
+
+    #[test]
     fn report_maps_to_paused_partial_or_done() {
         let st = state();
         for id in ["p", "part", "done"] {
@@ -530,6 +837,7 @@ mod tests {
             task_dir: "/tmp/tasks/p".into(),
             cancelled: true,
             batch_errors: 0,
+            failed_batch_indices: Vec::new(),
         };
         st.finish_with_report("p", base.clone());
         assert_eq!(st.task("p").unwrap().status, TaskStatus::Paused);
@@ -615,5 +923,155 @@ mod tests {
         // 当前 run 可以正常写入。
         assert!(st.finish_with_report_if("t1", new_run, report(1, 2, 3)));
         assert_eq!(st.task("t1").unwrap().status, TaskStatus::Done);
+    }
+
+    fn cache_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-state-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn portable_detection_uses_marker_or_writable_non_system_dir() {
+        let dir = cache_temp_dir("portable");
+        assert!(is_portable_install(&dir), "可写的普通目录应视为便携");
+        std::fs::write(dir.join(PORTABLE_MARKER), b"").unwrap();
+        assert!(is_portable_install(&dir));
+        // 系统安装目录一律不启用便携模式。
+        assert!(!is_system_install_dir(&dir));
+        #[cfg(unix)]
+        {
+            assert!(is_system_install_dir(Path::new("/usr")));
+            assert!(is_system_install_dir(Path::new("/usr/bin")));
+            assert!(is_system_install_dir(Path::new("/opt/app")));
+            assert!(!is_portable_install(Path::new("/usr")));
+        }
+        #[cfg(windows)]
+        {
+            assert!(is_system_install_dir(Path::new(r"C:\Program Files\OcrApp")));
+            assert!(is_system_install_dir(Path::new(
+                r"C:\Program Files (x86)\OcrApp"
+            )));
+            assert!(!is_portable_install(Path::new(r"C:\Program Files\OcrApp")));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_root_prefers_custom_then_portable_then_default() {
+        let exe = cache_temp_dir("exe");
+        std::fs::write(exe.join(PORTABLE_MARKER), b"").unwrap();
+        let default = PathBuf::from("/default/tasks");
+
+        let mut settings = Settings::default();
+        let root = resolve_cache_root(&settings, &exe, &default, true);
+        assert!(root.is_portable);
+        assert!(!root.is_custom);
+        assert_eq!(root.path, exe.join("data").join("tasks"));
+
+        settings.custom_cache_dir = Some("  /my/cache  ".into());
+        let root = resolve_cache_root(&settings, &exe, &default, true);
+        assert!(root.is_custom);
+        assert!(!root.is_portable);
+        assert_eq!(root.path, PathBuf::from("/my/cache"));
+
+        // 测试模式禁止便携探测，必须回退默认目录。
+        settings.custom_cache_dir = None;
+        let root = resolve_cache_root(&settings, &exe, &default, false);
+        assert!(!root.is_portable);
+        assert_eq!(root.path, default);
+        let _ = std::fs::remove_dir_all(&exe);
+    }
+
+    #[test]
+    fn report_carries_failed_batch_indices_into_progress() {
+        let st = state();
+        st.insert_task(task("t1"), Arc::new(AtomicBool::new(false)));
+        let mut report = report(0, 8, 10);
+        report.batch_errors = 2;
+        report.failed_batch_indices = vec![3, 7];
+        st.finish_with_report("t1", report);
+        let info = st.task("t1").unwrap();
+        assert_eq!(info.progress.failed_batches, 2);
+        assert_eq!(info.progress.failed_batch_indices, vec![3, 7]);
+        assert_eq!(info.status, TaskStatus::Partial);
+    }
+
+    #[test]
+    fn cache_cleanup_protects_non_done_tasks_and_blocks_start_resume_claim() {
+        let root = cache_temp_dir("cleanup-lock");
+        let dir_done = root.join("done");
+        let dir_wait = root.join("waiting");
+        let dir_run = root.join("running");
+        let dir_pause = root.join("paused");
+        for d in [&dir_done, &dir_wait, &dir_run, &dir_pause] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let st = state();
+        let make_task = |id: &str, dir: &Path, status: TaskStatus| TaskDto {
+            task_id: id.into(),
+            status,
+            task_dir: dir.display().to_string(),
+            ..task(id)
+        };
+        st.insert_task(
+            make_task("done", &dir_done, TaskStatus::Done),
+            Arc::new(AtomicBool::new(false)),
+        );
+        st.insert_task(
+            make_task("wait", &dir_wait, TaskStatus::Waiting),
+            Arc::new(AtomicBool::new(false)),
+        );
+        st.insert_task(
+            make_task("run", &dir_run, TaskStatus::Recognizing),
+            Arc::new(AtomicBool::new(false)),
+        );
+        st.insert_task(
+            make_task("pause", &dir_pause, TaskStatus::Paused),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        {
+            let guard = st.begin_cache_cleanup(vec![
+                dir_done.clone(),
+                dir_wait.clone(),
+                dir_run.clone(),
+                dir_pause.clone(),
+            ]);
+            let claimed: Vec<PathBuf> = guard.dirs().map(|p| p.to_path_buf()).collect();
+            assert_eq!(claimed, vec![dir_done.clone()]);
+
+            // 清理期间：`done` 目录已被登记为 cleaning_dirs，禁止启动/续跑/认领。
+            assert!(st.is_cleaning_dir(&dir_done));
+            assert!(!st.is_cleaning_dir(&dir_wait));
+            assert!(st.try_resume_task("done").is_err());
+
+            let conflict = make_task("new-on-cleaning", &dir_done, TaskStatus::Waiting);
+            assert!(st
+                .try_insert_task(conflict, Arc::new(AtomicBool::new(false)))
+                .is_err());
+
+            // 若某个 Waiting 任务恰好指向正清理目录，claim_next_waiting 也不得认领它。
+            st.update_task("done", |t| t.status = TaskStatus::Waiting);
+            let (claimed_task, _) = st
+                .claim_next_waiting()
+                .expect("应跳过 cleaning 目录并认领 wait");
+            assert_eq!(claimed_task.task_id, "wait");
+            st.clear_active("wait");
+        }
+
+        // 离开作用域（Guard Drop）后，cleaning_dirs 自动清空，允许后续操作。
+        assert!(!st.is_cleaning_dir(&dir_done));
+        assert!(st.try_resume_task("done").is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

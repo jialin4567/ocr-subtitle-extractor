@@ -46,3 +46,36 @@ export function firstMissingApiField(api: ApiSettings): "base_url" | "model" | "
   const errors = validateApi(api);
   return (["base_url", "model", "api_key"] as const).find((key) => errors[key]);
 }
+
+export interface ExtraBodyParseResult {
+  value?: Record<string, unknown>;
+  error?: string;
+}
+
+/**
+ * 解析 extra_body JSON 输入：
+ * - 留空 → `value: undefined`（保存时置空）；
+ * - 合法 JSON 对象 → 原样返回；
+ * - 数组/字符串/null/语法错误 → 返回可读错误，避免把脏数据发给后端。
+ */
+export function parseExtraBody(input: string): ExtraBodyParseResult {
+  const text = input.trim();
+  if (!text) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { error: `JSON 解析失败：${message}` };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { error: 'extra_body 必须是 JSON 对象，例如 {"enable_thinking": false}' };
+  }
+  return { value: parsed as Record<string, unknown> };
+}
+
+/** settings.extra_body → 输入框文本；空对象/缺省时显示为空。 */
+export function formatExtraBody(value?: Record<string, unknown>): string {
+  if (!value || Object.keys(value).length === 0) return "";
+  return JSON.stringify(value, null, 2);
+}

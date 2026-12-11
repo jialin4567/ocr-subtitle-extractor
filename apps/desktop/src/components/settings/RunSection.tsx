@@ -16,6 +16,15 @@ function errorText(err: unknown): string {
   return String(e?.message ?? err);
 }
 
+/** 采样间隔 ↔ 底层 fps（1~5）的直观映射；0.2s = 5fps，1s = 1fps。 */
+const SAMPLE_INTERVALS: { value: string; label: string }[] = [
+  { value: "1", label: "1s" },
+  { value: "2", label: "0.5s" },
+  { value: "3", label: "0.33s" },
+  { value: "4", label: "0.25s" },
+  { value: "5", label: "0.2s" },
+];
+
 export function RunSection() {
   const settings = useSettings((s) => s.settings);
   const setRun = useSettings((s) => s.setRun);
@@ -78,6 +87,28 @@ export function RunSection() {
           ]}
           onChange={(mode) => setRun({ mode })}
         />
+      </div>
+
+      <div className={styles.stack}>
+        <div className={styles.row}>
+          <span className={styles.rowLabel}>采样间隔</span>
+          <span className={styles.rowHint}>
+            当前每秒 {settings.run.fps} 帧
+          </span>
+        </div>
+        <Segmented<string>
+          label="采样间隔"
+          value={String(settings.run.fps)}
+          options={SAMPLE_INTERVALS.map((item) => ({
+            value: item.value,
+            label: item.label,
+            title: `每 ${item.label} 采样 1 帧（${item.value} fps）`,
+          }))}
+          onChange={(value) => setRun({ fps: Number(value) })}
+        />
+        <p className={styles.note}>
+          底层按 <code>settings.run.fps</code> 保存（1~5 fps）；如 2 fps 即每 0.5 秒采样 1 帧。
+        </p>
       </div>
 
       <div className={styles.divider} />

@@ -30,6 +30,15 @@
   flex: 1;
 }
 
+/* 环境/硬件检测状态色：就绪绿色，异常橙色。 */
+.bar .envOk {
+  color: var(--ok);
+}
+
+.bar .envBad {
+  color: var(--warn);
+}
+
 @media (max-width: 820px) {
   .brand {
     display: none;

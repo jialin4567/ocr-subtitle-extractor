@@ -52,6 +52,12 @@ pub struct ApiArgs {
     /// 关闭 response_format=json_object（中转站不支持时使用）
     #[arg(long)]
     pub no_json_object: bool,
+    /// 允许模型保留思考/推理输出（默认关闭，避免额外 token 与延迟）
+    #[arg(long)]
+    pub allow_thinking: bool,
+    /// 合并到请求体顶层的额外 JSON 对象（如 '{"top_k":1}'）
+    #[arg(long, value_name = "JSON")]
+    pub extra_body: Option<String>,
 }
 
 impl std::fmt::Debug for ApiArgs {
@@ -63,6 +69,8 @@ impl std::fmt::Debug for ApiArgs {
             .field("concurrency", &self.concurrency)
             .field("timeout", &self.timeout)
             .field("no_json_object", &self.no_json_object)
+            .field("allow_thinking", &self.allow_thinking)
+            .field("extra_body", &self.extra_body)
             .finish()
     }
 }

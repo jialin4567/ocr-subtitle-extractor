@@ -3,7 +3,7 @@ import { Copy, Eye, EyeOff } from "lucide-react";
 
 import { copyText } from "../../lib/clipboard";
 import { maskKey } from "../../lib/mask";
-import { firstMissingApiField, validateApi } from "../../lib/settings";
+import { formatExtraBody, firstMissingApiField, parseExtraBody, validateApi } from "../../lib/settings";
 import { testConnection } from "../../ipc/commands";
 import type { IpcError } from "../../ipc/types";
 import { useProject } from "../../store/useProject";
@@ -23,13 +23,29 @@ interface TestState {
 export function ApiSection() {
   const api = useSettings((s) => s.settings.api);
   const mode = useSettings((s) => s.settings.run.mode);
+  const cost = useSettings((s) => s.settings.cost_per_million_tokens);
   const setApi = useSettings((s) => s.setApi);
+  const setCostPerMillionTokens = useSettings((s) => s.setCostPerMillionTokens);
   const preview = useProject((s) => s.preview);
   const [showKey, setShowKey] = useState(false);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<TestState | null>(null);
+  const [extraBody, setExtraBody] = useState(() => formatExtraBody(api.extra_body));
+  const [extraBodyError, setExtraBodyError] = useState<string | undefined>();
 
   const errors = validateApi(api);
+
+  const commitExtraBody = () => {
+    const parsed = parseExtraBody(extraBody);
+    if (parsed.error) {
+      setExtraBodyError(parsed.error);
+      return;
+    }
+    setExtraBodyError(undefined);
+    // 保存前统一格式；留空时把字段置为 undefined。
+    setExtraBody(formatExtraBody(parsed.value));
+    setApi({ extra_body: parsed.value });
+  };
 
   const runTest = async () => {
     const missing = firstMissingApiField(api);
@@ -149,6 +165,66 @@ export function ApiSection() {
           onChange={(json_object) => setApi({ json_object })}
         />
       </div>
+
+      <div className={styles.row}>
+        <span className={styles.rowLabel}>
+          关闭思考模式
+          <span className={styles.rowHint}> · 推荐</span>
+        </span>
+        <Switch
+          label="关闭思考模式（推荐）"
+          checked={api.disable_thinking}
+          onChange={(disable_thinking) => setApi({ disable_thinking })}
+        />
+      </div>
+      <p className={styles.note}>
+        千问/百炼会自动注入 <code>enable_thinking: false</code>，降低耗时与 Token 消耗。
+      </p>
+
+      <Field
+        label="自定义额外参数（extra_body JSON）"
+        htmlFor="settings-extra-body"
+        hint='可选，例如 {"enable_thinking": false}；留空表示不发送'
+        error={extraBodyError}
+      >
+        <textarea
+          id="settings-extra-body"
+          className={styles.textarea}
+          value={extraBody}
+          placeholder='{"enable_thinking": false}'
+          spellCheck={false}
+          onChange={(event) => {
+            setExtraBody(event.target.value);
+            if (extraBodyError) setExtraBodyError(undefined);
+          }}
+          onBlur={commitExtraBody}
+        />
+      </Field>
+
+      <Field
+        label="每百万 Token 单价（元）"
+        htmlFor="settings-cost"
+        hint="留空不显示费用；填写后任务队列会自动估算花费"
+      >
+        <input
+          id="settings-cost"
+          className={styles.number}
+          type="number"
+          min={0}
+          step={0.1}
+          placeholder="例如 2"
+          value={cost ?? ""}
+          onChange={(event) => {
+            const raw = event.target.value.trim();
+            if (!raw) {
+              setCostPerMillionTokens(undefined);
+              return;
+            }
+            const value = Number(raw);
+            if (Number.isFinite(value) && value >= 0) setCostPerMillionTokens(value);
+          }}
+        />
+      </Field>
 
       <div className={styles.inline}>
         <Button size="sm" variant="secondary" loading={testing} onClick={() => void runTest()}>

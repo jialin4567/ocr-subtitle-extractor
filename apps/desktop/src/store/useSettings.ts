@@ -12,6 +12,7 @@ export const DEFAULT_SETTINGS: Settings = {
     concurrency: 4,
     timeout_secs: 120,
     json_object: true,
+    disable_thinking: true,
   },
   run: {
     fps: 2,
@@ -28,6 +29,7 @@ export const DEFAULT_SETTINGS: Settings = {
   },
   appearance: "system",
   output_policy: "video_dir",
+  auto_clean_frames: false,
 };
 
 interface SettingsState {
@@ -45,6 +47,12 @@ interface SettingsState {
   setAppearance: (appearance: Settings["appearance"]) => void;
   setOutputPolicy: (policy: Settings["output_policy"]) => void;
   setFfmpegPaths: (paths: { ffmpeg_path?: string; ffprobe_path?: string }) => void;
+  /** 自定义任务缓存根目录；传 undefined/空字符串回退便携或系统目录。 */
+  setCustomCacheDir: (dir?: string) => void;
+  /** 任务成功后是否自动清理 frames/。 */
+  setAutoCleanFrames: (enabled: boolean) => void;
+  /** 每百万 token 价格（元）；传 undefined 隐藏预估费用。 */
+  setCostPerMillionTokens: (price?: number) => void;
   resetRun: () => void;
 }
 
@@ -52,6 +60,13 @@ const SAVE_DEBOUNCE_MS = 300;
 
 function signature(settings: Settings): string {
   return JSON.stringify(settings);
+}
+
+/** 过滤 undefined 字段，避免旧配置/测试 mock 的空值覆盖默认值。 */
+function definedFields<T extends object>(value: T): Partial<T> {
+  return Object.fromEntries(
+    Object.entries(value).filter(([, v]) => v !== undefined),
+  ) as Partial<T>;
 }
 
 function hasRunErrors(settings: Settings): boolean {
@@ -116,7 +131,15 @@ export const useSettings = create<SettingsState>((set, get) => {
     saving: false,
     load: async () => {
       try {
-        const settings = await ipc.loadSettings();
+        const loaded = await ipc.loadSettings();
+        // 旧版本配置缺省新字段时用默认值补齐（如 disable_thinking 默认开启）。
+        const settings: Settings = {
+          ...DEFAULT_SETTINGS,
+          ...definedFields(loaded),
+          api: { ...DEFAULT_SETTINGS.api, ...definedFields(loaded.api) },
+          run: { ...DEFAULT_SETTINGS.run, ...definedFields(loaded.run) },
+          export: { ...DEFAULT_SETTINGS.export, ...definedFields(loaded.export) },
+        };
         lastSaved = signature(settings);
         set({ settings, loaded: true, error: undefined });
       } catch (err) {
@@ -159,6 +182,31 @@ export const useSettings = create<SettingsState>((set, get) => {
     },
     setFfmpegPaths: (paths) => {
       set((s) => ({ settings: { ...s.settings, ...paths } }));
+      scheduleSave();
+    },
+    setCustomCacheDir: (custom_cache_dir) => {
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          custom_cache_dir: custom_cache_dir?.trim() ? custom_cache_dir : undefined,
+        },
+      }));
+      scheduleSave();
+    },
+    setAutoCleanFrames: (auto_clean_frames) => {
+      set((s) => ({ settings: { ...s.settings, auto_clean_frames } }));
+      scheduleSave();
+    },
+    setCostPerMillionTokens: (cost_per_million_tokens) => {
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          cost_per_million_tokens:
+            cost_per_million_tokens !== undefined && Number.isFinite(cost_per_million_tokens)
+              ? cost_per_million_tokens
+              : undefined,
+        },
+      }));
       scheduleSave();
     },
     resetRun: () => {

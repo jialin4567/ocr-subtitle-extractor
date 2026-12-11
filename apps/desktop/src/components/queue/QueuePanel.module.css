@@ -26,6 +26,7 @@
 }
 
 .count {
+  margin-left: var(--sp-1);
   min-width: 18px;
   padding: 0 var(--sp-1);
   border-radius: 999px;

@@ -274,8 +274,33 @@ pub fn render_sprite(rows: &[SpriteRow], cfg: &StitchConfig) -> Result<SpriteInf
         .iter()
         .map(|r| scale_row(&r.image, content_w))
         .collect::<Result<_>>()?;
+    render_scaled(&scaled, cfg)
+}
 
-    let sep_total = cfg.separator_px * (rows.len().saturating_sub(1)) as u32;
+/// 单帧拼图（预览试识别用）：内存 JPEG → 与批量拼图完全一致的编号/缩放布局。
+///
+/// 不落盘，直接返回 JPEG 字节，避免污染任务目录。
+pub fn render_single_jpeg(jpeg: &[u8], cfg: &StitchConfig) -> Result<SpriteInfo> {
+    cfg.validate()?;
+    let img = image::load_from_memory(jpeg)
+        .map_err(|e| OcrError::Media(format!("读取预览帧失败：{e}")))?
+        .to_rgb8();
+    if img.width() == 0 || img.height() == 0 {
+        return Err(OcrError::Media("预览帧尺寸非法".into()));
+    }
+    let content_w = cfg.content_width();
+    let new_h = ((img.height() as f64 * content_w as f64) / img.width() as f64).round() as u32;
+    let scaled = image::imageops::resize(
+        &img,
+        content_w,
+        new_h.max(2),
+        image::imageops::FilterType::Triangle,
+    );
+    render_scaled(&[scaled], cfg)
+}
+
+fn render_scaled(scaled: &[RgbImage], cfg: &StitchConfig) -> Result<SpriteInfo> {
+    let sep_total = cfg.separator_px * (scaled.len().saturating_sub(1)) as u32;
     let total_h: u32 = scaled.iter().map(|i| i.height()).sum::<u32>() + sep_total;
     let mut canvas = RgbImage::from_pixel(cfg.width, total_h.max(1), Rgb([0, 0, 0]));
 
@@ -299,7 +324,7 @@ pub fn render_sprite(rows: &[SpriteRow], cfg: &StitchConfig) -> Result<SpriteInf
             y,
             cfg.label_width,
             row_h,
-            &label_for(index + 1, rows.len()),
+            &label_for(index + 1, scaled.len()),
             Rgb([255, 255, 255]),
         );
         y += row_h;
@@ -329,7 +354,7 @@ pub fn render_sprite(rows: &[SpriteRow], cfg: &StitchConfig) -> Result<SpriteInf
         jpeg,
         width: canvas.width(),
         height: canvas.height(),
-        rows: rows.len(),
+        rows: scaled.len(),
         quality: cfg.jpeg_quality,
     })
 }

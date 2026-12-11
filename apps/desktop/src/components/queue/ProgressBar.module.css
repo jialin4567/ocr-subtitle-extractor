@@ -18,6 +18,17 @@
   transition: width var(--motion-slow) var(--ease);
 }
 
+/* 失败批次按位置叠加橙色段，成功部分仍为蓝色。 */
+.failed {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 2px;
+  border-radius: 999px;
+  background: var(--warn);
+  box-shadow: 0 0 0 1px var(--bg-surface);
+}
+
 .track[data-indeterminate] .indeterminate {
   display: block;
   width: 40%;

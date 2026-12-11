@@ -97,6 +97,28 @@
   font-variant-numeric: tabular-nums;
 }
 
+.model {
+  min-width: 0;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-1);
+}
+
+.decoder {
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-sm);
+  background: var(--bg-hover);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+}
+
+.cost {
+  color: var(--text-1);
+}
+
 .resumed {
   color: var(--accent);
 }
@@ -162,6 +184,19 @@
 
 .action:hover {
   background: var(--bg-hover);
+}
+
+/* 部分失败：把「继续补齐」提升为橙色主操作，和顶部「开始提取」明显区分。 */
+.resumePrimary {
+  border-color: var(--warn);
+  background: var(--warn);
+  color: var(--bg-surface);
+  font-weight: var(--fw-title);
+}
+
+.resumePrimary:hover {
+  background: var(--warn);
+  filter: brightness(1.08);
 }
 
 .iconAction {

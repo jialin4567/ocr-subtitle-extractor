@@ -23,6 +23,18 @@ describe("ProgressBar 断点进度", () => {
     expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuetext", "正在抽帧");
   });
 
+  it("失败批次按位置渲染橙色分段，并写入无障碍文本", () => {
+    render(<ProgressBar done={12} total={18} failedIndices={[4, 9]} />);
+    const failed = screen.getAllByTestId("progress-failed");
+    expect(failed).toHaveLength(2);
+    expect(failed.map((node) => node.getAttribute("data-batch-index"))).toEqual(["4", "9"]);
+    expect(Number.parseFloat(failed[0].style.left)).toBeCloseTo(22.222, 2);
+    expect(screen.getByRole("progressbar")).toHaveAttribute(
+      "aria-valuetext",
+      "12 / 18 批，66.7%，2 批失败",
+    );
+  });
+
   it("百分比夹紧在 0~100", () => {
     expect(progressPercent(0, 18)).toBe(0);
     expect(progressPercent(18, 18)).toBe(100);

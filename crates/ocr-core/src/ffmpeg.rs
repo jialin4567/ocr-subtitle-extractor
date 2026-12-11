@@ -329,18 +329,25 @@ pub enum HwAccel {
     VideoToolbox,
     D3d11va,
     Cuda,
+    Qsv,
     None,
 }
 
 impl HwAccel {
-    /// macOS 优先 videotoolbox，Windows 优先 d3d11va（可选 cuda），其余 CPU。
+    /// macOS 优先 videotoolbox；Windows 按 `cuda → d3d11va → qsv → cpu` 依次尝试；
+    /// 其余平台直接 CPU 解码。
     pub fn preferred() -> Self {
+        Self::candidates().first().copied().unwrap_or(HwAccel::None)
+    }
+
+    /// 当前平台允许的候选解码器（最后一个必为 CPU 兜底）。
+    pub fn candidates() -> Vec<HwAccel> {
         if cfg!(target_os = "macos") {
-            HwAccel::VideoToolbox
+            vec![HwAccel::VideoToolbox, HwAccel::None]
         } else if cfg!(windows) {
-            HwAccel::D3d11va
+            vec![HwAccel::Cuda, HwAccel::D3d11va, HwAccel::Qsv, HwAccel::None]
         } else {
-            HwAccel::None
+            vec![HwAccel::None]
         }
     }
 
@@ -349,6 +356,7 @@ impl HwAccel {
             HwAccel::VideoToolbox => "videotoolbox",
             HwAccel::D3d11va => "d3d11va",
             HwAccel::Cuda => "cuda",
+            HwAccel::Qsv => "qsv",
             HwAccel::Auto | HwAccel::None => "cpu",
         }
     }
@@ -358,6 +366,7 @@ impl HwAccel {
             HwAccel::VideoToolbox => Some("videotoolbox"),
             HwAccel::D3d11va => Some("d3d11va"),
             HwAccel::Cuda => Some("cuda"),
+            HwAccel::Qsv => Some("qsv"),
             HwAccel::Auto | HwAccel::None => None,
         }
     }
@@ -470,6 +479,10 @@ pub struct FrameReader {
     stderr_thread: Option<JoinHandle<String>>,
     spec: FramePipeSpec,
     hwaccel: HwAccel,
+    /// 调用方请求的解码器（可能是平台首选，最终可能已回退 CPU）。
+    requested: HwAccel,
+    /// 回退到当前解码器前最后一个失败原因（用于日志）。
+    fallback_reason: Option<String>,
     next_index: u64,
     pending: Option<Vec<u8>>,
     /// 输入流已到 EOF（不一定正常退出）。
@@ -479,52 +492,68 @@ pub struct FrameReader {
 }
 
 impl FrameReader {
-    /// 尝试硬解，初始化/首帧失败时静默回退 CPU 并 `warn` 记录。
+    /// 依次尝试候选解码器，初始化/首帧失败时回退下一个（最终 CPU），
+    /// 并记录回退原因供上层日志与任务状态展示。
     pub fn open(tools: &FfmpegTools, spec: &FramePipeSpec) -> Result<Self> {
-        let preferred = match spec.hwaccel {
-            HwAccel::Auto => HwAccel::preferred(),
-            hw => hw,
+        // 平台首选（Auto 或首选值）走完整候选链；显式指定其他解码器则只回退 CPU。
+        let platform_preferred = HwAccel::preferred();
+        let candidates = match spec.hwaccel {
+            HwAccel::Auto => HwAccel::candidates(),
+            hw if hw == platform_preferred => HwAccel::candidates(),
+            hw => {
+                let mut list = vec![hw];
+                if hw != HwAccel::None {
+                    list.push(HwAccel::None);
+                }
+                list
+            }
         };
-        let mut candidates = vec![preferred];
-        if preferred != HwAccel::None {
-            candidates.push(HwAccel::None);
-        }
+        let requested = spec.hwaccel;
 
         let mut last_err: Option<OcrError> = None;
         for (attempt, hw) in candidates.iter().enumerate() {
             let mut attempt_spec = spec.clone();
             attempt_spec.hwaccel = *hw;
             match Self::spawn(tools, &attempt_spec) {
-                Ok(mut reader) => match reader.read_raw_frame() {
-                    Ok(Some(first)) => {
-                        reader.pending = Some(first);
-                        if attempt > 0 {
-                            tracing::warn!(
-                                from = preferred.label(),
-                                to = "cpu",
-                                "硬解不可用，已回退纯 CPU 解码"
-                            );
+                Ok(mut reader) => {
+                    reader.requested = requested;
+                    match reader.read_raw_frame() {
+                        Ok(Some(first)) => {
+                            reader.pending = Some(first);
+                            if attempt > 0 {
+                                let reason = last_err.take().map(|e| e.to_string());
+                                tracing::warn!(
+                                    requested = requested.label(),
+                                    actual = hw.label(),
+                                    reason = reason.as_deref().unwrap_or(""),
+                                    "硬解不可用，已回退解码器"
+                                );
+                                reader.fallback_reason = reason;
+                            }
+                            return Ok(reader);
                         }
-                        return Ok(reader);
+                        Ok(None) => {
+                            let detail = reader.drain_stderr_after_exit();
+                            last_err = Some(OcrError::Media(format!(
+                                "解码器 {} 未产生任何帧{detail}",
+                                hw.label()
+                            )));
+                        }
+                        Err(e) => {
+                            let detail = reader.drain_stderr_after_exit();
+                            last_err = Some(match e {
+                                OcrError::Media(m) => OcrError::Media(format!("{m}{detail}")),
+                                other => other,
+                            });
+                        }
                     }
-                    Ok(None) => {
-                        let detail = reader.drain_stderr_after_exit();
-                        last_err = Some(OcrError::Media(format!("抽帧管道未产生任何帧{detail}")));
-                    }
-                    Err(e) => {
-                        let detail = reader.drain_stderr_after_exit();
-                        last_err = Some(match e {
-                            OcrError::Media(m) => OcrError::Media(format!("{m}{detail}")),
-                            other => other,
-                        });
-                    }
-                },
+                }
                 Err(e) => last_err = Some(e),
             }
             if *hw == HwAccel::None {
                 break;
             }
-            tracing::warn!(hwaccel = hw.label(), "硬解抽帧失败，尝试回退 CPU");
+            tracing::warn!(hwaccel = hw.label(), "硬解抽帧失败，尝试下一个候选解码器");
         }
         Err(last_err.unwrap_or_else(|| OcrError::Media("抽帧管道启动失败".into())))
     }
@@ -555,6 +584,8 @@ impl FrameReader {
             stderr_thread,
             spec: spec.clone(),
             hwaccel: spec.hwaccel,
+            requested: spec.hwaccel,
+            fallback_reason: None,
             next_index: 0,
             pending: None,
             eof: false,
@@ -564,6 +595,16 @@ impl FrameReader {
 
     pub fn hwaccel(&self) -> HwAccel {
         self.hwaccel
+    }
+
+    /// 调用方请求的解码器（未回退前），用于日志展示探测与回退关系。
+    pub fn requested_hwaccel(&self) -> HwAccel {
+        self.requested
+    }
+
+    /// 回退到当前解码器前的失败原因（未回退时为 `None`）。
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback_reason.as_deref()
     }
 
     fn read_raw_frame(&mut self) -> Result<Option<Vec<u8>>> {

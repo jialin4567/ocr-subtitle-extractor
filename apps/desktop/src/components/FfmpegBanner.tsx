@@ -1,15 +1,18 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { AlertTriangle, Download, FolderSearch, RefreshCw } from "lucide-react";
+import { AlertTriangle, Copy, Download, FolderSearch, RefreshCw } from "lucide-react";
 
 import { isTauriRuntime } from "../ipc/commands";
+import { copyText } from "../lib/clipboard";
 import { useProject } from "../store/useProject";
 import { useSettings } from "../store/useSettings";
 import { toast } from "../store/useToast";
 import { Button } from "./ui/Button";
 import styles from "./FfmpegBanner.module.css";
 
-const DOWNLOAD_URL = "https://ffmpeg.org/download.html";
+/** Windows 推荐下载（gyan.dev 提供现成 ffmpeg/ffprobe 构建）。 */
+const DOWNLOAD_URL = "https://www.gyan.dev/ffmpeg/builds/";
+const WINGET_CMD = "winget install Gyan.FFmpeg";
 
 function errorText(err: unknown): string {
   const e = err as { message?: string; hint?: string };
@@ -76,19 +79,34 @@ export function FfmpegBanner() {
     }
   };
 
+  const copyWinget = async () => {
+    const ok = await copyText(WINGET_CMD);
+    if (ok) toast.success("已复制安装命令", WINGET_CMD);
+    else toast.error("复制失败", "请手动选择命令复制");
+  };
+
   return (
     <div className={styles.banner} role="alert">
       <AlertTriangle size={15} className={styles.icon} aria-hidden="true" />
       <div className={styles.text}>
         <strong className={styles.title}>未检测到 FFmpeg，请先安装后继续</strong>
         <span className={styles.detail} title={ffmpeg?.version}>
-          导入视频与开始提取已暂时禁用。macOS 可执行 <code>brew install ffmpeg</code>；Windows 解压后选择
-          ffmpeg.exe。
+          导入视频与开始提取已暂时禁用。Windows 推荐从 gyan.dev 下载解压后选择 ffmpeg.exe；macOS 可执行{" "}
+          <code>brew install ffmpeg</code>。
         </span>
+        <code className={styles.cmd}>{WINGET_CMD}</code>
       </div>
       <div className={styles.actions}>
         <Button size="sm" variant="ghost" icon={<Download size={13} aria-hidden="true" />} onClick={openGuide}>
           下载指引
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          icon={<Copy size={13} aria-hidden="true" />}
+          onClick={() => void copyWinget()}
+        >
+          复制 winget 命令
         </Button>
         <Button
           size="sm"

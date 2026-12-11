@@ -9,6 +9,10 @@ export interface ProgressBarProps {
   total: number;
   indeterminate?: boolean;
   label?: string;
+  /** 失败批次 0-based 索引；优先按真实位置标橙。 */
+  failedIndices?: number[];
+  /** 没有索引时的失败批次数，用于回退估算橙色段位置。 */
+  failedBatches?: number;
 }
 
 export function progressPercent(done: number, total: number): number {
@@ -17,12 +21,47 @@ export function progressPercent(done: number, total: number): number {
 }
 
 /**
+ * 计算应标橙的批次位置。优先使用后端给出的 0-based 索引；
+ * 老数据只有失败数量时，回退到已完成区间末尾，保证仍能一眼看出异常。
+ */
+export function failedBatchPositions(
+  done: number,
+  total: number,
+  failedIndices: number[] | undefined,
+  failedBatches: number | undefined,
+): number[] {
+  if (total <= 0) return [];
+  const indices = (failedIndices ?? []).filter(
+    (index) => Number.isInteger(index) && index >= 0 && index < total,
+  );
+  if (indices.length > 0) return [...new Set(indices)];
+
+  const count = Math.min(Math.max(failedBatches ?? 0, 0), total);
+  if (count === 0) return [];
+  const end = Math.min(total, Math.max(done, count));
+  const start = Math.max(0, end - count);
+  return Array.from({ length: count }, (_, offset) => start + offset);
+}
+
+/**
  * 准确进度条。首帧或 total 变化后的首帧禁用 width transition，
  * 避免恢复任务出现「从 0 滑到 66.7%」的假动画。
+ *
+ * 失败批次按批次位置叠加橙色分段，成功部分保持蓝色。
  */
-export function ProgressBar({ done, total, indeterminate, label }: ProgressBarProps) {
+export function ProgressBar({
+  done,
+  total,
+  indeterminate,
+  label,
+  failedIndices,
+  failedBatches,
+}: ProgressBarProps) {
   const percent = progressPercent(done, total);
   const [animate, setAnimate] = useState(false);
+  const failedPositions = indeterminate
+    ? []
+    : failedBatchPositions(done, total, failedIndices, failedBatches);
 
   useEffect(() => {
     setAnimate(false);
@@ -37,11 +76,13 @@ export function ProgressBar({ done, total, indeterminate, label }: ProgressBarPr
     };
   }, [total]);
 
-  const valueText = indeterminate
+  const baseText = indeterminate
     ? "正在抽帧"
     : total > 0
       ? `${done} / ${total} 批，${percent.toFixed(1)}%`
       : "等待开始";
+  const valueText =
+    failedPositions.length > 0 ? `${baseText}，${failedPositions.length} 批失败` : baseText;
 
   return (
     <div
@@ -57,12 +98,26 @@ export function ProgressBar({ done, total, indeterminate, label }: ProgressBarPr
       {indeterminate ? (
         <span className={styles.indeterminate} data-testid="progress-indeterminate" />
       ) : (
-        <span
-          className={styles.fill}
-          data-testid="progress-fill"
-          data-animate={animate || undefined}
-          style={{ width: `${percent}%` }}
-        />
+        <>
+          <span
+            className={styles.fill}
+            data-testid="progress-fill"
+            data-animate={animate || undefined}
+            style={{ width: `${percent}%` }}
+          />
+          {failedPositions.map((index) => (
+            <span
+              key={index}
+              className={styles.failed}
+              data-testid="progress-failed"
+              data-batch-index={index}
+              style={{
+                left: `${(index / total) * 100}%`,
+                width: `${(1 / total) * 100}%`,
+              }}
+            />
+          ))}
+        </>
       )}
     </div>
   );

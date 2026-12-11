@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 
 import type { ApiSettings, RunSettings } from "../ipc/types";
-import { firstMissingApiField, validateApi, validateRun } from "./settings";
+import {
+  firstMissingApiField,
+  formatExtraBody,
+  parseExtraBody,
+  validateApi,
+  validateRun,
+} from "./settings";
 
 const run: RunSettings = {
   fps: 2,
@@ -20,6 +26,7 @@ const api: ApiSettings = {
   concurrency: 4,
   timeout_secs: 120,
   json_object: true,
+  disable_thinking: true,
 };
 
 describe("设置即时校验", () => {
@@ -42,5 +49,31 @@ describe("设置即时校验", () => {
     expect(firstMissingApiField({ ...api, base_url: "" })).toBe("base_url");
     expect(firstMissingApiField({ ...api, model: " " })).toBe("model");
     expect(firstMissingApiField({ ...api, api_key: "" })).toBe("api_key");
+  });
+
+  it("extra_body 留空置 undefined，合法对象原样解析", () => {
+    expect(parseExtraBody("   ")).toEqual({});
+    expect(parseExtraBody('{"enable_thinking": false}')).toEqual({
+      value: { enable_thinking: false },
+    });
+    expect(parseExtraBody('{"top_p": 0.8, "extra": {"a": 1}}').value).toEqual({
+      top_p: 0.8,
+      extra: { a: 1 },
+    });
+  });
+
+  it("extra_body 非对象或语法错误给出清晰提示", () => {
+    expect(parseExtraBody("{oops").error).toMatch(/JSON 解析失败/);
+    expect(parseExtraBody("[1, 2]").error).toMatch(/必须是 JSON 对象/);
+    expect(parseExtraBody("null").error).toMatch(/必须是 JSON 对象/);
+    expect(parseExtraBody('"text"').error).toMatch(/必须是 JSON 对象/);
+  });
+
+  it("extra_body 回填为空或格式化 JSON", () => {
+    expect(formatExtraBody(undefined)).toBe("");
+    expect(formatExtraBody({})).toBe("");
+    expect(formatExtraBody({ enable_thinking: false })).toBe(
+      '{\n  "enable_thinking": false\n}',
+    );
   });
 });

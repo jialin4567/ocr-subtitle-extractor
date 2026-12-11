@@ -20,13 +20,18 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
-            let tasks_root = app.path().app_local_data_dir()?.join("tasks");
-            std::fs::create_dir_all(&tasks_root)?;
+            let default_tasks_root = app.path().app_local_data_dir()?.join("tasks");
             let settings = config_store::load_from(&config_dir).unwrap_or_else(|err| {
                 eprintln!("读取设置失败，使用默认值：{err}");
                 dto::Settings::default()
             });
-            app.manage(Arc::new(AppState::new(settings, config_dir, tasks_root)));
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+                .unwrap_or_else(|| config_dir.clone());
+            let state = AppState::new(settings, config_dir, default_tasks_root, exe_dir);
+            std::fs::create_dir_all(state.tasks_root())?;
+            app.manage(Arc::new(state));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -51,6 +56,10 @@ pub fn run() {
             commands::reveal_in_folder,
             commands::open_task_dir,
             commands::validate_settings,
+            commands::get_cache_dir_info,
+            commands::open_cache_dir,
+            commands::clear_completed_cache,
+            commands::preview_ocr_frame,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");

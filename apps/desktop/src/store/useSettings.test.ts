@@ -61,6 +61,20 @@ describe("useSettings 防抖与 flush", () => {
     expect(ipc.saveSettings).toHaveBeenCalledTimes(1);
   });
 
+  it("旧版本配置缺省新字段时补默认值", async () => {
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      api: { ...DEFAULT_SETTINGS.api, disable_thinking: undefined },
+      auto_clean_frames: undefined,
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    const loaded = useSettings.getState().settings;
+    expect(loaded.api.disable_thinking).toBe(true);
+    expect(loaded.auto_clean_frames).toBe(false);
+  });
+
   it("旧保存响应不得回滚用户后续输入", async () => {
     const first = deferred<Settings>();
     const second = deferred<Settings>();

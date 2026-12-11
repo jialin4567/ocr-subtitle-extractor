@@ -37,7 +37,7 @@ fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-fn merge_api(args: &ApiArgs) -> ApiConfig {
+fn merge_api(args: &ApiArgs) -> Result<ApiConfig> {
     let mut api = ApiConfig::from_env();
     if let Some(v) = &args.api_base {
         api.base_url = v.clone();
@@ -57,7 +57,23 @@ fn merge_api(args: &ApiArgs) -> ApiConfig {
     if args.no_json_object {
         api.json_object = false;
     }
-    api
+    if args.allow_thinking {
+        api.disable_thinking = false;
+    }
+    if let Some(raw) = args
+        .extra_body
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let value: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| OcrError::Config(format!("--extra-body 不是合法 JSON：{e}")))?;
+        let object = value.as_object().cloned().ok_or_else(|| {
+            OcrError::Config("--extra-body 必须是 JSON 对象，例如 '{\"top_k\":1}'".into())
+        })?;
+        api.extra_body = Some(object);
+    }
+    Ok(api)
 }
 
 fn cmd_run(
@@ -80,7 +96,7 @@ fn cmd_run(
         output: args.output,
         resume_dir: args.resume,
         task_dir: args.task_dir,
-        api: merge_api(&args.api),
+        api: merge_api(&args.api)?,
         ffmpeg_path,
         ffprobe_path,
         dry_run: args.dry_run,
@@ -326,7 +342,7 @@ fn cmd_smoke(args: SmokeArgs) -> Result<()> {
         return Ok(());
     }
 
-    let api = merge_api(&args.api);
+    let api = merge_api(&args.api)?;
     if args.send {
         return cmd_smoke_send(&args, api);
     }

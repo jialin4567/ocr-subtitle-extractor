@@ -12,7 +12,7 @@ export interface EmptyDropzoneProps {
   importing?: boolean;
 }
 
-const ACCEPT = "mkv / mp4 / mov / avi / webm 等常见视频格式";
+const ACCEPT = "mkv / mp4 / mov / avi / webm";
 
 /** 空态导入：支持 Tauri 原生拖拽事件与点击选择，多文件批量导入。 */
 export function EmptyDropzone({ onPaths, onBrowse, disabled, importing }: EmptyDropzoneProps) {
@@ -57,7 +57,7 @@ export function EmptyDropzone({ onPaths, onBrowse, disabled, importing }: EmptyD
       role="button"
       tabIndex={0}
       aria-disabled={disabled || undefined}
-      title={disabled ? "请先安装或指定 FFmpeg" : "拖入视频，或点击选择"}
+      title={disabled ? "请先安装或指定 FFmpeg" : "拖入视频，或点击添加"}
       onClick={open}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
@@ -76,10 +76,10 @@ export function EmptyDropzone({ onPaths, onBrowse, disabled, importing }: EmptyD
       }}
     >
       <Upload size={30} className={styles.icon} aria-hidden="true" />
-      <p className={styles.title}>{importing ? "正在读取视频信息…" : "拖入视频，或点击选择"}</p>
+      <p className={styles.title}>{importing ? "正在读取视频信息…" : "拖入视频，或点击添加"}</p>
       <p className={styles.hint}>{disabled ? "请先安装 FFmpeg 后继续" : `支持 ${ACCEPT}`}</p>
       <span className={styles.fakeButton}>
-        <Film size={14} aria-hidden="true" /> 添加视频
+        <Film size={14} aria-hidden="true" /> 点击添加
       </span>
     </div>
   );

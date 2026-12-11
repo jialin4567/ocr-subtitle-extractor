@@ -20,7 +20,7 @@
 }
 
 .button:disabled {
-  opacity: 0.45;
+  opacity: 0.55;
   cursor: not-allowed;
 }
 
@@ -28,6 +28,14 @@
   background: var(--accent);
   color: var(--on-accent);
   border-color: var(--accent);
+}
+
+/* 禁用态改用中性灰底 + 深灰字，避免白字浅灰底对比度过低。 */
+.primary:disabled {
+  opacity: 1;
+  background: var(--disabled-bg);
+  border-color: var(--border);
+  color: var(--disabled-text);
 }
 
 .primary:not(:disabled):hover {

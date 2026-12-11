@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { applyRoiDrag, formatRoi, hasRoi, roiFromPoints } from "./roi";
+import { applyRoiDrag, describeRoi, formatRoi, hasRoi, roiFromPoints } from "./roi";
 
 const start = { x: 0.1, y: 0.1, w: 0.3, h: 0.3 };
 
@@ -44,5 +44,15 @@ describe("ROI 拖拽几何", () => {
     expect(formatRoi({ x: 0.05, y: 0.82, w: 0.9, h: 0.14 })).toBe(
       "x 0.050  y 0.820  w 0.900  h 0.140",
     );
+  });
+
+  it("直观描述以底部距离/高度为主，非全宽再补充左右信息", () => {
+    expect(describeRoi({ x: 0.049, y: 0.867, w: 0.9, h: 0.092 })).toBe(
+      "距底部 4% · 高度 9%",
+    );
+    expect(describeRoi({ x: 0.2, y: 0.5, w: 0.5, h: 0.2 })).toBe(
+      "距底部 30% · 高度 20% · 距左 20% · 宽度 50%",
+    );
+    expect(describeRoi({ x: 0, y: 0, w: 0, h: 0 })).toBe("未框选");
   });
 });

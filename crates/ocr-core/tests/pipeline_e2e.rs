@@ -122,6 +122,7 @@ fn api_for(base: &str) -> ApiConfig {
         concurrency: 3,
         timeout_secs: 15,
         json_object: true,
+        ..Default::default()
     }
 }
 

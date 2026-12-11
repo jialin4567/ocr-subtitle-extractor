@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { clamp, formatDuration, formatTokens } from "./format";
+import { clamp, formatBytes, formatCost, formatDuration, formatTokens } from "./format";
 import { maskKey } from "./mask";
 import { clampRoi } from "./roi";
 
@@ -12,12 +12,28 @@ describe("format helpers", () => {
     expect(formatTokens(1500)).toBe("1.5k");
   });
 
+  it("按每百万 token 单价估算费用", () => {
+    expect(formatCost(1_000_000, 2)).toBe("2.00");
+    expect(formatCost(120_000, 1)).toBe("0.120");
+    expect(formatCost(1_000, 1)).toBe("0.0010");
+    expect(formatCost(0, 1)).toBe("0.00");
+  });
+
   it("clamp 与 ROI 收敛", () => {
     expect(clamp(5, 0, 1)).toBe(1);
     const roi = clampRoi({ x: 0.9, y: 0, w: 0.5, h: 2 });
     expect(roi.x).toBe(0.9);
     expect(roi.w).toBeCloseTo(0.1);
     expect(roi.h).toBe(1);
+  });
+
+  it("缓存容量格式化为 B/KB/MB/GB", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(-1)).toBe("0 B");
+    expect(formatBytes(1024)).toBe("1.0 KB");
+    expect(formatBytes(5 * 1024 * 1024)).toBe("5.0 MB");
+    expect(formatBytes(500 * 1024 * 1024)).toBe("500 MB");
+    expect(formatBytes(1.5 * 1024 ** 3)).toBe("1.5 GB");
   });
 
   it("key 脱敏与 Rust 一致", () => {

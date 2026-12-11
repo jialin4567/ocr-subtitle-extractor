@@ -24,6 +24,20 @@ pub fn build_chat_request(
     mode: OcrMode,
     jpeg: &[u8],
 ) -> serde_json::Value {
+    build_chat_request_with(api, n, mode, jpeg, false)
+}
+
+/// 与 [`build_chat_request`] 相同，但允许调用方抑制自动注入的思考关闭字段。
+///
+/// `suppress_auto_thinking` 为 true 时只保留用户显式配置的 `extra_body`，
+/// 用于服务端拒绝 `enable_thinking` / `reasoning_effort` 后的一次性降级重试。
+pub fn build_chat_request_with(
+    api: &ApiConfig,
+    n: usize,
+    mode: OcrMode,
+    jpeg: &[u8],
+    suppress_auto_thinking: bool,
+) -> serde_json::Value {
     let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
     let data_url = format!("data:image/jpeg;base64,{b64}");
     let mut body = serde_json::json!({
@@ -41,7 +55,56 @@ pub fn build_chat_request(
     if api.json_object {
         body["response_format"] = serde_json::json!({"type": "json_object"});
     }
+    if !suppress_auto_thinking {
+        if let Some((key, value)) = auto_thinking_field(api) {
+            body[key] = value;
+        }
+    }
+    // 用户显式 extra_body 优先级最高，但绝不覆盖 messages（否则会破坏 Prompt）。
+    if let Some(extra) = &api.extra_body {
+        for (key, value) in extra {
+            if key != "messages" {
+                body[key.as_str()] = value.clone();
+            }
+        }
+    }
     body
+}
+
+/// 选择关闭思考的字段：DashScope/千问系用 `enable_thinking`，其余走
+/// `reasoning_effort: "none"`；服务端不支持时由调用方自动降级移除。
+fn auto_thinking_field(api: &ApiConfig) -> Option<(&'static str, serde_json::Value)> {
+    if !api.disable_thinking {
+        return None;
+    }
+    let base = api.base_url.to_ascii_lowercase();
+    let model = api.model.to_ascii_lowercase();
+    let dashscope_like = base.contains("dashscope")
+        || base.contains("qianwen")
+        || base.contains("aliyuncs")
+        || model.contains("qwen");
+    if dashscope_like {
+        Some(("enable_thinking", serde_json::Value::Bool(false)))
+    } else {
+        Some((
+            "reasoning_effort",
+            serde_json::Value::String("none".to_string()),
+        ))
+    }
+}
+
+/// 服务端 400/422 响应文本是否明确指向思考相关字段不兼容。
+pub fn thinking_related_rejection(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "enable_thinking",
+        "reasoning_effort",
+        "thinking",
+        "unrecognized request argument",
+        "extra_forbidden",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 /// 剥离模型可能附带的代码块包裹（首行 ```` ```<lang>` 大小写不敏感）。
@@ -260,6 +323,8 @@ pub struct VlmClient {
     stitch_cfg: StitchConfig,
     /// 是否仍在使用 `response_format`；服务端不支持时自动降级为 `false`。
     json_object: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 是否已停止自动注入思考关闭字段；服务端拒绝时全局降级为 `true`。
+    suppress_thinking: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl VlmClient {
@@ -270,12 +335,14 @@ impl VlmClient {
             .build()
             .map_err(|e| OcrError::Api(format!("构造 HTTP 客户端失败：{e}")))?;
         let json_object = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(api.json_object));
+        let suppress_thinking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         Ok(Self {
             http,
             api,
             retry,
             stitch_cfg,
             json_object,
+            suppress_thinking,
         })
     }
 
@@ -430,11 +497,18 @@ impl VlmClient {
             .collect())
     }
 
-    /// 构造请求体；`json_object` 覆盖 `ApiConfig` 的初始开关，便于运行时降级。
-    fn make_body(&self, jpeg: &[u8], n: usize, mode: OcrMode, json_object: bool) -> Value {
+    /// 构造请求体；`json_object` / `suppress_thinking` 覆盖运行时降级开关。
+    fn make_body(
+        &self,
+        jpeg: &[u8],
+        n: usize,
+        mode: OcrMode,
+        json_object: bool,
+        suppress_thinking: bool,
+    ) -> Value {
         let mut api = self.api.clone();
         api.json_object = json_object;
-        build_chat_request(&api, n, mode, jpeg)
+        build_chat_request_with(&api, n, mode, jpeg, suppress_thinking)
     }
 
     /// 发送一次（含重试）请求，返回 (模型原文, usage, 实际请求数)。
@@ -446,7 +520,8 @@ impl VlmClient {
     ) -> std::result::Result<(String, Usage, u32), ChunkError> {
         use std::sync::atomic::Ordering;
         let mut use_json = self.api.json_object && self.json_object.load(Ordering::SeqCst);
-        let mut body = self.make_body(jpeg, n, mode, use_json);
+        let mut suppress_thinking = self.suppress_thinking.load(Ordering::SeqCst);
+        let mut body = self.make_body(jpeg, n, mode, use_json, suppress_thinking);
         let url = self.endpoint();
         let mut rate_attempt = 0u32;
         let mut net_attempt = 0u32;
@@ -491,14 +566,32 @@ impl VlmClient {
                         continue;
                     }
 
-                    // 不支持 json_object 的服务端常用 400/422：去掉 response_format 立即重试一次。
-                    if use_json && matches!(status.as_u16(), 400 | 422) {
-                        let _ = resp.text().await;
-                        tracing::warn!(%status, "服务端拒绝 response_format，自动降级重试");
-                        use_json = false;
-                        self.json_object.store(false, Ordering::SeqCst);
-                        body = self.make_body(jpeg, n, mode, false);
-                        continue;
+                    // 服务端拒绝思考关闭字段：仅移除自动注入字段并立即重试一次，
+                    // 避免 `enable_thinking` / `reasoning_effort` 阻塞任务。
+                    if matches!(status.as_u16(), 400 | 422) {
+                        let raw = resp.text().await.unwrap_or_default();
+                        if self.api.disable_thinking
+                            && !suppress_thinking
+                            && thinking_related_rejection(&raw)
+                        {
+                            tracing::warn!(%status, "服务端拒绝思考关闭字段，自动降级重试");
+                            suppress_thinking = true;
+                            self.suppress_thinking.store(true, Ordering::SeqCst);
+                            body = self.make_body(jpeg, n, mode, use_json, suppress_thinking);
+                            continue;
+                        }
+                        // 不支持 json_object 的服务端常用 400/422：去掉 response_format 立即重试一次。
+                        if use_json {
+                            tracing::warn!(%status, "服务端拒绝 response_format，自动降级重试");
+                            use_json = false;
+                            self.json_object.store(false, Ordering::SeqCst);
+                            body = self.make_body(jpeg, n, mode, false, suppress_thinking);
+                            continue;
+                        }
+                        return Err(ChunkError::Http(format!(
+                            "HTTP {status}：{}",
+                            truncate(&raw, 300)
+                        )));
                     }
 
                     if status.is_server_error() {
@@ -577,7 +670,8 @@ impl VlmClient {
     pub async fn smoke(&self, jpeg: &[u8], n: usize, mode: OcrMode) -> Result<SmokeResult> {
         use std::sync::atomic::Ordering;
         let mut use_json = self.api.json_object && self.json_object.load(Ordering::SeqCst);
-        let mut body = self.make_body(jpeg, n, mode, use_json);
+        let mut suppress_thinking = self.suppress_thinking.load(Ordering::SeqCst);
+        let mut body = self.make_body(jpeg, n, mode, use_json, suppress_thinking);
         let started = Instant::now();
         let mut requests = 0u32;
         let mut rate_attempt = 0u32;
@@ -614,12 +708,28 @@ impl VlmClient {
                     rate_attempt += 1;
                     continue;
                 }
-                Ok(r) if use_json && matches!(r.status().as_u16(), 400 | 422) => {
-                    let _ = r.text().await;
-                    use_json = false;
-                    self.json_object.store(false, Ordering::SeqCst);
-                    body = self.make_body(jpeg, n, mode, false);
-                    continue;
+                Ok(r) if matches!(r.status().as_u16(), 400 | 422) => {
+                    let status = r.status();
+                    let raw = r.text().await.unwrap_or_default();
+                    if self.api.disable_thinking
+                        && !suppress_thinking
+                        && thinking_related_rejection(&raw)
+                    {
+                        suppress_thinking = true;
+                        self.suppress_thinking.store(true, Ordering::SeqCst);
+                        body = self.make_body(jpeg, n, mode, use_json, suppress_thinking);
+                        continue;
+                    }
+                    if use_json {
+                        use_json = false;
+                        self.json_object.store(false, Ordering::SeqCst);
+                        body = self.make_body(jpeg, n, mode, false, suppress_thinking);
+                        continue;
+                    }
+                    return Err(OcrError::Api(format!(
+                        "HTTP {status}：{}",
+                        truncate(&raw, 300)
+                    )));
                 }
                 Ok(r) if r.status().is_server_error() => {
                     if net_attempt >= self.retry.network_max_retries {
@@ -763,6 +873,7 @@ mod tests {
             concurrency: 4,
             timeout_secs: 10,
             json_object: true,
+            ..Default::default()
         }
     }
 
@@ -1292,5 +1403,134 @@ mod tests {
             .unwrap();
         assert!(url.starts_with("data:image/jpeg;base64,"));
         assert_eq!(body["response_format"]["type"], "json_object");
+    }
+
+    #[test]
+    fn thinking_field_is_injected_per_provider() {
+        // 千问 / DashScope 系：enable_thinking=false。
+        for model in ["qwen", "qwen-vl-max"] {
+            let api = ApiConfig {
+                model: model.into(),
+                ..Default::default()
+            };
+            let body = build_chat_request(&api, 1, OcrMode::Zh, &[]);
+            assert_eq!(body["enable_thinking"], serde_json::json!(false), "{model}");
+            assert!(body.get("reasoning_effort").is_none());
+        }
+        for base in [
+            "https://dashscope.aliyuncs.com/v1",
+            "https://qianwen.example.com",
+        ] {
+            let api = ApiConfig {
+                base_url: base.into(),
+                model: "generic".into(),
+                ..Default::default()
+            };
+            let body = build_chat_request(&api, 1, OcrMode::Zh, &[]);
+            assert_eq!(body["enable_thinking"], serde_json::json!(false), "{base}");
+        }
+        // 其他兼容接口：reasoning_effort=none。
+        let api = ApiConfig {
+            base_url: "https://api.example.com/v1".into(),
+            model: "gpt-vision".into(),
+            ..Default::default()
+        };
+        let body = build_chat_request(&api, 1, OcrMode::Zh, &[]);
+        assert_eq!(body["reasoning_effort"], serde_json::json!("none"));
+        assert!(body.get("enable_thinking").is_none());
+    }
+
+    #[test]
+    fn allow_thinking_skips_auto_fields_and_extra_body_wins() {
+        let api = ApiConfig {
+            model: "qwen-vl".into(),
+            disable_thinking: false,
+            ..Default::default()
+        };
+        let body = build_chat_request(&api, 1, OcrMode::Zh, &[]);
+        assert!(body.get("enable_thinking").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+
+        let mut extra = serde_json::Map::new();
+        extra.insert("reasoning_effort".into(), serde_json::json!("high"));
+        extra.insert("messages".into(), serde_json::json!([{"role": "user"}]));
+        extra.insert("custom_field".into(), serde_json::json!(42));
+        let api = ApiConfig {
+            model: "gpt-vision".into(),
+            extra_body: Some(extra),
+            ..Default::default()
+        };
+        let body = build_chat_request(&api, 1, OcrMode::Zh, &[]);
+        // extra_body 覆盖自动注入值。
+        assert_eq!(body["reasoning_effort"], serde_json::json!("high"));
+        assert_eq!(body["custom_field"], serde_json::json!(42));
+        // 但绝不能覆盖 messages。
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn thinking_rejection_markers_are_recognized() {
+        for text in [
+            "Unrecognized request argument: enable_thinking",
+            "reasoning_effort is not supported",
+            "{\"code\":\"extra_forbidden\",\"message\":\"thinking\"}",
+        ] {
+            assert!(thinking_related_rejection(text), "{text}");
+        }
+        assert!(!thinking_related_rejection("unsupported image format"));
+    }
+
+    #[tokio::test]
+    async fn rejected_thinking_field_downgrades_and_retries_once() {
+        let server = start_mock(|index, body| {
+            if index == 1 {
+                assert!(
+                    body.contains("enable_thinking"),
+                    "首次应携带 enable_thinking：{body}"
+                );
+                (
+                    400,
+                    vec![],
+                    "{\"error\":\"Unrecognized request argument: enable_thinking\"}".into(),
+                )
+            } else {
+                assert!(
+                    !body.contains("enable_thinking"),
+                    "降级后不得再携带：{body}"
+                );
+                let items = r#"[{"id":1,"zh":"降级","en":""}]"#;
+                (200, vec![], chat_response(items, 5))
+            }
+        })
+        .await;
+        let dir = temp_dir();
+        let mut api = api_for(&server.base);
+        api.model = "qwen-vl".into();
+        let client = VlmClient::new(
+            api,
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(1, &dir);
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
+        assert_eq!(outcome.segments.len(), 1);
+        assert_eq!(outcome.requests, 2);
+
+        // 同一客户端后续批次应直接使用降级后的请求体。
+        let outcome2 = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
+        assert_eq!(outcome2.requests, 1);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

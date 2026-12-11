@@ -19,6 +19,10 @@ pub struct ApiConfig {
     pub timeout_secs: u64,
     /// 是否优先请求 `response_format: {"type":"json_object"}`（中转不支持时降级）。
     pub json_object: bool,
+    /// 关闭模型思考/推理输出。默认开启，服务端拒绝相关字段时自动降级。
+    pub disable_thinking: bool,
+    /// 直接合并到请求体顶层的额外字段（优先级高于自动注入，且不覆盖 `messages`）。
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl std::fmt::Debug for ApiConfig {
@@ -30,6 +34,15 @@ impl std::fmt::Debug for ApiConfig {
             .field("concurrency", &self.concurrency)
             .field("timeout_secs", &self.timeout_secs)
             .field("json_object", &self.json_object)
+            .field("disable_thinking", &self.disable_thinking)
+            .field(
+                "extra_body_keys",
+                &self
+                    .extra_body
+                    .as_ref()
+                    .map(|m| m.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            )
             .finish()
     }
 }
@@ -43,6 +56,8 @@ impl Default for ApiConfig {
             concurrency: 4,
             timeout_secs: 120,
             json_object: true,
+            disable_thinking: true,
+            extra_body: None,
         }
     }
 }

@@ -57,6 +57,17 @@ pub struct ProgressEvent {
     /// 本次运行累计 token（续跑跳过的批次不计入）。
     pub tokens: u64,
     pub message: Option<String>,
+    /// 单批事件：批号（0-based）与耗时/token/请求数，供实时日志使用。
+    pub batch_index: Option<u32>,
+    pub batch_requests: Option<u32>,
+    pub batch_tokens: Option<u64>,
+    pub batch_elapsed_ms: Option<u64>,
+    pub batch_failed: bool,
+    /// 累计整批失败数与失败批次索引。
+    pub failed_batches: usize,
+    pub failed_batch_indices: Vec<usize>,
+    /// 实际生效的解码器（`cuda` / `d3d11va` / `qsv` / `cpu` 等）。
+    pub decoder: Option<String>,
 }
 
 /// 进度回调；内部使用 `Arc`，可跨线程/clone 传给阶段 2。
@@ -127,6 +138,8 @@ pub struct PipelineReport {
     pub cancelled: bool,
     /// 整批失败（429/网络耗尽）的批次数；其对应条目不会导出。
     pub batch_errors: usize,
+    /// 整批失败批次的 0-based 索引（供前端进度条标橙）。
+    pub failed_batch_indices: Vec<usize>,
 }
 
 /// 并发识别期间的共享统计。
@@ -136,6 +149,7 @@ struct RecognitionState {
     usage: Usage,
     requests: u32,
     batch_errors: usize,
+    failed_batch_indices: Vec<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -166,6 +180,8 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             task_dir.display()
         )));
     }
+    // 实际生效的解码器：新跑时由抽帧探测得出，续跑时未知。
+    let mut resolved_decoder: Option<String> = None;
 
     // ---- 阶段一/二：探针 + 抽帧去重（或续跑直接读磁盘） ----
     let (manifest, mode, batch_size) = if store.has_manifest() && resuming {
@@ -232,6 +248,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         .await
         .map_err(|e| OcrError::Media(format!("抽帧任务异常：{e}")))??;
         stages.extract = started_extract.elapsed();
+        resolved_decoder = Some(extraction.decoder.clone());
 
         if extraction.cancelled {
             report.cancelled = true;
@@ -265,7 +282,14 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             frames_extracted: extraction.frames_extracted,
             frames_kept: manifest.frames.len(),
             batches_total: plan_batch_count(&manifest.frames, cfg.batch_size),
-            message: Some("关键帧已落盘，manifest 已原子写入".into()),
+            message: Some(format!(
+                "抽帧完成：采样 {} 帧，去重后 {} 关键帧，耗时 {} ms，解码器 {}",
+                extraction.frames_extracted,
+                manifest.frames.len(),
+                stages.extract.as_millis(),
+                resolved_decoder.as_deref().unwrap_or("unknown")
+            )),
+            decoder: resolved_decoder.clone(),
             ..Default::default()
         });
         (manifest, cfg.mode, cfg.batch_size as usize)
@@ -298,14 +322,17 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     // 续跑进度必须从已完成批次恢复，而不是归零。
     hooks.emit(ProgressEvent {
         stage: PipelineStage::Recognize,
+        frames_extracted: report.frames_extracted,
         frames_kept: frames.len(),
         batches_done: completed.len(),
         batches_total: total_batches,
         message: Some(format!(
-            "识别阶段启动：已完成 {}/{} 批",
+            "识别阶段启动：已完成 {}/{} 批，每批 {} 行",
             completed.len(),
-            total_batches
+            total_batches,
+            batch_size
         )),
+        decoder: resolved_decoder.clone(),
         ..Default::default()
     });
 
@@ -341,6 +368,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             usage: Usage::default(),
             requests: 0,
             batch_errors: 0,
+            failed_batch_indices: Vec::new(),
         }));
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(
@@ -349,6 +377,9 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         let append_lock = Arc::new(Mutex::new(()));
         let progress = hooks.progress.clone();
         let cancel = hooks.cancel.clone();
+        let frames_extracted = report.frames_extracted;
+        let frames_kept = frames.len();
+        let decoder = resolved_decoder.clone();
         let mut join = tokio::task::JoinSet::new();
 
         for (batch_index, chunk) in pending {
@@ -370,76 +401,139 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             let task_dir = task_dir.clone();
             let progress = progress.clone();
             let cancel = cancel.clone();
+            let decoder = decoder.clone();
             let chunk: Vec<FrameEntry> = chunk.to_vec();
             let total = total_batches;
             join.spawn(async move {
                 let _permit = permit;
+                let batch_started = Instant::now();
                 if cancel
                     .as_ref()
                     .map(|f| f.load(Ordering::Relaxed))
                     .unwrap_or(false)
                 {
-                    return Ok::<_, OcrError>((batch_index, None));
+                    return (batch_index, Ok::<_, String>(None));
                 }
-                let rows: Vec<SpriteRow> = chunk
-                    .iter()
-                    .map(|entry| SpriteRow::from_entry(entry, &task_dir))
-                    .collect();
-                let first_id = chunk.first().map(|f| f.id).unwrap_or(1);
-                let last_id = chunk.last().map(|f| f.id).unwrap_or(first_id);
-                let outcome = client.recognize_batch(&rows, mode).await?;
-                let record = batch_record_from_outcome(
-                    batch_index,
-                    first_id,
-                    last_id,
-                    mode,
-                    &chunk,
-                    &outcome.segments,
-                    &outcome.failures,
-                    outcome.requests,
-                );
-                {
-                    let _guard = append_lock.lock().await;
-                    let store = store.clone();
-                    let rec = record.clone();
-                    tokio::task::spawn_blocking(move || store.append_result(&rec))
-                        .await
-                        .map_err(|e| OcrError::Store(format!("写结果任务异常：{e}")))??;
+                let result: std::result::Result<Option<BatchRecord>, OcrError> = async {
+                    let rows: Vec<SpriteRow> = chunk
+                        .iter()
+                        .map(|entry| SpriteRow::from_entry(entry, &task_dir))
+                        .collect();
+                    let first_id = chunk.first().map(|f| f.id).unwrap_or(1);
+                    let last_id = chunk.last().map(|f| f.id).unwrap_or(first_id);
+                    let outcome = client.recognize_batch(&rows, mode).await?;
+                    let record = batch_record_from_outcome(
+                        batch_index,
+                        first_id,
+                        last_id,
+                        mode,
+                        &chunk,
+                        &outcome.segments,
+                        &outcome.failures,
+                        outcome.requests,
+                    );
+                    {
+                        let _guard = append_lock.lock().await;
+                        let store = store.clone();
+                        let rec = record.clone();
+                        tokio::task::spawn_blocking(move || store.append_result(&rec))
+                            .await
+                            .map_err(|e| OcrError::Store(format!("写结果任务异常：{e}")))??;
+                    }
+                    let (done, total_tokens, failed_batches, failed_indices) = {
+                        let mut state = accumulated.lock().await;
+                        state.done += 1;
+                        state.usage.prompt_tokens += outcome.usage.prompt_tokens;
+                        state.usage.completion_tokens += outcome.usage.completion_tokens;
+                        state.usage.total_tokens += outcome.usage.total_tokens;
+                        state.requests += outcome.requests;
+                        (
+                            state.done,
+                            state.usage.total_tokens,
+                            state.batch_errors,
+                            state.failed_batch_indices.clone(),
+                        )
+                    };
+                    if let Some(cb) = &progress {
+                        cb(&ProgressEvent {
+                            stage: PipelineStage::Recognize,
+                            frames_extracted,
+                            frames_kept,
+                            batches_done: done,
+                            batches_total: total,
+                            tokens: total_tokens,
+                            message: Some(format!(
+                                "批次 #{} 完成：{} 行，{} token，耗时 {} ms",
+                                batch_index + 1,
+                                chunk.len(),
+                                outcome.usage.total_tokens,
+                                batch_started.elapsed().as_millis()
+                            )),
+                            batch_index: Some(batch_index),
+                            batch_requests: Some(outcome.requests),
+                            batch_tokens: Some(outcome.usage.total_tokens),
+                            batch_elapsed_ms: Some(batch_started.elapsed().as_millis() as u64),
+                            batch_failed: false,
+                            failed_batches,
+                            failed_batch_indices: failed_indices,
+                            decoder: decoder.clone(),
+                        });
+                    }
+                    Ok(Some(record))
                 }
-                let snapshot = {
-                    let mut state = accumulated.lock().await;
-                    state.done += 1;
-                    state.usage.prompt_tokens += outcome.usage.prompt_tokens;
-                    state.usage.completion_tokens += outcome.usage.completion_tokens;
-                    state.usage.total_tokens += outcome.usage.total_tokens;
-                    state.requests += outcome.requests;
-                    (state.done, state.usage.total_tokens, state.requests)
-                };
-                if let Some(cb) = &progress {
-                    cb(&ProgressEvent {
-                        stage: PipelineStage::Recognize,
-                        batches_done: snapshot.0,
-                        batches_total: total,
-                        tokens: snapshot.1,
-                        message: Some(format!("批次 #{batch_index} 已落盘")),
-                        ..Default::default()
-                    });
+                .await;
+                if let Err(ref err) = result {
+                    // 单批整批失败（429/网络耗尽）立即上报并携带当前累计 token，不阻塞其余批次。
+                    tracing::error!(
+                        batch = batch_index + 1,
+                        error = %err,
+                        "批次失败，已跳过并继续后续批次"
+                    );
+                    let (done, total_tokens, failed_batches, failed_indices) = {
+                        let mut state = accumulated.lock().await;
+                        state.batch_errors += 1;
+                        state.failed_batch_indices.push(batch_index as usize);
+                        state.failed_batch_indices.sort_unstable();
+                        (
+                            state.done,
+                            state.usage.total_tokens,
+                            state.batch_errors,
+                            state.failed_batch_indices.clone(),
+                        )
+                    };
+                    if let Some(cb) = &progress {
+                        cb(&ProgressEvent {
+                            stage: PipelineStage::Recognize,
+                            frames_extracted,
+                            frames_kept,
+                            batches_done: done,
+                            batches_total: total,
+                            tokens: total_tokens,
+                            message: Some(format!("批次 #{} 失败：{err}", batch_index + 1)),
+                            batch_index: Some(batch_index),
+                            batch_requests: None,
+                            batch_tokens: None,
+                            batch_elapsed_ms: Some(batch_started.elapsed().as_millis() as u64),
+                            batch_failed: true,
+                            failed_batches,
+                            failed_batch_indices: failed_indices,
+                            decoder: decoder.clone(),
+                        });
+                    }
                 }
-                Ok((batch_index, Some(record)))
+                (batch_index, result.map_err(|e| e.to_string()))
             });
         }
 
         while let Some(joined) = join.join_next().await {
             match joined {
-                Ok(Ok((batch_index, record))) => {
+                Ok((batch_index, Ok(record))) => {
                     if let Some(record) = record {
                         records.insert(batch_index, record);
                     }
                 }
-                Ok(Err(e)) => {
-                    // 单批整批失败（429/网络耗尽）不阻塞其余批次。
-                    tracing::error!(error = %e, "批次失败，已跳过并继续后续批次");
-                    accumulated.lock().await.batch_errors += 1;
+                Ok((_, Err(_))) => {
+                    // 已在任务完成时立即累计统计并上报失败进度事件。
                 }
                 Err(e) => {
                     return Err(OcrError::Store(format!("识别任务异常终止：{e}")));
@@ -451,6 +545,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         report.requests = state.requests;
         report.usage = state.usage;
         report.batch_errors = state.batch_errors;
+        report.failed_batch_indices = state.failed_batch_indices.clone();
         report.batches_skipped = completed.len();
         // 实际新完成的批次数（取消/整批失败时小于调度数）。
         report.batches_run = records.len().saturating_sub(completed.len());
@@ -467,9 +562,15 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         report.total = started.elapsed();
         hooks.emit(ProgressEvent {
             stage: PipelineStage::Recognize,
+            frames_extracted: report.frames_extracted,
+            frames_kept: frames.len(),
             batches_done: records.len(),
             batches_total: total_batches,
+            tokens: report.usage.total_tokens,
             message: Some("收到取消信号，已保留完成批次".into()),
+            failed_batches: report.batch_errors,
+            failed_batch_indices: report.failed_batch_indices.clone(),
+            decoder: resolved_decoder.clone(),
             ..Default::default()
         });
         return Ok(report);
@@ -508,7 +609,11 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         batches_done: records.len(),
         batches_total: total_batches,
         tokens: report.usage.total_tokens,
+        failed_batches: report.batch_errors,
+        failed_batch_indices: report.failed_batch_indices.clone(),
+        decoder: resolved_decoder.clone(),
         message: Some(format!("已导出 {}", output.display())),
+        ..Default::default()
     });
     Ok(report)
 }
@@ -521,6 +626,8 @@ struct Extraction {
     frames: Vec<FrameEntry>,
     frames_extracted: u64,
     cancelled: bool,
+    /// 实际生效的解码器标签（如 `cuda` / `d3d11va` / `qsv` / `cpu`）。
+    decoder: String,
 }
 
 /// 同步抽帧（在 `run_with` 的当前线程执行；调用方负责放进异步运行时）。
@@ -537,6 +644,27 @@ fn extract_keyframes(
 ) -> Result<Extraction> {
     let spec = FramePipeSpec::from_roi(&meta.path, roi, meta.width, meta.height, fps)?;
     let mut reader = FrameReader::open(tools, &spec)?;
+    let decoder = reader.hwaccel().label().to_string();
+    let requested = reader.requested_hwaccel().label().to_string();
+    let fallback_reason = reader.fallback_reason().map(str::to_string);
+    hooks.emit(ProgressEvent {
+        stage: PipelineStage::Extract,
+        message: Some(if requested == decoder {
+            if decoder == "cpu" {
+                "解码器：cpu（CPU 软解）".to_string()
+            } else {
+                format!("解码器：{decoder}（硬解探测命中）")
+            }
+        } else {
+            let reason = fallback_reason
+                .as_deref()
+                .map(|r| format!("，原因：{r}"))
+                .unwrap_or_default();
+            format!("解码器：{requested} 不可用，已回退 {decoder}{reason}")
+        }),
+        decoder: Some(decoder.clone()),
+        ..Default::default()
+    });
     let mut stream = DedupStream::new(dedup_cfg);
     let mut collector = KeyframeCollector::new(task_dir);
     let mut extracted = 0u64;
@@ -589,6 +717,7 @@ fn extract_keyframes(
                 frames_extracted: extracted,
                 frames_kept: collector.buffer().len(),
                 message: None,
+                decoder: Some(decoder.clone()),
                 ..Default::default()
             });
         }
@@ -600,6 +729,7 @@ fn extract_keyframes(
             frames: Vec::new(),
             frames_extracted: extracted,
             cancelled: true,
+            decoder,
         });
     }
 
@@ -617,6 +747,7 @@ fn extract_keyframes(
         frames: buffer.entries(),
         frames_extracted: extracted,
         cancelled: false,
+        decoder,
     })
 }
 
@@ -1035,5 +1166,195 @@ mod tests {
         assert_eq!(cfg.export, ExportMode::Zh);
         assert_eq!(cfg.encoding, Encoding::Utf8Bom);
         assert_eq!(cfg.dedup_mode, DedupMode::Iou);
+    }
+
+    #[tokio::test]
+    async fn failed_batch_emits_immediately_with_accumulated_tokens() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let dir =
+            std::env::temp_dir().join(format!("ocr-pipeline-fail-event-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let frames_dir = dir.join("frames");
+        std::fs::create_dir_all(&frames_dir).unwrap();
+
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        let mut frames = Vec::new();
+        for id in 1..=5u32 {
+            let rel = PathBuf::from(format!("frames/{id:06}.jpg"));
+            img.save(dir.join(&rel)).unwrap();
+            frames.push(FrameEntry {
+                id,
+                start_ms: id as u64 * 1000,
+                end_ms: id as u64 * 1000 + 500,
+                image: rel,
+            });
+        }
+        let store = TaskStore::open(&dir).unwrap();
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mp4"),
+                width: 320,
+                height: 240,
+                duration_ms: 6000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            1,
+            frames,
+        );
+        store.save_manifest(&manifest).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_seq = Arc::new(AtomicUsize::new(0));
+        let first_ok_done = Arc::new(Notify::new());
+        let fail_event_seen = Arc::new(Notify::new());
+
+        let seq_srv = req_seq.clone();
+        let first_ok_srv = first_ok_done.clone();
+        let fail_seen_srv = fail_event_seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seq_srv = seq_srv.clone();
+                let first_ok_srv = first_ok_srv.clone();
+                let fail_seen_srv = fail_seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let headers_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < headers_end + len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let idx = seq_srv.fetch_add(1, Ordering::SeqCst);
+                    if idx == 1 {
+                        // 等待首个成功批次累计到 token 后，再触发失败响应。
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(2), first_ok_srv.notified())
+                                .await;
+                        let body = r#"{"error":{"message":"invalid api key"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        if idx >= 2 {
+                            // 后续并发批次阻塞至失败事件被回调立即收到，验证失败不等待全部调度结束。
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                fail_seen_srv.notified(),
+                            )
+                            .await;
+                        }
+                        let content = serde_json::json!({
+                            "items": [{ "id": 1, "zh": format!("行{idx}"), "en": "line" }]
+                        })
+                        .to_string();
+                        let payload = serde_json::json!({
+                            "choices": [{ "message": { "role": "assistant", "content": content } }],
+                            "usage": { "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120 }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<ProgressEvent>::new()));
+        let events_cb = events.clone();
+        let first_ok_cb = first_ok_done.clone();
+        let fail_seen_cb = fail_event_seen.clone();
+        let hooks = PipelineHooks::default().with_progress(move |ev| {
+            events_cb.lock().unwrap().push(ev.clone());
+            if ev.stage == PipelineStage::Recognize && !ev.batch_failed && ev.tokens >= 120 {
+                first_ok_cb.notify_waiters();
+            }
+            if ev.batch_failed {
+                fail_seen_cb.notify_waiters();
+            }
+        });
+
+        let cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(dir.join("out.srt")),
+            api: crate::config::ApiConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-vl".into(),
+                concurrency: 3,
+                timeout_secs: 5,
+                json_object: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let report = run_with(&cfg, hooks).await.expect("流水线应完成其余批次");
+        server.abort();
+
+        let captured = events.lock().unwrap();
+        let failed_ev = captured
+            .iter()
+            .find(|ev| ev.batch_failed)
+            .expect("应收到失败批次实时事件");
+        assert!(
+            failed_ev.tokens >= 120,
+            "失败事件必须携带已累计 token，实际为 {}",
+            failed_ev.tokens
+        );
+        assert_eq!(failed_ev.failed_batches, 1);
+        assert_eq!(failed_ev.failed_batch_indices.len(), 1);
+        assert_eq!(report.batch_errors, 1);
+        assert_eq!(report.usage.total_tokens, 480);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

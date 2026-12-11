@@ -38,11 +38,23 @@
   font-size: var(--fs-mono);
 }
 
+.cmd {
+  margin-top: 2px;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .actions {
   display: flex;
   align-items: center;
   gap: var(--sp-1);
   flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   margin-left: auto;
 }
 

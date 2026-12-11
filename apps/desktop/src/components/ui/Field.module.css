@@ -43,7 +43,8 @@
 }
 
 .control[data-invalid="true"] :global(input),
-.control[data-invalid="true"] :global(select) {
+.control[data-invalid="true"] :global(select),
+.control[data-invalid="true"] :global(textarea) {
   border-color: var(--danger);
 }
 
