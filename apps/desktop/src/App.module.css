@@ -5,6 +5,24 @@
   min-width: 0;
 }
 
+/* 双视图：两个工作台保持挂载，仅用 display 切换，避免丢失编辑态。 */
+.panes {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.pane {
+  display: none;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.pane[data-active] {
+  display: flex;
+}
+
 .body {
   display: flex;
   flex: 1;

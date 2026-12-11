@@ -4,8 +4,10 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { EmptyDropzone } from "./components/EmptyDropzone";
 import { FfmpegBanner } from "./components/FfmpegBanner";
 import { LogDrawer } from "./components/LogDrawer";
+import { ProofWorkbench } from "./components/proof/ProofWorkbench";
+import { UnsavedConfirmDialog } from "./components/proof/UnsavedConfirmDialog";
 import { QueuePanel } from "./components/queue/QueuePanel";
-import { TopBar } from "./components/TopBar";
+import { TopBar, type WorkbenchView } from "./components/TopBar";
 import { PreviewCanvas } from "./components/preview/PreviewCanvas";
 import { PreviewOcrBar } from "./components/preview/PreviewOcrBar";
 import { RoiPresets } from "./components/preview/RoiPresets";
@@ -25,9 +27,11 @@ import {
   resolvePricing,
 } from "./lib/cost";
 import { describeRoi, formatRoi, hasRoi } from "./lib/roi";
+import { baseFileName, saveProofWithGuard } from "./lib/proofSave";
 import { firstMissingApiField, validateRun } from "./lib/settings";
 import { useLog } from "./store/useLog";
 import { useProject } from "./store/useProject";
+import { useProof } from "./store/useProof";
 import { useQueue } from "./store/useQueue";
 import { useSettings } from "./store/useSettings";
 import { toast } from "./store/useToast";
@@ -103,6 +107,12 @@ export default function App() {
   const setStatus = useQueue((s) => s.setStatus);
   const appendLog = useLog((s) => s.append);
   const loadLogs = useLog((s) => s.load);
+
+  const [view, setView] = useState<WorkbenchView>("extract");
+  const openProofFile = useProof((s) => s.openFile);
+  const proofFilePath = useProof((s) => s.filePath);
+  const proofSaving = useProof((s) => s.saving);
+  const [pendingProofTask, setPendingProofTask] = useState<TaskDto | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
@@ -386,6 +396,53 @@ export default function App() {
     [addVideos, selectVideo],
   );
 
+  const loadProofreadTask = useCallback(
+    async (task: TaskDto) => {
+      if (!task.srt_path) {
+        toast.error("该任务还没有导出的字幕");
+        return;
+      }
+      const ok = await openProofFile(task.srt_path);
+      if (ok) {
+        setView("proof");
+        toast.success("已载入字幕", task.name);
+      } else {
+        toast.error("加载字幕失败", useProof.getState().error);
+      }
+    },
+    [openProofFile],
+  );
+
+  const openProofread = useCallback(
+    async (task: TaskDto) => {
+      if (!task.srt_path) {
+        toast.error("该任务还没有导出的字幕");
+        return;
+      }
+      if (useProof.getState().dirty) {
+        setPendingProofTask(task);
+        return;
+      }
+      await loadProofreadTask(task);
+    },
+    [loadProofreadTask],
+  );
+
+  const confirmProofSaveAndSwitch = useCallback(async () => {
+    const target = pendingProofTask;
+    if (!target) return;
+    const ok = await saveProofWithGuard();
+    if (!ok) return;
+    setPendingProofTask(null);
+    await loadProofreadTask(target);
+  }, [loadProofreadTask, pendingProofTask]);
+
+  const confirmProofDiscardAndSwitch = useCallback(async () => {
+    const target = pendingProofTask;
+    setPendingProofTask(null);
+    if (target) await loadProofreadTask(target);
+  }, [loadProofreadTask, pendingProofTask]);
+
   useHotkeys({
     onOpenFiles: () => void browseVideos(),
     onOpenSettings: () => {
@@ -394,6 +451,8 @@ export default function App() {
     },
     onOpenLogs: () => setLogsOpen(true),
     onStart: () => void start(),
+    onViewExtract: () => setView("extract"),
+    onViewProof: () => setView("proof"),
     onEscape: () => {
       if (logsOpen) setLogsOpen(false);
       else if (settingsOpen) {
@@ -431,104 +490,115 @@ export default function App() {
         }
         environmentBusy={detecting}
         onCheckEnvironment={() => void checkEnvironment()}
+        view={view}
+        onViewChange={setView}
       />
 
       <FfmpegBanner />
 
-      <div className={styles.body}>
-        <main className={styles.workspace}>
-          {video ? (
-            <>
-              <SubtitleStreamsBanner
-                video={video}
-                pgsSubtitleIndex={pgsSubtitleIndex}
-                onPgsSubtitleIndexChange={updatePgsSubtitleIndex}
-                ffmpegPath={settings.ffmpeg_path}
-                ffprobePath={settings.ffprobe_path}
-              />
-              <PreviewCanvas
-                preview={preview}
-                video={video}
-                loading={previewLoading}
-                error={previewError}
-                roi={roi}
-                onRoiChange={setRoi}
-                dualRoi={dualRoi}
-                secondaryRoi={secondaryRoi}
-                onSecondaryRoiChange={setSecondaryRoi}
-                onRetry={() => void retryPreview()}
-              />
-              <div className={styles.controls}>
-                <Timeline
-                  timeMs={timeMs}
-                  durationMs={video.duration_ms}
-                  disabled={video.duration_ms <= 0}
-                  onSeek={(ms) => void seek(ms)}
-                />
-                <div className={styles.metaRow}>
-                  <VideoInfoBar video={video} />
-                  <Tooltip label={`精确坐标：${formatRoi(roi)}`} side="top" align="start">
-                    <span className={styles.roiValue}>ROI {describeRoi(roi)}</span>
-                  </Tooltip>
-                  {dualRoi && (
-                    <Tooltip
-                      label={`副框坐标：${formatRoi(secondaryRoi)}`}
-                      side="top"
-                      align="start"
-                    >
-                      <span className={styles.roiValue}>副框 {describeRoi(secondaryRoi)}</span>
-                    </Tooltip>
-                  )}
-                  <RoiPresets roi={roi} onChange={setRoi} />
-                  {pgsSubtitleIndex === undefined &&
-                    episodeEstimate &&
-                    episodeEstimate.cost !== undefined && (
-                      <span
-                        className={styles.costHint}
-                        title="按采样率、约 25% 去重率与每批经验 token 估算，实际以任务统计为准"
-                      >
-                        本集预计约 {episodeEstimate.batches} 批 · 约{" "}
-                        {formatMoney(episodeEstimate.cost, pricing.currency)}
-                      </span>
-                    )}
+      <div className={styles.panes}>
+        <div className={styles.pane} data-active={view === "extract" || undefined}>
+          <div className={styles.body}>
+            <main className={styles.workspace}>
+              {video ? (
+                <>
+                  <SubtitleStreamsBanner
+                    video={video}
+                    pgsSubtitleIndex={pgsSubtitleIndex}
+                    onPgsSubtitleIndexChange={updatePgsSubtitleIndex}
+                    ffmpegPath={settings.ffmpeg_path}
+                    ffprobePath={settings.ffprobe_path}
+                  />
+                  <PreviewCanvas
+                    preview={preview}
+                    video={video}
+                    loading={previewLoading}
+                    error={previewError}
+                    roi={roi}
+                    onRoiChange={setRoi}
+                    dualRoi={dualRoi}
+                    secondaryRoi={secondaryRoi}
+                    onSecondaryRoiChange={setSecondaryRoi}
+                    onRetry={() => void retryPreview()}
+                  />
+                  <div className={styles.controls}>
+                    <Timeline
+                      timeMs={timeMs}
+                      durationMs={video.duration_ms}
+                      disabled={video.duration_ms <= 0}
+                      onSeek={(ms) => void seek(ms)}
+                    />
+                    <div className={styles.metaRow}>
+                      <VideoInfoBar video={video} />
+                      <Tooltip label={`精确坐标：${formatRoi(roi)}`} side="top" align="start">
+                        <span className={styles.roiValue}>ROI {describeRoi(roi)}</span>
+                      </Tooltip>
+                      {dualRoi && (
+                        <Tooltip
+                          label={`副框坐标：${formatRoi(secondaryRoi)}`}
+                          side="top"
+                          align="start"
+                        >
+                          <span className={styles.roiValue}>副框 {describeRoi(secondaryRoi)}</span>
+                        </Tooltip>
+                      )}
+                      <RoiPresets roi={roi} onChange={setRoi} />
+                      {pgsSubtitleIndex === undefined &&
+                        episodeEstimate &&
+                        episodeEstimate.cost !== undefined && (
+                          <span
+                            className={styles.costHint}
+                            title="按采样率、约 25% 去重率与每批经验 token 估算，实际以任务统计为准"
+                          >
+                            本集预计约 {episodeEstimate.batches} 批 · 约{" "}
+                            {formatMoney(episodeEstimate.cost, pricing.currency)}
+                          </span>
+                        )}
+                    </div>
+                    <PreviewOcrBar
+                      path={video.path}
+                      timeMs={timeMs}
+                      roi={roi}
+                      mode={settings.run.mode}
+                      hasRoi={roiReady}
+                      api={settings.api}
+                      stitchWidth={settings.run.stitch_width}
+                      ffmpegPath={settings.ffmpeg_path}
+                      ffprobePath={settings.ffprobe_path}
+                      onFlushSettings={flushSave}
+                      dualRoi={dualRoi}
+                      onDualRoiChange={setDualRoi}
+                      primaryAlignment={primaryAlignment}
+                      secondaryAlignment={secondaryAlignment}
+                      onPrimaryAlignmentChange={setPrimaryAlignment}
+                      onSecondaryAlignmentChange={setSecondaryAlignment}
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className={styles.emptyWrap}>
+                  <EmptyDropzone
+                    onPaths={handleDropPaths}
+                    onBrowse={() => void browseVideos()}
+                    disabled={!ffmpegReady}
+                    importing={importing}
+                  />
                 </div>
-                <PreviewOcrBar
-                  path={video.path}
-                  timeMs={timeMs}
-                  roi={roi}
-                  mode={settings.run.mode}
-                  hasRoi={roiReady}
-                  api={settings.api}
-                  stitchWidth={settings.run.stitch_width}
-                  ffmpegPath={settings.ffmpeg_path}
-                  ffprobePath={settings.ffprobe_path}
-                  onFlushSettings={flushSave}
-                  dualRoi={dualRoi}
-                  onDualRoiChange={setDualRoi}
-                  primaryAlignment={primaryAlignment}
-                  secondaryAlignment={secondaryAlignment}
-                  onPrimaryAlignmentChange={setPrimaryAlignment}
-                  onSecondaryAlignmentChange={setSecondaryAlignment}
-                />
-              </div>
-            </>
-          ) : (
-            <div className={styles.emptyWrap}>
-              <EmptyDropzone
-                onPaths={handleDropPaths}
-                onBrowse={() => void browseVideos()}
-                disabled={!ffmpegReady}
-                importing={importing}
-              />
-            </div>
-          )}
-        </main>
+              )}
+            </main>
 
-        <QueuePanel
-          onSelectTask={(task) => void selectTask(task)}
-          onSelectVideo={(path) => void selectVideo(path)}
-          onOpenLogs={() => setLogsOpen(true)}
-        />
+            <QueuePanel
+              onSelectTask={(task) => void selectTask(task)}
+              onSelectVideo={(path) => void selectVideo(path)}
+              onOpenLogs={() => setLogsOpen(true)}
+              onProofread={(task) => void openProofread(task)}
+            />
+          </div>
+        </div>
+
+        <div className={styles.pane} data-active={view === "proof" || undefined}>
+          <ProofWorkbench active={view === "proof"} />
+        </div>
       </div>
 
       <SettingsDrawer
@@ -537,6 +607,15 @@ export default function App() {
         focusField={focusField}
       />
       <LogDrawer open={logsOpen} onClose={() => setLogsOpen(false)} />
+      <UnsavedConfirmDialog
+        open={pendingProofTask !== null}
+        fileName={proofFilePath ? baseFileName(proofFilePath) : undefined}
+        targetName={pendingProofTask?.name}
+        busy={proofSaving}
+        onSaveAndContinue={() => void confirmProofSaveAndSwitch()}
+        onDiscard={() => void confirmProofDiscardAndSwitch()}
+        onCancel={() => setPendingProofTask(null)}
+      />
       <ToastViewport />
       <div className="sr-only" aria-live="polite">
         {announcement}

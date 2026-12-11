@@ -1,0 +1,246 @@
+.workbench {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: var(--sp-2);
+  min-width: 0;
+  min-height: 0;
+  padding: var(--sp-3);
+  background: var(--bg-window);
+}
+
+.toolbar,
+.filterBar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+  flex-wrap: wrap;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+}
+
+.toolbar {
+  min-height: 40px;
+}
+
+.fileName {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-1);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-title);
+}
+
+.dirtyDot {
+  color: var(--accent);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.saveAs {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding-left: var(--sp-2);
+  border-left: 1px solid var(--border);
+}
+
+.saveAsLabel {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.spacer {
+  flex: 1;
+}
+
+.filterBar {
+  gap: var(--sp-1);
+}
+
+.search {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: 1;
+  min-width: 180px;
+  max-width: 360px;
+  height: var(--control-h);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-2);
+}
+
+.search:focus-within {
+  border-color: var(--accent);
+}
+
+.search input {
+  flex: 1;
+  min-width: 0;
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: var(--fs-body);
+}
+
+.search input:focus-visible {
+  outline: none;
+}
+
+.filterToggle {
+  height: 24px;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.filterToggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-1);
+}
+
+.filterToggle[data-active] {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.formatHint {
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-sm);
+  background: var(--bg-hover);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+}
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-4);
+  flex: 1;
+  min-height: 0;
+  padding: var(--sp-5) var(--sp-3);
+  overflow-y: auto;
+}
+
+.emptyCard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  max-width: 520px;
+  margin-top: auto;
+  padding: var(--sp-5);
+  border: 1px dashed var(--border);
+  border-radius: var(--r-lg);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  text-align: center;
+}
+
+.emptyTitle {
+  margin: 0;
+  color: var(--text-1);
+  font-size: var(--fs-title);
+  font-weight: var(--fw-title);
+}
+
+.emptyHint {
+  max-width: 420px;
+  margin: 0 0 var(--sp-2);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.recent {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  width: 100%;
+  max-width: 520px;
+  margin-bottom: auto;
+}
+
+.recentTitle {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: var(--fw-title);
+}
+
+.recentList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.recentItem {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  width: 100%;
+  height: auto;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+}
+
+.recentItem:hover {
+  border-color: var(--border);
+  background: var(--bg-hover);
+}
+
+.recentName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-1);
+  font-size: var(--fs-body);
+}
+
+.recentMeta {
+  flex: none;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 900px) {
+  .workbench {
+    padding: var(--sp-2);
+  }
+
+  .fileName {
+    max-width: 180px;
+  }
+
+  .saveAsLabel {
+    display: none;
+  }
+}

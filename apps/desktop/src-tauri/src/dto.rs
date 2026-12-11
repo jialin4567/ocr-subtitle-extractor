@@ -505,7 +505,7 @@ pub struct Settings {
     /// 当前 OCR 使用的配置档 id；命中 `profiles` 时以该档 API 为准。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_ocr_profile_id: Option<String>,
-    /// 供后续 AI 审阅使用的独立配置档 id（当前仅持久化）。
+    /// AI 审阅使用的独立配置档 id；未设置时回退 OCR 档，再回退旧 `api`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_review_profile_id: Option<String>,
     /// 当前 OCR 档位的输入 token 单价（每百万 token）。
@@ -1009,6 +1009,182 @@ pub struct ExportLogsRequest {
 
 pub fn path_to_string(path: &Path) -> String {
     path.display().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 字幕校对工作台（Milestone 3B-1）
+// ---------------------------------------------------------------------------
+
+/// 一条带时间的字幕；`text` 保留 `\n` 与 `{\anN}` 位置标签。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleCueDto {
+    /// 1-based 序号。
+    pub index: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleFormat {
+    Srt,
+    Ass,
+    Vtt,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveSubtitleRequest {
+    pub path: String,
+    pub format: SubtitleFormat,
+    #[serde(default)]
+    pub cues: Vec<SubtitleCueDto>,
+    /// 是否写入 UTF-8 BOM（默认否）。
+    #[serde(default)]
+    pub bom: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LoadSubtitleResult {
+    pub path: String,
+    pub cues: Vec<SubtitleCueDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SaveSubtitleResult {
+    pub path: String,
+    pub cue_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DictionaryInfoDto {
+    pub code: String,
+    pub name: String,
+    pub installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub word_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DictionaryListDto {
+    pub install_dir: String,
+    pub dictionaries: Vec<DictionaryInfoDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadDictionaryResult {
+    pub code: String,
+    pub path: String,
+    pub word_count: usize,
+    pub file_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpellcheckRequest {
+    pub lang_code: String,
+    #[serde(default)]
+    pub cues: Vec<SubtitleCueDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpellcheckIssueDto {
+    pub cue_index: usize,
+    pub word: String,
+    /// 词在 `text` 中的起始字符下标（Unicode 标量，含 0）。
+    pub start_char: usize,
+    /// 结束字符下标（不含）。
+    pub end_char: usize,
+    pub suggestions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpellcheckResult {
+    pub issues: Vec<SpellcheckIssueDto>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewCategory {
+    Spelling,
+    Grammar,
+    Punctuation,
+    Casing,
+    Other,
+}
+
+impl ReviewCategory {
+    /// 宽松解析模型输出；未知类别归入 `other`。
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "spelling" | "spell" | "typo" => Self::Spelling,
+            "grammar" => Self::Grammar,
+            "punctuation" | "punct" => Self::Punctuation,
+            "casing" | "case" | "capitalization" => Self::Casing,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReviewCategory {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::parse(&raw))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSuggestionDto {
+    pub id: String,
+    pub cue_index: usize,
+    pub category: ReviewCategory,
+    pub before: String,
+    pub after: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StartAiReviewRequest {
+    #[serde(default)]
+    pub cues: Vec<SubtitleCueDto>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default)]
+    pub batch_size: Option<usize>,
+    #[serde(default)]
+    pub language: Option<String>,
+    /// 仅重试指定批次（0-based `batch_index`）；缺省审阅全部批次。
+    #[serde(default)]
+    pub batch_indices: Option<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StartAiReviewResult {
+    pub review_id: String,
+    pub total_batches: usize,
+}
+
+/// `proof://review_progress` 事件负载；token 计数为本次审阅累计值。
+#[derive(Debug, Clone, Serialize)]
+pub struct ReviewProgressPayload {
+    pub review_id: String,
+    pub batch_index: usize,
+    pub total_batches: usize,
+    pub suggestions: Vec<ReviewSuggestionDto>,
+    pub tokens: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub done: bool,
+    pub cancelled: bool,
 }
 
 #[cfg(test)]

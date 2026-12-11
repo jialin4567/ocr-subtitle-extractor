@@ -6,6 +6,10 @@ export interface HotkeyHandlers {
   onOpenLogs: () => void;
   onStart: () => void;
   onEscape?: () => void;
+  /** Ctrl/⌘ + 1：切到字幕提取。 */
+  onViewExtract?: () => void;
+  /** Ctrl/⌘ + 2：切到字幕校对。 */
+  onViewProof?: () => void;
 }
 
 /** 输入框、文本域、下拉框与可编辑区域不触发全局组合键。 */
@@ -21,7 +25,8 @@ export function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 /**
- * 全局快捷键：Ctrl/⌘ + O 导入、, 设置、L 日志、Enter 开始提取；Esc 关闭浮层。
+ * 全局快捷键：Ctrl/⌘ + O 导入、, 设置、L 日志、Enter 开始提取、
+ * 1/2 切换提取/校对视图；Esc 关闭浮层。
  * 表单输入态忽略组合键，避免误触。
  */
 export function useHotkeys(handlers: HotkeyHandlers): void {
@@ -50,6 +55,12 @@ export function useHotkeys(handlers: HotkeyHandlers): void {
       } else if (event.key === "Enter") {
         event.preventDefault();
         ref.current.onStart();
+      } else if (key === "1" || event.code === "Digit1") {
+        event.preventDefault();
+        ref.current.onViewExtract?.();
+      } else if (key === "2" || event.code === "Digit2") {
+        event.preventDefault();
+        ref.current.onViewProof?.();
       }
     };
     window.addEventListener("keydown", onKeyDown);

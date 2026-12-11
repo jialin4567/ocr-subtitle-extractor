@@ -423,3 +423,127 @@ export interface LogsRequest {
 export interface ExportLogsRequest {
   path: string;
 }
+
+// ---------------------------------------------------------------------------
+// 字幕校对工作台（Milestone 3B）。字段与 Rust `dto.rs` 一一对应。
+// ---------------------------------------------------------------------------
+
+/** 一条带时间的字幕；`text` 保留 `\n` 与 `{\anN}` 位置标签。 */
+export interface SubtitleCueDto {
+  /** 1-based 序号。 */
+  index: number;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+/** 字幕导出格式，与 Rust `SubtitleFormat` 的 snake_case 序列化一致。 */
+export type SubtitleFormat = "srt" | "ass" | "vtt";
+
+/** `load_subtitle_file` 返回值。 */
+export interface LoadSubtitleResult {
+  path: string;
+  cues: SubtitleCueDto[];
+}
+
+/** `save_subtitle_file` 入参。 */
+export interface SaveSubtitleRequest {
+  path: string;
+  format: SubtitleFormat;
+  cues: SubtitleCueDto[];
+  /** 是否写入 UTF-8 BOM（默认否）。 */
+  bom?: boolean;
+}
+
+/** `save_subtitle_file` 返回值。 */
+export interface SaveSubtitleResult {
+  path: string;
+  cue_count: number;
+}
+
+/** 单本已内置词典的安装状态。 */
+export interface DictionaryInfoDto {
+  code: string;
+  name: string;
+  installed: boolean;
+  word_count?: number;
+  file_size_bytes?: number;
+}
+
+/** `list_dictionaries` 返回值。 */
+export interface DictionaryListDto {
+  install_dir: string;
+  dictionaries: DictionaryInfoDto[];
+}
+
+/** `download_dictionary` 返回值。 */
+export interface DownloadDictionaryResult {
+  code: string;
+  path: string;
+  word_count: number;
+  file_size_bytes: number;
+}
+
+/** `spellcheck_cues` 入参。 */
+export interface SpellcheckRequest {
+  lang_code: string;
+  cues: SubtitleCueDto[];
+}
+
+/** 单个拼写问题；字符下标为 Unicode 标量（含 0）。 */
+export interface SpellcheckIssueDto {
+  cue_index: number;
+  word: string;
+  start_char: number;
+  end_char: number;
+  suggestions: string[];
+}
+
+/** `spellcheck_cues` 返回值。 */
+export interface SpellcheckResult {
+  issues: SpellcheckIssueDto[];
+}
+
+/** AI 审阅建议分类。 */
+export type ReviewCategory = "spelling" | "grammar" | "punctuation" | "casing" | "other";
+
+/** 单条 AI 审阅建议。 */
+export interface ReviewSuggestionDto {
+  id: string;
+  cue_index: number;
+  category: ReviewCategory;
+  before: string;
+  after: string;
+  reason?: string;
+}
+
+/** `start_ai_review` 入参。 */
+export interface StartAiReviewRequest {
+  cues: SubtitleCueDto[];
+  profile_id?: string;
+  model_override?: string;
+  batch_size?: number;
+  language?: string;
+  /** 仅重试指定批次（0-based）；缺省审阅全部批次。 */
+  batch_indices?: number[];
+}
+
+/** `start_ai_review` 返回值。 */
+export interface StartAiReviewResult {
+  review_id: string;
+  total_batches: number;
+}
+
+/** `proof://review_progress` 事件负载；token 计数为本次审阅累计值。 */
+export interface ReviewProgressPayload {
+  review_id: string;
+  batch_index: number;
+  total_batches: number;
+  suggestions: ReviewSuggestionDto[];
+  tokens: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  error?: string;
+  done: boolean;
+  cancelled: boolean;
+}

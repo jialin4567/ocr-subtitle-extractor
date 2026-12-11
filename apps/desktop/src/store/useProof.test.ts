@@ -1,0 +1,812 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../ipc/commands", () => ({
+  loadSettings: vi.fn(),
+  saveSettings: vi.fn(),
+  loadSubtitleFile: vi.fn(),
+  saveSubtitleFile: vi.fn(),
+  listDictionaries: vi.fn(),
+  downloadDictionary: vi.fn(),
+  spellcheckCues: vi.fn(),
+  addIgnoredWord: vi.fn(),
+  startAiReview: vi.fn(),
+  cancelAiReview: vi.fn(),
+}));
+
+import * as ipc from "../ipc/commands";
+import type {
+  DictionaryInfoDto,
+  ReviewProgressPayload,
+  ReviewSuggestionDto,
+  SpellcheckIssueDto,
+  SubtitleCueDto,
+} from "../ipc/types";
+import { DEFAULT_SETTINGS, useSettings } from "./useSettings";
+import { ASS_OVERWRITE_MESSAGE, useProof } from "./useProof";
+
+const CUES: SubtitleCueDto[] = [
+  { index: 1, start_ms: 0, end_ms: 1_000, text: "teh cat" },
+  { index: 2, start_ms: 1_000, end_ms: 2_000, text: "Hello world" },
+];
+
+function issue(patch: Partial<SpellcheckIssueDto> = {}): SpellcheckIssueDto {
+  return {
+    cue_index: 1,
+    word: "teh",
+    start_char: 0,
+    end_char: 3,
+    suggestions: ["the"],
+    ...patch,
+  };
+}
+
+function dictionary(patch: Partial<DictionaryInfoDto> = {}): DictionaryInfoDto {
+  return {
+    code: "en_US",
+    name: "英语（美国）",
+    installed: true,
+    word_count: 1000,
+    file_size_bytes: 4096,
+    ...patch,
+  };
+}
+
+async function openAbc() {
+  vi.mocked(ipc.loadSubtitleFile).mockResolvedValue({
+    path: "/subs/a.srt",
+    cues: CUES,
+  });
+  expect(await useProof.getState().openFile("/subs/a.srt")).toBe(true);
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  useProof.setState(useProof.getInitialState(), true);
+  useSettings.setState({
+    settings: DEFAULT_SETTINGS,
+    loaded: true,
+    saving: false,
+    error: undefined,
+  });
+});
+
+describe("useProof 打开与编辑", () => {
+  it("打开字幕文件后重置文档状态", async () => {
+    await openAbc();
+    const state = useProof.getState();
+    expect(ipc.loadSubtitleFile).toHaveBeenCalledWith("/subs/a.srt");
+    expect(state.filePath).toBe("/subs/a.srt");
+    expect(state.cues).toEqual(CUES);
+    expect(state.dirty).toBe(false);
+    expect(state.undo).toEqual([]);
+    expect(state.modified).toEqual([]);
+    expect(state.opening).toBe(false);
+  });
+
+  it("打开失败时保留可读错误并返回 false", async () => {
+    vi.mocked(ipc.loadSubtitleFile).mockRejectedValue({
+      message: "读取字幕失败",
+      hint: "请检查文件权限",
+    });
+    const ok = await useProof.getState().openFile("/subs/bad.srt");
+    expect(ok).toBe(false);
+    expect(useProof.getState().error).toBe("读取字幕失败（请检查文件权限）");
+    expect(useProof.getState().filePath).toBeUndefined();
+  });
+
+  it("编辑字幕标记脏状态与修改行，撤销按 LIFO 回滚", async () => {
+    await openAbc();
+    useProof.setState({ spellIssues: [issue()] });
+
+    useProof.getState().setCueText(1, "the cat");
+    useProof.getState().setCueText(2, "Hello there");
+    let state = useProof.getState();
+    expect(state.dirty).toBe(true);
+    expect(state.modified).toEqual([1, 2]);
+    expect(state.undo).toHaveLength(2);
+    expect(state.cues[0].text).toBe("the cat");
+    expect(state.spellIssues).toEqual([]);
+
+    useProof.getState().undoEdit();
+    state = useProof.getState();
+    expect(state.cues.map((cue) => cue.text)).toEqual(["the cat", "Hello world"]);
+    expect(state.modified).toEqual([1]);
+    expect(state.spellIssues).toHaveLength(0);
+
+    useProof.getState().undoEdit();
+    state = useProof.getState();
+    expect(state.cues.map((cue) => cue.text)).toEqual(["teh cat", "Hello world"]);
+    expect(state.modified).toEqual([]);
+    expect(state.dirty).toBe(false);
+    expect(state.undo).toEqual([]);
+    // 撤销回原始字幕时恢复被编辑清除的拼写问题。
+    expect(state.spellIssues).toHaveLength(1);
+  });
+
+  it("相同文本或未知 cue 不产生撤销帧，编辑后清掉该行拼写问题", async () => {
+    await openAbc();
+    useProof.setState({ spellIssues: [issue(), issue({ cue_index: 2, word: "wrld" })] });
+
+    useProof.getState().setCueText(1, "teh cat");
+    useProof.getState().setCueText(9, "missing");
+    expect(useProof.getState().undo).toEqual([]);
+    expect(useProof.getState().spellIssues).toHaveLength(2);
+
+    useProof.getState().setCueText(1, "the cat");
+    expect(useProof.getState().spellIssues.map((item) => item.cue_index)).toEqual([2]);
+  });
+});
+
+describe("useProof 保存与导出", () => {
+  it("保存写回原路径并按扩展名选择格式，成功后清空修改态", async () => {
+    await openAbc();
+    useProof.getState().setCueText(1, "the cat");
+    const edited = useProof.getState().cues;
+    vi.mocked(ipc.saveSubtitleFile).mockResolvedValue({
+      path: "/subs/a.srt",
+      cue_count: 2,
+    });
+
+    expect(await useProof.getState().save()).toBe(true);
+    expect(ipc.saveSubtitleFile).toHaveBeenCalledWith({
+      path: "/subs/a.srt",
+      format: "srt",
+      cues: edited,
+    });
+    const state = useProof.getState();
+    expect(state.dirty).toBe(false);
+    expect(state.modified).toEqual([]);
+    expect(state.undo).toEqual([]);
+    expect(state.saving).toBe(false);
+  });
+
+  it("另存为 VTT 可写入 BOM 并更新当前文件路径", async () => {
+    await openAbc();
+    useProof.getState().setCueText(1, "the cat");
+    vi.mocked(ipc.saveSubtitleFile).mockResolvedValue({
+      path: "/subs/out.vtt",
+      cue_count: 2,
+    });
+
+    expect(await useProof.getState().saveAs("/subs/out.vtt", "vtt", { bom: true })).toBe(true);
+    expect(ipc.saveSubtitleFile).toHaveBeenCalledWith({
+      path: "/subs/out.vtt",
+      format: "vtt",
+      cues: useProof.getState().cues,
+      bom: true,
+    });
+    expect(useProof.getState().filePath).toBe("/subs/out.vtt");
+  });
+
+  it("保存失败时保留脏状态并记录错误", async () => {
+    await openAbc();
+    useProof.getState().setCueText(1, "the cat");
+    vi.mocked(ipc.saveSubtitleFile).mockRejectedValue({ message: "磁盘只读" });
+
+    expect(await useProof.getState().save()).toBe(false);
+    expect(useProof.getState().dirty).toBe(true);
+    expect(useProof.getState().error).toBe("磁盘只读");
+  });
+
+  it("未打开文件时保存直接返回 false", async () => {
+    expect(await useProof.getState().save()).toBe(false);
+    expect(ipc.saveSubtitleFile).not.toHaveBeenCalled();
+  });
+});
+
+describe("useProof 词典与拼写检查", () => {
+  it("加载词典后优先保留已安装的当前语言，否则回退第一本已安装词典", async () => {
+    vi.mocked(ipc.listDictionaries).mockResolvedValue({
+      install_dir: "/data/dictionaries",
+      dictionaries: [
+        dictionary({ code: "en_US", installed: false, word_count: undefined }),
+        dictionary({ code: "fr_FR", name: "法语", installed: true }),
+      ],
+    });
+
+    await useProof.getState().loadDictionaries();
+    expect(useProof.getState().dictionaryDir).toBe("/data/dictionaries");
+    expect(useProof.getState().dictionaries).toHaveLength(2);
+    expect(useProof.getState().langCode).toBe("fr_FR");
+    expect(useProof.getState().dictionariesLoading).toBe(false);
+  });
+
+  it("下载词典成功后刷新列表并切到该语言", async () => {
+    vi.mocked(ipc.downloadDictionary).mockResolvedValue({
+      code: "de_DE",
+      path: "/data/dictionaries/de_DE.dic",
+      word_count: 20,
+      file_size_bytes: 100,
+    });
+    vi.mocked(ipc.listDictionaries).mockResolvedValue({
+      install_dir: "/data/dictionaries",
+      dictionaries: [dictionary({ code: "de_DE", name: "德语", installed: true })],
+    });
+
+    expect(await useProof.getState().downloadDictionary("de_DE")).toBe(true);
+    expect(ipc.downloadDictionary).toHaveBeenCalledWith("de_DE");
+    expect(useProof.getState().langCode).toBe("de_DE");
+    expect(ipc.listDictionaries).toHaveBeenCalledOnce();
+  });
+
+  it("拼写检查透传语言与字幕并保存问题列表", async () => {
+    await openAbc();
+    useProof.getState().setLangCode("fr_FR");
+    const issues = [issue(), issue({ cue_index: 2, word: "wrld" })];
+    vi.mocked(ipc.spellcheckCues).mockResolvedValue({ issues });
+
+    await useProof.getState().runSpellcheck();
+    expect(ipc.spellcheckCues).toHaveBeenCalledWith({
+      lang_code: "fr_FR",
+      cues: CUES,
+    });
+    expect(useProof.getState().spellIssues).toEqual(issues);
+    expect(useProof.getState().spellChecked).toBe(true);
+    expect(useProof.getState().spellchecking).toBe(false);
+  });
+
+  it("拼写检查失败清空问题并保留错误提示", async () => {
+    await openAbc();
+    vi.mocked(ipc.spellcheckCues).mockRejectedValue({
+      message: "词典 fr_FR 尚未安装",
+      hint: "先下载词典",
+    });
+
+    await useProof.getState().runSpellcheck();
+    const state = useProof.getState();
+    expect(state.spellChecked).toBe(false);
+    expect(state.spellIssues).toEqual([]);
+    expect(state.spellError).toBe("词典 fr_FR 尚未安装（先下载词典）");
+  });
+
+  it("替换问题候选词会更新字幕、移除问题并进入撤销栈", async () => {
+    await openAbc();
+    const target = issue();
+    useProof.setState({ spellIssues: [target] });
+
+    useProof.getState().replaceIssue(target, "the");
+    const state = useProof.getState();
+    expect(state.cues[0].text).toBe("the cat");
+    expect(state.spellIssues).toEqual([]);
+    expect(state.dirty).toBe(true);
+    expect(state.modified).toEqual([1]);
+    expect(state.undo).toHaveLength(1);
+  });
+
+  it("忽略单词调用后端并大小写不敏感地移出问题列表", async () => {
+    await openAbc();
+    const keep = issue({ cue_index: 2, word: "wrld" });
+    useProof.setState({ spellIssues: [issue({ word: "Teh" }), keep] });
+    vi.mocked(ipc.addIgnoredWord).mockResolvedValue(null);
+
+    expect(await useProof.getState().ignoreWord("teh")).toBe(true);
+    expect(ipc.addIgnoredWord).toHaveBeenCalledWith("teh");
+    expect(useProof.getState().spellIssues).toEqual([keep]);
+  });
+
+  it("忽略单词失败时保留问题并提示错误", async () => {
+    await openAbc();
+    const target = issue();
+    useProof.setState({ spellIssues: [target] });
+    vi.mocked(ipc.addIgnoredWord).mockRejectedValue({ message: "写入失败" });
+
+    expect(await useProof.getState().ignoreWord("teh")).toBe(false);
+    expect(useProof.getState().spellIssues).toEqual([target]);
+    expect(useProof.getState().spellError).toBe("写入失败");
+  });
+});
+
+describe("useProof AI 审阅状态（3B-2b 预留）", () => {
+  const suggestion: ReviewSuggestionDto = {
+    id: "s-1",
+    cue_index: 1,
+    category: "spelling",
+    before: "teh",
+    after: "the",
+  };
+
+  function progress(patch: Partial<ReviewProgressPayload> = {}): ReviewProgressPayload {
+    return {
+      review_id: "review-1",
+      batch_index: 1,
+      total_batches: 3,
+      suggestions: [suggestion],
+      tokens: 120,
+      prompt_tokens: 100,
+      completion_tokens: 20,
+      done: false,
+      cancelled: false,
+      ...patch,
+    };
+  }
+
+  it("启动审阅透传选项并记录 review_id", async () => {
+    await openAbc();
+    vi.mocked(ipc.startAiReview).mockResolvedValue({
+      review_id: "review-1",
+      total_batches: 3,
+    });
+
+    expect(
+      await useProof.getState().startReview({ batchSize: 10, language: "en" }),
+    ).toBe(true);
+    expect(ipc.startAiReview).toHaveBeenCalledWith({
+      cues: CUES,
+      batch_size: 10,
+      language: "en",
+    });
+    expect(useProof.getState().review).toMatchObject({
+      reviewId: "review-1",
+      totalBatches: 3,
+      reviewing: true,
+    });
+  });
+
+  it("进度事件按 id 去重合并并更新 token 与批次", async () => {
+    await openAbc();
+    vi.mocked(ipc.startAiReview).mockResolvedValue({
+      review_id: "review-1",
+      total_batches: 3,
+    });
+    await useProof.getState().startReview();
+
+    useProof.getState().applyReviewProgress(progress());
+    useProof.getState().applyReviewProgress(
+      progress({
+        batch_index: 2,
+        tokens: 200,
+        prompt_tokens: 160,
+        completion_tokens: 40,
+        suggestions: [suggestion, { ...suggestion, id: "s-2", cue_index: 2 }],
+        done: true,
+      }),
+    );
+
+    const review = useProof.getState().review;
+    expect(review.batchIndex).toBe(2);
+    expect(review.totalBatches).toBe(3);
+    expect(review.tokens).toBe(200);
+    expect(review.promptTokens).toBe(160);
+    expect(review.completionTokens).toBe(40);
+    expect(review.suggestions.map((item) => item.id)).toEqual(["s-1", "s-2"]);
+    expect(review.done).toBe(true);
+    expect(review.reviewing).toBe(false);
+  });
+
+  it("应用建议修改字幕、清理建议，忽略建议只移除条目", async () => {
+    await openAbc();
+    vi.mocked(ipc.startAiReview).mockResolvedValue({
+      review_id: "review-1",
+      total_batches: 3,
+    });
+    await useProof.getState().startReview();
+    useProof.getState().applyReviewProgress(progress());
+
+    useProof.getState().applyReviewSuggestion(suggestion);
+    expect(useProof.getState().cues[0].text).toBe("the cat");
+    expect(useProof.getState().dirty).toBe(true);
+    expect(useProof.getState().review.suggestions).toEqual([]);
+
+    useProof.getState().applyReviewProgress(
+      progress({ suggestions: [suggestion, { ...suggestion, id: "s-2" }], done: true }),
+    );
+    useProof.getState().dismissReviewSuggestion("s-2");
+    expect(useProof.getState().review.suggestions.map((item) => item.id)).toEqual(["s-1"]);
+  });
+
+  it("取消审阅调用后端，重置清空全部审阅状态", async () => {
+    await openAbc();
+    vi.mocked(ipc.startAiReview).mockResolvedValue({
+      review_id: "review-1",
+      total_batches: 2,
+    });
+    await useProof.getState().startReview();
+    vi.mocked(ipc.cancelAiReview).mockResolvedValue(true);
+
+    await useProof.getState().cancelReview();
+    expect(ipc.cancelAiReview).toHaveBeenCalledWith("review-1");
+
+    useProof.getState().resetReview();
+    expect(useProof.getState().review).toMatchObject({
+      reviewId: undefined,
+      reviewing: false,
+      suggestions: [],
+      done: false,
+    });
+  });
+
+  it("记录完成/失败批次，失败重试保留已有建议并累加 Token", async () => {
+    await openAbc();
+    vi.mocked(ipc.startAiReview)
+      .mockResolvedValueOnce({ review_id: "r-1", total_batches: 3 })
+      .mockResolvedValueOnce({ review_id: "r-2", total_batches: 3 });
+
+    await useProof.getState().startReview({
+      profileId: "p-review",
+      modelOverride: "gpt-4o",
+      batchSize: 1,
+      language: "中文",
+    });
+    expect(ipc.startAiReview).toHaveBeenLastCalledWith({
+      cues: CUES,
+      profile_id: "p-review",
+      model_override: "gpt-4o",
+      batch_size: 1,
+      language: "中文",
+    });
+
+    useProof.getState().applyReviewProgress(
+      progress({
+        review_id: "r-1",
+        batch_index: 0,
+        total_batches: 3,
+        suggestions: [suggestion],
+        tokens: 100,
+        prompt_tokens: 80,
+        completion_tokens: 20,
+      }),
+    );
+    useProof.getState().applyReviewProgress(
+      progress({
+        review_id: "r-1",
+        batch_index: 1,
+        total_batches: 3,
+        suggestions: [],
+        tokens: 100,
+        prompt_tokens: 80,
+        completion_tokens: 20,
+        error: "HTTP 429 限流",
+      }),
+    );
+    useProof.getState().applyReviewProgress(
+      progress({
+        review_id: "r-1",
+        batch_index: 2,
+        total_batches: 3,
+        suggestions: [{ ...suggestion, id: "s-2", cue_index: 2, before: "Hello", after: "Hi" }],
+        tokens: 220,
+        prompt_tokens: 170,
+        completion_tokens: 50,
+        done: true,
+      }),
+    );
+
+    let review = useProof.getState().review;
+    expect(review.completedBatches).toEqual([0, 1, 2]);
+    expect(review.failedBatches).toEqual([1]);
+    expect(review.error).toBe("HTTP 429 限流");
+
+    // 传入 batchIndices 重试失败批次，保留已有建议与参数。
+    await useProof.getState().startReview({ batchIndices: [1] });
+    expect(ipc.startAiReview).toHaveBeenLastCalledWith({
+      cues: CUES,
+      profile_id: "p-review",
+      model_override: "gpt-4o",
+      batch_size: 1,
+      language: "中文",
+      batch_indices: [1],
+    });
+    expect(useProof.getState().review.suggestions.map((item) => item.id)).toEqual(["s-1", "s-2"]);
+    expect(useProof.getState().review.failedBatches).toEqual([]);
+
+    useProof.getState().applyReviewProgress(
+      progress({
+        review_id: "r-2",
+        batch_index: 1,
+        total_batches: 3,
+        suggestions: [{ ...suggestion, id: "s-3", cue_index: 2, before: "world", after: "World" }],
+        tokens: 50,
+        prompt_tokens: 40,
+        completion_tokens: 10,
+        done: true,
+      }),
+    );
+
+    review = useProof.getState().review;
+    expect(review.failedBatches).toEqual([]);
+    expect(review.error).toBeUndefined();
+    expect(review.tokens).toBe(270);
+    expect(review.suggestions.map((item) => item.id)).toEqual(["s-1", "s-2", "s-3"]);
+  });
+
+  it("取消事件不计入已完成批次，且忽略过期 review_id", async () => {
+    await openAbc();
+    vi.mocked(ipc.startAiReview).mockResolvedValue({ review_id: "r-active", total_batches: 2 });
+    await useProof.getState().startReview();
+
+    // 过期事件被忽略。
+    useProof.getState().applyReviewProgress(
+      progress({ review_id: "r-stale", batch_index: 0, total_batches: 2 }),
+    );
+    expect(useProof.getState().review.suggestions).toEqual([]);
+
+    useProof.getState().applyReviewProgress(
+      progress({ review_id: "r-active", batch_index: 0, total_batches: 2, suggestions: [suggestion] }),
+    );
+    useProof.getState().applyReviewProgress(
+      progress({
+        review_id: "r-active",
+        batch_index: 1,
+        total_batches: 2,
+        suggestions: [],
+        done: true,
+        cancelled: true,
+      }),
+    );
+
+    const review = useProof.getState().review;
+    expect(review.completedBatches).toEqual([0]);
+    expect(review.cancelled).toBe(true);
+    expect(review.reviewing).toBe(false);
+  });
+
+  it("批量应用所选修改合并为一步撤销，撤销可一键还原字幕与建议", async () => {
+    await openAbc();
+    vi.mocked(ipc.startAiReview).mockResolvedValue({ review_id: "r-1", total_batches: 1 });
+    await useProof.getState().startReview();
+
+    const s1: ReviewSuggestionDto = {
+      id: "s-1",
+      cue_index: 1,
+      category: "spelling",
+      before: "teh cat",
+      after: "the cat",
+    };
+    const s2: ReviewSuggestionDto = {
+      id: "s-2",
+      cue_index: 2,
+      category: "punctuation",
+      before: "Hello world",
+      after: "Hello, world!",
+    };
+    const s3: ReviewSuggestionDto = {
+      id: "s-3",
+      cue_index: 2,
+      category: "casing",
+      before: "world",
+      after: "World",
+    };
+
+    useProof.getState().applyReviewProgress(
+      progress({
+        review_id: "r-1",
+        batch_index: 0,
+        total_batches: 1,
+        suggestions: [s1, s2, s3],
+        done: true,
+      }),
+    );
+
+    const applied = useProof.getState().applyReviewSuggestions([s1, s2]);
+    expect(applied).toBe(2);
+    expect(useProof.getState().cues.map((c) => c.text)).toEqual(["the cat", "Hello, world!"]);
+    expect(useProof.getState().undo).toHaveLength(1);
+    expect(useProof.getState().modified).toEqual([1, 2]);
+    expect(useProof.getState().review.suggestions.map((item) => item.id)).toEqual(["s-3"]);
+
+    // 一步撤销还原全部字幕与建议。
+    useProof.getState().undoEdit();
+    expect(useProof.getState().cues.map((c) => c.text)).toEqual(["teh cat", "Hello world"]);
+    expect(useProof.getState().dirty).toBe(false);
+    expect(useProof.getState().modified).toEqual([]);
+    expect(useProof.getState().review.suggestions.map((item) => item.id)).toEqual([
+      "s-1",
+      "s-2",
+      "s-3",
+    ]);
+  });
+});
+
+describe("useProof 生命周期与数据安全回归", () => {
+  function progress(patch: Partial<ReviewProgressPayload> = {}): ReviewProgressPayload {
+    return {
+      review_id: "review-1",
+      batch_index: 0,
+      total_batches: 1,
+      suggestions: [],
+      tokens: 50,
+      prompt_tokens: 40,
+      completion_tokens: 10,
+      done: false,
+      cancelled: false,
+      ...patch,
+    };
+  }
+
+  it("切文档自动取消旧审阅、递增 docGen 并丢弃旧审阅事件", async () => {
+    await openAbc();
+    const initialDocGen = useProof.getState().docGen;
+    vi.mocked(ipc.startAiReview).mockResolvedValue({
+      review_id: "r-doc1",
+      total_batches: 2,
+    });
+    vi.mocked(ipc.cancelAiReview).mockResolvedValue(true);
+
+    await useProof.getState().startReview();
+    expect(useProof.getState().review.reviewing).toBe(true);
+
+    vi.mocked(ipc.loadSubtitleFile).mockResolvedValue({
+      path: "/subs/b.srt",
+      cues: [{ index: 1, start_ms: 0, end_ms: 1000, text: "Doc B" }],
+    });
+    await useProof.getState().openFile("/subs/b.srt");
+
+    expect(ipc.cancelAiReview).toHaveBeenCalledWith("r-doc1");
+    expect(useProof.getState().docGen).toBe(initialDocGen + 1);
+    expect(useProof.getState().review.reviewing).toBe(false);
+
+    // 旧审阅的延迟事件不得污染新文档。
+    useProof.getState().applyReviewProgress(
+      progress({
+        review_id: "r-doc1",
+        suggestions: [{ id: "old", cue_index: 1, category: "other", before: "x", after: "y" }],
+      }),
+    );
+    expect(useProof.getState().review.suggestions).toEqual([]);
+  });
+
+  it("启动等待期间缓存匹配 review_id，且返回时不反转已 done 的终态并阻止并发启动", async () => {
+    await openAbc();
+    let resolveStart!: (v: { review_id: string; total_batches: number }) => void;
+    vi.mocked(ipc.startAiReview).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+
+    const startPromise = useProof.getState().startReview();
+    // 禁止重复并发启动。
+    expect(await useProof.getState().startReview()).toBe(false);
+    expect(ipc.startAiReview).toHaveBeenCalledTimes(1);
+
+    // 启动等待期间同时到达旧任务事件与本任务已 done 事件。
+    useProof.getState().applyReviewProgress(
+      progress({
+        review_id: "r-stale",
+        suggestions: [{ id: "stale", cue_index: 1, category: "other", before: "teh", after: "x" }],
+      }),
+    );
+    useProof.getState().applyReviewProgress(
+      progress({
+        review_id: "r-new",
+        batch_index: 0,
+        total_batches: 1,
+        suggestions: [{ id: "ok", cue_index: 1, category: "spelling", before: "teh", after: "the" }],
+        done: true,
+      }),
+    );
+
+    resolveStart({ review_id: "r-new", total_batches: 1 });
+    expect(await startPromise).toBe(true);
+
+    const review = useProof.getState().review;
+    expect(review.reviewId).toBe("r-new");
+    expect(review.done).toBe(true);
+    expect(review.reviewing).toBe(false);
+    expect(review.suggestions.map((s) => s.id)).toEqual(["ok"]);
+  });
+
+  it("保存期间继续编辑时不清除 dirty，跨文档响应丢弃且禁止并发保存", async () => {
+    await openAbc();
+    useProof.getState().setCueText(1, "edit 1");
+
+    let resolveSave!: (v: { path: string; cue_count: number }) => void;
+    vi.mocked(ipc.saveSubtitleFile).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    const savePromise = useProof.getState().save();
+    // saving 期间阻止重复并发保存。
+    expect(await useProof.getState().save()).toBe(false);
+    expect(ipc.saveSubtitleFile).toHaveBeenCalledTimes(1);
+
+    // 保存过程中又做了一次编辑，revision 递增。
+    useProof.getState().setCueText(2, "edit 2");
+    resolveSave({ path: "/subs/a.srt", cue_count: 2 });
+    expect(await savePromise).toBe(true);
+
+    expect(useProof.getState().saving).toBe(false);
+    expect(useProof.getState().dirty).toBe(true);
+    expect(useProof.getState().modified).toEqual([1, 2]);
+
+    // 跨文档保存响应直接丢弃，不污染新文档。
+    let resolveCrossSave!: (v: { path: string; cue_count: number }) => void;
+    vi.mocked(ipc.saveSubtitleFile).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCrossSave = resolve;
+        }),
+    );
+    const crossSave = useProof.getState().save();
+    vi.mocked(ipc.loadSubtitleFile).mockResolvedValue({
+      path: "/subs/c.srt",
+      cues: [{ index: 1, start_ms: 0, end_ms: 1000, text: "Doc C" }],
+    });
+    await useProof.getState().openFile("/subs/c.srt");
+    useProof.getState().setCueText(1, "Doc C edited");
+    resolveCrossSave({ path: "/subs/a.srt", cue_count: 2 });
+    expect(await crossSave).toBe(false);
+    expect(useProof.getState().filePath).toBe("/subs/c.srt");
+    expect(useProof.getState().dirty).toBe(true);
+  });
+
+  it("拼写检查过期响应丢弃，原词不匹配时拒绝替换并提示重检", async () => {
+    await openAbc();
+    let resolveSpell!: (v: { issues: SpellcheckIssueDto[] }) => void;
+    vi.mocked(ipc.spellcheckCues).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSpell = resolve;
+        }),
+    );
+
+    const spellPromise = useProof.getState().runSpellcheck();
+    // 期间编辑字幕导致 revision 变化。
+    useProof.getState().setCueText(1, "the cat");
+    resolveSpell({ issues: [issue()] });
+    await spellPromise;
+
+    expect(useProof.getState().spellIssues).toEqual([]);
+    expect(useProof.getState().spellChecked).toBe(false);
+
+    // 伪造过期 issue 尝试替换，原词不匹配被拒绝。
+    const staleIssue = issue({ word: "teh", start_char: 0, end_char: 3 });
+    useProof.setState({ spellIssues: [staleIssue] });
+    expect(useProof.getState().replaceIssue(staleIssue, "the")).toBe(false);
+    expect(useProof.getState().cues[0].text).toBe("the cat");
+    expect(useProof.getState().spellError).toMatch(/重新运行拼写检查/);
+  });
+
+  it("重试失败批次锁定原始 batchSize 并为重试批次更新 baselineTexts", async () => {
+    await openAbc();
+    vi.mocked(ipc.startAiReview)
+      .mockResolvedValueOnce({ review_id: "r-1", total_batches: 2 })
+      .mockResolvedValueOnce({ review_id: "r-2", total_batches: 2 });
+
+    await useProof.getState().startReview({ batchSize: 1 });
+    useProof.getState().applyReviewProgress(
+      progress({ review_id: "r-1", batch_index: 0, total_batches: 2 }),
+    );
+    useProof.getState().applyReviewProgress(
+      progress({
+        review_id: "r-1",
+        batch_index: 1,
+        total_batches: 2,
+        error: "HTTP 500",
+        done: true,
+      }),
+    );
+
+    // 重试前手动修改第 2 条字幕（属于 batch 1）。
+    useProof.getState().setCueText(2, "Hello wrld");
+
+    // 即便传入不同的 batchSize，也必须锁定原始 batchSize=1。
+    await useProof.getState().startReview({ batchIndices: [1], batchSize: 50 });
+    expect(ipc.startAiReview).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        batch_size: 1,
+        batch_indices: [1],
+      }),
+    );
+    expect(useProof.getState().review.baselineTexts?.[2]).toBe("Hello wrld");
+    expect(useProof.getState().review.baselineTexts?.[1]).toBe("teh cat");
+  });
+
+  it("ASS 原文件禁止直接原位保存", async () => {
+    vi.mocked(ipc.loadSubtitleFile).mockResolvedValue({
+      path: "/subs/movie.ass",
+      cues: CUES,
+    });
+    await useProof.getState().openFile("/subs/movie.ass");
+    useProof.getState().setCueText(1, "the cat");
+
+    expect(await useProof.getState().save()).toBe(false);
+    expect(ipc.saveSubtitleFile).not.toHaveBeenCalled();
+    expect(useProof.getState().error).toBe(ASS_OVERWRITE_MESSAGE);
+    expect(useProof.getState().dirty).toBe(true);
+  });
+});

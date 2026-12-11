@@ -141,6 +141,24 @@ describe("QueuePanel", () => {
     expect(onSelectTask).toHaveBeenCalledWith(expect.objectContaining({ task_id: task().task_id }));
   });
 
+  it("完成任务的校对按钮把任务交给上层加载字幕", () => {
+    const onProofread = vi.fn();
+    seed([task({ status: "done", resumable: false, srt_path: "/videos/movie.srt" })]);
+    render(
+      <QueuePanel
+        onSelectTask={noop}
+        onSelectVideo={noop}
+        onOpenLogs={noop}
+        onProofread={onProofread}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /校对/ }));
+    expect(onProofread).toHaveBeenCalledWith(
+      expect.objectContaining({ task_id: "movie-1700000000000", srt_path: "/videos/movie.srt" }),
+    );
+  });
+
   it("清理已完成任务后不再显示，也不影响等待任务", () => {
     seed([
       task({ status: "done", resumable: false, task_id: "a-1", srt_path: "/v/a.srt" }),

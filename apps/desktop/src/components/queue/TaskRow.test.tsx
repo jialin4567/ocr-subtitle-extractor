@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { TaskDto, TaskStatus } from "../../ipc/types";
@@ -205,6 +205,26 @@ describe("TaskRow", () => {
     expect(within(row).getByRole("button", { name: /打开 SRT/ })).toBeInTheDocument();
     expect(within(row).getByRole("button", { name: /复制/ })).toBeInTheDocument();
     expect(within(row).getByRole("button", { name: /文件夹/ })).toBeInTheDocument();
+  });
+
+  it("完成且导出 SRT 时提供一键校对入口", () => {
+    const onProofread = vi.fn();
+    const done = task({ status: "done", srt_path: "/videos/movie.srt", subtitle_count: 12 });
+    render(<TaskRow task={done} onProofread={onProofread} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /校对/ }));
+    expect(onProofread).toHaveBeenCalledWith(done);
+  });
+
+  it("部分失败但有导出 SRT 时也提供校对入口", () => {
+    const onProofread = vi.fn();
+    render(
+      <TaskRow
+        task={task({ status: "partial", srt_path: "/videos/movie.srt" })}
+        onProofread={onProofread}
+      />,
+    );
+    expect(screen.getByRole("button", { name: /校对/ })).toBeInTheDocument();
   });
 
   it("PGS 直出任务在解码器旁标注字幕轨序号", () => {

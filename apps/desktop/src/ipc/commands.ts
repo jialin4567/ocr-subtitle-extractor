@@ -7,10 +7,13 @@ import type {
   ClearCacheResultDto,
   DetectFfmpegRequest,
   DetectFfmpegResult,
+  DictionaryListDto,
+  DownloadDictionaryResult,
   EnqueueTasksRequest,
   ExportLogsRequest,
   ExportTextSubtitleRequest,
   ExportTextSubtitleResult,
+  LoadSubtitleResult,
   LogPayload,
   LogsRequest,
   PreviewFrameDto,
@@ -20,9 +23,15 @@ import type {
   ProbeVideoRequest,
   RemoveTaskRequest,
   ResumableTaskDto,
+  SaveSubtitleRequest,
+  SaveSubtitleResult,
   Settings,
   SmokeRequest,
   SmokeResultDto,
+  SpellcheckRequest,
+  SpellcheckResult,
+  StartAiReviewRequest,
+  StartAiReviewResult,
   TaskDto,
   TaskIdRequest,
   VideoMetaDto,
@@ -135,3 +144,38 @@ export const clearCompletedCache = () =>
 
 export const previewOcrFrame = (req: PreviewOcrFrameRequest) =>
   call<PreviewOcrResultDto>("preview_ocr_frame", { req });
+
+// ---------------------------------------------------------------------------
+// 字幕校对工作台（Milestone 3B-1 后端命令）
+// ---------------------------------------------------------------------------
+
+/** 读取本地字幕文件（.srt / .ass / .vtt），后端统一解析为 cue 列表。 */
+export const loadSubtitleFile = (path: string) =>
+  call<LoadSubtitleResult>("load_subtitle_file", { path });
+
+/** 按指定格式（SRT / ASS / VTT）写回字幕文件。 */
+export const saveSubtitleFile = (req: SaveSubtitleRequest) =>
+  call<SaveSubtitleResult>("save_subtitle_file", { req });
+
+/** 列出内置 9 国词典及安装状态。 */
+export const listDictionaries = () => call<DictionaryListDto>("list_dictionaries");
+
+/** 下载并安装指定语言词典。 */
+export const downloadDictionary = (code: string) =>
+  call<DownloadDictionaryResult>("download_dictionary", { code });
+
+/** 按语言词典对字幕做纯本地拼写检查。 */
+export const spellcheckCues = (req: SpellcheckRequest) =>
+  call<SpellcheckResult>("spellcheck_cues", { req });
+
+/** 将单词加入忽略列表，后续拼写检查不再报告。 */
+export const addIgnoredWord = (word: string) =>
+  call<null>("add_ignored_word", { word });
+
+/** 启动 AI 审阅；进度通过 `proof://review_progress` 事件推送。 */
+export const startAiReview = (req: StartAiReviewRequest) =>
+  call<StartAiReviewResult>("start_ai_review", { req });
+
+/** 取消进行中的 AI 审阅；返回是否成功发出取消。 */
+export const cancelAiReview = (reviewId: string) =>
+  call<boolean>("cancel_ai_review", { review_id: reviewId });

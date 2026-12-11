@@ -9,6 +9,7 @@ import {
   Play,
   RotateCcw,
   ScrollText,
+  SpellCheck,
   Trash2,
   TriangleAlert,
   XCircle,
@@ -19,6 +20,7 @@ import type { TaskDto, TaskStatus } from "../../ipc/types";
 import { calculateActualCost, formatMoney, resolvePricing } from "../../lib/cost";
 import { formatTokens } from "../../lib/format";
 import { copyText } from "../../lib/clipboard";
+import { hasSubtitleOutput } from "../../lib/proof";
 import { useSettings } from "../../store/useSettings";
 import { toast } from "../../store/useToast";
 import { AspectBadge } from "./AspectBadge";
@@ -35,6 +37,8 @@ export interface TaskRowProps {
   onRemove?: (task: TaskDto) => void;
   onOpenOutput?: (taskId: string) => void;
   onReveal?: (taskId: string) => void;
+  /** 加载该任务的 SRT 并切到字幕校对视图。 */
+  onProofread?: (task: TaskDto) => void;
   onShowAspect?: () => void;
   onOpenLogs?: () => void;
 }
@@ -77,6 +81,7 @@ export function TaskRow({
   onRemove,
   onOpenOutput,
   onReveal,
+  onProofread,
   onShowAspect,
   onOpenLogs,
 }: TaskRowProps) {
@@ -264,6 +269,15 @@ export function TaskRow({
               <FolderOpen size={12} aria-hidden="true" /> 文件夹
             </button>
           </>
+        )}
+        {hasSubtitleOutput(task) && (
+          <button
+            type="button"
+            className={styles.action}
+            onClick={() => onProofread?.(task)}
+          >
+            <SpellCheck size={12} aria-hidden="true" /> 校对
+          </button>
         )}
         <span className={styles.spacer} />
         <button

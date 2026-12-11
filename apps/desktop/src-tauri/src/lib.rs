@@ -3,6 +3,10 @@
 pub mod commands;
 pub mod config_store;
 pub mod dto;
+pub mod proof;
+pub mod proof_dict;
+pub mod proof_review;
+pub mod proof_subtitle;
 pub mod runner;
 pub mod state;
 
@@ -32,6 +36,8 @@ pub fn run() {
             let state = AppState::new(settings, config_dir, default_tasks_root, exe_dir);
             std::fs::create_dir_all(state.tasks_root())?;
             app.manage(Arc::new(state));
+            // AI 审阅取消表独立于任务状态，后台批次共享原子取消标记。
+            app.manage(Arc::new(proof::ReviewRegistry::default()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -61,6 +67,14 @@ pub fn run() {
             commands::open_cache_dir,
             commands::clear_completed_cache,
             commands::preview_ocr_frame,
+            proof::load_subtitle_file,
+            proof::save_subtitle_file,
+            proof::list_dictionaries,
+            proof::download_dictionary,
+            proof::spellcheck_cues,
+            proof::add_ignored_word,
+            proof::start_ai_review,
+            proof::cancel_ai_review,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");

@@ -73,6 +73,42 @@ pub fn build_chat_request_with(
     body
 }
 
+/// 构造纯文本 `chat/completions` 请求体（AI 审阅等非视觉场景）。
+///
+/// 复用与视觉请求相同的 `json_object`、`disable_thinking`、`extra_body` 策略。
+pub fn build_text_chat_request(
+    api: &ApiConfig,
+    system: &str,
+    user: &str,
+    suppress_auto_thinking: bool,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": api.model,
+        "temperature": 0,
+        "stream": false,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    });
+    if api.json_object {
+        body["response_format"] = serde_json::json!({"type": "json_object"});
+    }
+    if !suppress_auto_thinking {
+        if let Some((key, value)) = auto_thinking_field(api) {
+            body[key] = value;
+        }
+    }
+    if let Some(extra) = &api.extra_body {
+        for (key, value) in extra {
+            if key != "messages" {
+                body[key.as_str()] = value.clone();
+            }
+        }
+    }
+    body
+}
+
 /// 选择关闭思考的字段：DashScope/千问系用 `enable_thinking`，其余走
 /// `reasoning_effort: "none"`；服务端不支持时由调用方自动降级移除。
 fn auto_thinking_field(api: &ApiConfig) -> Option<(&'static str, serde_json::Value)> {
@@ -1650,6 +1686,37 @@ mod tests {
             .unwrap();
         assert!(url.starts_with("data:image/jpeg;base64,"));
         assert_eq!(body["response_format"]["type"], "json_object");
+    }
+
+    #[test]
+    fn text_request_reuses_json_thinking_and_extra_body_policy() {
+        let api = ApiConfig {
+            model: "review-model".into(),
+            base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
+            ..Default::default()
+        };
+        let body = build_text_chat_request(&api, "system", "user", false);
+        assert_eq!(body["model"], serde_json::json!("review-model"));
+        assert_eq!(body["temperature"], serde_json::json!(0));
+        assert_eq!(body["messages"][0]["content"], serde_json::json!("system"));
+        assert_eq!(body["messages"][1]["content"], serde_json::json!("user"));
+        assert_eq!(body["response_format"]["type"], "json_object");
+        assert_eq!(body["enable_thinking"], serde_json::json!(false));
+
+        // 降级重试（suppress）时移除自动思考字段，但保留用户 extra_body。
+        let mut extra = serde_json::Map::new();
+        extra.insert("custom_field".into(), serde_json::json!(7));
+        extra.insert("messages".into(), serde_json::json!([{"role": "user"}]));
+        let api = ApiConfig {
+            model: "review-model".into(),
+            extra_body: Some(extra),
+            ..Default::default()
+        };
+        let body = build_text_chat_request(&api, "s", "u", true);
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("enable_thinking").is_none());
+        assert_eq!(body["custom_field"], serde_json::json!(7));
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
     }
 
     #[test]

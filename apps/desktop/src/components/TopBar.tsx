@@ -2,8 +2,12 @@ import { Cpu, Monitor, Moon, Play, Plus, ScrollText, Settings, Sun } from "lucid
 
 import type { Appearance, VideoMetaDto } from "../ipc/types";
 import { Button } from "./ui/Button";
+import { Segmented } from "./ui/Segmented";
 import { Tooltip } from "./ui/Tooltip";
 import styles from "./TopBar.module.css";
+
+/** 工作台视图：字幕提取（原有流程） / 字幕校对（3B 新增）。 */
+export type WorkbenchView = "extract" | "proof";
 
 export interface TopBarProps {
   appearance: Appearance;
@@ -23,6 +27,8 @@ export interface TopBarProps {
   environmentLabel?: string;
   environmentBusy?: boolean;
   onCheckEnvironment?: () => void;
+  view: WorkbenchView;
+  onViewChange: (view: WorkbenchView) => void;
 }
 
 function baseName(path: string): string {
@@ -53,12 +59,24 @@ export function TopBar({
   environmentLabel,
   environmentBusy,
   onCheckEnvironment,
+  view,
+  onViewChange,
 }: TopBarProps) {
   const AppearanceIcon = appearance === "system" ? Monitor : appearance === "light" ? Sun : Moon;
 
   return (
     <header className={styles.bar}>
       <strong className={styles.brand}>OCR 字幕</strong>
+
+      <Segmented<WorkbenchView>
+        label="切换工作台视图"
+        value={view}
+        onChange={onViewChange}
+        options={[
+          { value: "extract", label: "提取", title: "字幕提取 · Ctrl/⌘ + 1" },
+          { value: "proof", label: "字幕校对", title: "字幕校对 · Ctrl/⌘ + 2" },
+        ]}
+      />
 
       <Tooltip label={addHint ?? "添加视频 · Ctrl/⌘ + O"}>
         <Button

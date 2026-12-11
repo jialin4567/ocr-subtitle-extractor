@@ -1,7 +1,12 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { isTauriRuntime } from "./commands";
-import type { LogPayload, ProgressPayload, TaskStatePayload } from "./types";
+import type {
+  LogPayload,
+  ProgressPayload,
+  ReviewProgressPayload,
+  TaskStatePayload,
+} from "./types";
 
 export interface TaskEventHandlers {
   onProgress?: (payload: ProgressPayload) => void;
@@ -36,4 +41,17 @@ export async function subscribeTaskEvents(handlers: TaskEventHandlers): Promise<
     throw err;
   }
   return cleanup;
+}
+
+/** 订阅 AI 审阅进度事件（`proof://review_progress`）；非 Tauri 环境返回 no-op。 */
+export async function subscribeReviewProgress(
+  onProgress: (payload: ReviewProgressPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    console.warn("[ipc] 当前不在 Tauri 运行时，审阅进度事件不会被派发。");
+    return () => {};
+  }
+  return listen<ReviewProgressPayload>("proof://review_progress", (event) =>
+    onProgress(event.payload),
+  );
 }

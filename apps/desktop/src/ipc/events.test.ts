@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("../ipc/commands", () => ({ isTauriRuntime: () => true }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 
-import { subscribeTaskEvents } from "./events";
+import { subscribeReviewProgress, subscribeTaskEvents } from "./events";
 
 describe("subscribeTaskEvents", () => {
   afterEach(() => {
@@ -37,5 +37,35 @@ describe("subscribeTaskEvents", () => {
     off(); // 幂等：重复调用不会再次触发底层 unlisten 泄漏
 
     for (const fn of offs.slice(0, 3)) expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it("订阅 proof://review_progress 并转发事件负载", async () => {
+    const off = vi.fn();
+    let deliver: ((event: { payload: unknown }) => void) | undefined;
+    vi.mocked(listen).mockImplementation(async (_event, handler) => {
+      deliver = handler as (event: { payload: unknown }) => void;
+      return off;
+    });
+    const onProgress = vi.fn();
+
+    const unsubscribe = await subscribeReviewProgress(onProgress);
+    expect(listen).toHaveBeenCalledWith("proof://review_progress", expect.any(Function));
+
+    const payload = {
+      review_id: "review-1",
+      batch_index: 0,
+      total_batches: 2,
+      suggestions: [],
+      tokens: 10,
+      prompt_tokens: 8,
+      completion_tokens: 2,
+      done: false,
+      cancelled: false,
+    };
+    deliver?.({ payload });
+    expect(onProgress).toHaveBeenCalledWith(payload);
+
+    unsubscribe();
+    expect(off).toHaveBeenCalledOnce();
   });
 });

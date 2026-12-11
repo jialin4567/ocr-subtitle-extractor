@@ -1,0 +1,151 @@
+.wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+}
+
+.table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  font-size: var(--fs-body);
+}
+
+.table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: var(--sp-2);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: var(--fw-title);
+  text-align: left;
+}
+
+.indexCell {
+  width: 56px;
+  padding: var(--sp-1) var(--sp-2);
+  border-left: 3px solid transparent;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.timeCell {
+  width: 210px;
+  padding: var(--sp-1) var(--sp-2);
+}
+
+.timecode {
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.textCell {
+  padding: var(--sp-1) var(--sp-2);
+  vertical-align: top;
+}
+
+.textButton {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-1);
+  width: 100%;
+  height: auto;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-1);
+  text-align: left;
+}
+
+.textButton:hover {
+  border-color: var(--border);
+  background: var(--bg-hover);
+}
+
+.text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: var(--lh);
+}
+
+.issueBadge {
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-sm);
+  background: var(--danger-weak);
+  color: var(--danger);
+  font-size: var(--fs-small);
+  font-variant-numeric: tabular-nums;
+}
+
+.editor {
+  width: 100%;
+  min-height: calc(var(--control-h) * 2);
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--accent);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-family: var(--font-sans);
+  font-size: var(--fs-body);
+  line-height: var(--lh);
+  resize: vertical;
+}
+
+.row:hover .indexCell {
+  color: var(--text-1);
+}
+
+/* 已修改行：左侧 --accent 竖条。 */
+.row[data-modified] .indexCell {
+  border-left-color: var(--accent);
+}
+
+.row[data-modified] .index {
+  color: var(--accent);
+  font-weight: var(--fw-title);
+}
+
+.count {
+  margin-left: var(--sp-2);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.empty {
+  margin: 0;
+  padding: var(--sp-5);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  text-align: center;
+}
+
+tbody tr:not(:last-child) td {
+  border-bottom: 1px solid var(--border);
+}
+
+@media (max-width: 760px) {
+  .timeCell {
+    width: 150px;
+  }
+
+  .indexCell {
+    width: 44px;
+  }
+}

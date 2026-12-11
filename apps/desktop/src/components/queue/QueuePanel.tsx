@@ -18,6 +18,8 @@ export interface QueuePanelProps {
   onSelectTask: (task: TaskDto) => void;
   onSelectVideo: (path: string) => void;
   onOpenLogs: () => void;
+  /** 加载任务 SRT 并切到字幕校对视图。 */
+  onProofread?: (task: TaskDto) => void;
 }
 
 function baseName(path: string): string {
@@ -26,7 +28,12 @@ function baseName(path: string): string {
 }
 
 /** 队列面板：宽屏右侧，≤900px 折叠为底部面板。 */
-export function QueuePanel({ onSelectTask, onSelectVideo, onOpenLogs }: QueuePanelProps) {
+export function QueuePanel({
+  onSelectTask,
+  onSelectVideo,
+  onOpenLogs,
+  onProofread,
+}: QueuePanelProps) {
   const tasks = useQueue((s) => s.tasks);
   const selectedId = useQueue((s) => s.selectedId);
   const select = useQueue((s) => s.select);
@@ -221,6 +228,7 @@ export function QueuePanel({ onSelectTask, onSelectVideo, onOpenLogs }: QueuePan
                 onRemove={requestRemove}
                 onOpenOutput={(id) => void openOutput(id)}
                 onReveal={(id) => void revealOutput(id)}
+                onProofread={onProofread}
                 onShowAspect={() => setAspectOpen(true)}
                 onOpenLogs={onOpenLogs}
               />
