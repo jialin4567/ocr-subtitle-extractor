@@ -1,0 +1,159 @@
+name: macOS Test Build
+
+# 手动触发的 macOS 内部测试构建：只产出 Actions Artifact，不创建 Release。
+# 支持 Apple Silicon（aarch64-apple-darwin）与 Intel（x86_64-apple-darwin），
+# 两者都在 macos-latest 上通过 rustup target add 交叉编译，避免依赖已退役的旧 Intel runner。
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "目标 CPU 架构（both = Apple Silicon + Intel 各构建一份）"
+        type: choice
+        required: true
+        default: both
+        options:
+          - both
+          - aarch64
+          - x86_64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-test-build-${{ github.ref }}-${{ inputs.arch }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  setup:
+    name: Resolve target matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Build matrix from arch input
+        id: matrix
+        shell: bash
+        env:
+          INPUT_ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          case "${INPUT_ARCH}" in
+            aarch64)
+              TARGETS='[{"target":"aarch64-apple-darwin","arch":"aarch64"}]'
+              ;;
+            x86_64)
+              TARGETS='[{"target":"x86_64-apple-darwin","arch":"x86_64"}]'
+              ;;
+            *)
+              TARGETS='[{"target":"aarch64-apple-darwin","arch":"aarch64"},{"target":"x86_64-apple-darwin","arch":"x86_64"}]'
+              ;;
+          esac
+          echo "matrix={\"include\":${TARGETS}}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: macOS ${{ matrix.arch }} (${{ matrix.target }})
+    needs: setup
+    runs-on: macos-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      # 在同一个 macos-latest runner 上补齐目标架构的 std，实现 Intel / Apple Silicon 交叉编译。
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-test-${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      # workspace 的 target 目录在仓库根，产物位于 target/<target>/release/。
+      - name: Build CLI (ocr)
+        shell: bash
+        run: cargo build --release -p ocr-cli --target ${{ matrix.target }}
+
+      # 不带 tagName，仅生成 .dmg / .app，不发布 Release。
+      # tauri.macos-test.conf.json 通过 --config 显式合并，只把 productName 覆盖为 ASCII：
+      # 中文/空格包名在 bundle_dmg.sh 的卷名与 Finder 挂载环节存在编码风险，
+      # 与 Linux/Windows 的 tauri.*.conf.json 保持同一套 ASCII 命名。
+      # 该文件不会被平台自动合并（自动合并只认 tauri.macos.conf.json），因此不影响正式 Release。
+      - name: Build desktop bundles (dmg + app)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          args: --target ${{ matrix.target }} --bundles dmg,app --config src-tauri/tauri.macos-test.conf.json
+
+      - name: Package artifacts
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          TARGET_DIR="target/${TARGET}/release"
+          mkdir -p dist
+
+          DMG=$(find "${TARGET_DIR}/bundle/dmg" -maxdepth 1 -name '*.dmg' -print -quit)
+          APP=$(find "${TARGET_DIR}/bundle/macos" -maxdepth 1 -name '*.app' -print -quit)
+          [ -n "${DMG}" ]
+          [ -n "${APP}" ]
+
+          # .dmg 安装包：重命名为带架构/版本的可读文件名。
+          cp "${DMG}" "dist/ocr-macos-${ARCH}_${VERSION}.dmg"
+
+          # .app 用 ditto 打包成 zip（保留签名/xattr 与目录结构），解压后可直接拖进「应用程序」。
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "${APP}" "dist/ocr-macos-${ARCH}_${VERSION}.app.zip"
+
+          # CLI 用 tar.gz 保留可执行权限（Artifact 下载不保证文件名以外的权限位）。
+          cp "${TARGET_DIR}/ocr" dist/ocr
+          chmod +x dist/ocr
+          tar -C dist -czf "dist/ocr-macos-${ARCH}_${VERSION}-cli.tar.gz" ocr
+          rm -f dist/ocr
+
+          ls -lh dist
+
+      - name: Upload macOS test artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocr-macos-${{ matrix.arch }}-test-${{ github.run_number }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Write job summary
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          {
+            echo "## macOS 测试构建（${ARCH}）"
+            echo ""
+            echo "- 目标三元组：\`${TARGET}\`"
+            echo "- 产物 Artifact：\`ocr-macos-${ARCH}-test-${GITHUB_RUN_NUMBER}\`（保留 14 天）"
+            echo "- 安装包：\`.dmg\`"
+            echo "- 免安装：\`.app.zip\`，解压后拖入「应用程序」"
+            echo "- CLI：\`-cli.tar.gz\`，解压后独立运行 \`ocr\`，需系统已安装 FFmpeg（\`ffmpeg\` / \`ffprobe\`）"
+            echo ""
+            echo "未签名构建：首次启动如提示“已损坏/无法验证开发者”，执行"
+            echo "\`xattr -cr \"/Applications/OCR Subtitle Extractor.app\"\` 后右键打开。"
+          } >> "$GITHUB_STEP_SUMMARY"
