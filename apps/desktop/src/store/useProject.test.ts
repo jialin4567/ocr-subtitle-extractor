@@ -17,6 +17,7 @@ const video: VideoMetaDto = {
   height: 1080,
   duration_ms: 120_000,
   fps: 24,
+  subtitle_streams: [],
 };
 
 function preview(tag: string, time = 0): PreviewFrameDto {
@@ -88,6 +89,34 @@ describe("useProject 预览调度", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(useProject.getState().preview?.jpeg_base64).toBe("B");
   });
+
+  it("removeVideos 删除最后一个视频清空预览时递增 requestId、取消待执行 seek 并重置 previewLoading", async () => {
+    const inflight = deferred<PreviewFrameDto>();
+    vi.mocked(ipc.extractPreview).mockReturnValueOnce(inflight.promise);
+
+    // 1) 发起一次正在请求中的预览 + 一次尚未触发防抖的 seek。
+    const retryPromise = useProject.getState().retryPreview();
+    expect(useProject.getState().previewLoading).toBe(true);
+    void useProject.getState().seek(5_000);
+    const prevRequestId = useProject.getState().requestId;
+
+    // 2) 删除最后一个视频，清空预览状态。
+    await useProject.getState().removeVideos([video.path]);
+    expect(useProject.getState().video).toBeUndefined();
+    expect(useProject.getState().preview).toBeUndefined();
+    expect(useProject.getState().previewLoading).toBe(false);
+    expect(useProject.getState().requestId).toBeGreaterThan(prevRequestId);
+
+    // 3) 推进防抖计时器，已被取消的 seek 不得再发起 extractPreview。
+    await vi.advanceTimersByTimeAsync(200);
+    expect(ipc.extractPreview).toHaveBeenCalledTimes(1);
+
+    // 4) 旧请求稍后返回时，不得回填已清空的预览状态。
+    inflight.resolve(preview("stale", 0));
+    await retryPromise;
+    expect(useProject.getState().preview).toBeUndefined();
+    expect(useProject.getState().previewLoading).toBe(false);
+  });
 });
 
 describe("useProject 批量导入", () => {
@@ -97,6 +126,7 @@ describe("useProject 批量导入", () => {
     height: 480,
     duration_ms: 60_000,
     fps: 24,
+    subtitle_streams: [],
   };
 
   beforeEach(() => {

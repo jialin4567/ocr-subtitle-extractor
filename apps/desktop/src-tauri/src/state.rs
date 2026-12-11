@@ -700,6 +700,7 @@ mod tests {
             status: TaskStatus::Waiting,
             task_dir: format!("/tmp/tasks/{id}"),
             roi: None,
+            pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),
             progress: TaskProgress::default(),

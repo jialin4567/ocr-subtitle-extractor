@@ -37,6 +37,8 @@ interface ProjectState {
   requestId: number;
   detect: (overrides?: DetectFfmpegRequest) => Promise<DetectFfmpegResult | undefined>;
   addVideos: (paths: string[]) => Promise<ImportResult>;
+  /** 从待开始列表移除视频；删除当前预览视频时自动切到下一个，空列表则清空预览。 */
+  removeVideos: (paths: string[]) => Promise<void>;
   openVideo: (path: string) => Promise<void>;
   selectVideo: (path: string) => Promise<void>;
   seek: (timeMs: number) => Promise<void>;
@@ -75,8 +77,11 @@ export const useProject = create<ProjectState>((set, get) => {
 
   const loadVideo = async (video: VideoMetaDto): Promise<void> => {
     const timeMs = Math.min(video.duration_ms, Math.floor(video.duration_ms * 0.1));
+    if (pending !== undefined) {
+      window.clearTimeout(pending);
+      pending = undefined;
+    }
     set({ video, timeMs, preview: undefined, previewError: undefined, requestId: get().requestId + 1 });
-    if (pending !== undefined) window.clearTimeout(pending);
     await requestPreview(video, timeMs);
   };
 
@@ -153,6 +158,39 @@ export const useProject = create<ProjectState>((set, get) => {
         set({ previewError: result.failed[0].message });
       }
     },
+    removeVideos: async (paths) => {
+      const removing = new Set(paths);
+      if (removing.size === 0) return;
+      const state = get();
+      const remaining = state.videos.filter((v) => !removing.has(v.path));
+      const aspectWarnings = state.aspectWarnings.filter((w) => !removing.has(w.path));
+      const current = state.video;
+      if (!current || !removing.has(current.path)) {
+        set({ videos: remaining, aspectWarnings });
+        return;
+      }
+      // 删除当前预览视频：优先选原顺序中的下一个，末尾删除则回到剩余第一项。
+      const index = state.videos.findIndex((v) => v.path === current.path);
+      const next =
+        state.videos.slice(index + 1).find((v) => !removing.has(v.path)) ?? remaining[0];
+      set({ videos: remaining, aspectWarnings });
+      if (!next) {
+        if (pending !== undefined) {
+          window.clearTimeout(pending);
+          pending = undefined;
+        }
+        set((s) => ({
+          video: undefined,
+          preview: undefined,
+          previewError: undefined,
+          previewLoading: false,
+          timeMs: 0,
+          requestId: s.requestId + 1,
+        }));
+        return;
+      }
+      await loadVideo(next);
+    },
     selectVideo: async (path) => {
       const existing = get().videos.find((v) => v.path === path);
       await loadVideo(existing ?? (await ipc.probeVideo({ path })));
@@ -178,6 +216,19 @@ export const useProject = create<ProjectState>((set, get) => {
       await requestPreview(video, get().timeMs);
     },
     setRoi: (roi) => set({ roi }),
-    clear: () => set({ video: undefined, preview: undefined, previewError: undefined, timeMs: 0 }),
+    clear: () => {
+      if (pending !== undefined) {
+        window.clearTimeout(pending);
+        pending = undefined;
+      }
+      set((s) => ({
+        video: undefined,
+        preview: undefined,
+        previewError: undefined,
+        previewLoading: false,
+        timeMs: 0,
+        requestId: s.requestId + 1,
+      }));
+    },
   };
 });

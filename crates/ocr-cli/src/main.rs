@@ -99,6 +99,7 @@ fn cmd_run(
         api: merge_api(&args.api)?,
         ffmpeg_path,
         ffprobe_path,
+        pgs_subtitle_index: args.pgs_track,
         dry_run: args.dry_run,
     };
 
@@ -113,6 +114,8 @@ fn cmd_run(
             cfg.dedup_mode = manifest.dedup_mode;
             cfg.stitch_width = manifest.stitch_width;
             cfg.batch_size = manifest.batch_size;
+            // PGS 任务续跑：以 manifest 记录的轨道为准，避免丢失直出模式。
+            cfg.pgs_subtitle_index = manifest.pgs_subtitle_index.or(cfg.pgs_subtitle_index);
         }
     }
     println!("执行计划：\n{}", cfg.plan_text());
@@ -236,7 +239,8 @@ fn cmd_probe(args: ProbeArgs, tools: ffmpeg::FfmpegTools) -> Result<()> {
             "ffmpeg": tools.ffmpeg,
             "ffprobe": tools.ffprobe,
             "version": version,
-            "meta": meta,
+            "meta": &meta,
+            "subtitle_streams": &meta.subtitle_streams,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
         return Ok(());
@@ -261,6 +265,37 @@ fn cmd_probe(args: ProbeArgs, tools: ffmpeg::FfmpegTools) -> Result<()> {
             .map(|b| b.to_string())
             .unwrap_or_else(|| "?".into())
     );
+    if meta.subtitle_streams.is_empty() {
+        println!("字幕轨    : <无内封字幕>");
+    } else {
+        for stream in &meta.subtitle_streams {
+            let kind = stream.kind.as_str();
+            let codec = if stream.codec_name.is_empty() {
+                "?"
+            } else {
+                stream.codec_name.as_str()
+            };
+            let lang = stream.language.as_deref().unwrap_or("-");
+            let title = stream.title.as_deref().unwrap_or("");
+            let flags = [
+                stream.is_default.then_some("default"),
+                stream.is_forced.then_some("forced"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(",");
+            let flags = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{flags}]")
+            };
+            println!(
+                "字幕轨 #{idx}: {kind} / {codec} / {lang}{flags} {title}",
+                idx = stream.subtitle_index
+            );
+        }
+    }
     Ok(())
 }
 

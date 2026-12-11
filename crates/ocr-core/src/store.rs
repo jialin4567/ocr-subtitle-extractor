@@ -208,6 +208,7 @@ mod tests {
                 bit_depth: Some(10),
                 codec: Some("hevc".into()),
                 pix_fmt: Some("yuv420p10le".into()),
+                subtitle_streams: Vec::new(),
             },
             Roi::new(0.1, 0.85, 0.8, 0.1),
             OcrMode::Bilingual,

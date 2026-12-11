@@ -13,6 +13,23 @@ export interface IpcError {
   hint?: string;
 }
 
+/** 内封字幕流类型：文本软字幕 / PGS 图形字幕 / 其他图形字幕。 */
+export type SubtitleStreamKind = "text" | "bitmap_pgs" | "bitmap_other";
+
+/** 单条内封字幕流（`probe_video` 返回），字段与 Rust `SubtitleStreamInfo` 对齐。 */
+export interface SubtitleStreamInfo {
+  /** ffprobe 全局 stream index。 */
+  stream_index: number;
+  /** 0-based 字幕轨序号（对应 `ffmpeg -map 0:s:<index>`）。 */
+  subtitle_index: number;
+  codec_name: string;
+  kind: SubtitleStreamKind;
+  language: string | null;
+  title: string | null;
+  is_default: boolean;
+  is_forced: boolean;
+}
+
 export interface VideoMetaDto {
   path: string;
   width: number;
@@ -22,6 +39,8 @@ export interface VideoMetaDto {
   bit_depth?: number;
   codec?: string;
   pix_fmt?: string;
+  /** 内封字幕流；旧后端缺省时按空数组处理。 */
+  subtitle_streams: SubtitleStreamInfo[];
 }
 
 export interface RoiDto {
@@ -129,6 +148,8 @@ export interface TaskDto {
   status: TaskStatus;
   task_dir: string;
   roi?: RoiDto;
+  /** 内封 PGS 字幕轨序号（0-based）；存在时任务走 PGS 直出 OCR。 */
+  pgs_subtitle_index?: number;
   run: RunSettings;
   export: ExportSettings;
   progress: TaskProgress;
@@ -217,6 +238,8 @@ export interface ResumableTaskDto {
   video_path: string;
   name: string;
   mode: OcrMode;
+  /** 来自内封 PGS 直出任务时的字幕轨序号。 */
+  pgs_subtitle_index?: number;
   batches_done: number;
   batches_total: number;
   frames_kept: number;
@@ -295,8 +318,26 @@ export interface SmokeRequest {
 export interface EnqueueTasksRequest {
   paths: string[];
   roi?: RoiDto;
+  /** 该批视频统一使用内封 PGS 字幕轨直出 OCR（0-based）；缺省按硬字幕 ROI 提取。 */
+  pgs_subtitle_index?: number;
   run: RunSettings;
   export: ExportSettings;
+}
+
+/** 内封文本软字幕无损导出为 SRT（不经过 OCR）。 */
+export interface ExportTextSubtitleRequest {
+  video_path: string;
+  /** 0-based 字幕轨序号（对应 `ffmpeg -map 0:s:<index>`）。 */
+  subtitle_index: number;
+  /** 未传时后端写入视频同目录的 `<视频名>.track<index>.srt` 并自动避让同名文件。 */
+  output_path?: string;
+  ffmpeg_path?: string;
+  ffprobe_path?: string;
+}
+
+export interface ExportTextSubtitleResult {
+  output_path: string;
+  elapsed_ms: number;
 }
 
 export interface TaskIdRequest {

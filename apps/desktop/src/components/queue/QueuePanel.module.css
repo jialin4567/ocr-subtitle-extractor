@@ -122,6 +122,23 @@
   font-size: var(--fs-small);
 }
 
+.pendingHead {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.pendingCount {
+  min-width: 16px;
+  padding: 0 var(--sp-1);
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  text-align: center;
+}
+
 .pendingList {
   display: flex;
   flex-direction: column;
@@ -131,14 +148,22 @@
   list-style: none;
 }
 
+.pendingRow {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
 .pendingItem {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   height: 26px;
   padding: 0 var(--sp-2);
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--r-sm);
   background: transparent;
   text-align: left;
@@ -146,6 +171,30 @@
 
 .pendingItem:hover {
   background: var(--bg-hover);
+}
+
+.pendingItem[data-active] {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+}
+
+.pendingRemove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+}
+
+.pendingRemove:hover {
+  background: var(--danger-weak);
+  color: var(--danger);
 }
 
 .pendingName {

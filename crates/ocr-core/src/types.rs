@@ -5,6 +5,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{OcrError, Result};
+use crate::ffmpeg::SubtitleStreamInfo;
 
 // ---------------------------------------------------------------------------
 // ROI
@@ -104,6 +105,9 @@ pub struct VideoMeta {
     pub codec: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pix_fmt: Option<String>,
+    /// 内封字幕流列表；旧清单缺少该字段时按空列表处理。
+    #[serde(default)]
+    pub subtitle_streams: Vec<SubtitleStreamInfo>,
 }
 
 impl VideoMeta {
@@ -271,6 +275,9 @@ pub struct Manifest {
     pub dedup_mode: DedupMode,
     pub stitch_width: u32,
     pub batch_size: u32,
+    /// 若本任务来自内封 PGS 图形字幕轨直出，记录其 0-based 字幕轨序号，供续跑识别。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pgs_subtitle_index: Option<usize>,
     pub frames: Vec<FrameEntry>,
 }
 
@@ -298,8 +305,15 @@ impl Manifest {
             dedup_mode,
             stitch_width,
             batch_size,
+            pgs_subtitle_index: None,
             frames,
         }
+    }
+
+    /// 标记该清单来自内封 PGS 字幕直出（构建器链式调用）。
+    pub fn with_pgs_subtitle_index(mut self, index: Option<usize>) -> Self {
+        self.pgs_subtitle_index = index;
+        self
     }
 }
 
@@ -476,6 +490,7 @@ mod tests {
             bit_depth: Some(8),
             codec: None,
             pix_fmt: None,
+            subtitle_streams: Vec::new(),
         };
         let b = VideoMeta {
             width: 1920,

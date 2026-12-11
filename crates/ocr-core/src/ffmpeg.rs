@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread::JoinHandle;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{OcrError, Result};
 use crate::types::{Roi, VideoMeta};
 
@@ -65,6 +67,117 @@ impl FfmpegTools {
             .map(ToString::to_string)
     }
 
+    /// 将指定文本软字幕轨无损导出为 SRT（`-c:s srt`）；拒绝指向输入视频或覆盖已存在文件。
+    pub fn extract_text_subtitle_to_srt(
+        &self,
+        video: &Path,
+        subtitle_index: usize,
+        output_srt: &Path,
+    ) -> Result<()> {
+        self.validate_subtitle_output(video, output_srt)?;
+        if let Some(parent) = output_srt.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output_srt)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(OcrError::Config(format!(
+                    "输出文件已存在，拒绝覆盖：{}",
+                    output_srt.display()
+                )));
+            }
+            Err(e) => return Err(OcrError::Io(e)),
+        }
+        if let Err(err) = self.extract_subtitle_stream(video, subtitle_index, output_srt, "srt") {
+            let _ = std::fs::remove_file(output_srt);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 写入调用方已通过 `create_new(true)` 原子占位好的 SRT 输出路径。
+    pub fn extract_text_subtitle_to_reserved_srt(
+        &self,
+        video: &Path,
+        subtitle_index: usize,
+        reserved_output_srt: &Path,
+    ) -> Result<()> {
+        self.extract_subtitle_stream(video, subtitle_index, reserved_output_srt, "srt")
+    }
+
+    /// 快速提取 PGS 图形字幕为 `.sup`（`-c:s copy`，不重新编码）。
+    pub fn extract_pgs_sup(
+        &self,
+        video: &Path,
+        subtitle_index: usize,
+        output_sup: &Path,
+    ) -> Result<()> {
+        self.extract_subtitle_stream(video, subtitle_index, output_sup, "copy")
+    }
+
+    fn validate_subtitle_output(&self, video: &Path, output: &Path) -> Result<()> {
+        if !video.is_file() {
+            return Err(OcrError::Config(format!(
+                "输入视频不存在：{}",
+                video.display()
+            )));
+        }
+        if output.as_os_str().is_empty() {
+            return Err(OcrError::Config("输出路径为空".into()));
+        }
+        if same_file_path(video, output) {
+            return Err(OcrError::Config(format!(
+                "输出路径不能指向输入视频本身：{}",
+                output.display()
+            )));
+        }
+        if output.is_dir() {
+            return Err(OcrError::Config(format!(
+                "输出路径是目录而不是文件：{}",
+                output.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn extract_subtitle_stream(
+        &self,
+        video: &Path,
+        subtitle_index: usize,
+        output: &Path,
+        codec: &str,
+    ) -> Result<()> {
+        self.validate_subtitle_output(video, output)?;
+        if let Some(parent) = output.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let result = self
+            .command(&self.ffmpeg)
+            .args(["-y", "-v", "error", "-i"])
+            .arg(video)
+            .arg("-map")
+            .arg(format!("0:s:{subtitle_index}"))
+            .args(["-c:s", codec])
+            .arg(output)
+            .output()
+            .map_err(|e| OcrError::Media(format!("启动 ffmpeg 导出字幕失败：{e}")))?;
+        if !result.status.success() {
+            return Err(OcrError::Media(format!(
+                "字幕导出失败（stream 0:s:{subtitle_index}）：{}",
+                tail(&String::from_utf8_lossy(&result.stderr), 400)
+            )));
+        }
+        Ok(())
+    }
+
     /// 统一的子进程构造：禁用 stdin，Windows 下附加 `CREATE_NO_WINDOW` 防黑框。
     pub fn command(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
@@ -81,6 +194,32 @@ impl FfmpegTools {
 
 fn normalize_path(path: Option<PathBuf>) -> Option<PathBuf> {
     path.filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty())
+}
+
+/// 判断两个路径是否指向同一文件（处理相对路径、`.`/`..` 与符号链接）。
+pub fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
+        return ca == cb;
+    }
+    match (normalize_for_compare(a), normalize_for_compare(b)) {
+        (Some(na), Some(nb)) => na == nb,
+        _ => false,
+    }
+}
+
+fn normalize_for_compare(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = path.canonicalize() {
+        return Some(canon);
+    }
+    let file_name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.canonicalize().ok()?,
+        _ => std::env::current_dir().ok()?.canonicalize().ok()?,
+    };
+    Some(parent.join(file_name))
 }
 
 fn missing_ffmpeg() -> OcrError {
@@ -214,7 +353,115 @@ fn tail(text: &str, max: usize) -> String {
 // ffprobe
 // ---------------------------------------------------------------------------
 
-/// 解析视频宽高、时长、帧率、像素格式/位深、编码器。
+/// 内封字幕流的底层类型：文本软字幕、PGS 图形字幕、其他图形字幕。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleStreamKind {
+    /// subrip / srt / ass / ssa / webvtt / mov_text / text 等。
+    Text,
+    /// hdmv_pgs_subtitle（Blu-ray PGS）。
+    BitmapPgs,
+    /// dvd_subtitle / dvb_subtitle / xsub 等其他图形字幕。
+    BitmapOther,
+}
+
+impl SubtitleStreamKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SubtitleStreamKind::Text => "text",
+            SubtitleStreamKind::BitmapPgs => "bitmap_pgs",
+            SubtitleStreamKind::BitmapOther => "bitmap_other",
+        }
+    }
+
+    /// 依据 ffprobe 的 `codec_name` 归类；未知编码默认按文本字幕处理。
+    pub fn from_codec_name(codec_name: &str) -> Self {
+        let codec = codec_name.trim().to_ascii_lowercase();
+        match codec.as_str() {
+            "hdmv_pgs_subtitle" | "pgs" => SubtitleStreamKind::BitmapPgs,
+            "dvd_subtitle" | "dvb_subtitle" | "xsub" | "dvb_teletext" => {
+                SubtitleStreamKind::BitmapOther
+            }
+            _ if codec.contains("pgs") => SubtitleStreamKind::BitmapPgs,
+            _ if codec.contains("dvd") || codec.contains("dvb") || codec.contains("xsub") => {
+                SubtitleStreamKind::BitmapOther
+            }
+            _ => SubtitleStreamKind::Text,
+        }
+    }
+}
+
+/// 单条内封字幕流的探测信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleStreamInfo {
+    /// ffprobe 的全局 stream index。
+    pub stream_index: usize,
+    /// 0-based 字幕轨序号，对应 `ffmpeg -map 0:s:<subtitle_index>`。
+    pub subtitle_index: usize,
+    pub codec_name: String,
+    pub kind: SubtitleStreamKind,
+    /// `tags.language`。
+    pub language: Option<String>,
+    /// `tags.title`。
+    pub title: Option<String>,
+    /// `disposition.default == 1`。
+    pub is_default: bool,
+    /// `disposition.forced == 1`。
+    pub is_forced: bool,
+}
+
+/// 从 ffprobe JSON 中提取所有 `codec_type == "subtitle"` 的流，按出现顺序编号。
+pub(crate) fn subtitle_streams_from_json(json: &serde_json::Value) -> Vec<SubtitleStreamInfo> {
+    let Some(streams) = json["streams"].as_array() else {
+        return Vec::new();
+    };
+
+    let mut result = Vec::new();
+    let mut subtitle_index = 0usize;
+    for (position, stream) in streams.iter().enumerate() {
+        if stream["codec_type"].as_str() != Some("subtitle") {
+            continue;
+        }
+        let codec_name = stream["codec_name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let kind = SubtitleStreamKind::from_codec_name(&codec_name);
+        let tags = &stream["tags"];
+        let language = tags["language"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let title = tags["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let disposition = &stream["disposition"];
+        let is_default = disposition["default"].as_i64().unwrap_or(0) == 1;
+        let is_forced = disposition["forced"].as_i64().unwrap_or(0) == 1;
+        let stream_index = stream["index"]
+            .as_u64()
+            .map(|v| v as usize)
+            .unwrap_or(position);
+
+        result.push(SubtitleStreamInfo {
+            stream_index,
+            subtitle_index,
+            codec_name,
+            kind,
+            language,
+            title,
+            is_default,
+            is_forced,
+        });
+        subtitle_index += 1;
+    }
+    result
+}
+
+/// 解析视频宽高、时长、帧率、像素格式/位深、编码器，以及内封字幕流列表。
 pub fn probe_video(tools: &FfmpegTools, input: &Path) -> Result<VideoMeta> {
     if !input.is_file() {
         return Err(OcrError::Config(format!(
@@ -272,6 +519,7 @@ pub fn probe_video(tools: &FfmpegTools, input: &Path) -> Result<VideoMeta> {
     let fps = effective_fps(stream);
     let pix_fmt = stream["pix_fmt"].as_str().map(ToString::to_string);
     let bit_depth = pix_fmt.as_deref().and_then(bit_depth_from_pix_fmt);
+    let subtitle_streams = subtitle_streams_from_json(&json);
 
     Ok(VideoMeta {
         path: input.to_path_buf(),
@@ -282,6 +530,7 @@ pub fn probe_video(tools: &FfmpegTools, input: &Path) -> Result<VideoMeta> {
         bit_depth,
         codec: stream["codec_name"].as_str().map(ToString::to_string),
         pix_fmt,
+        subtitle_streams,
     })
 }
 
@@ -1003,5 +1252,118 @@ mod tests {
         assert_eq!(format_fps(2.0), "2");
         assert_eq!(format_fps(2.5), "2.5");
         assert_eq!(format_fps(29.97), "29.97");
+    }
+
+    #[test]
+    fn subtitle_streams_are_parsed_and_classified() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "streams": [
+                    {"index": 0, "codec_type": "video", "codec_name": "h264"},
+                    {
+                        "index": 1,
+                        "codec_type": "subtitle",
+                        "codec_name": "ass",
+                        "tags": {"language": "chi", "title": "简体中文"},
+                        "disposition": {"default": 1, "forced": 1}
+                    },
+                    {
+                        "index": 2,
+                        "codec_type": "subtitle",
+                        "codec_name": "subrip",
+                        "tags": {"language": "eng"},
+                        "disposition": {"default": 0, "forced": 0}
+                    },
+                    {
+                        "index": 3,
+                        "codec_type": "subtitle",
+                        "codec_name": "hdmv_pgs_subtitle",
+                        "disposition": {"default": 0, "forced": 0}
+                    },
+                    {
+                        "index": 4,
+                        "codec_type": "subtitle",
+                        "codec_name": "dvd_subtitle",
+                        "disposition": {"default": 0, "forced": 0}
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let streams = subtitle_streams_from_json(&json);
+        assert_eq!(streams.len(), 4);
+
+        assert_eq!(streams[0].stream_index, 1);
+        assert_eq!(streams[0].subtitle_index, 0);
+        assert_eq!(streams[0].codec_name, "ass");
+        assert_eq!(streams[0].kind, SubtitleStreamKind::Text);
+        assert_eq!(streams[0].language.as_deref(), Some("chi"));
+        assert_eq!(streams[0].title.as_deref(), Some("简体中文"));
+        assert!(streams[0].is_default);
+        assert!(streams[0].is_forced);
+
+        assert_eq!(streams[1].subtitle_index, 1);
+        assert_eq!(streams[1].kind, SubtitleStreamKind::Text);
+        assert_eq!(streams[1].language.as_deref(), Some("eng"));
+        assert_eq!(streams[1].title, None);
+        assert!(!streams[1].is_default);
+
+        assert_eq!(streams[2].subtitle_index, 2);
+        assert_eq!(streams[2].codec_name, "hdmv_pgs_subtitle");
+        assert_eq!(streams[2].kind, SubtitleStreamKind::BitmapPgs);
+
+        assert_eq!(streams[3].subtitle_index, 3);
+        assert_eq!(streams[3].codec_name, "dvd_subtitle");
+        assert_eq!(streams[3].kind, SubtitleStreamKind::BitmapOther);
+
+        // serde 往返：kind 使用 snake_case。
+        let text = serde_json::to_string(&streams[2]).unwrap();
+        assert!(text.contains("\"kind\":\"bitmap_pgs\""), "{text}");
+        let back: SubtitleStreamInfo = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, streams[2]);
+    }
+
+    #[test]
+    fn extract_text_subtitle_rejects_input_conflict_and_existing_output() {
+        let dir = temp_dir("sub-guard");
+        let video = dir.join("movie.mkv");
+        std::fs::write(&video, b"video-bytes").unwrap();
+        let tools = FfmpegTools {
+            ffmpeg: PathBuf::from("/bin/true"),
+            ffprobe: PathBuf::from("/bin/true"),
+        };
+
+        // 1) 输出路径指向输入视频本身（含相对路径等价）必须拒绝。
+        let same_via_dot = dir.join(".").join("movie.mkv");
+        assert!(same_file_path(&video, &same_via_dot));
+        let err = tools
+            .extract_text_subtitle_to_srt(&video, 0, &same_via_dot)
+            .unwrap_err();
+        assert!(matches!(err, OcrError::Config(_)), "{err}");
+        assert_eq!(std::fs::read(&video).unwrap(), b"video-bytes");
+
+        // 2) 输出路径已存在时必须拒绝，不得覆盖已有文件。
+        let existing = dir.join("existing.srt");
+        std::fs::write(&existing, b"keep-me").unwrap();
+        let err = tools
+            .extract_text_subtitle_to_srt(&video, 0, &existing)
+            .unwrap_err();
+        assert!(matches!(err, OcrError::Config(_)), "{err}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+
+        // 3) ffmpeg 失败时必须清理 create_new 占位的空文件。
+        let tools_fail = FfmpegTools {
+            ffmpeg: PathBuf::from("/bin/false"),
+            ffprobe: PathBuf::from("/bin/true"),
+        };
+        let fresh = dir.join("fresh.srt");
+        let err = tools_fail
+            .extract_text_subtitle_to_srt(&video, 0, &fresh)
+            .unwrap_err();
+        assert!(matches!(err, OcrError::Media(_)), "{err}");
+        assert!(!fresh.exists(), "失败后应清理空占位文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

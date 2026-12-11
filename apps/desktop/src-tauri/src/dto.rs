@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use ocr_core::config::ApiConfig;
 use ocr_core::error::OcrError;
+use ocr_core::ffmpeg::SubtitleStreamInfo;
 use ocr_core::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi, VideoMeta};
 use serde::{Deserialize, Serialize};
 
@@ -110,6 +111,9 @@ pub struct VideoMetaDto {
     pub codec: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pix_fmt: Option<String>,
+    /// 内封字幕流列表（含文本软字幕与 PGS 图形字幕）。
+    #[serde(default)]
+    pub subtitle_streams: Vec<SubtitleStreamInfo>,
 }
 
 impl From<VideoMeta> for VideoMetaDto {
@@ -123,6 +127,7 @@ impl From<VideoMeta> for VideoMetaDto {
             bit_depth: meta.bit_depth,
             codec: meta.codec,
             pix_fmt: meta.pix_fmt,
+            subtitle_streams: meta.subtitle_streams,
         }
     }
 }
@@ -138,6 +143,7 @@ impl VideoMetaDto {
             bit_depth: self.bit_depth,
             codec: self.codec.clone(),
             pix_fmt: self.pix_fmt.clone(),
+            subtitle_streams: self.subtitle_streams.clone(),
         }
     }
 }
@@ -526,6 +532,9 @@ pub struct TaskDto {
     pub task_dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roi: Option<RoiDto>,
+    /// 内封 PGS 字幕轨序号（0-based）；`Some` 表示直出 OCR、不抽帧。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pgs_subtitle_index: Option<usize>,
     pub run: RunSettings,
     pub export: ExportSettings,
     pub progress: TaskProgress,
@@ -652,6 +661,9 @@ pub struct ResumableTaskDto {
     pub video_path: String,
     pub name: String,
     pub mode: OcrMode,
+    /// 若来自内封 PGS 直出任务，续跑时恢复到 `TaskDto`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pgs_subtitle_index: Option<usize>,
     pub batches_done: usize,
     pub batches_total: usize,
     pub frames_kept: usize,
@@ -678,6 +690,27 @@ pub struct ProbeVideoRequest {
     pub ffmpeg_path: Option<PathBuf>,
     #[serde(default)]
     pub ffprobe_path: Option<PathBuf>,
+}
+
+/// 内封文本软字幕导出为 SRT（不经过 OCR）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExportTextSubtitleRequest {
+    pub video_path: String,
+    /// 0-based 字幕轨序号（对应 `ffmpeg -map 0:s:<index>`）。
+    pub subtitle_index: usize,
+    /// 未传时默认写入视频同目录的 `<视频名>.track<index>.srt`，并自动避让同名文件。
+    #[serde(default)]
+    pub output_path: Option<String>,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
+    #[serde(default)]
+    pub ffprobe_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportTextSubtitleResult {
+    pub output_path: String,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -760,6 +793,9 @@ pub struct EnqueueTasksRequest {
     pub paths: Vec<PathBuf>,
     #[serde(default)]
     pub roi: Option<RoiDto>,
+    /// 传入后对该批视频使用内封 PGS 字幕轨直出 OCR（0-based）。
+    #[serde(default)]
+    pub pgs_subtitle_index: Option<usize>,
     #[serde(default)]
     pub run: RunSettings,
     #[serde(default)]

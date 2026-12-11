@@ -75,6 +75,133 @@ pub async fn probe_video(
     .map_err(|e| IpcError::new("io", format!("探针任务异常：{e}")))?
 }
 
+/// 文本软字幕默认输出路径：`<视频名>.track<index>.srt`。
+///
+/// 使用 `OpenOptions::create_new(true)` 原子占位；若同名已存在，依次尝试 `.1`..`.9999`，
+/// 候选耗尽时直接返回错误，绝不静默覆盖用户文件。
+pub fn default_text_subtitle_output(video: &Path, subtitle_index: usize) -> IpcResult<PathBuf> {
+    reserve_text_subtitle_output_with_limit(video, subtitle_index, 9999)
+}
+
+fn reserve_text_subtitle_output_with_limit(
+    video: &Path,
+    subtitle_index: usize,
+    max_suffix: u32,
+) -> IpcResult<PathBuf> {
+    let dir = video
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = video
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "subtitle".into());
+
+    let try_reserve = |candidate: &Path| -> IpcResult<bool> {
+        if ffmpeg::same_file_path(video, candidate) {
+            return Ok(false);
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(candidate)
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(IpcError::new(
+                "io",
+                format!("无法创建字幕输出文件 {}：{e}", candidate.display()),
+            )),
+        }
+    };
+
+    let base = dir.join(format!("{stem}.track{subtitle_index}.srt"));
+    if try_reserve(&base)? {
+        return Ok(base);
+    }
+    for n in 1..=max_suffix {
+        let candidate = dir.join(format!("{stem}.track{subtitle_index}.{n}.srt"));
+        if try_reserve(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Err(IpcError::new(
+        "io",
+        format!(
+            "无法生成不重名的字幕输出路径：{} 及 .1..{max_suffix} 均已被占用",
+            base.display()
+        ),
+    ))
+}
+
+fn export_text_subtitle_sync(
+    tools: &FfmpegTools,
+    video: &Path,
+    subtitle_index: usize,
+    requested_output: Option<PathBuf>,
+) -> IpcResult<PathBuf> {
+    if !video.is_file() {
+        return Err(IpcError::new(
+            "config",
+            format!("视频不存在或不是文件：{}", video.display()),
+        ));
+    }
+    if let Some(path) = requested_output {
+        if path.as_os_str().is_empty() {
+            return Err(IpcError::new("config", "输出路径为空"));
+        }
+        tools
+            .extract_text_subtitle_to_srt(video, subtitle_index, &path)
+            .map_err(IpcError::from)?;
+        return Ok(path);
+    }
+
+    let path = default_text_subtitle_output(video, subtitle_index)?;
+    if let Err(err) = tools.extract_text_subtitle_to_reserved_srt(video, subtitle_index, &path) {
+        let _ = std::fs::remove_file(&path);
+        return Err(IpcError::from(err));
+    }
+    Ok(path)
+}
+
+/// 将内封文本软字幕轨无损导出为 SRT（不经过 OCR）。
+#[tauri::command]
+pub async fn export_text_subtitle(
+    state: State<'_, Arc<AppState>>,
+    req: ExportTextSubtitleRequest,
+) -> IpcResult<ExportTextSubtitleResult> {
+    let started = std::time::Instant::now();
+    let settings = state.settings_snapshot();
+    let ffmpeg_path = req
+        .ffmpeg_path
+        .map(PathBuf::from)
+        .or_else(|| settings.ffmpeg_pathbuf());
+    let ffprobe_path = req
+        .ffprobe_path
+        .map(PathBuf::from)
+        .or_else(|| settings.ffprobe_pathbuf());
+    let video = PathBuf::from(&req.video_path);
+    if !video.is_file() {
+        return Err(IpcError::new(
+            "config",
+            format!("视频不存在或不是文件：{}", video.display()),
+        ));
+    }
+    let subtitle_index = req.subtitle_index;
+    let requested_output = req.output_path.map(PathBuf::from);
+    let output = tauri::async_runtime::spawn_blocking(move || -> IpcResult<PathBuf> {
+        let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+        export_text_subtitle_sync(&tools, &video, subtitle_index, requested_output)
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("字幕导出任务异常：{e}")))??;
+
+    Ok(ExportTextSubtitleResult {
+        output_path: output.display().to_string(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
 #[tauri::command]
 pub async fn extract_preview(
     state: State<'_, Arc<AppState>>,
@@ -210,6 +337,7 @@ pub async fn list_resumable_tasks(
             status: TaskStatus::Paused,
             task_dir: item.task_dir.clone(),
             roi: None,
+            pgs_subtitle_index: item.pgs_subtitle_index,
             run,
             export: ExportSettings::default(),
             progress: TaskProgress {
@@ -273,6 +401,7 @@ pub async fn start_task(
             status: TaskStatus::Waiting,
             task_dir: task_dir.display().to_string(),
             roi: req.roi.clone(),
+            pgs_subtitle_index: req.pgs_subtitle_index,
             run: req.run.clone(),
             export: req.export.clone(),
             progress: TaskProgress::default(),
@@ -793,6 +922,7 @@ mod tests {
             status,
             task_dir: dir.display().to_string(),
             roi: None,
+            pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),
             progress: TaskProgress::default(),
@@ -804,6 +934,64 @@ mod tests {
             error: None,
             resumable: false,
         }
+    }
+
+    #[test]
+    fn default_text_subtitle_output_never_overwrites_and_errors_when_exhausted() {
+        let root = temp_dir("subtitle-out");
+        let video = root.join("movie.mkv");
+        std::fs::write(&video, b"x").unwrap();
+
+        let first = default_text_subtitle_output(&video, 2).unwrap();
+        assert_eq!(first, root.join("movie.track2.srt"));
+        assert!(first.is_file());
+
+        let second = default_text_subtitle_output(&video, 2).unwrap();
+        assert_eq!(second, root.join("movie.track2.1.srt"));
+        assert!(second.is_file());
+
+        // 候选耗尽时必须报错，绝不回退覆盖 base。
+        let err = reserve_text_subtitle_output_with_limit(&video, 2, 1).unwrap_err();
+        assert_eq!(err.code, "io");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_text_subtitle_sync_rejects_input_conflict_and_existing_output() {
+        let root = temp_dir("subtitle-export-guard");
+        let video = root.join("movie.mkv");
+        std::fs::write(&video, b"video-data").unwrap();
+        let tools_ok = FfmpegTools {
+            ffmpeg: PathBuf::from("/bin/true"),
+            ffprobe: PathBuf::from("/bin/true"),
+        };
+
+        // 1) output_path 指向输入视频本身（含相对等价路径）。
+        let err =
+            export_text_subtitle_sync(&tools_ok, &video, 0, Some(root.join(".").join("movie.mkv")))
+                .unwrap_err();
+        assert_eq!(err.code, "config");
+        assert_eq!(std::fs::read(&video).unwrap(), b"video-data");
+
+        // 2) 显式传入已存在的 output_path 时拒绝静默覆盖。
+        let existing = root.join("custom.srt");
+        std::fs::write(&existing, b"original-srt").unwrap();
+        let err =
+            export_text_subtitle_sync(&tools_ok, &video, 0, Some(existing.clone())).unwrap_err();
+        assert_eq!(err.code, "config");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original-srt");
+
+        // 3) 自动生成路径遇到 ffmpeg 失败时应清理占位文件，不留 0 字节垃圾文件。
+        let tools_fail = FfmpegTools {
+            ffmpeg: PathBuf::from("/bin/false"),
+            ffprobe: PathBuf::from("/bin/true"),
+        };
+        let err = export_text_subtitle_sync(&tools_fail, &video, 0, None).unwrap_err();
+        assert_eq!(err.code, "media");
+        assert!(!root.join("movie.track0.srt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

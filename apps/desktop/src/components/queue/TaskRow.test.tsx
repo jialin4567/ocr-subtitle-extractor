@@ -138,6 +138,28 @@ describe("TaskRow", () => {
     expect(within(row).getByRole("button", { name: /文件夹/ })).toBeInTheDocument();
   });
 
+  it("PGS 直出任务在解码器旁标注字幕轨序号", () => {
+    render(
+      <TaskRow
+        task={task({
+          status: "recognizing",
+          pgs_subtitle_index: 2,
+          progress: {
+            frames_extracted: 0,
+            frames_kept: 0,
+            batches_done: 1,
+            batches_total: 6,
+            tokens: 120,
+            decoder: "cuda",
+          },
+        })}
+      />,
+    );
+
+    expect(screen.getByText("PGS 轨 #2")).toBeInTheDocument();
+    expect(screen.getByText("cuda")).toBeInTheDocument();
+  });
+
   it("失败仅显示一行原因，详情跳日志", () => {
     const onOpenLogs = vi.fn();
     render(

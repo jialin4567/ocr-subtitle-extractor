@@ -94,11 +94,15 @@ impl PipelineHooks {
         self
     }
 
-    fn cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.cancel
             .as_ref()
             .map(|f| f.load(Ordering::Relaxed))
             .unwrap_or(false)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.is_cancelled()
     }
 
     fn emit(&self, event: ProgressEvent) {
@@ -217,36 +221,51 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             ..Default::default()
         });
 
-        let roi = cfg
-            .roi
-            .ok_or_else(|| OcrError::Config("缺少字幕区域 --roi".into()))?;
-        let started_extract = Instant::now();
-        let extract_tools = tools.clone();
-        let extract_meta = meta.clone();
-        let extract_store = store.clone();
-        let extract_dir = task_dir.clone();
-        let extract_hooks = hooks.clone();
-        let extract_fps = cfg.fps;
-        let extract_dedup = DedupConfig {
-            mode: cfg.dedup_mode,
-            iou_threshold: cfg.dedup_iou_threshold.unwrap_or(0.80),
-            mad_threshold: cfg.dedup_mad_threshold.unwrap_or(0.02),
-            ..Default::default()
+        let roi = match cfg.roi {
+            Some(roi) => roi,
+            // PGS 直出不使用 ROI，manifest 需要一个合法占位（全画面）。
+            None if cfg.pgs_subtitle_index.is_some() => crate::types::Roi::new(0.0, 0.0, 1.0, 1.0),
+            None => return Err(OcrError::Config("缺少字幕区域 --roi".into())),
         };
-        let extraction = tokio::task::spawn_blocking(move || {
-            extract_keyframes(
-                &extract_tools,
-                &extract_meta,
-                &roi,
-                extract_fps,
-                extract_dedup,
-                &extract_dir,
-                &extract_store,
-                &extract_hooks,
-            )
-        })
-        .await
-        .map_err(|e| OcrError::Media(format!("抽帧任务异常：{e}")))??;
+        let started_extract = Instant::now();
+        let extraction = if let Some(pgs_index) = cfg.pgs_subtitle_index {
+            let pgs_tools = tools.clone();
+            let pgs_input = input.clone();
+            let pgs_dir = task_dir.clone();
+            let pgs_hooks = hooks.clone();
+            tokio::task::spawn_blocking(move || {
+                extract_pgs_frames(&pgs_tools, &pgs_input, pgs_index, &pgs_dir, &pgs_hooks)
+            })
+            .await
+            .map_err(|e| OcrError::Media(format!("PGS 提取任务异常：{e}")))??
+        } else {
+            let extract_tools = tools.clone();
+            let extract_meta = meta.clone();
+            let extract_store = store.clone();
+            let extract_dir = task_dir.clone();
+            let extract_hooks = hooks.clone();
+            let extract_fps = cfg.fps;
+            let extract_dedup = DedupConfig {
+                mode: cfg.dedup_mode,
+                iou_threshold: cfg.dedup_iou_threshold.unwrap_or(0.80),
+                mad_threshold: cfg.dedup_mad_threshold.unwrap_or(0.02),
+                ..Default::default()
+            };
+            tokio::task::spawn_blocking(move || {
+                extract_keyframes(
+                    &extract_tools,
+                    &extract_meta,
+                    &roi,
+                    extract_fps,
+                    extract_dedup,
+                    &extract_dir,
+                    &extract_store,
+                    &extract_hooks,
+                )
+            })
+            .await
+            .map_err(|e| OcrError::Media(format!("抽帧任务异常：{e}")))??
+        };
         stages.extract = started_extract.elapsed();
         resolved_decoder = Some(extraction.decoder.clone());
 
@@ -274,26 +293,39 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             cfg.stitch_width,
             cfg.batch_size,
             extraction.frames,
-        );
+        )
+        .with_pgs_subtitle_index(cfg.pgs_subtitle_index);
         store.save_manifest(&manifest)?;
         report.frames_extracted = extraction.frames_extracted;
-        hooks.emit(ProgressEvent {
-            stage: PipelineStage::Extract,
-            frames_extracted: extraction.frames_extracted,
-            frames_kept: manifest.frames.len(),
-            batches_total: plan_batch_count(&manifest.frames, cfg.batch_size),
-            message: Some(format!(
+        let extract_message = if let Some(index) = cfg.pgs_subtitle_index {
+            format!(
+                "PGS 字幕轨 #{index} 直出完成：{} 条字幕画面，耗时 {} ms，解码器 pgs",
+                manifest.frames.len(),
+                stages.extract.as_millis()
+            )
+        } else {
+            format!(
                 "抽帧完成：采样 {} 帧，去重后 {} 关键帧，耗时 {} ms，解码器 {}",
                 extraction.frames_extracted,
                 manifest.frames.len(),
                 stages.extract.as_millis(),
                 resolved_decoder.as_deref().unwrap_or("unknown")
-            )),
+            )
+        };
+        hooks.emit(ProgressEvent {
+            stage: PipelineStage::Extract,
+            frames_extracted: extraction.frames_extracted,
+            frames_kept: manifest.frames.len(),
+            batches_total: plan_batch_count(&manifest.frames, cfg.batch_size),
+            message: Some(extract_message),
             decoder: resolved_decoder.clone(),
             ..Default::default()
         });
         (manifest, cfg.mode, cfg.batch_size as usize)
     };
+
+    // PGS 直接采用每条字幕自带的精准 start_ms/end_ms；续跑时以 manifest 为准。
+    let pgs_mode = manifest.pgs_subtitle_index.is_some() || cfg.pgs_subtitle_index.is_some();
 
     let frames = manifest.frames.clone();
     report.frames_kept = frames.len() as u64;
@@ -581,7 +613,10 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     let raw_segments = build_segments(&frames, &records, &mut report);
     // 先按导出模式投影/过滤空条目，再做 <300ms 合并，条数按实际导出计算。
     let mut segments = srt::project_for_export(&raw_segments, cfg.export);
-    srt::merge_adjacent(&mut segments);
+    // PGS 每条画面自带精准起止时间，禁用相邻合并，避免错误吞并不同时间的字幕。
+    if !pgs_mode {
+        srt::merge_adjacent(&mut segments);
+    }
     let body = srt::render_srt(&segments, cfg.export);
     report.segments_exported = body.matches(" --> ").count();
 
@@ -626,8 +661,91 @@ struct Extraction {
     frames: Vec<FrameEntry>,
     frames_extracted: u64,
     cancelled: bool,
-    /// 实际生效的解码器标签（如 `cuda` / `d3d11va` / `qsv` / `cpu`）。
+    /// 实际生效的解码器标签（如 `cuda` / `d3d11va` / `qsv` / `cpu` / `pgs`）。
     decoder: String,
+}
+
+/// PGS 图形字幕直出：抽取 `.sup` → 渲染每条字幕画面 → 生成带原生时间戳的关键帧清单。
+fn extract_pgs_frames(
+    tools: &FfmpegTools,
+    input: &Path,
+    subtitle_index: usize,
+    task_dir: &Path,
+    hooks: &PipelineHooks,
+) -> Result<Extraction> {
+    if hooks.is_cancelled() {
+        return Ok(Extraction {
+            frames: Vec::new(),
+            frames_extracted: 0,
+            cancelled: true,
+            decoder: "pgs".into(),
+        });
+    }
+    hooks.emit(ProgressEvent {
+        stage: PipelineStage::Extract,
+        message: Some(format!(
+            "使用内封 PGS 字幕轨 #{subtitle_index} 直出 OCR（免视频抽帧）"
+        )),
+        decoder: Some("pgs".into()),
+        ..Default::default()
+    });
+    let sup_path = task_dir.join("track.sup");
+    tools.extract_pgs_sup(input, subtitle_index, &sup_path)?;
+    if hooks.is_cancelled() {
+        return Ok(Extraction {
+            frames: Vec::new(),
+            frames_extracted: 0,
+            cancelled: true,
+            decoder: "pgs".into(),
+        });
+    }
+    let frames_dir = task_dir.join("frames");
+    let outcome =
+        crate::pgs::render_pgs_sup_to_frames_with_cancel(&sup_path, &frames_dir, 92, || {
+            hooks.is_cancelled()
+        })?;
+    if outcome.cancelled {
+        return Ok(Extraction {
+            frames: Vec::new(),
+            frames_extracted: outcome.frames.len() as u64,
+            cancelled: true,
+            decoder: "pgs".into(),
+        });
+    }
+    let frames = pgs_rendered_to_entries(&outcome.frames)?;
+    let count = frames.len() as u64;
+    hooks.emit(ProgressEvent {
+        stage: PipelineStage::Extract,
+        frames_extracted: count,
+        frames_kept: frames.len(),
+        message: Some(format!(
+            "PGS 字幕轨 #{subtitle_index} 解析完成：{count} 条字幕画面"
+        )),
+        decoder: Some("pgs".into()),
+        ..Default::default()
+    });
+    Ok(Extraction {
+        frames,
+        frames_extracted: count,
+        cancelled: false,
+        decoder: "pgs".into(),
+    })
+}
+
+/// PGS 渲染结果转关键帧条目；保留每条事件自带的原生 `start_ms` / `end_ms`。
+fn pgs_rendered_to_entries(rendered: &[crate::pgs::PgsRenderedFrame]) -> Result<Vec<FrameEntry>> {
+    if rendered.is_empty() {
+        return Err(OcrError::Media("该 PGS 轨道未解析到有效字幕画面".into()));
+    }
+    Ok(rendered
+        .iter()
+        .map(|frame| FrameEntry {
+            id: frame.id,
+            start_ms: frame.start_ms,
+            end_ms: frame.end_ms,
+            image: PathBuf::from(format!("frames/{:06}.jpg", frame.id)),
+        })
+        .collect())
 }
 
 /// 同步抽帧（在 `run_with` 的当前线程执行；调用方负责放进异步运行时）。
@@ -1116,6 +1234,251 @@ mod tests {
         assert!(record_in_manifest(&tail, &frames, 18, OcrMode::Bilingual));
     }
 
+    // ---- PGS 直出：合成 .sup + 原生时间戳导出 ----
+
+    fn pgs_packet(pts: u32, segment_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(13 + payload.len());
+        bytes.extend_from_slice(b"PG");
+        bytes.extend_from_slice(&pts.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.push(segment_type);
+        bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn pgs_pcs(width: u16, height: u16, state: u8, object_count: u8) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&width.to_be_bytes());
+        payload.extend_from_slice(&height.to_be_bytes());
+        payload.push(0x10);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.push(state);
+        payload.push(0);
+        payload.push(0);
+        payload.push(object_count);
+        if object_count > 0 {
+            payload.extend_from_slice(&1u16.to_be_bytes());
+            payload.push(0);
+            payload.push(0);
+            payload.extend_from_slice(&10u16.to_be_bytes());
+            payload.extend_from_slice(&10u16.to_be_bytes());
+        }
+        payload
+    }
+
+    fn pgs_pds() -> Vec<u8> {
+        vec![0, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, 255]
+    }
+
+    fn pgs_ods() -> Vec<u8> {
+        let data = [
+            0, 4, 0, 2, 0x00, 0x84, 0x01, 0x00, 0x00, 0x00, 0x84, 0x01, 0x00, 0x00,
+        ];
+        let mut payload = Vec::with_capacity(7 + data.len());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.push(0);
+        payload.push(0xc0);
+        let len = data.len() as u32;
+        payload.push((len >> 16) as u8);
+        payload.push((len >> 8) as u8);
+        payload.push(len as u8);
+        payload.extend_from_slice(&data);
+        payload
+    }
+
+    fn pgs_display(pts: u32, composition_state: u8) -> Vec<u8> {
+        let mut sup = Vec::new();
+        sup.extend(pgs_packet(
+            pts,
+            0x16,
+            &pgs_pcs(100, 100, composition_state, 1),
+        ));
+        sup.extend(pgs_packet(pts, 0x14, &pgs_pds()));
+        sup.extend(pgs_packet(pts, 0x15, &pgs_ods()));
+        sup.extend(pgs_packet(pts, 0x80, &[]));
+        sup
+    }
+
+    fn pgs_clear(pts: u32) -> Vec<u8> {
+        let mut sup = Vec::new();
+        sup.extend(pgs_packet(pts, 0x16, &pgs_pcs(100, 100, 0, 0)));
+        sup.extend(pgs_packet(pts, 0x80, &[]));
+        sup
+    }
+
+    /// 两条 PGS 字幕：1000–2000ms、2100–3000ms（文本相同且间隔仅 100ms）。
+    fn sample_pgs_sup() -> Vec<u8> {
+        let mut sup = Vec::new();
+        sup.extend(pgs_display(90_000, 0x80));
+        sup.extend(pgs_clear(180_000));
+        sup.extend(pgs_display(189_000, 0x00));
+        sup.extend(pgs_clear(270_000));
+        sup
+    }
+
+    #[tokio::test]
+    async fn pgs_native_timestamps_are_exported_without_merging() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-pgs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let task_dir = dir.join("task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+
+        // 1) 合成 .sup → 渲染为 frames/000001.jpg、frames/000002.jpg。
+        let sup_path = dir.join("track.sup");
+        std::fs::write(&sup_path, sample_pgs_sup()).unwrap();
+        let rendered =
+            crate::pgs::render_pgs_sup_to_frames(&sup_path, &task_dir.join("frames"), 90).unwrap();
+        assert_eq!(rendered.len(), 2);
+        assert_eq!((rendered[0].start_ms, rendered[0].end_ms), (1000, 2000));
+        assert_eq!((rendered[1].start_ms, rendered[1].end_ms), (2100, 3000));
+
+        // 2) 与真实流水线一致：PGS 渲染结果 → manifest（记录 pgs_subtitle_index）。
+        let entries = pgs_rendered_to_entries(&rendered).unwrap();
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mkv"),
+                width: 100,
+                height: 100,
+                duration_ms: 4000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.0, 0.0, 1.0, 1.0),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            entries,
+        )
+        .with_pgs_subtitle_index(Some(0));
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        // 文本完全相同、间隔 100ms：普通流水线会合并，PGS 必须保留两条原生时间轴。
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 2,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![
+                    SubtitleItem {
+                        id: 1,
+                        zh: "同一句话".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 2,
+                        zh: "同一句话".into(),
+                        en: String::new(),
+                    },
+                ],
+            })
+            .unwrap();
+
+        // 3) 续跑仅导出：pgs_mode 必须从 manifest 恢复，且不触发任何网络请求。
+        let cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(dir.join("out.srt")),
+            ..Default::default()
+        };
+        let report = run(&cfg).await.expect("PGS 续跑导出");
+        assert_eq!(report.segments_exported, 2, "PGS 原生时间戳不得被合并");
+        assert_eq!(report.frames_kept, 2);
+
+        let text = std::fs::read_to_string(dir.join("out.srt")).unwrap();
+        assert!(
+            text.contains("00:00:01,000 --> 00:00:02,000"),
+            "缺少第一条原生时间戳：{text}"
+        );
+        assert!(
+            text.contains("00:00:02,100 --> 00:00:03,000"),
+            "缺少第二条原生时间戳：{text}"
+        );
+
+        // 4) 空 PGS 必须给出清晰可读错误。
+        let err = pgs_rendered_to_entries(&[]).unwrap_err();
+        assert!(err.to_string().contains("未解析到有效字幕画面"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_pgs_frames_respects_cancellation_at_every_step() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-pgs-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let video = dir.join("movie.mkv");
+        std::fs::write(&video, b"dummy").unwrap();
+
+        let sup_source = dir.join("source.sup");
+        std::fs::write(&sup_source, sample_pgs_sup()).unwrap();
+
+        // 假 ffmpeg：直接把最后一个参数作为输出路径，写入合成 .sup。
+        let fake_ffmpeg = dir.join("fake-ffmpeg.sh");
+        std::fs::write(
+            &fake_ffmpeg,
+            format!(
+                "#!/bin/sh\nfor arg do out=\"$arg\"; done\ncp \"{}\" \"$out\"\n",
+                sup_source.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = FfmpegTools {
+            ffmpeg: fake_ffmpeg,
+            ffprobe: PathBuf::from("/bin/true"),
+        };
+
+        // 1) 进入提取前已取消：绝不调用 ffmpeg，也不创建 track.sup。
+        let task_pre = dir.join("task-pre");
+        std::fs::create_dir_all(&task_pre).unwrap();
+        let cancel_pre = Arc::new(AtomicBool::new(true));
+        let hooks_pre = PipelineHooks::default().with_cancel(cancel_pre);
+        let res_pre = extract_pgs_frames(&tools, &video, 0, &task_pre, &hooks_pre).unwrap();
+        assert!(res_pre.cancelled);
+        assert!(!task_pre.join("track.sup").exists());
+
+        // 2) 提取 .sup 后取消：用 ProgressCallback 在 Extract 开始后置位取消，模拟“提取 .sup 完成后检测到取消”。
+        let task_post = dir.join("task-post");
+        std::fs::create_dir_all(&task_post).unwrap();
+        let cancel_post = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel_post.clone();
+        let hooks_post = PipelineHooks::default()
+            .with_cancel(cancel_post)
+            .with_progress(move |_| {
+                cancel_trigger.store(true, Ordering::Relaxed);
+            });
+        let res_post = extract_pgs_frames(&tools, &video, 0, &task_post, &hooks_post).unwrap();
+        assert!(res_post.cancelled);
+        assert!(task_post.join("track.sup").is_file());
+        assert!(!task_post.join("frames").join("000001.jpg").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn aspect_warning_threshold_is_five_percent() {
         let base = VideoMeta {
@@ -1127,6 +1490,7 @@ mod tests {
             bit_depth: None,
             codec: None,
             pix_fmt: None,
+            subtitle_streams: Vec::new(),
         };
         let same = VideoMeta {
             path: "b.mkv".into(),
@@ -1204,6 +1568,7 @@ mod tests {
                 bit_depth: None,
                 codec: None,
                 pix_fmt: None,
+                subtitle_streams: Vec::new(),
             },
             Roi::new(0.1, 0.8, 0.8, 0.1),
             OcrMode::Bilingual,

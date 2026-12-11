@@ -1,0 +1,142 @@
+.banner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  flex: none;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--accent);
+  border-radius: var(--r-md);
+  background: var(--accent-weak);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  min-height: 24px;
+}
+
+.icon {
+  flex: none;
+  color: var(--accent);
+}
+
+.title {
+  flex: none;
+  color: var(--text-1);
+  font-size: var(--fs-small);
+  font-weight: var(--fw-title);
+  white-space: nowrap;
+}
+
+.count {
+  flex: none;
+  min-width: 16px;
+  padding: 0 var(--sp-1);
+  border-radius: 999px;
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  text-align: center;
+}
+
+.select {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: var(--fs-small);
+}
+
+.select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.actionRow {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.hint {
+  margin: 0;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  word-break: break-word;
+}
+
+.switchLabel {
+  color: var(--text-1);
+  font-size: var(--fs-small);
+}
+
+.pgsActive {
+  margin: 0;
+  color: var(--accent);
+  font-size: var(--fs-small);
+  font-weight: var(--fw-title);
+  word-break: break-word;
+}
+
+.warning {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin: 0;
+  color: var(--warn);
+  font-size: var(--fs-small);
+  word-break: break-word;
+}
+
+.success {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--ok);
+  border-radius: var(--r-sm);
+  background: var(--ok-weak);
+  color: var(--ok);
+  font-size: var(--fs-small);
+}
+
+.successText {
+  flex: none;
+  white-space: nowrap;
+}
+
+.path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--fs-small);
+  word-break: break-word;
+}

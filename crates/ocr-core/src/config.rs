@@ -167,6 +167,8 @@ pub struct RunConfig {
     /// 显式指定的 ffmpeg / ffprobe（None 时自动探测）。
     pub ffmpeg_path: Option<PathBuf>,
     pub ffprobe_path: Option<PathBuf>,
+    /// 使用内封 PGS 字幕轨直出 OCR（0-based `0:s:<index>`）；设置后跳过视频抽帧与去重。
+    pub pgs_subtitle_index: Option<usize>,
     /// 只做参数校验与计划展示，不触碰媒体与网络。
     pub dry_run: bool,
 }
@@ -191,6 +193,7 @@ impl Default for RunConfig {
             api: ApiConfig::default(),
             ffmpeg_path: None,
             ffprobe_path: None,
+            pgs_subtitle_index: None,
             dry_run: false,
         }
     }
@@ -223,9 +226,11 @@ impl RunConfig {
             }
             match &self.roi {
                 Some(roi) => roi.validate()?,
+                // PGS 图形字幕直出 OCR 不使用 ROI；其余场景仍强制要求。
+                None if self.pgs_subtitle_index.is_some() => {}
                 None => {
                     return Err(OcrError::Config(
-                        "缺少字幕区域 --roi x,y,w,h（--resume 时可省略）".into(),
+                        "缺少字幕区域 --roi x,y,w,h（--resume / PGS 直出时可省略）".into(),
                     ))
                 }
             }
@@ -300,7 +305,12 @@ impl RunConfig {
             .unwrap_or_else(|| "<未定>".into());
         let mut s = String::new();
         s.push_str(&format!("输入        : {input}\n"));
-        s.push_str(&format!("ROI         : {roi}\n"));
+        match self.pgs_subtitle_index {
+            Some(index) => s.push_str(&format!(
+                "字幕来源    : 内封 PGS 字幕轨 #{index}（直出 OCR，免视频抽帧）\n"
+            )),
+            None => s.push_str(&format!("ROI         : {roi}\n")),
+        }
         s.push_str(&format!(
             "识别/导出   : {} / {} / {}\n",
             self.mode, self.export, self.encoding

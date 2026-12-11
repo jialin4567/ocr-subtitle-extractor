@@ -38,6 +38,7 @@ pub fn run() {
             commands::detect_ffmpeg,
             commands::probe_video,
             commands::extract_preview,
+            commands::export_text_subtitle,
             commands::check_aspect_ratios,
             commands::load_settings,
             commands::save_settings,

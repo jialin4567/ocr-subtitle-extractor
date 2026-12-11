@@ -172,6 +172,14 @@ export function TaskRow({
             {decoder}
           </span>
         )}
+        {task.pgs_subtitle_index !== undefined && (
+          <span
+            className={styles.pgs}
+            title={`内封 PGS 字幕轨 #${task.pgs_subtitle_index} 直出 OCR（无需框选 ROI）`}
+          >
+            PGS 轨 #{task.pgs_subtitle_index}
+          </span>
+        )}
         {estimatedCost !== undefined && (
           <span className={styles.cost} title="按设置中的每百万 token 单价估算">
             ≈ ¥{estimatedCost}

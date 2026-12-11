@@ -6,11 +6,17 @@ vi.mock("../../ipc/commands", async (importOriginal) => {
   return {
     ...actual,
     removeTask: vi.fn().mockResolvedValue(undefined),
+    extractPreview: vi.fn().mockResolvedValue({
+      jpeg_base64: "frame",
+      width: 1920,
+      height: 1080,
+      time_ms: 0,
+    }),
   };
 });
 
 import * as ipc from "../../ipc/commands";
-import type { TaskDto } from "../../ipc/types";
+import type { TaskDto, VideoMetaDto } from "../../ipc/types";
 import { useProject } from "../../store/useProject";
 import { useQueue } from "../../store/useQueue";
 import { useSettings, DEFAULT_SETTINGS } from "../../store/useSettings";
@@ -39,7 +45,11 @@ function task(patch: Partial<TaskDto> = {}): TaskDto {
   };
 }
 
-function seed(tasks: TaskDto[], warnings: { path: string; deviation_percent: number }[] = []) {
+function seed(
+  tasks: TaskDto[],
+  warnings: { path: string; deviation_percent: number }[] = [],
+  videos: VideoMetaDto[] = [],
+) {
   useQueue.setState({
     tasks,
     selectedId: undefined,
@@ -47,7 +57,24 @@ function seed(tasks: TaskDto[], warnings: { path: string; deviation_percent: num
     error: undefined,
     dismissedIds: [],
   });
-  useProject.setState({ aspectWarnings: warnings, videos: [] });
+  useProject.setState({
+    aspectWarnings: warnings,
+    videos,
+    video: videos[0],
+    preview: undefined,
+    previewError: undefined,
+  });
+}
+
+function video(path: string): VideoMetaDto {
+  return {
+    path,
+    width: 1920,
+    height: 1080,
+    duration_ms: 120_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
 }
 
 const noop = () => {};
@@ -128,5 +155,58 @@ describe("QueuePanel", () => {
     ]);
     render(<QueuePanel onSelectTask={noop} onSelectVideo={noop} onOpenLogs={noop} />);
     expect(screen.getByText(/当前完成后将自动开始/)).toBeInTheDocument();
+  });
+
+  it("点击待开始视频的删除按钮会移除并自动切到下一个", async () => {
+    seed([], [], [video("/videos/a.mkv"), video("/videos/b.mkv")]);
+    render(<QueuePanel onSelectTask={noop} onSelectVideo={noop} onOpenLogs={noop} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "移除待开始 a.mkv" }));
+
+    await waitFor(() =>
+      expect(useProject.getState().videos.map((v) => v.path)).toEqual(["/videos/b.mkv"]),
+    );
+    await waitFor(() => expect(useProject.getState().video?.path).toBe("/videos/b.mkv"));
+  });
+
+  it("待开始分组支持一键清空并清空预览", async () => {
+    seed([], [], [video("/videos/a.mkv"), video("/videos/b.mkv")]);
+    render(<QueuePanel onSelectTask={noop} onSelectVideo={noop} onOpenLogs={noop} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+
+    await waitFor(() => expect(useProject.getState().videos).toHaveLength(0));
+    await waitFor(() => expect(useProject.getState().video).toBeUndefined());
+    expect(screen.queryByText("待开始")).not.toBeInTheDocument();
+  });
+
+  it("Delete / Backspace 删除当前待开始视频，但输入框、修饰键与 defaultPrevented 不拦截", async () => {
+    seed([], [], [video("/videos/a.mkv"), video("/videos/b.mkv")]);
+    render(
+      <>
+        <QueuePanel onSelectTask={noop} onSelectVideo={noop} onOpenLogs={noop} />
+        <input aria-label="测试输入" />
+      </>,
+    );
+
+    fireEvent.keyDown(screen.getByLabelText("测试输入"), { key: "Delete" });
+    expect(useProject.getState().videos).toHaveLength(2);
+
+    // 含 Ctrl/Meta/Alt 修饰键时不得误删。
+    fireEvent.keyDown(window, { key: "Backspace", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "Delete", metaKey: true });
+    fireEvent.keyDown(window, { key: "Backspace", altKey: true });
+    expect(useProject.getState().videos).toHaveLength(2);
+
+    // 已被上游组件 preventDefault 的按键事件不得误删。
+    const prevented = new KeyboardEvent("keydown", { key: "Delete", cancelable: true });
+    prevented.preventDefault();
+    window.dispatchEvent(prevented);
+    expect(useProject.getState().videos).toHaveLength(2);
+
+    fireEvent.keyDown(window, { key: "Backspace" });
+    await waitFor(() =>
+      expect(useProject.getState().videos.map((v) => v.path)).toEqual(["/videos/b.mkv"]),
+    );
   });
 });

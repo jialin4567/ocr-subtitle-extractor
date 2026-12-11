@@ -129,6 +129,9 @@ pub struct RunArgs {
     /// 显式任务目录（默认 ./tasks/<视频名>-<时间戳>）
     #[arg(long, value_name = "DIR")]
     pub task_dir: Option<PathBuf>,
+    /// 使用内封 PGS 图形字幕轨直出 OCR（0-based 字幕轨序号，免视频抽帧）
+    #[arg(long, value_name = "INDEX")]
+    pub pgs_track: Option<usize>,
     /// 仅校验参数并打印执行计划，不触碰媒体与网络
     #[arg(long)]
     pub dry_run: bool,

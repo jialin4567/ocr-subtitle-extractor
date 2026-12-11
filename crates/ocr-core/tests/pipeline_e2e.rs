@@ -145,6 +145,7 @@ fn run_cfg(api: ApiConfig, video: Option<PathBuf>, task_dir: PathBuf) -> RunConf
         api,
         ffmpeg_path: None,
         ffprobe_path: None,
+        pgs_subtitle_index: None,
         dry_run: false,
     }
 }

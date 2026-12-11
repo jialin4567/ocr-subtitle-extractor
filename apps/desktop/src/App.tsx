@@ -9,6 +9,7 @@ import { TopBar } from "./components/TopBar";
 import { PreviewCanvas } from "./components/preview/PreviewCanvas";
 import { PreviewOcrBar } from "./components/preview/PreviewOcrBar";
 import { RoiPresets } from "./components/preview/RoiPresets";
+import { SubtitleStreamsBanner } from "./components/preview/SubtitleStreamsBanner";
 import { Timeline } from "./components/preview/Timeline";
 import { VideoInfoBar } from "./components/preview/VideoInfoBar";
 import { SettingsDrawer } from "./components/settings/SettingsDrawer";
@@ -95,6 +96,8 @@ export default function App() {
   const [focusField, setFocusField] = useState<FocusField | undefined>();
   const [starting, setStarting] = useState(false);
   const [announcement, setAnnouncement] = useState("");
+  // 每个待开始视频各自选择的 PGS 直出字幕轨，避免把 A 的轨道传给没有该轨道的 B。
+  const [pgsTracks, setPgsTracks] = useState<Record<string, number>>({});
 
   useEffect(() => {
     void (async () => {
@@ -163,8 +166,35 @@ export default function App() {
     else root.dataset.theme = settings.appearance;
   }, [settings.appearance]);
 
+  // 视频被移出待开始列表后清理其 PGS 选择，避免路径复用时串用旧轨道。
+  useEffect(() => {
+    setPgsTracks((prev) => {
+      const paths = new Set(videos.map((v) => v.path));
+      const entries = Object.entries(prev).filter(([path]) => paths.has(path));
+      if (entries.length === Object.keys(prev).length) return prev;
+      return Object.fromEntries(entries) as Record<string, number>;
+    });
+  }, [videos]);
+
   const ffmpegReady = Boolean(ffmpeg?.ok);
   const roiReady = hasRoi(roi);
+  const pgsSubtitleIndex = video ? pgsTracks[video.path] : undefined;
+  // 仅对未选择 PGS 轨的视频需要 ROI；全部走 PGS 直出时可直接开始。
+  const roiNeeded = videos.some((v) => pgsTracks[v.path] === undefined);
+
+  const updatePgsSubtitleIndex = useCallback(
+    (index: number | undefined) => {
+      const path = video?.path;
+      if (!path) return;
+      setPgsTracks((prev) => {
+        const next = { ...prev };
+        if (index === undefined) delete next[path];
+        else next[path] = index;
+        return next;
+      });
+    },
+    [video?.path],
+  );
 
   const checkEnvironment = useCallback(async () => {
     const saved = useSettings.getState().settings;
@@ -241,12 +271,12 @@ export default function App() {
     ? "请先安装或指定 FFmpeg"
     : videos.length === 0
       ? "请先添加视频"
-      : !roiReady
-        ? "请先框选字幕区域"
+      : roiNeeded && !roiReady
+        ? "请先框选字幕区域（或为所有视频开启 PGS 直出）"
         : undefined;
 
   const start = useCallback(async () => {
-    if (!ffmpegReady || videos.length === 0 || !roiReady) {
+    if (!ffmpegReady || videos.length === 0 || (roiNeeded && !roiReady)) {
       toast.error("还缺少开始条件", startHint);
       return;
     }
@@ -266,17 +296,45 @@ export default function App() {
     setStarting(true);
     // 确保 300ms 防抖内的最新设置已落盘，后端流水线读取到的是新值。
     await flushSave();
-    await startQueue(
-      videos.map((v) => v.path),
-      roi,
-      settings.run,
-      settings.export,
-    );
+    // 按各自的提取模式分组入队：PGS 轨随所属视频传入，绝不跨视频串用。
+    const groups = new Map<number | undefined, string[]>();
+    for (const item of videos) {
+      const key = pgsTracks[item.path];
+      const list = groups.get(key) ?? [];
+      list.push(item.path);
+      groups.set(key, list);
+    }
+    let failed = false;
+    for (const [pgsIndex, paths] of groups) {
+      await startQueue(
+        paths,
+        pgsIndex === undefined ? roi : undefined,
+        settings.run,
+        settings.export,
+        pgsIndex,
+      );
+      if (useQueue.getState().error) {
+        failed = true;
+        break;
+      }
+    }
     setStarting(false);
-    const error = useQueue.getState().error;
-    if (error) toast.error("开始提取失败", error);
+    if (failed) toast.error("开始提取失败", useQueue.getState().error);
     else toast.success(`已加入队列：${videos.length} 个视频`);
-  }, [ffmpegReady, flushSave, roi, roiReady, settings.api, settings.export, settings.run, startHint, startQueue, videos]);
+  }, [
+    ffmpegReady,
+    flushSave,
+    pgsTracks,
+    roi,
+    roiNeeded,
+    roiReady,
+    settings.api,
+    settings.export,
+    settings.run,
+    startHint,
+    startQueue,
+    videos,
+  ]);
 
   const selectTask = useCallback(
     async (task: TaskDto) => {
@@ -324,7 +382,9 @@ export default function App() {
           setSettingsOpen(true);
         }}
         onStart={() => void start()}
-        canStart={ffmpegReady && videos.length > 0 && roiReady && !starting && !busy}
+        canStart={
+          ffmpegReady && videos.length > 0 && (!roiNeeded || roiReady) && !starting && !busy
+        }
         startHint={startHint}
         starting={starting}
         selected={video}
@@ -344,6 +404,13 @@ export default function App() {
         <main className={styles.workspace}>
           {video ? (
             <>
+              <SubtitleStreamsBanner
+                video={video}
+                pgsSubtitleIndex={pgsSubtitleIndex}
+                onPgsSubtitleIndexChange={updatePgsSubtitleIndex}
+                ffmpegPath={settings.ffmpeg_path}
+                ffprobePath={settings.ffprobe_path}
+              />
               <PreviewCanvas
                 preview={preview}
                 video={video}

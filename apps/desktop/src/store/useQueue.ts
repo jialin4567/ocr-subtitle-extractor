@@ -34,6 +34,7 @@ interface QueueState {
     roi: RoiDto | undefined,
     run: RunSettings,
     exp: ExportSettings,
+    pgsSubtitleIndex?: number,
   ) => Promise<void>;
   pause: (taskId: string) => Promise<void>;
   resume: (taskId: string) => Promise<void>;
@@ -81,12 +82,20 @@ export const useQueue = create<QueueState>((set, get) => ({
     }
   },
   select: (taskId) => set({ selectedId: taskId }),
-  start: async (paths, roi, run, exp) => {
+  start: async (paths, roi, run, exp, pgsSubtitleIndex) => {
     set({ busy: true, error: undefined });
     try {
       // 保证后端流水线读到最新设置（防抖可能尚未落盘）。
       await useSettings.getState().flushSave();
-      const created = await ipc.startTask({ paths, roi, run, export: exp });
+      const created = await ipc.startTask({
+        paths,
+        roi,
+        run,
+        export: exp,
+        ...(pgsSubtitleIndex !== undefined
+          ? { pgs_subtitle_index: pgsSubtitleIndex }
+          : {}),
+      });
       set((s) => ({ tasks: created.reduce(upsert, s.tasks), busy: false }));
     } catch (err) {
       set({ busy: false, error: errorText(err) });

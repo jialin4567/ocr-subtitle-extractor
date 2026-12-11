@@ -9,6 +9,8 @@ import type {
   DetectFfmpegResult,
   EnqueueTasksRequest,
   ExportLogsRequest,
+  ExportTextSubtitleRequest,
+  ExportTextSubtitleResult,
   LogPayload,
   LogsRequest,
   PreviewFrameDto,
@@ -65,6 +67,10 @@ export const detectFfmpeg = (req: DetectFfmpegRequest = {}) =>
 
 export const probeVideo = (req: ProbeVideoRequest) =>
   call<VideoMetaDto>("probe_video", { req });
+
+/** 内封文本软字幕无损导出 SRT（零 Token，不经过 OCR）。 */
+export const exportTextSubtitle = (req: ExportTextSubtitleRequest) =>
+  call<ExportTextSubtitleResult>("export_text_subtitle", { req });
 
 export const extractPreview = (req: PreviewFrameRequest) =>
   call<PreviewFrameDto>("extract_preview", { req });

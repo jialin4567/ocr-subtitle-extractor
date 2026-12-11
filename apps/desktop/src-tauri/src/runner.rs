@@ -82,6 +82,7 @@ pub fn build_run_config(
     output: Option<PathBuf>,
     ffmpeg: Option<PathBuf>,
     ffprobe: Option<PathBuf>,
+    pgs_subtitle_index: Option<usize>,
 ) -> RunConfig {
     RunConfig {
         input,
@@ -101,6 +102,7 @@ pub fn build_run_config(
         api: api.to_api_config(),
         ffmpeg_path: ffmpeg,
         ffprobe_path: ffprobe,
+        pgs_subtitle_index,
         dry_run: false,
     }
 }
@@ -224,6 +226,7 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
             video_path: manifest.video.path.display().to_string(),
             name,
             mode: manifest.mode,
+            pgs_subtitle_index: manifest.pgs_subtitle_index,
             batches_done,
             batches_total,
             frames_kept: frames,
@@ -448,14 +451,27 @@ async fn run_task_inner(
         .map(|hw| hw.label())
         .collect::<Vec<_>>()
         .join(" → ");
-    log(
-        app,
-        state,
-        "info",
-        Some(task_id),
-        Some("task"),
-        &format!("开始执行：{video_name}，模型 {model}，解码器策略 {decode_plan}"),
-    );
+    if let Some(index) = cfg.pgs_subtitle_index {
+        log(
+            app,
+            state,
+            "info",
+            Some(task_id),
+            Some("task"),
+            &format!(
+                "开始执行：{video_name}，模型 {model}，使用内封 PGS 字幕轨 #{index} 直出 OCR（免视频抽帧）"
+            ),
+        );
+    } else {
+        log(
+            app,
+            state,
+            "info",
+            Some(task_id),
+            Some("task"),
+            &format!("开始执行：{video_name}，模型 {model}，解码器策略 {decode_plan}"),
+        );
+    }
     if resumed_from > 0 {
         log(
             app,
@@ -666,6 +682,7 @@ pub fn cfg_from_task(task: &TaskDto, settings: &Settings, resume: bool) -> RunCo
             output.clone(),
             settings.ffmpeg_pathbuf(),
             settings.ffprobe_pathbuf(),
+            task.pgs_subtitle_index,
         )
     } else {
         build_run_config(
@@ -679,6 +696,7 @@ pub fn cfg_from_task(task: &TaskDto, settings: &Settings, resume: bool) -> RunCo
             output,
             settings.ffmpeg_pathbuf(),
             settings.ffprobe_pathbuf(),
+            task.pgs_subtitle_index,
         )
     }
 }
@@ -724,6 +742,7 @@ mod tests {
                 bit_depth: Some(8),
                 codec: Some("h264".into()),
                 pix_fmt: Some("yuv420p".into()),
+                subtitle_streams: Vec::new(),
             },
             Roi::new(0.1, 0.8, 0.8, 0.1),
             OcrMode::Bilingual,
@@ -771,6 +790,7 @@ mod tests {
             status: TaskStatus::Waiting,
             task_dir: dir.display().to_string(),
             roi,
+            pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),
             progress: TaskProgress::default(),
@@ -892,6 +912,36 @@ mod tests {
         assert_eq!(read_resumable(&root)[0].batches_done, 2);
         store.append_result(&valid_record(&manifest, 2)).unwrap();
         assert!(read_resumable(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resumable_and_config_restore_pgs_track() {
+        let root = temp_dir("resume-pgs");
+        let dir = root.join("pgs-task");
+        let store = TaskStore::open(&dir).unwrap();
+        let manifest = manifest_with(18, 40).with_pgs_subtitle_index(Some(3));
+        store.save_manifest(&manifest).unwrap();
+        store.append_result(&valid_record(&manifest, 0)).unwrap();
+
+        let list = read_resumable(&root);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].pgs_subtitle_index, Some(3));
+
+        let mut task = task_for(&dir, None);
+        task.pgs_subtitle_index = Some(3);
+        let cfg = cfg_for_queued_task(&task, &Settings::default());
+        assert_eq!(cfg.resume_dir.as_deref(), Some(dir.as_path()));
+        assert_eq!(cfg.pgs_subtitle_index, Some(3));
+        cfg.validate().expect("PGS 续跑配置应通过校验");
+
+        // 新跑任务也必须把 PGS 轨道透传给 core。
+        let fresh = task_for(&root.join("pgs-fresh"), None);
+        let mut fresh = fresh;
+        fresh.pgs_subtitle_index = Some(2);
+        let cfg = cfg_from_task(&fresh, &Settings::default(), false);
+        assert_eq!(cfg.pgs_subtitle_index, Some(2));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

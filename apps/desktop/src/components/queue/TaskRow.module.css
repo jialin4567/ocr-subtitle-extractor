@@ -115,6 +115,18 @@
   font-size: var(--fs-mono);
 }
 
+.pgs {
+  padding: 0 var(--sp-1);
+  border: 1px solid var(--accent);
+  border-radius: var(--r-sm);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  font-weight: var(--fw-title);
+  white-space: nowrap;
+}
+
 .cost {
   color: var(--text-1);
 }

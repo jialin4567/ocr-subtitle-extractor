@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { ChevronDown, Eraser, ListChecks } from "lucide-react";
+import { ChevronDown, Eraser, ListChecks, X } from "lucide-react";
 
 import type { TaskDto, VideoMetaDto } from "../../ipc/types";
+import { isEditableTarget } from "../../hooks/useHotkeys";
 import { firstWaitingTask, hasRunningTask } from "../../lib/queue";
 import { useProject } from "../../store/useProject";
 import { useQueue } from "../../store/useQueue";
@@ -39,6 +40,8 @@ export function QueuePanel({ onSelectTask, onSelectVideo, onOpenLogs }: QueuePan
   const clearError = useQueue((s) => s.clearError);
 
   const videos = useProject((s) => s.videos);
+  const currentVideo = useProject((s) => s.video);
+  const removeVideos = useProject((s) => s.removeVideos);
   const aspectWarnings = useProject((s) => s.aspectWarnings);
 
   const [collapsed, setCollapsed] = useState(false);
@@ -56,6 +59,29 @@ export function QueuePanel({ onSelectTask, onSelectVideo, onOpenLogs }: QueuePan
     const started = new Set(tasks.map((t) => t.path));
     return videos.filter((v) => !started.has(v.path));
   }, [tasks, videos]);
+
+  // 当前预览视频若仍在「待开始」中，Delete / Backspace 直接移除。
+  const selectedPendingPath = useMemo(() => {
+    if (!currentVideo) return undefined;
+    return pendingVideos.some((v) => v.path === currentVideo.path)
+      ? currentVideo.path
+      : undefined;
+  }, [currentVideo, pendingVideos]);
+
+  useEffect(() => {
+    if (!selectedPendingPath) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key !== "Delete" && event.key !== "Backspace") return;
+      // 输入框内保留原生删除行为，不拦截正常打字。
+      if (isEditableTarget(event.target)) return;
+      event.preventDefault();
+      void removeVideos([selectedPendingPath]);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedPendingPath, removeVideos]);
 
   const completed = tasks.filter((t) => t.status === "done").length;
   const waitingNext = firstWaitingTask(tasks);
@@ -126,13 +152,26 @@ export function QueuePanel({ onSelectTask, onSelectVideo, onOpenLogs }: QueuePan
 
         {pendingVideos.length > 0 && (
           <section className={styles.pending} aria-label="待开始视频">
-            <span className={styles.pendingTitle}>待开始</span>
+            <div className={styles.pendingHead}>
+              <span className={styles.pendingTitle}>待开始</span>
+              <span className={styles.pendingCount}>{pendingVideos.length}</span>
+              <span className={styles.spacer} />
+              <button
+                type="button"
+                className={styles.headAction}
+                onClick={() => void removeVideos(pendingVideos.map((v) => v.path))}
+                title="清空所有待开始视频"
+              >
+                清空
+              </button>
+            </div>
             <ul className={styles.pendingList}>
               {pendingVideos.map((video: VideoMetaDto) => (
-                <li key={video.path}>
+                <li key={video.path} className={styles.pendingRow}>
                   <button
                     type="button"
                     className={styles.pendingItem}
+                    data-active={selectedPendingPath === video.path || undefined}
                     title={video.path}
                     onClick={() => onSelectVideo(video.path)}
                   >
@@ -140,6 +179,18 @@ export function QueuePanel({ onSelectTask, onSelectVideo, onOpenLogs }: QueuePan
                     <span className={styles.pendingMeta}>
                       {video.width}×{video.height}
                     </span>
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.pendingRemove}
+                    aria-label={`移除待开始 ${baseName(video.path)}`}
+                    title="移除该待开始视频"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void removeVideos([video.path]);
+                    }}
+                  >
+                    <X size={12} aria-hidden="true" />
                   </button>
                 </li>
               ))}
