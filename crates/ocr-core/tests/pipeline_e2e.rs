@@ -130,6 +130,9 @@ fn run_cfg(api: ApiConfig, video: Option<PathBuf>, task_dir: PathBuf) -> RunConf
     RunConfig {
         input: video.clone(),
         roi: video.as_ref().map(|_| subtitle_roi()),
+        primary_alignment: ocr_core::types::SubtitleAlignment::An2,
+        secondary_roi: None,
+        secondary_alignment: ocr_core::types::SubtitleAlignment::An8,
         mode: OcrMode::Bilingual,
         fps: SAMPLE_FPS,
         dedup_mode: DedupMode::Iou,
@@ -530,5 +533,66 @@ async fn resume_without_manifest_is_store_error() {
     cfg.task_dir = None;
     let err = pipeline::run(&cfg).await.unwrap_err();
     assert!(matches!(err, OcrError::Store(_)), "实际：{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 测试 5：双框在副框抽帧前取消 → 无 secondary/manifest.json 续跑自动恢复并重抽副框
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dual_roi_cancel_before_secondary_then_resume_extracts_secondary() {
+    use ocr_core::types::SubtitleAlignment;
+
+    let Some(tools) = tools() else {
+        eprintln!("跳过：本机未安装 ffmpeg");
+        return;
+    };
+    let dir = temp_dir("dual-resume");
+    let video = generate_video(&tools, &dir);
+    let mock = start_mock().await;
+    let task_dir = dir.join("task");
+    let sec_roi = Roi::new(0.0, 170.0 / H as f32, 1.0, 65.0 / H as f32);
+
+    let mut cfg = run_cfg(api_for(&mock.base), Some(video), task_dir.clone());
+    cfg.primary_alignment = SubtitleAlignment::An1;
+    cfg.secondary_roi = Some(sec_roi);
+    cfg.secondary_alignment = SubtitleAlignment::An9;
+
+    // 主框首批完成后即取消：此时主框 manifest 已写盘，副框尚未开始抽帧（无 secondary/manifest.json）。
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let hooks = PipelineHooks::default()
+        .with_cancel(cancel)
+        .with_progress(move |ev| {
+            if ev.stage == pipeline::PipelineStage::Recognize && ev.batches_done >= 1 {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+    let first = pipeline::run_with(&cfg, hooks).await.expect("首次运行取消");
+    assert!(first.cancelled);
+    assert!(!task_dir.join("secondary/manifest.json").exists());
+
+    let primary_manifest = TaskStore::open(&task_dir).unwrap().load_manifest().unwrap();
+    assert_eq!(primary_manifest.primary_alignment, SubtitleAlignment::An1);
+    assert_eq!(primary_manifest.secondary_roi, Some(sec_roi));
+    assert_eq!(primary_manifest.secondary_alignment, SubtitleAlignment::An9);
+
+    // 仅传 resume_dir 续跑，不传 input/roi/secondary_roi/alignment。
+    let mut resumed = run_cfg(api_for(&mock.base), None, task_dir.clone());
+    resumed.resume_dir = Some(task_dir.clone());
+    resumed.task_dir = None;
+    let report = pipeline::run(&resumed)
+        .await
+        .expect("缺失 secondary/manifest.json 时应自动使用主框视频路径重抽副框");
+
+    assert!(!report.cancelled);
+    assert!(task_dir.join("secondary/manifest.json").is_file());
+    assert_eq!(report.batch_errors, 0);
+    assert!(report.segments_exported > primary_manifest.frames.len());
+    let srt = read_srt(report.output.as_ref().unwrap());
+    assert!(srt.contains("{\\an1}"), "应包含主框对齐标签：{srt}");
+    assert!(srt.contains("{\\an9}"), "应包含副框对齐标签：{srt}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -75,6 +75,56 @@ describe("useSettings 防抖与 flush", () => {
     expect(loaded.auto_clean_frames).toBe(false);
   });
 
+  it("旧配置缺省配置档/币种时回退空数组与 CNY", async () => {
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      profiles: undefined,
+      currency: undefined,
+      active_ocr_profile_id: undefined,
+      active_review_profile_id: undefined,
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    const loaded = useSettings.getState().settings;
+    expect(loaded.profiles).toEqual([]);
+    expect(loaded.currency).toBe("CNY");
+    expect(loaded.active_ocr_profile_id).toBeUndefined();
+  });
+
+  it("切换配置档时同步顶层 API 与分项单价", async () => {
+    const configured: Settings = {
+      ...DEFAULT_SETTINGS,
+      api: { ...DEFAULT_SETTINGS.api, base_url: "https://legacy/v1", model: "legacy" },
+      profiles: [
+        {
+          id: "p1",
+          name: "主档",
+          api: {
+            ...DEFAULT_SETTINGS.api,
+            base_url: "https://p1/v1",
+            model: "p1-model",
+            api_key: "sk-p1",
+          },
+          input_cost_per_million: 2,
+          output_cost_per_million: 8,
+          currency: "USD",
+        },
+      ],
+      active_ocr_profile_id: undefined,
+      currency: "CNY",
+    };
+    vi.mocked(ipc.loadSettings).mockResolvedValue(configured);
+    await useSettings.getState().load();
+
+    useSettings.getState().setActiveOcrProfileId("p1");
+    const loaded = useSettings.getState().settings;
+    expect(loaded.api.model).toBe("p1-model");
+    expect(loaded.input_cost_per_million).toBe(2);
+    expect(loaded.output_cost_per_million).toBe(8);
+    expect(loaded.currency).toBe("USD");
+  });
+
   it("旧保存响应不得回滚用户后续输入", async () => {
     const first = deferred<Settings>();
     const second = deferred<Settings>();

@@ -79,6 +79,28 @@
   gap: var(--sp-1);
 }
 
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.profileName {
+  flex: 1;
+  min-width: 0;
+  height: var(--control-h);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: var(--fs-body);
+}
+
+.profileName:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .controlRow {
   display: flex;
   align-items: center;

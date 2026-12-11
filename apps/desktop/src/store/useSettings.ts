@@ -2,7 +2,14 @@ import { create } from "zustand";
 
 import * as ipc from "../ipc/commands";
 import { validateRun } from "../lib/settings";
-import type { ApiSettings, ExportSettings, RunSettings, Settings } from "../ipc/types";
+import type {
+  ApiSettings,
+  Currency,
+  ExportSettings,
+  ProviderProfileDto,
+  RunSettings,
+  Settings,
+} from "../ipc/types";
 
 export const DEFAULT_SETTINGS: Settings = {
   api: {
@@ -30,6 +37,8 @@ export const DEFAULT_SETTINGS: Settings = {
   appearance: "system",
   output_policy: "video_dir",
   auto_clean_frames: false,
+  profiles: [],
+  currency: "CNY",
 };
 
 interface SettingsState {
@@ -53,6 +62,18 @@ interface SettingsState {
   setAutoCleanFrames: (enabled: boolean) => void;
   /** 每百万 token 价格（元）；传 undefined 隐藏预估费用。 */
   setCostPerMillionTokens: (price?: number) => void;
+  /** 输入/输出分项单价（每百万 token）；同步当前活跃配置档。 */
+  setInputCost: (price?: number) => void;
+  setOutputCost: (price?: number) => void;
+  setCurrency: (currency: Currency) => void;
+  /** 新建配置档并切换为当前 OCR 档；返回新 id。 */
+  addProfile: (name?: string) => string;
+  renameProfile: (id: string, name: string) => void;
+  removeProfile: (id: string) => void;
+  /** 切换当前 OCR 配置档，并同步顶层 API / 计价字段。 */
+  setActiveOcrProfileId: (id?: string) => void;
+  /** AI 审阅默认档（当前仅持久化，供后续工作台复用）。 */
+  setActiveReviewProfileId: (id?: string) => void;
   resetRun: () => void;
 }
 
@@ -71,6 +92,42 @@ function definedFields<T extends object>(value: T): Partial<T> {
 
 function hasRunErrors(settings: Settings): boolean {
   return Object.keys(validateRun(settings.run)).length > 0;
+}
+
+function validCost(value: number | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function normalizeCurrency(value: string | undefined): Currency {
+  return value === "USD" ? "USD" : "CNY";
+}
+
+function normalizeProfiles(profiles: ProviderProfileDto[] | undefined): ProviderProfileDto[] {
+  if (!Array.isArray(profiles)) return [];
+  return profiles.map((profile) => ({
+    ...profile,
+    api: { ...DEFAULT_SETTINGS.api, ...definedFields(profile.api ?? {}) },
+    currency: normalizeCurrency(profile.currency),
+    input_cost_per_million: validCost(profile.input_cost_per_million),
+    output_cost_per_million: validCost(profile.output_cost_per_million),
+  }));
+}
+
+function newProfileId(): string {
+  const cryptoApi = globalThis.crypto as Crypto | undefined;
+  if (cryptoApi?.randomUUID) return cryptoApi.randomUUID();
+  return `profile-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** 用配置档数据覆盖顶层 API / 计价字段，保持与后端保存时一致。 */
+function applyProfile(settings: Settings, profile: ProviderProfileDto): Settings {
+  return {
+    ...settings,
+    api: { ...profile.api },
+    input_cost_per_million: validCost(profile.input_cost_per_million),
+    output_cost_per_million: validCost(profile.output_cost_per_million),
+    currency: normalizeCurrency(profile.currency),
+  };
 }
 
 export const useSettings = create<SettingsState>((set, get) => {
@@ -133,15 +190,32 @@ export const useSettings = create<SettingsState>((set, get) => {
       try {
         const loaded = await ipc.loadSettings();
         // 旧版本配置缺省新字段时用默认值补齐（如 disable_thinking 默认开启）。
-        const settings: Settings = {
+        const base: Settings = {
           ...DEFAULT_SETTINGS,
           ...definedFields(loaded),
           api: { ...DEFAULT_SETTINGS.api, ...definedFields(loaded.api) },
           run: { ...DEFAULT_SETTINGS.run, ...definedFields(loaded.run) },
           export: { ...DEFAULT_SETTINGS.export, ...definedFields(loaded.export) },
         };
-        lastSaved = signature(settings);
-        set({ settings, loaded: true, error: undefined });
+        const active = base.active_ocr_profile_id?.trim();
+        const review = base.active_review_profile_id?.trim();
+        const settings: Settings = {
+          ...base,
+          cost_per_million_tokens: validCost(base.cost_per_million_tokens),
+          input_cost_per_million: validCost(base.input_cost_per_million),
+          output_cost_per_million: validCost(base.output_cost_per_million),
+          currency: normalizeCurrency(base.currency),
+          profiles: normalizeProfiles(base.profiles),
+          active_ocr_profile_id: active || undefined,
+          active_review_profile_id: review || undefined,
+        };
+        // 活跃档存在时以其 API/计价为准（与后端 load_settings 的同步行为一致）。
+        const activeProfile = settings.profiles.find(
+          (p) => p.id === settings.active_ocr_profile_id,
+        );
+        const finalSettings = activeProfile ? applyProfile(settings, activeProfile) : settings;
+        lastSaved = signature(finalSettings);
+        set({ settings: finalSettings, loaded: true, error: undefined });
       } catch (err) {
         set({ loaded: true, error: String((err as { message?: string })?.message ?? err) });
       }
@@ -161,7 +235,14 @@ export const useSettings = create<SettingsState>((set, get) => {
       await enqueueSave(snapshot);
     },
     setApi: (patch) => {
-      set((s) => ({ settings: { ...s.settings, api: { ...s.settings.api, ...patch } } }));
+      set((s) => {
+        const api = { ...s.settings.api, ...patch };
+        // 活跃配置档与顶层 API 保持同步，避免编辑后测试连通仍读到旧档位。
+        const profiles = s.settings.profiles.map((p) =>
+          p.id === s.settings.active_ocr_profile_id ? { ...p, api } : p,
+        );
+        return { settings: { ...s.settings, api, profiles } };
+      });
       scheduleSave();
     },
     setRun: (patch) => {
@@ -201,10 +282,115 @@ export const useSettings = create<SettingsState>((set, get) => {
       set((s) => ({
         settings: {
           ...s.settings,
-          cost_per_million_tokens:
-            cost_per_million_tokens !== undefined && Number.isFinite(cost_per_million_tokens)
-              ? cost_per_million_tokens
-              : undefined,
+          cost_per_million_tokens: validCost(cost_per_million_tokens),
+        },
+      }));
+      scheduleSave();
+    },
+    setInputCost: (price) => {
+      set((s) => {
+        const input = validCost(price);
+        const profiles = s.settings.profiles.map((p) =>
+          p.id === s.settings.active_ocr_profile_id ? { ...p, input_cost_per_million: input } : p,
+        );
+        return {
+          settings: { ...s.settings, input_cost_per_million: input, profiles },
+        };
+      });
+      scheduleSave();
+    },
+    setOutputCost: (price) => {
+      set((s) => {
+        const output = validCost(price);
+        const profiles = s.settings.profiles.map((p) =>
+          p.id === s.settings.active_ocr_profile_id ? { ...p, output_cost_per_million: output } : p,
+        );
+        return {
+          settings: { ...s.settings, output_cost_per_million: output, profiles },
+        };
+      });
+      scheduleSave();
+    },
+    setCurrency: (currency) => {
+      set((s) => {
+        const next = normalizeCurrency(currency);
+        const profiles = s.settings.profiles.map((p) =>
+          p.id === s.settings.active_ocr_profile_id ? { ...p, currency: next } : p,
+        );
+        return { settings: { ...s.settings, currency: next, profiles } };
+      });
+      scheduleSave();
+    },
+    addProfile: (name) => {
+      const state = get().settings;
+      const id = newProfileId();
+      const profile: ProviderProfileDto = {
+        id,
+        name: name?.trim() || `配置档 ${state.profiles.length + 1}`,
+        api: { ...state.api },
+        input_cost_per_million: validCost(state.input_cost_per_million),
+        output_cost_per_million: validCost(state.output_cost_per_million),
+        currency: normalizeCurrency(state.currency),
+      };
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          profiles: [...s.settings.profiles, profile],
+          active_ocr_profile_id: id,
+        },
+      }));
+      scheduleSave();
+      return id;
+    },
+    renameProfile: (id, name) => {
+      if (!name.trim()) return;
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          profiles: s.settings.profiles.map((p) =>
+            p.id === id ? { ...p, name } : p,
+          ),
+        },
+      }));
+      scheduleSave();
+    },
+    removeProfile: (id) => {
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          profiles: s.settings.profiles.filter((p) => p.id !== id),
+          active_ocr_profile_id:
+            s.settings.active_ocr_profile_id === id
+              ? undefined
+              : s.settings.active_ocr_profile_id,
+          active_review_profile_id:
+            s.settings.active_review_profile_id === id
+              ? undefined
+              : s.settings.active_review_profile_id,
+        },
+      }));
+      scheduleSave();
+    },
+    setActiveOcrProfileId: (id) => {
+      set((s) => {
+        const profile = id
+          ? s.settings.profiles.find((p) => p.id === id)
+          : undefined;
+        const next = profile ? applyProfile(s.settings, profile) : s.settings;
+        return {
+          settings: {
+            ...next,
+            active_ocr_profile_id: profile ? profile.id : undefined,
+          },
+        };
+      });
+      scheduleSave();
+    },
+    setActiveReviewProfileId: (id) => {
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          active_review_profile_id: id || undefined,
         },
       }));
       scheduleSave();

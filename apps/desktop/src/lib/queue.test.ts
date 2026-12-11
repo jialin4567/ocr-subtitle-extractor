@@ -11,6 +11,8 @@ function task(id: string, status: TaskStatus): TaskDto {
     name: `${id}.mkv`,
     status,
     task_dir: `/tasks/${id}`,
+    primary_alignment: "an2",
+    secondary_alignment: "an8",
     run: DEFAULT_SETTINGS.run,
     export: DEFAULT_SETTINGS.export,
     progress: {
@@ -19,6 +21,8 @@ function task(id: string, status: TaskStatus): TaskDto {
       batches_done: 0,
       batches_total: 18,
       tokens: 0,
+      prompt_tokens: 0,
+      completion_tokens: 0,
     },
     resumable: false,
   };

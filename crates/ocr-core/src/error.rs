@@ -38,6 +38,9 @@ pub enum OcrError {
 
     #[error("尚未实现（下一步落地）：{0}")]
     NotImplemented(&'static str),
+
+    #[error("任务已取消")]
+    Cancelled,
 }
 
 impl OcrError {
@@ -51,6 +54,7 @@ impl OcrError {
             OcrError::Store(_) => 7,
             OcrError::Io(_) => 8,
             OcrError::NotImplemented(_) => 9,
+            OcrError::Cancelled => 10,
         }
     }
 

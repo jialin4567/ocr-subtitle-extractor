@@ -213,4 +213,35 @@ describe("PreviewOcrBar 单帧试识别", () => {
     renderBar({ hasRoi: false });
     expect(screen.getByRole("button", { name: "试识别当前帧" })).toBeDisabled();
   });
+
+  it("双框区开关与主/副框九宫格位置选择器可独立操作", () => {
+    const onDualRoiChange = vi.fn();
+    const onPrimaryAlignmentChange = vi.fn();
+    const onSecondaryAlignmentChange = vi.fn();
+    renderBar({
+      dualRoi: true,
+      primaryAlignment: "an2",
+      secondaryAlignment: "an8",
+      onDualRoiChange,
+      onPrimaryAlignmentChange,
+      onSecondaryAlignmentChange,
+    });
+
+    const toggle = screen.getByRole("switch", { name: "双框区" });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(toggle);
+    expect(onDualRoiChange).toHaveBeenCalledWith(false);
+
+    fireEvent.click(screen.getByRole("radio", { name: "主框位置 上中" }));
+    expect(onPrimaryAlignmentChange).toHaveBeenCalledWith("an8");
+
+    fireEvent.click(screen.getByRole("radio", { name: "副框位置 右下" }));
+    expect(onSecondaryAlignmentChange).toHaveBeenCalledWith("an3");
+  });
+
+  it("关闭双框区时隐藏副框位置选择器", () => {
+    renderBar({ dualRoi: false });
+    expect(screen.queryByRole("radiogroup", { name: "副框位置" })).not.toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "主框位置" })).toBeInTheDocument();
+  });
 });

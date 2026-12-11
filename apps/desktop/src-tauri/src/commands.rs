@@ -8,6 +8,7 @@ use base64::Engine;
 use ocr_core::ffmpeg::{self, FfmpegTools};
 use ocr_core::pipeline;
 use ocr_core::stitch::StitchConfig;
+use ocr_core::types::OcrMode;
 use ocr_core::vlm::{RetryConfig, VlmClient};
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
@@ -259,6 +260,9 @@ pub async fn save_settings(
     state: State<'_, Arc<AppState>>,
     settings: Settings,
 ) -> IpcResult<Settings> {
+    // 活跃 OCR 档命中时先同步旧 `api` 与顶层单价，避免前端保存后读回不一致。
+    let mut settings = settings;
+    settings.sync_active_ocr_profile();
     settings.validate()?;
     // 写盘与内存更新必须在同一把锁内完成，避免并发保存乱序/半截状态。
     let _guard = state.settings_save_lock.lock().await;
@@ -337,6 +341,9 @@ pub async fn list_resumable_tasks(
             status: TaskStatus::Paused,
             task_dir: item.task_dir.clone(),
             roi: None,
+            primary_alignment: item.primary_alignment,
+            secondary_roi: item.secondary_roi.clone(),
+            secondary_alignment: item.secondary_alignment,
             pgs_subtitle_index: item.pgs_subtitle_index,
             run,
             export: ExportSettings::default(),
@@ -401,6 +408,9 @@ pub async fn start_task(
             status: TaskStatus::Waiting,
             task_dir: task_dir.display().to_string(),
             roi: req.roi.clone(),
+            primary_alignment: req.primary_alignment,
+            secondary_roi: req.secondary_roi.clone(),
+            secondary_alignment: req.secondary_alignment,
             pgs_subtitle_index: req.pgs_subtitle_index,
             run: req.run.clone(),
             export: req.export.clone(),
@@ -808,6 +818,24 @@ fn crop_preview_jpeg(jpeg: &[u8], roi: &ocr_core::types::Roi) -> IpcResult<Vec<u
     Ok(out)
 }
 
+/// 单帧预览的主/副字幕映射：
+/// - `bilingual`：`zh -> text`、`en -> secondary_text`；
+/// - `zh`：`zh -> text`；
+/// - `en`：模型只填 `en`，必须放入主字幕 `text`，否则前端会提示“未识别到主字幕”。
+pub fn map_preview_texts(mode: ocr_core::types::OcrMode, zh: &str, en: &str) -> (String, String) {
+    match mode {
+        OcrMode::Bilingual => (zh.to_string(), en.to_string()),
+        OcrMode::Zh => (zh.to_string(), String::new()),
+        OcrMode::En => {
+            if !en.is_empty() {
+                (en.to_string(), String::new())
+            } else {
+                (zh.to_string(), String::new())
+            }
+        }
+    }
+}
+
 /// 单帧试识别：抽帧 + ROI 裁剪 + 1 行拼图请求，不写任务目录。
 #[tauri::command]
 pub async fn preview_ocr_frame(
@@ -819,7 +847,7 @@ pub async fn preview_ocr_frame(
         return Err(IpcError::new("config", "时间点非法"));
     }
     let settings = state.settings_snapshot();
-    let api_settings = req.api.unwrap_or_else(|| settings.api.clone());
+    let api_settings = req.api.unwrap_or_else(|| settings.effective_api());
     api_settings.validate()?;
     let api_key = api_settings.api_key.clone();
     let api = api_settings.to_api_config();
@@ -857,7 +885,7 @@ pub async fn preview_ocr_frame(
         .parsed
         .as_ref()
         .and_then(|parsed| parsed.items.first())
-        .map(|item| (item.zh.clone(), item.en.clone()))
+        .map(|item| map_preview_texts(mode, &item.zh, &item.en))
         .unwrap_or_default();
     Ok(PreviewOcrResultDto {
         text,
@@ -887,6 +915,39 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn preview_text_mapping_handles_single_language_foreign() {
+        // bilingual：中文主字幕、外语副字幕。
+        assert_eq!(
+            map_preview_texts(OcrMode::Bilingual, "你好", "Hello"),
+            ("你好".into(), "Hello".into())
+        );
+        // en 单语：模型只填 en，必须成为主字幕，副字幕留空。
+        assert_eq!(
+            map_preview_texts(OcrMode::En, "", "Hello"),
+            ("Hello".into(), String::new())
+        );
+        // en 单语但模型误填了 zh：仍作为主字幕兜底。
+        assert_eq!(
+            map_preview_texts(OcrMode::En, "你好", ""),
+            ("你好".into(), String::new())
+        );
+        assert_eq!(
+            map_preview_texts(OcrMode::En, "", "안녕하세요"),
+            ("안녕하세요".into(), String::new())
+        );
+        // zh 单语只保留主字幕。
+        assert_eq!(
+            map_preview_texts(OcrMode::Zh, "你好", "Hello"),
+            ("你好".into(), String::new())
+        );
+        // 空结果保持空。
+        assert_eq!(
+            map_preview_texts(OcrMode::En, "", ""),
+            (String::new(), String::new())
+        );
     }
 
     #[test]
@@ -922,6 +983,9 @@ mod tests {
             status,
             task_dir: dir.display().to_string(),
             roi: None,
+            primary_alignment: ocr_core::types::SubtitleAlignment::An2,
+            secondary_roi: None,
+            secondary_alignment: ocr_core::types::SubtitleAlignment::An8,
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),

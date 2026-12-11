@@ -16,7 +16,8 @@ import {
 
 import * as ipc from "../../ipc/commands";
 import type { TaskDto, TaskStatus } from "../../ipc/types";
-import { formatCost, formatTokens } from "../../lib/format";
+import { calculateActualCost, formatMoney, resolvePricing } from "../../lib/cost";
+import { formatTokens } from "../../lib/format";
 import { copyText } from "../../lib/clipboard";
 import { useSettings } from "../../store/useSettings";
 import { toast } from "../../store/useToast";
@@ -93,6 +94,8 @@ export function TaskRow({
     failed_batch_indices,
     model,
     decoder,
+    prompt_tokens,
+    completion_tokens,
   } = task.progress;
   const indeterminate = task.status === "extracting" || (running && batches_total === 0);
   const resumed = (resumed_from ?? 0) > 0 && task.status !== "done";
@@ -102,13 +105,17 @@ export function TaskRow({
   const failedBatches =
     failed_batches && failed_batches > 0 ? failed_batches : (task.batch_errors ?? 0);
   const failedIndices = failed_batch_indices ?? [];
-  const costRate = useSettings((s) => s.settings.cost_per_million_tokens);
-  const settingsModel = useSettings((s) => s.settings.api.model);
+  const settings = useSettings((s) => s.settings);
+  const pricing = resolvePricing(settings);
+  const settingsModel = settings.api.model;
   const modelName = model ?? settingsModel;
-  const estimatedCost =
-    typeof costRate === "number" && Number.isFinite(costRate) && tokens > 0
-      ? formatCost(tokens, costRate)
+  const spentTokens = (prompt_tokens ?? 0) + (completion_tokens ?? 0) || tokens;
+  const actualCost =
+    spentTokens > 0
+      ? calculateActualCost(prompt_tokens, completion_tokens, tokens, pricing)
       : undefined;
+  const estimatedCost =
+    actualCost !== undefined ? formatMoney(actualCost, pricing.currency) : undefined;
 
   const copySrt = async () => {
     try {
@@ -181,8 +188,15 @@ export function TaskRow({
           </span>
         )}
         {estimatedCost !== undefined && (
-          <span className={styles.cost} title="按设置中的每百万 token 单价估算">
-            ≈ ¥{estimatedCost}
+          <span
+            className={styles.cost}
+            title={
+              task.status === "done"
+                ? "按当前单价与本次 Token 估算（未绑定历史计价快照）"
+                : "按当前单价与已消耗 Token 估算"
+            }
+          >
+            约 {estimatedCost}
           </span>
         )}
         {resumed && <span className={styles.resumed}>已从第 {resumed_from} 批续接</span>}

@@ -2,9 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import { ScanLine, X } from "lucide-react";
 
 import { previewOcrFrame } from "../../ipc/commands";
-import type { ApiSettings, OcrMode, PreviewOcrResultDto, RoiDto } from "../../ipc/types";
+import type {
+  ApiSettings,
+  OcrMode,
+  PreviewOcrResultDto,
+  RoiDto,
+  SubtitleAlignment,
+} from "../../ipc/types";
 import { formatDuration } from "../../lib/format";
 import { Button } from "../ui/Button";
+import { Switch } from "../ui/Switch";
+import { AlignmentPicker } from "./AlignmentPicker";
 import styles from "./PreviewOcrBar.module.css";
 
 export interface PreviewOcrBarProps {
@@ -26,6 +34,14 @@ export interface PreviewOcrBarProps {
   ffprobePath?: string;
   /** 试识别前先清空设置防抖队列并等待落盘。 */
   onFlushSettings?: () => Promise<void>;
+  /** 双框区开关（主框 + 副框独立识别）。 */
+  dualRoi?: boolean;
+  onDualRoiChange?: (enabled: boolean) => void;
+  /** 主/副框区字幕位置标签。 */
+  primaryAlignment?: SubtitleAlignment;
+  secondaryAlignment?: SubtitleAlignment;
+  onPrimaryAlignmentChange?: (value: SubtitleAlignment) => void;
+  onSecondaryAlignmentChange?: (value: SubtitleAlignment) => void;
 }
 
 function errorText(err: unknown): string {
@@ -50,6 +66,12 @@ export function PreviewOcrBar({
   ffmpegPath,
   ffprobePath,
   onFlushSettings,
+  dualRoi = false,
+  onDualRoiChange,
+  primaryAlignment = "an2",
+  secondaryAlignment = "an8",
+  onPrimaryAlignmentChange,
+  onSecondaryAlignmentChange,
 }: PreviewOcrBarProps) {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<PreviewOcrResultDto | undefined>();
@@ -125,6 +147,29 @@ export function PreviewOcrBar({
           试识别当前帧
         </Button>
         <span className={styles.hint}>按当前帧与 ROI 试跑一次，不写入任务队列</span>
+        <span className={styles.divider} aria-hidden="true" />
+        <span className={styles.label}>主框位置</span>
+        <AlignmentPicker
+          label="主框位置"
+          value={primaryAlignment}
+          onChange={(value) => onPrimaryAlignmentChange?.(value)}
+        />
+        <span className={styles.label}>双框区</span>
+        <Switch
+          label="双框区"
+          checked={dualRoi}
+          onChange={(enabled) => onDualRoiChange?.(enabled)}
+        />
+        {dualRoi && (
+          <>
+            <span className={styles.label}>副框位置</span>
+            <AlignmentPicker
+              label="副框位置"
+              value={secondaryAlignment}
+              onChange={(value) => onSecondaryAlignmentChange?.(value)}
+            />
+          </>
+        )}
       </div>
 
       {error && (

@@ -19,6 +19,11 @@ import { useHotkeys } from "./hooks/useHotkeys";
 import { isTauriRuntime } from "./ipc/commands";
 import { subscribeTaskEvents } from "./ipc/events";
 import type { Appearance, TaskDto, TaskStatus } from "./ipc/types";
+import {
+  estimateEpisodeCost,
+  formatMoney,
+  resolvePricing,
+} from "./lib/cost";
 import { describeRoi, formatRoi, hasRoi } from "./lib/roi";
 import { firstMissingApiField, validateRun } from "./lib/settings";
 import { useLog } from "./store/useLog";
@@ -75,8 +80,16 @@ export default function App() {
   const previewError = useProject((s) => s.previewError);
   const importing = useProject((s) => s.importing);
   const roi = useProject((s) => s.roi);
+  const dualRoi = useProject((s) => s.dualRoi);
+  const secondaryRoi = useProject((s) => s.secondaryRoi);
+  const primaryAlignment = useProject((s) => s.primaryAlignment);
+  const secondaryAlignment = useProject((s) => s.secondaryAlignment);
   const timeMs = useProject((s) => s.timeMs);
   const setRoi = useProject((s) => s.setRoi);
+  const setDualRoi = useProject((s) => s.setDualRoi);
+  const setSecondaryRoi = useProject((s) => s.setSecondaryRoi);
+  const setPrimaryAlignment = useProject((s) => s.setPrimaryAlignment);
+  const setSecondaryAlignment = useProject((s) => s.setSecondaryAlignment);
   const addVideos = useProject((s) => s.addVideos);
   const selectVideo = useProject((s) => s.selectVideo);
   const seek = useProject((s) => s.seek);
@@ -122,6 +135,8 @@ export default function App() {
           batches_done: p.batches_done,
           batches_total: p.batches_total,
           tokens: p.tokens,
+          prompt_tokens: p.prompt_tokens ?? 0,
+          completion_tokens: p.completion_tokens ?? 0,
           failed_batches: p.failed_batches ?? 0,
           failed_batch_indices: p.failed_batch_indices ?? [],
           ...(p.resumed_from !== undefined ? { resumed_from: p.resumed_from } : {}),
@@ -275,6 +290,17 @@ export default function App() {
         ? "请先框选字幕区域（或为所有视频开启 PGS 直出）"
         : undefined;
 
+  const pricing = resolvePricing(settings);
+  const episodeEstimate = video
+    ? estimateEpisodeCost(
+        video.duration_ms,
+        settings.run.fps,
+        settings.run.batch_size,
+        dualRoi,
+        pricing,
+      )
+    : undefined;
+
   const start = useCallback(async () => {
     if (!ffmpegReady || videos.length === 0 || (roiNeeded && !roiReady)) {
       toast.error("还缺少开始条件", startHint);
@@ -311,7 +337,12 @@ export default function App() {
         pgsIndex === undefined ? roi : undefined,
         settings.run,
         settings.export,
-        pgsIndex,
+        {
+          pgsSubtitleIndex: pgsIndex,
+          primaryAlignment,
+          secondaryAlignment,
+          secondaryRoi: dualRoi ? secondaryRoi : undefined,
+        },
       );
       if (useQueue.getState().error) {
         failed = true;
@@ -322,12 +353,16 @@ export default function App() {
     if (failed) toast.error("开始提取失败", useQueue.getState().error);
     else toast.success(`已加入队列：${videos.length} 个视频`);
   }, [
+    dualRoi,
     ffmpegReady,
     flushSave,
     pgsTracks,
+    primaryAlignment,
     roi,
     roiNeeded,
     roiReady,
+    secondaryAlignment,
+    secondaryRoi,
     settings.api,
     settings.export,
     settings.run,
@@ -418,6 +453,9 @@ export default function App() {
                 error={previewError}
                 roi={roi}
                 onRoiChange={setRoi}
+                dualRoi={dualRoi}
+                secondaryRoi={secondaryRoi}
+                onSecondaryRoiChange={setSecondaryRoi}
                 onRetry={() => void retryPreview()}
               />
               <div className={styles.controls}>
@@ -432,7 +470,27 @@ export default function App() {
                   <Tooltip label={`精确坐标：${formatRoi(roi)}`} side="top" align="start">
                     <span className={styles.roiValue}>ROI {describeRoi(roi)}</span>
                   </Tooltip>
+                  {dualRoi && (
+                    <Tooltip
+                      label={`副框坐标：${formatRoi(secondaryRoi)}`}
+                      side="top"
+                      align="start"
+                    >
+                      <span className={styles.roiValue}>副框 {describeRoi(secondaryRoi)}</span>
+                    </Tooltip>
+                  )}
                   <RoiPresets roi={roi} onChange={setRoi} />
+                  {pgsSubtitleIndex === undefined &&
+                    episodeEstimate &&
+                    episodeEstimate.cost !== undefined && (
+                      <span
+                        className={styles.costHint}
+                        title="按采样率、约 25% 去重率与每批经验 token 估算，实际以任务统计为准"
+                      >
+                        本集预计约 {episodeEstimate.batches} 批 · 约{" "}
+                        {formatMoney(episodeEstimate.cost, pricing.currency)}
+                      </span>
+                    )}
                 </div>
                 <PreviewOcrBar
                   path={video.path}
@@ -445,6 +503,12 @@ export default function App() {
                   ffmpegPath={settings.ffmpeg_path}
                   ffprobePath={settings.ffprobe_path}
                   onFlushSettings={flushSave}
+                  dualRoi={dualRoi}
+                  onDualRoiChange={setDualRoi}
+                  primaryAlignment={primaryAlignment}
+                  secondaryAlignment={secondaryAlignment}
+                  onPrimaryAlignmentChange={setPrimaryAlignment}
+                  onSecondaryAlignmentChange={setSecondaryAlignment}
                 />
               </div>
             </>

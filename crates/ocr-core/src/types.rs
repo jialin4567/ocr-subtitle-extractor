@@ -202,6 +202,112 @@ string_enum!(ExportMode {
 } /// SRT 导出模式。
 );
 
+// ---------------------------------------------------------------------------
+// 字幕位置标签（ASS/SSA 九宫格 \anN）
+// ---------------------------------------------------------------------------
+
+/// 字幕位置标签，对应 ASS/SSA 的九宫格对齐 `{\an1}`～`{\an9}`。
+///
+/// 序号含义（以画面为参照）：
+/// - `An1` 左下、`An2` 下中、`An3` 右下
+/// - `An4` 左中、`An5` 正中、`An6` 右中
+/// - `An7` 左上、`An8` 上中、`An9` 右上
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleAlignment {
+    An1,
+    /// SRT 默认位置；导出时保持干净格式，不追加任何标签。
+    #[default]
+    An2,
+    An3,
+    An4,
+    An5,
+    An6,
+    An7,
+    /// 双框区场景下副字幕区默认位于画面上方。
+    An8,
+    An9,
+}
+
+impl SubtitleAlignment {
+    pub const ALL: &'static [SubtitleAlignment] = &[
+        SubtitleAlignment::An1,
+        SubtitleAlignment::An2,
+        SubtitleAlignment::An3,
+        SubtitleAlignment::An4,
+        SubtitleAlignment::An5,
+        SubtitleAlignment::An6,
+        SubtitleAlignment::An7,
+        SubtitleAlignment::An8,
+        SubtitleAlignment::An9,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SubtitleAlignment::An1 => "an1",
+            SubtitleAlignment::An2 => "an2",
+            SubtitleAlignment::An3 => "an3",
+            SubtitleAlignment::An4 => "an4",
+            SubtitleAlignment::An5 => "an5",
+            SubtitleAlignment::An6 => "an6",
+            SubtitleAlignment::An7 => "an7",
+            SubtitleAlignment::An8 => "an8",
+            SubtitleAlignment::An9 => "an9",
+        }
+    }
+
+    pub fn values_hint() -> String {
+        Self::ALL
+            .iter()
+            .map(|a| a.as_str())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+
+    /// 返回 SRT 文本前缀标签；`An2` 为 SRT 默认位置，返回 `None` 以保持干净格式。
+    pub fn as_srt_tag(&self) -> Option<&'static str> {
+        match self {
+            SubtitleAlignment::An1 => Some("{\\an1}"),
+            SubtitleAlignment::An2 => None,
+            SubtitleAlignment::An3 => Some("{\\an3}"),
+            SubtitleAlignment::An4 => Some("{\\an4}"),
+            SubtitleAlignment::An5 => Some("{\\an5}"),
+            SubtitleAlignment::An6 => Some("{\\an6}"),
+            SubtitleAlignment::An7 => Some("{\\an7}"),
+            SubtitleAlignment::An8 => Some("{\\an8}"),
+            SubtitleAlignment::An9 => Some("{\\an9}"),
+        }
+    }
+}
+
+impl fmt::Display for SubtitleAlignment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SubtitleAlignment {
+    type Err = OcrError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "an1" => Ok(SubtitleAlignment::An1),
+            "an2" => Ok(SubtitleAlignment::An2),
+            "an3" => Ok(SubtitleAlignment::An3),
+            "an4" => Ok(SubtitleAlignment::An4),
+            "an5" => Ok(SubtitleAlignment::An5),
+            "an6" => Ok(SubtitleAlignment::An6),
+            "an7" => Ok(SubtitleAlignment::An7),
+            "an8" => Ok(SubtitleAlignment::An8),
+            "an9" => Ok(SubtitleAlignment::An9),
+            other => Err(OcrError::config(format!(
+                "不支持的 SubtitleAlignment 取值 {other:?}，可选：{}",
+                SubtitleAlignment::values_hint()
+            ))),
+        }
+    }
+}
+
 /// SRT 文件编码。
 ///
 /// 序列化固定为 `utf8` / `utf8bom`，反序列化额外兼容 `utf8_bom` / `utf-8-bom`。
@@ -270,6 +376,15 @@ pub struct Manifest {
     pub tool_version: String,
     pub video: VideoMeta,
     pub roi: Roi,
+    /// 主框区字幕位置标签（默认 `An2`）；旧清单缺省按 `An2` 处理。
+    #[serde(default)]
+    pub primary_alignment: SubtitleAlignment,
+    /// 副框区（双层字幕场景）；旧清单缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_roi: Option<Roi>,
+    /// 副框区字幕位置标签（默认 `An8`）；旧清单缺省按 `An8` 处理。
+    #[serde(default = "default_secondary_alignment")]
+    pub secondary_alignment: SubtitleAlignment,
     pub mode: OcrMode,
     pub fps: f32,
     pub dedup_mode: DedupMode,
@@ -279,6 +394,10 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgs_subtitle_index: Option<usize>,
     pub frames: Vec<FrameEntry>,
+}
+
+fn default_secondary_alignment() -> SubtitleAlignment {
+    SubtitleAlignment::An8
 }
 
 impl Manifest {
@@ -300,6 +419,9 @@ impl Manifest {
             tool_version: crate::VERSION.to_string(),
             video,
             roi,
+            primary_alignment: SubtitleAlignment::An2,
+            secondary_roi: None,
+            secondary_alignment: SubtitleAlignment::An8,
             mode,
             fps,
             dedup_mode,
@@ -313,6 +435,19 @@ impl Manifest {
     /// 标记该清单来自内封 PGS 字幕直出（构建器链式调用）。
     pub fn with_pgs_subtitle_index(mut self, index: Option<usize>) -> Self {
         self.pgs_subtitle_index = index;
+        self
+    }
+
+    /// 写入主/副框区及位置标签配置（构建器链式调用）。
+    pub fn with_dual_roi(
+        mut self,
+        primary_alignment: SubtitleAlignment,
+        secondary_roi: Option<Roi>,
+        secondary_alignment: SubtitleAlignment,
+    ) -> Self {
+        self.primary_alignment = primary_alignment;
+        self.secondary_roi = secondary_roi;
+        self.secondary_alignment = secondary_alignment;
         self
     }
 }
@@ -480,6 +615,27 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_alignment_tags_and_serde() {
+        assert_eq!(SubtitleAlignment::default(), SubtitleAlignment::An2);
+        assert_eq!(SubtitleAlignment::An2.as_srt_tag(), None);
+        assert_eq!(SubtitleAlignment::An8.as_srt_tag(), Some("{\\an8}"));
+        assert_eq!(SubtitleAlignment::An1.as_srt_tag(), Some("{\\an1}"));
+        assert_eq!(
+            serde_json::to_string(&SubtitleAlignment::An9).unwrap(),
+            "\"an9\""
+        );
+        assert_eq!(
+            serde_json::from_str::<SubtitleAlignment>("\"an8\"").unwrap(),
+            SubtitleAlignment::An8
+        );
+        assert_eq!(
+            "AN8".parse::<SubtitleAlignment>().unwrap(),
+            SubtitleAlignment::An8
+        );
+        assert!("middle".parse::<SubtitleAlignment>().is_err());
+    }
+
+    #[test]
     fn aspect_deviation_is_relative() {
         let a = VideoMeta {
             path: "a".into(),
@@ -498,5 +654,42 @@ mod tests {
             ..a.clone()
         };
         assert!(aspect_deviation_percent(&a, &b) > 2.0);
+    }
+
+    #[test]
+    fn manifest_dual_roi_defaults_are_backward_compatible() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "tool_version": "0.1.0",
+            "video": {
+                "path": "a.mp4",
+                "width": 1920,
+                "height": 1080,
+                "duration_ms": 1000,
+                "fps": 24.0
+            },
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "mode": "bilingual",
+            "fps": 2.0,
+            "dedup_mode": "iou",
+            "stitch_width": 1280,
+            "batch_size": 18,
+            "frames": []
+        }"#;
+        let legacy: Manifest = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.primary_alignment, SubtitleAlignment::An2);
+        assert!(legacy.secondary_roi.is_none());
+        assert_eq!(legacy.secondary_alignment, SubtitleAlignment::An8);
+
+        let dual = legacy.with_dual_roi(
+            SubtitleAlignment::An1,
+            Some(Roi::new(0.1, 0.05, 0.8, 0.1)),
+            SubtitleAlignment::An9,
+        );
+        let roundtrip: Manifest =
+            serde_json::from_str(&serde_json::to_string(&dual).unwrap()).unwrap();
+        assert_eq!(roundtrip.primary_alignment, SubtitleAlignment::An1);
+        assert_eq!(roundtrip.secondary_roi, Some(Roi::new(0.1, 0.05, 0.8, 0.1)));
+        assert_eq!(roundtrip.secondary_alignment, SubtitleAlignment::An9);
     }
 }

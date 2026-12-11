@@ -1,13 +1,15 @@
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{OcrError, Result};
-use crate::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi};
+use crate::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment};
 
 /// OpenAI 兼容接口配置。
 ///
 /// 支持环境变量回退：`OCR_API_BASE` / `OCR_API_KEY` / `OCR_MODEL`，
 /// 其次兼容 `OPENAI_BASE_URL` / `OPENAI_API_KEY`。
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiConfig {
     /// 形如 `https://host/v1`；结束符 `/` 会被规整。
     pub base_url: String,
@@ -23,6 +25,9 @@ pub struct ApiConfig {
     pub disable_thinking: bool,
     /// 直接合并到请求体顶层的额外字段（优先级高于自动注入，且不覆盖 `messages`）。
     pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// 每分钟最大请求数；`None` 或 `Some(0)` 表示不限速。
+    #[serde(default)]
+    pub rpm: Option<u32>,
 }
 
 impl std::fmt::Debug for ApiConfig {
@@ -43,6 +48,7 @@ impl std::fmt::Debug for ApiConfig {
                     .map(|m| m.keys().cloned().collect::<Vec<_>>())
                     .unwrap_or_default(),
             )
+            .field("rpm", &self.rpm)
             .finish()
     }
 }
@@ -58,6 +64,7 @@ impl Default for ApiConfig {
             json_object: true,
             disable_thinking: true,
             extra_body: None,
+            rpm: None,
         }
     }
 }
@@ -145,10 +152,19 @@ fn env_nonempty(keys: &[&str]) -> Option<String> {
 }
 
 /// 一次任务的全部解析后配置（CLI 最终产物；阶段 2 由 Tauri command 构造同结构）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunConfig {
     pub input: Option<PathBuf>,
     pub roi: Option<Roi>,
+    /// 主框区字幕位置标签（默认 `An2`，导出时不追加标签）。
+    #[serde(default)]
+    pub primary_alignment: SubtitleAlignment,
+    /// 副框区（双层字幕场景）；`Some` 时在 `task_dir/secondary` 独立跑一套识别。
+    #[serde(default)]
+    pub secondary_roi: Option<Roi>,
+    /// 副框区字幕位置标签（默认 `An8`，位于画面上方）。
+    #[serde(default = "default_secondary_alignment")]
+    pub secondary_alignment: SubtitleAlignment,
     pub mode: OcrMode,
     pub fps: f32,
     pub dedup_mode: DedupMode,
@@ -173,11 +189,18 @@ pub struct RunConfig {
     pub dry_run: bool,
 }
 
+fn default_secondary_alignment() -> SubtitleAlignment {
+    SubtitleAlignment::An8
+}
+
 impl Default for RunConfig {
     fn default() -> Self {
         Self {
             input: None,
             roi: None,
+            primary_alignment: SubtitleAlignment::An2,
+            secondary_roi: None,
+            secondary_alignment: SubtitleAlignment::An8,
             mode: OcrMode::Bilingual,
             fps: 2.0,
             dedup_mode: DedupMode::Iou,
@@ -234,6 +257,9 @@ impl RunConfig {
                     ))
                 }
             }
+        }
+        if let Some(roi2) = &self.secondary_roi {
+            roi2.validate()?;
         }
 
         if !(1.0..=5.0).contains(&self.fps) {
@@ -309,7 +335,16 @@ impl RunConfig {
             Some(index) => s.push_str(&format!(
                 "字幕来源    : 内封 PGS 字幕轨 #{index}（直出 OCR，免视频抽帧）\n"
             )),
-            None => s.push_str(&format!("ROI         : {roi}\n")),
+            None => s.push_str(&format!(
+                "ROI         : {roi}（位置 {}）\n",
+                self.primary_alignment
+            )),
+        }
+        if let Some(roi2) = &self.secondary_roi {
+            s.push_str(&format!(
+                "副 ROI      : {roi2}（位置 {}，独立子目录 secondary）\n",
+                self.secondary_alignment
+            ));
         }
         s.push_str(&format!(
             "识别/导出   : {} / {} / {}\n",
@@ -324,7 +359,7 @@ impl RunConfig {
             self.stitch_width, self.batch_size
         ));
         s.push_str(&format!(
-            "API         : {} model={} concurrency={} json_object={}\n",
+            "API         : {} model={} concurrency={} json_object={} rpm={}\n",
             self.api.normalized_base(),
             if self.api.model.is_empty() {
                 "<未设置>"
@@ -332,7 +367,12 @@ impl RunConfig {
                 &self.api.model
             },
             self.api.concurrency,
-            self.api.json_object
+            self.api.json_object,
+            self.api
+                .rpm
+                .filter(|n| *n > 0)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "不限".into())
         ));
         s.push_str(&format!("输出        : {output}\n"));
         let task = self

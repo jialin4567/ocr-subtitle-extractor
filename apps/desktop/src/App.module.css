@@ -58,6 +58,17 @@
   white-space: nowrap;
 }
 
+.costHint {
+  flex: none;
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-sm);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-size: var(--fs-small);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .rail {
   display: flex;
   flex-direction: column;

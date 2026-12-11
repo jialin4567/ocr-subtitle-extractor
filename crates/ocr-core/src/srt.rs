@@ -1,5 +1,5 @@
 use crate::error::{OcrError, Result};
-use crate::types::{Encoding, ExportMode, Segment, OCR_FAILED_MARKER};
+use crate::types::{Encoding, ExportMode, Segment, SubtitleAlignment, OCR_FAILED_MARKER};
 
 /// 导出前合并阈值：相邻文本一致且间隔 < 300ms。
 pub const MERGE_GAP_MS: u64 = 300;
@@ -137,20 +137,70 @@ fn compose_body(seg: &Segment, mode: ExportMode) -> Option<String> {
     }
 }
 
+/// 带位置标签的字幕条目：同一条文本在导出时使用指定九宫格位置。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlignedSegment {
+    pub segment: Segment,
+    pub alignment: SubtitleAlignment,
+}
+
+impl AlignedSegment {
+    pub fn new(segment: Segment, alignment: SubtitleAlignment) -> Self {
+        Self { segment, alignment }
+    }
+}
+
+impl From<Segment> for AlignedSegment {
+    fn from(segment: Segment) -> Self {
+        Self {
+            segment,
+            alignment: SubtitleAlignment::default(),
+        }
+    }
+}
+
+/// 为一组字幕统一附加位置标签。
+pub fn with_alignment(segments: Vec<Segment>, alignment: SubtitleAlignment) -> Vec<AlignedSegment> {
+    segments
+        .into_iter()
+        .map(|segment| AlignedSegment::new(segment, alignment))
+        .collect()
+}
+
+/// 将多组字幕按 `(start_ms, end_ms)` 合并排序；稳定排序保证同一时间的先后顺序。
+pub fn sort_aligned(entries: &mut [AlignedSegment]) {
+    entries.sort_by_key(|e| (e.segment.start_ms, e.segment.end_ms));
+}
+
+/// 给正文追加位置标签；空文本不追加。
+fn apply_alignment(body: &str, alignment: SubtitleAlignment) -> String {
+    match alignment.as_srt_tag() {
+        Some(tag) if !body.is_empty() => format!("{tag}{body}"),
+        _ => body.to_string(),
+    }
+}
+
 /// 渲染 SRT 文本；全空条目跳过、序号连续。
 pub fn render_srt(segments: &[Segment], mode: ExportMode) -> String {
+    let entries: Vec<AlignedSegment> = segments.iter().cloned().map(AlignedSegment::from).collect();
+    render_srt_aligned(&entries, mode)
+}
+
+/// 渲染带位置标签的 SRT 文本；正文中的合法 `\n` 换行原样保留。
+pub fn render_srt_aligned(entries: &[AlignedSegment], mode: ExportMode) -> String {
     let mut out = String::new();
     let mut index = 0usize;
-    for seg in segments {
-        let Some(body) = compose_body(seg, mode) else {
+    for entry in entries {
+        let Some(body) = compose_body(&entry.segment, mode) else {
             continue;
         };
         index += 1;
+        let body = collapse_blank_lines(&body.replace("\r\n", "\n"));
         out.push_str(&format!(
             "{index}\n{} --> {}\n{}\n\n",
-            format_timestamp(seg.start_ms),
-            format_timestamp(seg.end_ms),
-            collapse_blank_lines(&body.replace("\r\n", "\n"))
+            format_timestamp(entry.segment.start_ms),
+            format_timestamp(entry.segment.end_ms),
+            apply_alignment(&body, entry.alignment)
         ));
     }
     out
@@ -181,6 +231,17 @@ pub fn write_srt(
     mode: ExportMode,
     encoding: Encoding,
 ) -> Result<()> {
+    let entries: Vec<AlignedSegment> = segments.iter().cloned().map(AlignedSegment::from).collect();
+    write_srt_aligned(path, &entries, mode, encoding)
+}
+
+/// 写入带位置标签的 SRT 文件（原子替换）。
+pub fn write_srt_aligned(
+    path: &std::path::Path,
+    entries: &[AlignedSegment],
+    mode: ExportMode,
+    encoding: Encoding,
+) -> Result<()> {
     if path.as_os_str().is_empty() {
         return Err(OcrError::Config("输出路径为空".into()));
     }
@@ -189,7 +250,7 @@ pub fn write_srt(
             std::fs::create_dir_all(parent)?;
         }
     }
-    let text = render_srt(segments, mode);
+    let text = render_srt_aligned(entries, mode);
     let bytes = encode_text(&text, encoding);
     let tmp = path.with_extension("srt.tmp");
     std::fs::write(&tmp, bytes)?;
@@ -392,6 +453,107 @@ mod tests {
         );
         assert_eq!("utf8bom".parse::<Encoding>().unwrap(), Encoding::Utf8Bom);
         assert_eq!("utf-8-bom".parse::<Encoding>().unwrap(), Encoding::Utf8Bom);
+    }
+
+    #[test]
+    fn multiline_text_keeps_newlines_in_srt() {
+        let segs = vec![Segment {
+            start_ms: 0,
+            end_ms: 900,
+            zh: "第一行\n第二行".into(),
+            en: "Line one\nLine two".into(),
+        }];
+        let text = render_srt(&segs, ExportMode::Bilingual);
+        // 同一语言的多行必须保留换行，不能被压成一行。
+        assert!(
+            text.contains("第一行\n第二行\nLine one\nLine two"),
+            "多行换行丢失：{text}"
+        );
+        assert!(!text.contains("第一行 第二行"), "{text}");
+    }
+
+    #[test]
+    fn alignment_tag_is_applied_only_when_non_default() {
+        let body = AlignedSegment::new(
+            Segment {
+                start_ms: 0,
+                end_ms: 500,
+                zh: "副框字幕".into(),
+                en: String::new(),
+            },
+            SubtitleAlignment::An8,
+        );
+        let text = render_srt_aligned(&[body], ExportMode::Zh);
+        assert!(text.contains("\n{\\an8}副框字幕\n"), "{text}");
+
+        let clean = AlignedSegment::new(
+            Segment {
+                start_ms: 0,
+                end_ms: 500,
+                zh: "主框字幕".into(),
+                en: String::new(),
+            },
+            SubtitleAlignment::An2,
+        );
+        let text = render_srt_aligned(&[clean], ExportMode::Zh);
+        assert!(text.contains("\n主框字幕\n"), "{text}");
+        assert!(!text.contains("{\\an"), "An2 不应输出位置标签：{text}");
+    }
+
+    #[test]
+    fn multiple_groups_merge_sort_and_renumber() {
+        let mut entries = vec![
+            AlignedSegment::new(
+                Segment {
+                    start_ms: 3000,
+                    end_ms: 4000,
+                    zh: "主框后".into(),
+                    en: String::new(),
+                },
+                SubtitleAlignment::An2,
+            ),
+            AlignedSegment::new(
+                Segment {
+                    start_ms: 1000,
+                    end_ms: 2000,
+                    zh: "副框前".into(),
+                    en: String::new(),
+                },
+                SubtitleAlignment::An8,
+            ),
+            AlignedSegment::new(
+                Segment {
+                    start_ms: 1000,
+                    end_ms: 1500,
+                    zh: "主框前".into(),
+                    en: String::new(),
+                },
+                SubtitleAlignment::An2,
+            ),
+        ];
+        sort_aligned(&mut entries);
+        assert_eq!(entries[0].segment.start_ms, 1000);
+        assert_eq!(entries[0].segment.end_ms, 1500);
+        assert_eq!(entries[2].segment.start_ms, 3000);
+
+        let text = render_srt_aligned(&entries, ExportMode::Zh);
+        let indices: Vec<&str> = text
+            .lines()
+            .filter(|l| l.chars().all(|c| c.is_ascii_digit()) && !l.is_empty())
+            .collect();
+        assert_eq!(indices, vec!["1", "2", "3"], "{text}");
+        assert!(
+            text.contains("1\n00:00:01,000 --> 00:00:01,500\n主框前"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2\n00:00:01,000 --> 00:00:02,000\n{\\an8}副框前"),
+            "{text}"
+        );
+        assert!(
+            text.contains("3\n00:00:03,000 --> 00:00:04,000\n主框后"),
+            "{text}"
+        );
     }
 
     #[test]

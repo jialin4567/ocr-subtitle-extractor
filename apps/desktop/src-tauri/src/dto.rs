@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use ocr_core::config::ApiConfig;
 use ocr_core::error::OcrError;
 use ocr_core::ffmpeg::SubtitleStreamInfo;
-use ocr_core::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi, VideoMeta};
+use ocr_core::types::{
+    DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, VideoMeta,
+};
 use serde::{Deserialize, Serialize};
 
 pub const BUILTIN_SAMPLE_JPEG: &[u8] = include_bytes!("../../assets/sample.jpg");
@@ -69,6 +71,7 @@ impl From<OcrError> for IpcError {
             OcrError::Store(_) => "store",
             OcrError::Io(_) => "io",
             OcrError::NotImplemented(_) => "not_implemented",
+            OcrError::Cancelled => "cancelled",
         };
         let hint = match &err {
             OcrError::MissingDependency(_) => {
@@ -218,10 +221,23 @@ pub struct ApiSettings {
     /// 合并到请求体顶层的额外字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// 每分钟最大请求数；缺省/`Some(0)` 表示不限速。
+    #[serde(default)]
+    pub rpm: Option<u32>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// 供应商配置档计价币种：默认人民币，兼容美元。
+pub fn default_currency() -> String {
+    "CNY".into()
+}
+
+/// 副框区默认对齐标签：画面上方居中（`an8`）。
+pub fn default_secondary_alignment() -> SubtitleAlignment {
+    SubtitleAlignment::An8
 }
 
 impl std::fmt::Debug for ApiSettings {
@@ -234,6 +250,7 @@ impl std::fmt::Debug for ApiSettings {
             .field("timeout_secs", &self.timeout_secs)
             .field("json_object", &self.json_object)
             .field("disable_thinking", &self.disable_thinking)
+            .field("rpm", &self.rpm)
             .field(
                 "extra_body_keys",
                 &self
@@ -257,6 +274,7 @@ impl Default for ApiSettings {
             json_object: true,
             disable_thinking: true,
             extra_body: None,
+            rpm: None,
         }
     }
 }
@@ -272,6 +290,7 @@ impl ApiSettings {
             json_object: self.json_object,
             disable_thinking: self.disable_thinking,
             extra_body: self.extra_body.clone(),
+            rpm: self.rpm,
         }
     }
 
@@ -293,6 +312,53 @@ impl ApiSettings {
 
     pub fn masked_key(&self) -> String {
         masked_key(&self.api_key)
+    }
+}
+
+/// 一个可复用的供应商配置档：API 参数 + 独立的输入/输出计价与币种。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderProfileDto {
+    pub id: String,
+    pub name: String,
+    pub api: ApiSettings,
+    #[serde(default)]
+    pub input_cost_per_million: Option<f64>,
+    #[serde(default)]
+    pub output_cost_per_million: Option<f64>,
+    /// 计价币种，默认 "CNY"；支持 "CNY" / "USD"。
+    #[serde(default = "default_currency")]
+    pub currency: String,
+}
+
+impl ProviderProfileDto {
+    pub fn validate(&self) -> IpcResult<()> {
+        validate_cost(self.input_cost_per_million, "输入")?;
+        validate_cost(self.output_cost_per_million, "输出")?;
+        validate_currency(&self.currency)
+    }
+}
+
+/// 单价必须为非负有限数；`None` 表示未配置。
+pub fn validate_cost(value: Option<f64>, label: &str) -> IpcResult<()> {
+    if let Some(cost) = value {
+        if !cost.is_finite() || cost < 0.0 {
+            return Err(IpcError::new(
+                "config",
+                format!("{label}单价（每百万 token）应为非负有限数值"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 币种仅接受 CNY / USD（大小写不敏感）。
+pub fn validate_currency(currency: &str) -> IpcResult<()> {
+    match currency.trim().to_ascii_uppercase().as_str() {
+        "CNY" | "USD" => Ok(()),
+        other => Err(IpcError::new(
+            "config",
+            format!("不支持的币种 {other:?}，可选：CNY / USD"),
+        )),
     }
 }
 
@@ -408,7 +474,7 @@ pub enum OutputPolicy {
     TaskDir,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub api: ApiSettings,
@@ -433,6 +499,47 @@ pub struct Settings {
     /// 每百万 token 的价格（元），供前端预估费用。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_million_tokens: Option<f64>,
+    /// 多供应商配置档；为空时沿用 `api`（旧 settings.json 兼容）。
+    #[serde(default)]
+    pub profiles: Vec<ProviderProfileDto>,
+    /// 当前 OCR 使用的配置档 id；命中 `profiles` 时以该档 API 为准。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_ocr_profile_id: Option<String>,
+    /// 供后续 AI 审阅使用的独立配置档 id（当前仅持久化）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_review_profile_id: Option<String>,
+    /// 当前 OCR 档位的输入 token 单价（每百万 token）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cost_per_million: Option<f64>,
+    /// 当前 OCR 档位的输出 token 单价（每百万 token）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cost_per_million: Option<f64>,
+    /// 当前 OCR 档位的计价币种，默认 "CNY"。
+    #[serde(default = "default_currency")]
+    pub currency: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            api: ApiSettings::default(),
+            run: RunSettings::default(),
+            export: ExportSettings::default(),
+            appearance: Appearance::default(),
+            output_policy: OutputPolicy::default(),
+            ffmpeg_path: None,
+            ffprobe_path: None,
+            custom_cache_dir: None,
+            auto_clean_frames: false,
+            cost_per_million_tokens: None,
+            profiles: Vec::new(),
+            active_ocr_profile_id: None,
+            active_review_profile_id: None,
+            input_cost_per_million: None,
+            output_cost_per_million: None,
+            currency: default_currency(),
+        }
+    }
 }
 
 impl Settings {
@@ -449,12 +556,42 @@ impl Settings {
             }
         }
         // 空字符串按“未设置”处理，解析缓存根目录时自动回退便携/默认目录。
-        if let Some(cost) = self.cost_per_million_tokens {
-            if !cost.is_finite() || cost < 0.0 {
-                return Err(IpcError::new("config", "每百万 token 价格应为非负有限数值"));
-            }
+        validate_cost(self.cost_per_million_tokens, "每百万 token")?;
+        validate_cost(self.input_cost_per_million, "输入")?;
+        validate_cost(self.output_cost_per_million, "输出")?;
+        validate_currency(&self.currency)?;
+        for profile in &self.profiles {
+            profile.validate()?;
         }
         Ok(())
+    }
+
+    /// 当前活跃 OCR 配置档；未命中时返回 `None`（继续使用旧 `api` 字段）。
+    pub fn active_ocr_profile(&self) -> Option<&ProviderProfileDto> {
+        let id = self.active_ocr_profile_id.as_deref()?;
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    /// 运行时实际生效的 OCR API 配置：活跃档优先，否则回退旧 `api`。
+    pub fn effective_api(&self) -> ApiSettings {
+        self.active_ocr_profile()
+            .map(|p| p.api.clone())
+            .unwrap_or_else(|| self.api.clone())
+    }
+
+    /// 将活跃 OCR 档同步回旧 `api` / 顶层单价字段，保证旧前端与测试读取不断层。
+    pub fn sync_active_ocr_profile(&mut self) {
+        let Some(profile) = self.active_ocr_profile() else {
+            return;
+        };
+        let api = profile.api.clone();
+        let input = profile.input_cost_per_million;
+        let output = profile.output_cost_per_million;
+        let currency = profile.currency.clone();
+        self.api = api;
+        self.input_cost_per_million = input;
+        self.output_cost_per_million = output;
+        self.currency = currency;
     }
 
     pub fn ffmpeg_pathbuf(&self) -> Option<PathBuf> {
@@ -508,6 +645,12 @@ pub struct TaskProgress {
     pub batches_done: usize,
     pub batches_total: usize,
     pub tokens: u64,
+    /// 本次运行累计输入 token（分项计费）。
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    /// 本次运行累计输出 token（分项计费）。
+    #[serde(default)]
+    pub completion_tokens: u64,
     /// 续跑首事件携带：已完成批次数，前端用于「已从第 N 批续接」提示。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_from: Option<usize>,
@@ -532,6 +675,15 @@ pub struct TaskDto {
     pub task_dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roi: Option<RoiDto>,
+    /// 主框区字幕位置标签（默认 `an2`）。
+    #[serde(default)]
+    pub primary_alignment: SubtitleAlignment,
+    /// 副框区（双层字幕场景）；`Some` 时独立跑一套识别。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_roi: Option<RoiDto>,
+    /// 副框区字幕位置标签（默认 `an8`）。
+    #[serde(default = "default_secondary_alignment")]
+    pub secondary_alignment: SubtitleAlignment,
     /// 内封 PGS 字幕轨序号（0-based）；`Some` 表示直出 OCR、不抽帧。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgs_subtitle_index: Option<usize>,
@@ -567,7 +719,9 @@ pub struct PipelineReportDto {
     pub batches_skipped: usize,
     pub batches_run: usize,
     pub requests: u32,
+    #[serde(default)]
     pub prompt_tokens: u64,
+    #[serde(default)]
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub failed_rows: usize,
@@ -603,6 +757,12 @@ pub struct ProgressPayload {
     pub batches_done: usize,
     pub batches_total: usize,
     pub tokens: u64,
+    /// 本次运行累计输入 token（分项计费）。
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    /// 本次运行累计输出 token（分项计费）。
+    #[serde(default)]
+    pub completion_tokens: u64,
     /// 续跑首事件携带：本次开始前已完成的批次数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_from: Option<usize>,
@@ -661,6 +821,15 @@ pub struct ResumableTaskDto {
     pub video_path: String,
     pub name: String,
     pub mode: OcrMode,
+    /// 主框区字幕位置标签（默认 `an2`）。
+    #[serde(default)]
+    pub primary_alignment: SubtitleAlignment,
+    /// 副框区；重启续跑时若 manifest 未持久化该信息则回退 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_roi: Option<RoiDto>,
+    /// 副框区字幕位置标签（默认 `an8`）。
+    #[serde(default = "default_secondary_alignment")]
+    pub secondary_alignment: SubtitleAlignment,
     /// 若来自内封 PGS 直出任务，续跑时恢复到 `TaskDto`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgs_subtitle_index: Option<usize>,
@@ -793,6 +962,15 @@ pub struct EnqueueTasksRequest {
     pub paths: Vec<PathBuf>,
     #[serde(default)]
     pub roi: Option<RoiDto>,
+    /// 主框区字幕位置标签（默认 `an2`）。
+    #[serde(default)]
+    pub primary_alignment: SubtitleAlignment,
+    /// 副框区（双层字幕场景）。
+    #[serde(default)]
+    pub secondary_roi: Option<RoiDto>,
+    /// 副框区字幕位置标签（默认 `an8`）。
+    #[serde(default = "default_secondary_alignment")]
+    pub secondary_alignment: SubtitleAlignment,
     /// 传入后对该批视频使用内封 PGS 字幕轨直出 OCR（0-based）。
     #[serde(default)]
     pub pgs_subtitle_index: Option<usize>,
@@ -933,6 +1111,14 @@ mod tests {
         assert!(settings.custom_cache_dir.is_none());
         assert!(!settings.auto_clean_frames);
         assert!(settings.cost_per_million_tokens.is_none());
+        // 多供应商 / 分离单价字段在旧配置下必须安全回退。
+        assert!(settings.profiles.is_empty());
+        assert!(settings.active_ocr_profile_id.is_none());
+        assert!(settings.active_review_profile_id.is_none());
+        assert!(settings.input_cost_per_million.is_none());
+        assert!(settings.output_cost_per_million.is_none());
+        assert_eq!(settings.currency, "CNY");
+        assert!(settings.api.rpm.is_none());
 
         // 旧版进度事件缺少新字段时也必须能反序列化。
         let payload: ProgressPayload = serde_json::from_value(serde_json::json!({
@@ -948,5 +1134,150 @@ mod tests {
         assert_eq!(payload.status, TaskStatus::Waiting);
         assert_eq!(payload.failed_batches, 0);
         assert!(payload.failed_batch_indices.is_empty());
+        assert_eq!(payload.prompt_tokens, 0);
+        assert_eq!(payload.completion_tokens, 0);
+    }
+
+    #[test]
+    fn provider_profiles_roundtrip_and_sync_active_ocr() {
+        let json = serde_json::json!({
+            "api": {
+                "base_url": "https://legacy.example.com/v1",
+                "api_key": "sk-legacy-123456",
+                "model": "legacy-model",
+                "concurrency": 4,
+                "timeout_secs": 120,
+                "json_object": true
+            },
+            "profiles": [
+                {
+                    "id": "p1",
+                    "name": "供应商 A",
+                    "api": {
+                        "base_url": "https://a.example.com/v1",
+                        "api_key": "sk-a-123456",
+                        "model": "model-a",
+                        "concurrency": 4,
+                        "timeout_secs": 120,
+                        "json_object": true,
+                        "rpm": 120
+                    },
+                    "input_cost_per_million": 2.5,
+                    "output_cost_per_million": 10.0
+                }
+            ],
+            "active_ocr_profile_id": "p1"
+        });
+        let mut settings: Settings = serde_json::from_value(json).unwrap();
+        // 未显式给出时使用默认币种。
+        assert_eq!(settings.profiles[0].currency, "CNY");
+        settings.sync_active_ocr_profile();
+        assert_eq!(settings.api.model, "model-a");
+        assert_eq!(settings.api.rpm, Some(120));
+        assert_eq!(settings.input_cost_per_million, Some(2.5));
+        assert_eq!(settings.output_cost_per_million, Some(10.0));
+        assert_eq!(settings.currency, "CNY");
+        assert_eq!(settings.effective_api().model, "model-a");
+        assert!(settings.validate().is_ok());
+
+        // 序列化后再反序列化，配置档与顶层单价都保持稳定。
+        let text = serde_json::to_string(&settings).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.profiles.len(), 1);
+        assert_eq!(back.active_ocr_profile_id.as_deref(), Some("p1"));
+        assert_eq!(back.api.model, "model-a");
+    }
+
+    #[test]
+    fn active_profile_miss_falls_back_to_legacy_api() {
+        let mut settings = Settings::default();
+        settings.api.model = "legacy".into();
+        settings.active_ocr_profile_id = Some("missing".into());
+        settings.profiles.push(ProviderProfileDto {
+            id: "other".into(),
+            name: "other".into(),
+            api: ApiSettings::default(),
+            input_cost_per_million: None,
+            output_cost_per_million: None,
+            currency: "USD".into(),
+        });
+        settings.sync_active_ocr_profile();
+        assert_eq!(settings.api.model, "legacy");
+        assert_eq!(settings.effective_api().model, "legacy");
+    }
+
+    #[test]
+    fn profile_costs_and_currency_are_validated() {
+        let mut settings = Settings::default();
+        let mut profile = ProviderProfileDto {
+            id: "p".into(),
+            name: "p".into(),
+            api: ApiSettings::default(),
+            input_cost_per_million: Some(1.0),
+            output_cost_per_million: Some(2.0),
+            currency: "USD".into(),
+        };
+        settings.profiles.push(profile.clone());
+        assert!(settings.validate().is_ok());
+
+        profile.input_cost_per_million = Some(-0.1);
+        settings.profiles[0] = profile.clone();
+        assert!(settings.validate().is_err());
+
+        profile.input_cost_per_million = Some(f64::INFINITY);
+        settings.profiles[0] = profile;
+        assert!(settings.validate().is_err());
+
+        settings.profiles[0].input_cost_per_million = Some(1.0);
+        settings.profiles[0].currency = "EUR".into();
+        assert!(settings.validate().is_err());
+
+        settings.profiles[0].currency = "usd".into();
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn api_settings_passes_rpm_to_core_config() {
+        let api = ApiSettings {
+            rpm: Some(60),
+            ..Default::default()
+        };
+        assert_eq!(api.to_api_config().rpm, Some(60));
+    }
+
+    #[test]
+    fn task_dto_dual_roi_defaults_to_an2_and_an8() {
+        // 旧前端/旧 IPC 缺少新字段时，主框 an2、无副框、副框 an8。
+        let task: TaskDto = serde_json::from_value(serde_json::json!({
+            "task_id": "t1",
+            "path": "/v/a.mp4",
+            "name": "a.mp4",
+            "status": "waiting",
+            "task_dir": "/tmp/t1",
+            "run": {
+                "fps": 2.0,
+                "dedup_mode": "iou",
+                "iou_threshold": 0.8,
+                "mad_threshold": 0.02,
+                "stitch_width": 1280,
+                "batch_size": 18,
+                "mode": "bilingual"
+            },
+            "export": { "mode": "bilingual", "encoding": "utf8" },
+            "progress": {
+                "frames_extracted": 0,
+                "frames_kept": 0,
+                "batches_done": 0,
+                "batches_total": 0,
+                "tokens": 0
+            },
+            "resumable": false
+        }))
+        .unwrap();
+        assert_eq!(task.primary_alignment, SubtitleAlignment::An2);
+        assert!(task.secondary_roi.is_none());
+        assert_eq!(task.secondary_alignment, SubtitleAlignment::An8);
+        assert_eq!(task.progress.prompt_tokens, 0);
+        assert_eq!(task.progress.completion_tokens, 0);
     }
 }

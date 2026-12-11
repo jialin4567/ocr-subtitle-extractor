@@ -14,6 +14,10 @@ export interface PreviewCanvasProps {
   error?: string;
   roi: RoiDto;
   onRoiChange: (roi: RoiDto) => void;
+  /** 双框区开关；开启时同时显示副框区。 */
+  dualRoi?: boolean;
+  secondaryRoi?: RoiDto;
+  onSecondaryRoiChange?: (roi: RoiDto) => void;
   onRetry: () => void;
 }
 
@@ -46,6 +50,9 @@ export function PreviewCanvas({
   error,
   roi,
   onRoiChange,
+  dualRoi,
+  secondaryRoi,
+  onSecondaryRoiChange,
   onRetry,
 }: PreviewCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -86,7 +93,12 @@ export function PreviewCanvas({
             alt="视频预览帧"
             draggable={false}
           />
-          <RoiLayer roi={roi} onChange={onRoiChange} />
+          <RoiLayer
+            roi={roi}
+            onChange={onRoiChange}
+            secondaryRoi={dualRoi ? secondaryRoi : undefined}
+            onSecondaryChange={dualRoi ? onSecondaryRoiChange : undefined}
+          />
         </div>
       )}
 

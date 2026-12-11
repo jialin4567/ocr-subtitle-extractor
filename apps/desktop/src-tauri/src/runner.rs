@@ -74,6 +74,9 @@ pub fn task_name(input: &Path) -> String {
 pub fn build_run_config(
     input: Option<PathBuf>,
     roi: Option<ocr_core::types::Roi>,
+    primary_alignment: ocr_core::types::SubtitleAlignment,
+    secondary_roi: Option<ocr_core::types::Roi>,
+    secondary_alignment: ocr_core::types::SubtitleAlignment,
     run: &crate::dto::RunSettings,
     export: &crate::dto::ExportSettings,
     api: &crate::dto::ApiSettings,
@@ -87,6 +90,9 @@ pub fn build_run_config(
     RunConfig {
         input,
         roi,
+        primary_alignment,
+        secondary_roi,
+        secondary_alignment,
         mode: run.mode,
         fps: run.fps,
         dedup_mode: run.dedup_mode,
@@ -178,6 +184,78 @@ impl Throttle {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ResumableProgressSummary {
+    batches_done: usize,
+    batches_total: usize,
+    frames_kept: usize,
+    incomplete: bool,
+}
+
+fn summarize_resumable_dir(
+    dir: &Path,
+    manifest: &ocr_core::types::Manifest,
+) -> ResumableProgressSummary {
+    let Ok(store) = TaskStore::open(dir) else {
+        return ResumableProgressSummary {
+            batches_done: 0,
+            batches_total: 0,
+            frames_kept: 0,
+            incomplete: false,
+        };
+    };
+    let records = store.load_results().map(|(r, _)| r).unwrap_or_default();
+    let batch_size = manifest.batch_size.max(1) as usize;
+    let primary_frames = manifest.frames.len();
+    let primary_total = primary_frames.div_ceil(batch_size);
+    // 与 ocr-core 续跑判定完全一致：模式/items/首尾 id 均匹配才算已完成。
+    let primary_done = count_valid_batches(manifest, &records);
+
+    let secondary_dir = dir.join("secondary");
+    let has_secondary_manifest = secondary_dir.join(ocr_core::MANIFEST_FILE).is_file();
+    let is_dual = manifest.pgs_subtitle_index.is_none()
+        && (manifest.secondary_roi.is_some() || has_secondary_manifest);
+
+    if !is_dual {
+        return ResumableProgressSummary {
+            batches_done: primary_done,
+            batches_total: primary_total,
+            frames_kept: primary_frames,
+            incomplete: primary_frames > 0 && primary_done < primary_total,
+        };
+    }
+
+    if has_secondary_manifest {
+        if let Ok(sec_store) = TaskStore::open(&secondary_dir) {
+            if let Ok(sec_manifest) = sec_store.load_manifest() {
+                let sec_records = sec_store.load_results().map(|(r, _)| r).unwrap_or_default();
+                let sec_batch_size = sec_manifest.batch_size.max(1) as usize;
+                let sec_frames = sec_manifest.frames.len();
+                let sec_total = sec_frames.div_ceil(sec_batch_size);
+                let sec_done = count_valid_batches(&sec_manifest, &sec_records);
+
+                let total_frames = primary_frames + sec_frames;
+                let primary_incomplete = primary_frames > 0 && primary_done < primary_total;
+                let secondary_incomplete = sec_frames > 0 && sec_done < sec_total;
+                return ResumableProgressSummary {
+                    batches_done: primary_done + sec_done,
+                    batches_total: primary_total + sec_total,
+                    frames_kept: total_frames,
+                    incomplete: total_frames > 0 && (primary_incomplete || secondary_incomplete),
+                };
+            }
+        }
+    }
+
+    // 双框任务但副框尚未写出 manifest.json：副框尚未完成抽帧/识别，仍需出现在可续跑列表中。
+    ResumableProgressSummary {
+        batches_done: primary_done,
+        batches_total: primary_total,
+        frames_kept: primary_frames,
+        incomplete: true,
+    }
+}
+
 /// 扫描任务根目录，读取 manifest + results 还原已暂停/部分失败任务的批进度。
 pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
     let mut out = Vec::new();
@@ -198,15 +276,23 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
         let Ok(manifest) = store.load_manifest() else {
             continue;
         };
-        let records = store.load_results().map(|(r, _)| r).unwrap_or_default();
-        let batch_size = manifest.batch_size.max(1) as usize;
-        let frames = manifest.frames.len();
-        let batches_total = frames.div_ceil(batch_size);
-        // 与 ocr-core 续跑判定完全一致：模式/items/首尾 id 均匹配才算已完成。
-        let batches_done = count_valid_batches(&manifest, &records);
-        if frames == 0 || batches_done >= batches_total {
+        let summary = summarize_resumable_dir(&dir, &manifest);
+        if !summary.incomplete {
             continue;
         }
+        let secondary_roi = manifest
+            .secondary_roi
+            .map(crate::dto::RoiDto::from)
+            .or_else(|| {
+                let sec_dir = dir.join("secondary");
+                sec_dir
+                    .join(ocr_core::MANIFEST_FILE)
+                    .is_file()
+                    .then(|| TaskStore::open(&sec_dir).ok())
+                    .flatten()
+                    .and_then(|s| s.load_manifest().ok())
+                    .map(|m| crate::dto::RoiDto::from(m.roi))
+            });
         let name = manifest
             .video
             .path
@@ -226,10 +312,13 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
             video_path: manifest.video.path.display().to_string(),
             name,
             mode: manifest.mode,
+            primary_alignment: manifest.primary_alignment,
+            secondary_roi,
+            secondary_alignment: manifest.secondary_alignment,
             pgs_subtitle_index: manifest.pgs_subtitle_index,
-            batches_done,
-            batches_total,
-            frames_kept: frames,
+            batches_done: summary.batches_done,
+            batches_total: summary.batches_total,
+            frames_kept: summary.frames_kept,
             status: TaskStatus::Paused,
         });
     }
@@ -307,8 +396,7 @@ async fn run_task_inner(
     let resume_from = cfg.resume_dir.as_ref().and_then(|dir| {
         let store = TaskStore::open(dir).ok()?;
         let manifest = store.load_manifest().ok()?;
-        let records = store.load_results().ok()?.0;
-        Some(count_valid_batches(&manifest, &records))
+        Some(summarize_resumable_dir(dir, &manifest).batches_done)
     });
     if let Some(n) = resume_from {
         state.update_task_if(task_id, run_id, |t| t.progress.resumed_from = Some(n));
@@ -350,6 +438,8 @@ async fn run_task_inner(
                     batches_done: ev.batches_done,
                     batches_total: ev.batches_total,
                     tokens: ev.tokens,
+                    prompt_tokens: ev.prompt_tokens,
+                    completion_tokens: ev.completion_tokens,
                     resumed_from: resumed_opt,
                     failed_batches: ev.failed_batches,
                     failed_batch_indices: ev.failed_batch_indices.clone(),
@@ -426,6 +516,8 @@ async fn run_task_inner(
                     batches_done: ev.batches_done,
                     batches_total: ev.batches_total,
                     tokens: ev.tokens,
+                    prompt_tokens: ev.prompt_tokens,
+                    completion_tokens: ev.completion_tokens,
                     resumed_from: resumed_opt,
                     message: ev.message.clone(),
                     failed_batches: ev.failed_batches,
@@ -480,6 +572,37 @@ async fn run_task_inner(
             Some(task_id),
             Some("task"),
             &format!("检测到断点，已从第 {resumed_from} 批之后续接"),
+        );
+    }
+    if cfg.pgs_subtitle_index.is_some() {
+        log(
+            app,
+            state,
+            "info",
+            Some(task_id),
+            Some("task"),
+            "框区：PGS 直出模式，不启用主/副框区",
+        );
+    } else if cfg.secondary_roi.is_some() {
+        log(
+            app,
+            state,
+            "info",
+            Some(task_id),
+            Some("task"),
+            &format!(
+                "双框区：主框 {} + 副框 {}（副框独立输出）",
+                cfg.primary_alignment, cfg.secondary_alignment
+            ),
+        );
+    } else {
+        log(
+            app,
+            state,
+            "info",
+            Some(task_id),
+            Some("task"),
+            &format!("单框区：主框 {}（未启用副框区）", cfg.primary_alignment),
         );
     }
 
@@ -561,6 +684,8 @@ async fn run_task_inner(
                     batches_done: done,
                     batches_total: report.batches_total,
                     tokens: report.usage.total_tokens,
+                    prompt_tokens: report.usage.prompt_tokens,
+                    completion_tokens: report.usage.completion_tokens,
                     resumed_from: resumed_opt,
                     message: Some(text),
                     failed_batches: report.batch_errors,
@@ -629,7 +754,7 @@ pub fn is_fully_succeeded(report: &ocr_core::pipeline::PipelineReport) -> bool {
         && report.output.as_ref().is_some_and(|p| p.is_file())
 }
 
-/// 完全成功后写入 `.completed` 标记；仅在完全成功且 `auto_clean_frames == true` 时清理 `frames/`。
+/// 完全成功后写入 `.completed` 标记；仅在完全成功且 `auto_clean_frames == true` 时清理 `frames/` 与 `secondary/frames/`。
 pub fn finalize_completed_dir(
     report: &ocr_core::pipeline::PipelineReport,
     auto_clean_frames: bool,
@@ -642,22 +767,29 @@ pub fn finalize_completed_dir(
         .map(|e| format!("写入完成标记失败：{e}"));
     let mut info_msg = None;
     if auto_clean_frames {
-        let frames_dir = report.task_dir.join("frames");
-        if frames_dir.is_dir() {
-            match std::fs::remove_dir_all(&frames_dir) {
-                Ok(()) => {
-                    info_msg = Some(
-                        "已自动清理关键帧缓存（保留 manifest.json / results.jsonl）".to_string(),
-                    );
-                }
-                Err(e) => {
-                    let msg = format!("自动清理关键帧失败：{e}");
-                    warn_msg = Some(match warn_msg {
-                        Some(prev) => format!("{prev}；{msg}"),
-                        None => msg,
-                    });
+        let mut cleaned = false;
+        for frames_dir in [
+            report.task_dir.join("frames"),
+            report.task_dir.join("secondary").join("frames"),
+        ] {
+            if frames_dir.is_dir() {
+                match std::fs::remove_dir_all(&frames_dir) {
+                    Ok(()) => {
+                        cleaned = true;
+                    }
+                    Err(e) => {
+                        let msg = format!("自动清理关键帧失败：{e}");
+                        warn_msg = Some(match warn_msg {
+                            Some(prev) => format!("{prev}；{msg}"),
+                            None => msg,
+                        });
+                    }
                 }
             }
+        }
+        if cleaned {
+            info_msg =
+                Some("已自动清理关键帧缓存（保留 manifest.json / results.jsonl）".to_string());
         }
     }
     (true, info_msg, warn_msg)
@@ -666,17 +798,22 @@ pub fn finalize_completed_dir(
 /// 由任务信息构造新的执行配置（resume 时只带目录与设置）。
 pub fn cfg_from_task(task: &TaskDto, settings: &Settings, resume: bool) -> RunConfig {
     let task_dir = PathBuf::from(&task.task_dir);
+    let api = settings.effective_api();
     let output = match settings.output_policy {
         OutputPolicy::VideoDir => None,
         OutputPolicy::TaskDir => Some(task_dir.join("output.srt")),
     };
+    let secondary_roi = task.secondary_roi.as_ref().map(|r| r.to_roi());
     if resume {
         build_run_config(
             None,
             None,
+            task.primary_alignment,
+            secondary_roi,
+            task.secondary_alignment,
             &task.run,
             &task.export,
-            &settings.api,
+            &api,
             None,
             Some(task_dir.clone()),
             output.clone(),
@@ -688,9 +825,12 @@ pub fn cfg_from_task(task: &TaskDto, settings: &Settings, resume: bool) -> RunCo
         build_run_config(
             Some(PathBuf::from(&task.path)),
             task.roi.as_ref().map(|r| r.to_roi()),
+            task.primary_alignment,
+            secondary_roi,
+            task.secondary_alignment,
             &task.run,
             &task.export,
-            &settings.api,
+            &api,
             Some(task_dir.clone()),
             None,
             output,
@@ -790,6 +930,9 @@ mod tests {
             status: TaskStatus::Waiting,
             task_dir: dir.display().to_string(),
             roi,
+            primary_alignment: ocr_core::types::SubtitleAlignment::An2,
+            secondary_roi: None,
+            secondary_alignment: ocr_core::types::SubtitleAlignment::An8,
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),
@@ -946,6 +1089,61 @@ mod tests {
     }
 
     #[test]
+    fn cfg_from_task_passes_dual_roi_alignment_and_active_profile_rpm() {
+        use ocr_core::types::SubtitleAlignment;
+
+        let root = temp_dir("dual-roi");
+        let mut task = task_for(
+            &root.join("dual"),
+            Some(RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }),
+        );
+        task.primary_alignment = SubtitleAlignment::An1;
+        task.secondary_roi = Some(RoiDto {
+            x: 0.1,
+            y: 0.05,
+            w: 0.8,
+            h: 0.1,
+        });
+        task.secondary_alignment = SubtitleAlignment::An8;
+
+        let mut settings = Settings::default();
+        settings.api.rpm = Some(30);
+        let cfg = cfg_from_task(&task, &settings, false);
+        assert_eq!(cfg.primary_alignment, SubtitleAlignment::An1);
+        assert_eq!(cfg.secondary_alignment, SubtitleAlignment::An8);
+        let secondary = cfg.secondary_roi.expect("副框区应透传");
+        assert!((secondary.y - 0.05).abs() < f32::EPSILON);
+        assert_eq!(cfg.api.rpm, Some(30));
+
+        // 活跃配置档命中时，运行配置必须使用该档 API 与 RPM。
+        settings.profiles.push(crate::dto::ProviderProfileDto {
+            id: "p1".into(),
+            name: "P1".into(),
+            api: crate::dto::ApiSettings {
+                base_url: "https://p1.example.com/v1".into(),
+                api_key: "sk-p1-123456".into(),
+                model: "model-p1".into(),
+                rpm: Some(120),
+                ..Default::default()
+            },
+            input_cost_per_million: None,
+            output_cost_per_million: None,
+            currency: "CNY".into(),
+        });
+        settings.active_ocr_profile_id = Some("p1".into());
+        let cfg = cfg_from_task(&task, &settings, false);
+        assert_eq!(cfg.api.model, "model-p1");
+        assert_eq!(cfg.api.rpm, Some(120));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn finalize_completed_dir_requires_zero_errors_and_exported_srt() {
         use ocr_core::pipeline::PipelineReport;
 
@@ -1013,5 +1211,76 @@ mod tests {
         assert!(!dir4.join(COMPLETED_MARKER).exists());
         assert!(frames4.is_dir());
         let _ = std::fs::remove_dir_all(&dir4);
+
+        // 5) 双框任务完全成功且 auto_clean_frames == true：同时清理 frames/ 与 secondary/frames/。
+        let (dir5, frames5, srt5) = setup_dir("dual-clean");
+        let sec_frames5 = dir5.join("secondary").join("frames");
+        std::fs::create_dir_all(&sec_frames5).unwrap();
+        std::fs::write(sec_frames5.join("000001.jpg"), b"img2").unwrap();
+        let dual_ok_report = PipelineReport {
+            task_dir: dir5.clone(),
+            output: Some(srt5),
+            ..Default::default()
+        };
+        let (marked, info, warn) = finalize_completed_dir(&dual_ok_report, true);
+        assert!(marked);
+        assert!(info.is_some());
+        assert!(warn.is_none());
+        assert!(!frames5.exists());
+        assert!(!sec_frames5.exists());
+        let _ = std::fs::remove_dir_all(&dir5);
+    }
+
+    #[test]
+    fn resumable_scan_merges_dual_roi_and_restores_alignments() {
+        use ocr_core::types::SubtitleAlignment;
+
+        let root = temp_dir("resume-dual");
+        let dir = root.join("1700000000000-000001-ep1");
+        let sec_dir = dir.join("secondary");
+        let store = TaskStore::open(&dir).unwrap();
+        let sec_roi = Roi::new(0.1, 0.05, 0.8, 0.1);
+        let primary_manifest = manifest_with(18, 40).with_dual_roi(
+            SubtitleAlignment::An1,
+            Some(sec_roi),
+            SubtitleAlignment::An9,
+        );
+        store.save_manifest(&primary_manifest).unwrap();
+        // 主框完成全部 3 批，但副框尚未生成 secondary/manifest.json → 仍应出现在可续跑列表。
+        for i in 0..3 {
+            store
+                .append_result(&valid_record(&primary_manifest, i))
+                .unwrap();
+        }
+
+        let list = read_resumable(&root);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].primary_alignment, SubtitleAlignment::An1);
+        assert_eq!(list[0].secondary_alignment, SubtitleAlignment::An9);
+        assert!(list[0].secondary_roi.is_some());
+        assert_eq!(list[0].batches_done, 3);
+        assert_eq!(list[0].batches_total, 3);
+
+        // 写入 secondary/manifest.json（2 批），完成第 0 批 → 合并为 4 / 5 批。
+        let sec_store = TaskStore::open(&sec_dir).unwrap();
+        let sec_manifest = manifest_with(18, 25);
+        sec_store.save_manifest(&sec_manifest).unwrap();
+        sec_store
+            .append_result(&valid_record(&sec_manifest, 0))
+            .unwrap();
+
+        let list = read_resumable(&root);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].batches_done, 4);
+        assert_eq!(list[0].batches_total, 5);
+        assert_eq!(list[0].frames_kept, 65);
+
+        // 副框也补齐全部批次 → 主/副均已完成，不再出现在可续跑列表。
+        sec_store
+            .append_result(&valid_record(&sec_manifest, 1))
+            .unwrap();
+        assert!(read_resumable(&root).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

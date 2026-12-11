@@ -38,6 +38,38 @@
   cursor: move;
 }
 
+/* 副框区：橙色描边；不再叠加第二层遮罩，避免画面被压黑两次。 */
+.boxSecondary {
+  z-index: 2;
+  border-color: var(--roi-secondary-stroke);
+  background: rgba(255, 149, 0, 0.06);
+  box-shadow: none;
+}
+
+.label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 4;
+  padding: 0 4px;
+  border-bottom-right-radius: var(--r-sm);
+  background: var(--roi-stroke);
+  color: var(--on-accent);
+  font-size: 10px;
+  line-height: 14px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.labelSecondary {
+  background: var(--roi-secondary-stroke);
+  color: #1d1d1f;
+}
+
+.bubbleSecondary {
+  border: 1px solid var(--roi-secondary-stroke);
+}
+
 .bubble {
   position: absolute;
   left: 50%;
@@ -77,6 +109,10 @@
   border: 1px solid var(--roi-stroke);
   border-radius: 1px;
   background: var(--handle-fill);
+}
+
+.handleSecondary::after {
+  border-color: var(--roi-secondary-stroke);
 }
 
 .handle:hover {

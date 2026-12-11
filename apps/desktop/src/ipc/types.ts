@@ -6,6 +6,19 @@ export type ExportMode = "bilingual" | "zh" | "en";
 export type Encoding = "utf8" | "utf8bom";
 export type Appearance = "system" | "light" | "dark";
 export type OutputPolicy = "video_dir" | "task_dir";
+/** ASS/SSA 字幕对齐标签：画面九宫格位置（`{\an1}`～`{\an9}`）。 */
+export type SubtitleAlignment =
+  | "an1"
+  | "an2"
+  | "an3"
+  | "an4"
+  | "an5"
+  | "an6"
+  | "an7"
+  | "an8"
+  | "an9";
+/** 计价币种。 */
+export type Currency = "CNY" | "USD";
 
 export interface IpcError {
   code: string;
@@ -81,6 +94,20 @@ export interface ApiSettings {
   disable_thinking: boolean;
   /** 合并到请求体顶层的额外字段。 */
   extra_body?: Record<string, unknown>;
+  /** 每分钟最大请求数；缺省或 0 表示不限速。 */
+  rpm?: number;
+}
+
+/** 可复用的供应商配置档：API 参数 + 独立计价。 */
+export interface ProviderProfileDto {
+  id: string;
+  name: string;
+  api: ApiSettings;
+  /** 输入 token 单价（每百万 token）。 */
+  input_cost_per_million?: number;
+  /** 输出 token 单价（每百万 token）。 */
+  output_cost_per_million?: number;
+  currency: Currency;
 }
 
 export interface RunSettings {
@@ -112,6 +139,18 @@ export interface Settings {
   auto_clean_frames: boolean;
   /** 每百万 token 的价格（元），供前端预估费用。 */
   cost_per_million_tokens?: number;
+  /** 多供应商配置档；旧配置缺省为空数组。 */
+  profiles: ProviderProfileDto[];
+  /** 当前 OCR 使用的配置档 id；命中 profiles 时以该档 API 为准。 */
+  active_ocr_profile_id?: string;
+  /** 供后续 AI 审阅复用的独立配置档 id（当前仅持久化）。 */
+  active_review_profile_id?: string;
+  /** 当前 OCR 档位的输入 token 单价（每百万 token）。 */
+  input_cost_per_million?: number;
+  /** 当前 OCR 档位的输出 token 单价（每百万 token）。 */
+  output_cost_per_million?: number;
+  /** 当前 OCR 档位的计价币种。 */
+  currency: Currency;
 }
 
 export type TaskStatus =
@@ -130,6 +169,10 @@ export interface TaskProgress {
   batches_done: number;
   batches_total: number;
   tokens: number;
+  /** 本次运行累计输入 token（分项计费）。 */
+  prompt_tokens: number;
+  /** 本次运行累计输出 token（分项计费）。 */
+  completion_tokens: number;
   resumed_from?: number;
   /** 整批失败数；进度条据此标出橙色失败段。 */
   failed_batches?: number;
@@ -148,6 +191,12 @@ export interface TaskDto {
   status: TaskStatus;
   task_dir: string;
   roi?: RoiDto;
+  /** 主框区字幕位置标签（默认 `an2`）。 */
+  primary_alignment: SubtitleAlignment;
+  /** 副框区（双层字幕场景）；存在时独立跑一套识别。 */
+  secondary_roi?: RoiDto;
+  /** 副框区字幕位置标签（默认 `an8`）。 */
+  secondary_alignment: SubtitleAlignment;
   /** 内封 PGS 字幕轨序号（0-based）；存在时任务走 PGS 直出 OCR。 */
   pgs_subtitle_index?: number;
   run: RunSettings;
@@ -197,6 +246,10 @@ export interface ProgressPayload {
   batches_done: number;
   batches_total: number;
   tokens: number;
+  /** 本次运行累计输入 token（分项计费）。 */
+  prompt_tokens: number;
+  /** 本次运行累计输出 token（分项计费）。 */
+  completion_tokens: number;
   /** 续跑首事件携带：本次开始前已完成的批次数。 */
   resumed_from?: number;
   message?: string;
@@ -238,6 +291,12 @@ export interface ResumableTaskDto {
   video_path: string;
   name: string;
   mode: OcrMode;
+  /** 主框区字幕位置标签（默认 `an2`）。 */
+  primary_alignment: SubtitleAlignment;
+  /** 副框区；旧 manifest 未持久化时为 undefined。 */
+  secondary_roi?: RoiDto;
+  /** 副框区字幕位置标签（默认 `an8`）。 */
+  secondary_alignment: SubtitleAlignment;
   /** 来自内封 PGS 直出任务时的字幕轨序号。 */
   pgs_subtitle_index?: number;
   batches_done: number;
@@ -318,6 +377,12 @@ export interface SmokeRequest {
 export interface EnqueueTasksRequest {
   paths: string[];
   roi?: RoiDto;
+  /** 主框区字幕位置标签（默认 `an2`）。 */
+  primary_alignment: SubtitleAlignment;
+  /** 副框区（双层字幕场景）；PGS 直出模式下不传。 */
+  secondary_roi?: RoiDto;
+  /** 副框区字幕位置标签（默认 `an8`）。 */
+  secondary_alignment: SubtitleAlignment;
   /** 该批视频统一使用内封 PGS 字幕轨直出 OCR（0-based）；缺省按硬字幕 ROI 提取。 */
   pgs_subtitle_index?: number;
   run: RunSettings;

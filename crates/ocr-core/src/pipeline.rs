@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::config::RunConfig;
@@ -11,11 +12,12 @@ use crate::dedup::{DedupConfig, DedupStream, FrameVerdict, GrayFrame, KeyframeCo
 use crate::error::{OcrError, Result};
 use crate::ffmpeg::{self, FfmpegTools, FramePipeSpec, FrameReader};
 use crate::srt;
+use crate::srt::AlignedSegment;
 use crate::stitch::{SpriteRow, StitchConfig};
 use crate::store::TaskStore;
 use crate::types::{
     aspect_deviation_percent, BatchRecord, DedupAction, DedupDecision, FrameEntry, Manifest,
-    Segment, SubtitleItem, VideoMeta, ASPECT_WARN_PERCENT, OCR_FAILED_MARKER,
+    Segment, SubtitleAlignment, SubtitleItem, VideoMeta, ASPECT_WARN_PERCENT, OCR_FAILED_MARKER,
 };
 use crate::vlm::{FailedRow, RecognizedSegment, RetryConfig, Usage, VlmClient};
 
@@ -24,7 +26,8 @@ use crate::vlm::{FailedRow, RecognizedSegment, RetryConfig, Usage, VlmClient};
 // ---------------------------------------------------------------------------
 
 /// 四段式流水线中的阶段（进度回调使用）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PipelineStage {
     #[default]
     Probe,
@@ -47,7 +50,7 @@ impl PipelineStage {
 }
 
 /// 结构化进度事件：阶段 2 的进度条/日志可直接消费。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProgressEvent {
     pub stage: PipelineStage,
     pub frames_extracted: u64,
@@ -56,6 +59,12 @@ pub struct ProgressEvent {
     pub batches_total: usize,
     /// 本次运行累计 token（续跑跳过的批次不计入）。
     pub tokens: u64,
+    /// 本次运行累计输入 token，供上层按输入/输出分离单价精确计费。
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    /// 本次运行累计输出 token。
+    #[serde(default)]
+    pub completion_tokens: u64,
     pub message: Option<String>,
     /// 单批事件：批号（0-based）与耗时/token/请求数，供实时日志使用。
     pub batch_index: Option<u32>,
@@ -146,6 +155,18 @@ pub struct PipelineReport {
     pub failed_batch_indices: Vec<usize>,
 }
 
+impl PipelineReport {
+    /// 累计输入 token（等价 `self.usage.prompt_tokens`）。
+    pub fn prompt_tokens(&self) -> u64 {
+        self.usage.prompt_tokens
+    }
+
+    /// 累计输出 token（等价 `self.usage.completion_tokens`）。
+    pub fn completion_tokens(&self) -> u64 {
+        self.usage.completion_tokens
+    }
+}
+
 /// 并发识别期间的共享统计。
 #[derive(Debug, Default)]
 struct RecognitionState {
@@ -166,8 +187,235 @@ pub async fn run(cfg: &RunConfig) -> Result<PipelineReport> {
 }
 
 /// 完整流水线：抽帧 → 去重 → 拼图 → 并发识别 → 断点续跑 → 后处理 → 导出。
+///
+/// 当配置了 `secondary_roi`（且非 PGS 模式）时，主/副框区分别在 `task_dir` 与
+/// `task_dir/secondary` 各跑一套完整流程，最后按时间轴合并导出。
 pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineReport> {
     cfg.validate()?;
+    let task_dir = resolve_task_dir(cfg);
+    let resuming = cfg.resume_dir.is_some();
+    let secondary_dir = task_dir.join("secondary");
+    let primary_manifest = if resuming {
+        let store = TaskStore::open(&task_dir)?;
+        if store.has_manifest() {
+            Some(store.load_manifest()?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let pgs_mode = cfg.pgs_subtitle_index.is_some()
+        || primary_manifest
+            .as_ref()
+            .is_some_and(|m| m.pgs_subtitle_index.is_some());
+    let primary_alignment = if cfg.primary_alignment != SubtitleAlignment::An2 {
+        cfg.primary_alignment
+    } else {
+        primary_manifest
+            .as_ref()
+            .map(|m| m.primary_alignment)
+            .unwrap_or(cfg.primary_alignment)
+    };
+    let secondary_alignment = if cfg.secondary_alignment != SubtitleAlignment::An8 {
+        cfg.secondary_alignment
+    } else {
+        primary_manifest
+            .as_ref()
+            .map(|m| m.secondary_alignment)
+            .unwrap_or(cfg.secondary_alignment)
+    };
+    let secondary_roi = cfg
+        .secondary_roi
+        .or_else(|| primary_manifest.as_ref().and_then(|m| m.secondary_roi));
+    let has_secondary_manifest = secondary_dir.join(crate::MANIFEST_FILE).is_file();
+    let dual = !pgs_mode && (secondary_roi.is_some() || (resuming && has_secondary_manifest));
+
+    if !dual {
+        let (report, _) = run_single(cfg, hooks, primary_alignment, true).await?;
+        return Ok(report);
+    }
+
+    let started = Instant::now();
+    // ---- 主框区 ----
+    let mut primary_cfg = cfg.clone();
+    primary_cfg.primary_alignment = primary_alignment;
+    primary_cfg.secondary_roi = secondary_roi;
+    primary_cfg.secondary_alignment = secondary_alignment;
+    primary_cfg.output = None;
+    primary_cfg.task_dir = Some(task_dir.clone());
+    let (mut report, primary_entries) =
+        run_single(&primary_cfg, hooks.clone(), primary_alignment, false).await?;
+    report.task_dir = task_dir.clone();
+    if report.cancelled {
+        return Ok(report);
+    }
+
+    // ---- 副框区：独立子目录，复用同一套抽帧/去重/拼图/识别/续跑 ----
+    let mut secondary_cfg = cfg.clone();
+    secondary_cfg.secondary_roi = None;
+    secondary_cfg.primary_alignment = secondary_alignment;
+    secondary_cfg.secondary_alignment = secondary_alignment;
+    secondary_cfg.roi = secondary_roi.or(cfg.roi);
+    secondary_cfg.output = None;
+    if resuming && has_secondary_manifest {
+        secondary_cfg.resume_dir = Some(secondary_dir.clone());
+        secondary_cfg.task_dir = None;
+    } else {
+        // 续跑时若副框尚未生成 manifest.json，改用主框持久化的视频路径 + secondary_roi 重新抽帧执行。
+        secondary_cfg.resume_dir = None;
+        secondary_cfg.task_dir = Some(secondary_dir.clone());
+        if resuming {
+            if let Some(pm) = &primary_manifest {
+                secondary_cfg.input = cfg.input.clone().or_else(|| Some(pm.video.path.clone()));
+                secondary_cfg.mode = pm.mode;
+                secondary_cfg.fps = pm.fps;
+                secondary_cfg.dedup_mode = pm.dedup_mode;
+                secondary_cfg.stitch_width = pm.stitch_width;
+                secondary_cfg.batch_size = pm.batch_size;
+            }
+        }
+    }
+
+    // 包装进度回调：副框阶段在主框已完成基数上累加，避免进度条与 Token 归零。
+    let primary_frames_extracted = report.frames_extracted;
+    let primary_frames_kept = report.frames_kept as usize;
+    let primary_batches_done = report.batches_skipped + report.batches_run;
+    let primary_batches_total = report.batches_total;
+    let primary_tokens = report.usage.total_tokens;
+    let primary_prompt_tokens = report.usage.prompt_tokens;
+    let primary_completion_tokens = report.usage.completion_tokens;
+    let primary_failed_batches = report.batch_errors;
+    let primary_failed_indices = report.failed_batch_indices.clone();
+    let secondary_hooks = PipelineHooks {
+        cancel: hooks.cancel.clone(),
+        progress: hooks.progress.as_ref().map(|cb| {
+            let cb = cb.clone();
+            let primary_failed_indices = primary_failed_indices.clone();
+            Arc::new(move |ev: &ProgressEvent| {
+                let mut merged = ev.clone();
+                merged.frames_extracted += primary_frames_extracted;
+                merged.frames_kept += primary_frames_kept;
+                merged.batches_done += primary_batches_done;
+                merged.batches_total += primary_batches_total;
+                merged.tokens += primary_tokens;
+                merged.prompt_tokens += primary_prompt_tokens;
+                merged.completion_tokens += primary_completion_tokens;
+                merged.failed_batches += primary_failed_batches;
+                if !primary_failed_indices.is_empty() || !ev.failed_batch_indices.is_empty() {
+                    let mut indices = primary_failed_indices.clone();
+                    indices.extend(
+                        ev.failed_batch_indices
+                            .iter()
+                            .map(|i| i + primary_batches_total),
+                    );
+                    indices.sort_unstable();
+                    merged.failed_batch_indices = indices;
+                }
+                if let Some(idx) = ev.batch_index {
+                    merged.batch_index = Some(idx + primary_batches_total as u32);
+                }
+                cb(&merged);
+            }) as ProgressCallback
+        }),
+    };
+
+    let (secondary_report, secondary_entries) =
+        run_single(&secondary_cfg, secondary_hooks, secondary_alignment, false).await?;
+
+    // ---- 合并统计（帧数 / 批次 / Token / 请求） ----
+    let primary_batches = report.batches_total;
+    report.frames_extracted += secondary_report.frames_extracted;
+    report.frames_kept += secondary_report.frames_kept;
+    report.batches_total += secondary_report.batches_total;
+    report.batches_skipped += secondary_report.batches_skipped;
+    report.batches_run += secondary_report.batches_run;
+    report.requests += secondary_report.requests;
+    report.usage.prompt_tokens += secondary_report.usage.prompt_tokens;
+    report.usage.completion_tokens += secondary_report.usage.completion_tokens;
+    report.usage.total_tokens += secondary_report.usage.total_tokens;
+    report.failed_rows += secondary_report.failed_rows;
+    report.items_parsed += secondary_report.items_parsed;
+    report.batch_errors += secondary_report.batch_errors;
+    report.failed_batch_indices.extend(
+        secondary_report
+            .failed_batch_indices
+            .iter()
+            .map(|i| i + primary_batches),
+    );
+    report.failed_batch_indices.sort_unstable();
+    report.stages.probe += secondary_report.stages.probe;
+    report.stages.extract += secondary_report.stages.extract;
+    report.stages.recognize += secondary_report.stages.recognize;
+    report.stages.export += secondary_report.stages.export;
+    report.cancelled = secondary_report.cancelled;
+
+    if report.cancelled {
+        report.total = started.elapsed();
+        hooks.emit(ProgressEvent {
+            stage: PipelineStage::Recognize,
+            frames_extracted: report.frames_extracted,
+            frames_kept: report.frames_kept as usize,
+            batches_done: report.batches_skipped + report.batches_run,
+            batches_total: report.batches_total,
+            tokens: report.usage.total_tokens,
+            prompt_tokens: report.usage.prompt_tokens,
+            completion_tokens: report.usage.completion_tokens,
+            message: Some("收到取消信号，已保留主/副框区完成批次".into()),
+            failed_batches: report.batch_errors,
+            failed_batch_indices: report.failed_batch_indices.clone(),
+            ..Default::default()
+        });
+        return Ok(report);
+    }
+
+    // ---- 合并主/副框区条目：按 (start_ms, end_ms) 排序并重新编号 ----
+    let started_export = Instant::now();
+    let mut entries = primary_entries;
+    entries.extend(secondary_entries);
+    srt::sort_aligned(&mut entries);
+    let output = resolve_output_path(cfg, &task_dir);
+    let text = srt::render_srt_aligned(&entries, cfg.export);
+    {
+        let out = output.clone();
+        let entries = entries.clone();
+        let export = cfg.export;
+        let encoding = cfg.encoding;
+        tokio::task::spawn_blocking(move || {
+            srt::write_srt_aligned(&out, &entries, export, encoding)
+        })
+        .await
+        .map_err(|e| OcrError::Store(format!("导出任务异常：{e}")))??;
+    }
+    report.stages.export += started_export.elapsed();
+    report.segments_exported = text.matches(" --> ").count();
+    report.output = Some(output.clone());
+    report.task_dir = task_dir.clone();
+    report.total = started.elapsed();
+    hooks.emit(ProgressEvent {
+        stage: PipelineStage::Done,
+        frames_extracted: report.frames_extracted,
+        frames_kept: report.frames_kept as usize,
+        batches_done: report.batches_skipped + report.batches_run,
+        batches_total: report.batches_total,
+        tokens: report.usage.total_tokens,
+        prompt_tokens: report.usage.prompt_tokens,
+        completion_tokens: report.usage.completion_tokens,
+        failed_batches: report.batch_errors,
+        failed_batch_indices: report.failed_batch_indices.clone(),
+        message: Some(format!("已导出（主+副框区）{}", output.display())),
+        ..Default::default()
+    });
+    Ok(report)
+}
+
+/// 单框区完整流程；`final_export` 为 false 时只返回条目，由双框区调度统一导出。
+async fn run_single(
+    cfg: &RunConfig,
+    hooks: PipelineHooks,
+    alignment: SubtitleAlignment,
+    final_export: bool,
+) -> Result<(PipelineReport, Vec<AlignedSegment>)> {
     let started = Instant::now();
     let task_dir = resolve_task_dir(cfg);
     let store = TaskStore::open(&task_dir)?;
@@ -274,7 +522,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             report.frames_extracted = extraction.frames_extracted;
             report.stages = stages;
             report.total = started.elapsed();
-            return Ok(report);
+            return Ok((report, Vec::new()));
         }
 
         if extraction.frames.is_empty() {
@@ -294,7 +542,16 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             cfg.batch_size,
             extraction.frames,
         )
-        .with_pgs_subtitle_index(cfg.pgs_subtitle_index);
+        .with_pgs_subtitle_index(cfg.pgs_subtitle_index)
+        .with_dual_roi(
+            cfg.primary_alignment,
+            if cfg.pgs_subtitle_index.is_some() {
+                None
+            } else {
+                cfg.secondary_roi
+            },
+            cfg.secondary_alignment,
+        );
         store.save_manifest(&manifest)?;
         report.frames_extracted = extraction.frames_extracted;
         let extract_message = if let Some(index) = cfg.pgs_subtitle_index {
@@ -415,15 +672,20 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         let mut join = tokio::task::JoinSet::new();
 
         for (batch_index, chunk) in pending {
-            let permit = semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| OcrError::Store("并发信号量已关闭".into()))?;
-            if hooks.cancelled() {
-                drop(permit);
+            let permit = loop {
+                if hooks.cancelled() {
+                    break None;
+                }
+                tokio::select! {
+                    res = semaphore.clone().acquire_owned() => {
+                        break Some(res.map_err(|_| OcrError::Store("并发信号量已关闭".into()))?);
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            };
+            let Some(permit) = permit else {
                 break;
-            }
+            };
             let client = client
                 .clone()
                 .ok_or_else(|| OcrError::Config("缺少 API 客户端".into()))?;
@@ -446,6 +708,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                 {
                     return (batch_index, Ok::<_, String>(None));
                 }
+                let cancel_for_vlm = cancel.clone();
                 let result: std::result::Result<Option<BatchRecord>, OcrError> = async {
                     let rows: Vec<SpriteRow> = chunk
                         .iter()
@@ -453,7 +716,18 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                         .collect();
                     let first_id = chunk.first().map(|f| f.id).unwrap_or(1);
                     let last_id = chunk.last().map(|f| f.id).unwrap_or(first_id);
-                    let outcome = client.recognize_batch(&rows, mode).await?;
+                    let outcome = match client
+                        .recognize_batch_with_cancel(&rows, mode, move || {
+                            cancel_for_vlm
+                                .as_ref()
+                                .is_some_and(|f| f.load(Ordering::Relaxed))
+                        })
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(OcrError::Cancelled) => return Ok(None),
+                        Err(err) => return Err(err),
+                    };
                     let record = batch_record_from_outcome(
                         batch_index,
                         first_id,
@@ -472,7 +746,14 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                             .await
                             .map_err(|e| OcrError::Store(format!("写结果任务异常：{e}")))??;
                     }
-                    let (done, total_tokens, failed_batches, failed_indices) = {
+                    let (
+                        done,
+                        total_tokens,
+                        prompt_tokens,
+                        completion_tokens,
+                        failed_batches,
+                        failed_indices,
+                    ) = {
                         let mut state = accumulated.lock().await;
                         state.done += 1;
                         state.usage.prompt_tokens += outcome.usage.prompt_tokens;
@@ -482,6 +763,8 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                         (
                             state.done,
                             state.usage.total_tokens,
+                            state.usage.prompt_tokens,
+                            state.usage.completion_tokens,
                             state.batch_errors,
                             state.failed_batch_indices.clone(),
                         )
@@ -494,6 +777,8 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                             batches_done: done,
                             batches_total: total,
                             tokens: total_tokens,
+                            prompt_tokens,
+                            completion_tokens,
                             message: Some(format!(
                                 "批次 #{} 完成：{} 行，{} token，耗时 {} ms",
                                 batch_index + 1,
@@ -521,7 +806,14 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                         error = %err,
                         "批次失败，已跳过并继续后续批次"
                     );
-                    let (done, total_tokens, failed_batches, failed_indices) = {
+                    let (
+                        done,
+                        total_tokens,
+                        prompt_tokens,
+                        completion_tokens,
+                        failed_batches,
+                        failed_indices,
+                    ) = {
                         let mut state = accumulated.lock().await;
                         state.batch_errors += 1;
                         state.failed_batch_indices.push(batch_index as usize);
@@ -529,6 +821,8 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                         (
                             state.done,
                             state.usage.total_tokens,
+                            state.usage.prompt_tokens,
+                            state.usage.completion_tokens,
                             state.batch_errors,
                             state.failed_batch_indices.clone(),
                         )
@@ -541,6 +835,8 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                             batches_done: done,
                             batches_total: total,
                             tokens: total_tokens,
+                            prompt_tokens,
+                            completion_tokens,
                             message: Some(format!("批次 #{} 失败：{err}", batch_index + 1)),
                             batch_index: Some(batch_index),
                             batch_requests: None,
@@ -599,16 +895,18 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             batches_done: records.len(),
             batches_total: total_batches,
             tokens: report.usage.total_tokens,
+            prompt_tokens: report.usage.prompt_tokens,
+            completion_tokens: report.usage.completion_tokens,
             message: Some("收到取消信号，已保留完成批次".into()),
             failed_batches: report.batch_errors,
             failed_batch_indices: report.failed_batch_indices.clone(),
             decoder: resolved_decoder.clone(),
             ..Default::default()
         });
-        return Ok(report);
+        return Ok((report, Vec::new()));
     }
 
-    // ---- 阶段四：合并 → <300ms 归并 → SRT 导出 ----
+    // ---- 阶段四：合并 → <300ms 归并 → 位置标签 → SRT 导出 ----
     let started_export = Instant::now();
     let raw_segments = build_segments(&frames, &records, &mut report);
     // 先按导出模式投影/过滤空条目，再做 <300ms 合并，条数按实际导出计算。
@@ -617,40 +915,50 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     if !pgs_mode {
         srt::merge_adjacent(&mut segments);
     }
-    let body = srt::render_srt(&segments, cfg.export);
+    let entries = srt::with_alignment(segments, alignment);
+    let body = srt::render_srt_aligned(&entries, cfg.export);
     report.segments_exported = body.matches(" --> ").count();
 
-    let output = cfg
-        .output_path()
-        .unwrap_or_else(|| manifest.video.path.with_extension("srt"));
-    {
-        let out = output.clone();
-        let segs = segments.clone();
-        let export = cfg.export;
-        let encoding = cfg.encoding;
-        tokio::task::spawn_blocking(move || srt::write_srt(&out, &segs, export, encoding))
+    if final_export {
+        let output = cfg
+            .output_path()
+            .unwrap_or_else(|| manifest.video.path.with_extension("srt"));
+        {
+            let out = output.clone();
+            let entries = entries.clone();
+            let export = cfg.export;
+            let encoding = cfg.encoding;
+            tokio::task::spawn_blocking(move || {
+                srt::write_srt_aligned(&out, &entries, export, encoding)
+            })
             .await
             .map_err(|e| OcrError::Store(format!("导出任务异常：{e}")))??;
+        }
+        report.output = Some(output.clone());
+        report.stages = stages;
+        report.total = started.elapsed();
+        hooks.emit(ProgressEvent {
+            stage: PipelineStage::Done,
+            frames_extracted: report.frames_extracted,
+            frames_kept: frames.len(),
+            batches_done: records.len(),
+            batches_total: total_batches,
+            tokens: report.usage.total_tokens,
+            prompt_tokens: report.usage.prompt_tokens,
+            completion_tokens: report.usage.completion_tokens,
+            failed_batches: report.batch_errors,
+            failed_batch_indices: report.failed_batch_indices.clone(),
+            decoder: resolved_decoder.clone(),
+            message: Some(format!("已导出 {}", output.display())),
+            ..Default::default()
+        });
+    } else {
+        report.output = None;
     }
     stages.export = started_export.elapsed();
-    report.output = Some(output.clone());
-
     report.stages = stages;
     report.total = started.elapsed();
-    hooks.emit(ProgressEvent {
-        stage: PipelineStage::Done,
-        frames_extracted: report.frames_extracted,
-        frames_kept: frames.len(),
-        batches_done: records.len(),
-        batches_total: total_batches,
-        tokens: report.usage.total_tokens,
-        failed_batches: report.batch_errors,
-        failed_batch_indices: report.failed_batch_indices.clone(),
-        decoder: resolved_decoder.clone(),
-        message: Some(format!("已导出 {}", output.display())),
-        ..Default::default()
-    });
-    Ok(report)
+    Ok((report, entries))
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,6 +1363,22 @@ pub fn resolve_task_dir(cfg: &RunConfig) -> PathBuf {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     PathBuf::from("tasks").join(format!("{stem}-{stamp}"))
+}
+
+/// 解析最终 SRT 输出路径：显式 `--output` 优先，其次视频同名 `.srt`，
+/// 续跑且未提供输入时回退到任务目录内的 `output.srt`。
+fn resolve_output_path(cfg: &RunConfig, task_dir: &Path) -> PathBuf {
+    if let Some(path) = cfg.output.clone() {
+        return path;
+    }
+    if let Some(input) = &cfg.input {
+        return input.with_extension("srt");
+    }
+    TaskStore::open(task_dir)
+        .ok()
+        .and_then(|store| store.load_manifest().ok())
+        .map(|manifest| manifest.video.path.with_extension("srt"))
+        .unwrap_or_else(|| task_dir.join("output.srt"))
 }
 
 pub fn plan_batch_count(frames: &[FrameEntry], batch_size: u32) -> usize {
@@ -1719,6 +2043,375 @@ mod tests {
         assert_eq!(failed_ev.failed_batch_indices.len(), 1);
         assert_eq!(report.batch_errors, 1);
         assert_eq!(report.usage.total_tokens, 480);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dual_roi_resume_accumulates_progress_and_handles_missing_secondary_manifest() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir =
+            std::env::temp_dir().join(format!("ocr-pipeline-dual-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let primary_frames_dir = dir.join("frames");
+        let secondary_dir = dir.join("secondary");
+        let secondary_frames_dir = secondary_dir.join("frames");
+        std::fs::create_dir_all(&primary_frames_dir).unwrap();
+        std::fs::create_dir_all(&secondary_frames_dir).unwrap();
+
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        let make_frames = |base_dir: &Path, count: u32, offset_ms: u64| -> Vec<FrameEntry> {
+            (1..=count)
+                .map(|id| {
+                    let rel = PathBuf::from(format!("frames/{id:06}.jpg"));
+                    img.save(base_dir.join(&rel)).unwrap();
+                    FrameEntry {
+                        id,
+                        start_ms: offset_ms + id as u64 * 1000,
+                        end_ms: offset_ms + id as u64 * 1000 + 500,
+                        image: rel,
+                    }
+                })
+                .collect()
+        };
+
+        let video_meta = VideoMeta {
+            path: dir.join("dummy.mp4"),
+            width: 320,
+            height: 240,
+            duration_ms: 10_000,
+            fps: 24.0,
+            bit_depth: None,
+            codec: None,
+            pix_fmt: None,
+            subtitle_streams: Vec::new(),
+        };
+
+        // 1) 主框 manifest 持久化双框配置（2 批），且已完成第 1 批；副框 manifest 已存在（1 批未完成）。
+        let primary_store = TaskStore::open(&dir).unwrap();
+        let primary_manifest = Manifest::new(
+            video_meta.clone(),
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            1,
+            make_frames(&dir, 2, 0),
+        )
+        .with_dual_roi(
+            SubtitleAlignment::An1,
+            Some(Roi::new(0.1, 0.05, 0.8, 0.1)),
+            SubtitleAlignment::An9,
+        );
+        primary_store.save_manifest(&primary_manifest).unwrap();
+        primary_store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "主旧".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        let secondary_store = TaskStore::open(&secondary_dir).unwrap();
+        let secondary_manifest = Manifest::new(
+            video_meta.clone(),
+            Roi::new(0.1, 0.05, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            1,
+            make_frames(&secondary_dir, 1, 5000),
+        );
+        secondary_store.save_manifest(&secondary_manifest).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let headers_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < headers_end + len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let content = serde_json::json!({
+                        "items": [{ "id": 1, "zh": "识别", "en": "ok" }]
+                    })
+                    .to_string();
+                    let payload = serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": content } }],
+                        "usage": { "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<ProgressEvent>::new()));
+        let events_cb = events.clone();
+        let hooks = PipelineHooks::default().with_progress(move |ev| {
+            events_cb.lock().unwrap().push(ev.clone());
+        });
+
+        // 续跑配置不显式传 secondary_roi / alignment，应从主框 manifest.json 自动恢复。
+        let cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(dir.join("out.srt")),
+            api: crate::config::ApiConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-vl".into(),
+                concurrency: 3,
+                timeout_secs: 5,
+                json_object: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let report = run_with(&cfg, hooks).await.expect("双框续跑应成功");
+        server.abort();
+
+        assert_eq!(report.batches_total, 3);
+        assert_eq!(report.batches_skipped, 1);
+        assert_eq!(report.batches_run, 2);
+        assert_eq!(report.usage.total_tokens, 240);
+        assert_eq!(report.usage.prompt_tokens, 200);
+        assert_eq!(report.usage.completion_tokens, 40);
+
+        let srt = std::fs::read_to_string(dir.join("out.srt")).unwrap();
+        assert!(srt.contains("{\\an1}主旧"), "主框位置标签应恢复：{srt}");
+        assert!(srt.contains("{\\an9}识别"), "副框位置标签应恢复：{srt}");
+
+        // 副框阶段所有进度事件必须在主框已完成基数上累加，绝不归零。
+        {
+            let captured = events.lock().unwrap();
+            let after_primary = captured
+                .iter()
+                .skip_while(|e| e.batches_total == 2)
+                .collect::<Vec<_>>();
+            assert!(!after_primary.is_empty());
+            for ev in &after_primary {
+                assert!(
+                    ev.batches_done >= 2 && ev.batches_total >= 2,
+                    "副框进度不应归零：{ev:?}"
+                );
+                assert!(
+                    ev.tokens >= 120 && ev.prompt_tokens >= 100 && ev.completion_tokens >= 20,
+                    "副框 Token 不应归零：{ev:?}"
+                );
+            }
+        }
+
+        // 2) 当 secondary/manifest.json 缺失时，绝不应报「缺少 manifest.json」，应沿用主框 video.path + secondary_roi 走重抽帧路径。
+        std::fs::remove_file(secondary_dir.join(crate::MANIFEST_FILE)).unwrap();
+        // 故意不提供真实视频，验证不会报错为「续跑目录缺少 manifest.json」，而是进入视频探针/抽帧流程。
+        let err = run_with(&cfg, PipelineHooks::default()).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("续跑目录缺少 manifest.json"),
+            "缺失副框 manifest 时不应按续跑缺文件报错，实际：{msg}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn low_rpm_pipeline_cancellation_stops_without_marking_batch_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir =
+            std::env::temp_dir().join(format!("ocr-pipeline-rpm-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let frames_dir = dir.join("frames");
+        std::fs::create_dir_all(&frames_dir).unwrap();
+
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        let mut frames = Vec::new();
+        for id in 1..=4u32 {
+            let rel = PathBuf::from(format!("frames/{id:06}.jpg"));
+            img.save(dir.join(&rel)).unwrap();
+            frames.push(FrameEntry {
+                id,
+                start_ms: id as u64 * 1000,
+                end_ms: id as u64 * 1000 + 500,
+                image: rel,
+            });
+        }
+        let store = TaskStore::open(&dir).unwrap();
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mp4"),
+                width: 320,
+                height: 240,
+                duration_ms: 5000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            1,
+            frames,
+        );
+        store.save_manifest(&manifest).unwrap();
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_srv = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let headers_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < headers_end + len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let content = serde_json::json!({
+                        "items": [{ "id": 1, "zh": "第一批", "en": "one" }]
+                    })
+                    .to_string();
+                    let payload = serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": content } }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = cancel.clone();
+        let hooks = PipelineHooks::default()
+            .with_cancel(cancel)
+            .with_progress(move |ev| {
+                if ev.stage == PipelineStage::Recognize && ev.batches_done >= 1 {
+                    cancel_cb.store(true, Ordering::Relaxed);
+                }
+            });
+
+        let cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(dir.join("out.srt")),
+            api: crate::config::ApiConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-vl".into(),
+                concurrency: 4,
+                timeout_secs: 5,
+                json_object: true,
+                rpm: Some(1), // 60s 间隔
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let started = Instant::now();
+        let report = run_with(&cfg, hooks).await.expect("低 RPM 取消不应报错");
+        server.abort();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "取消耗时过长：{:?}",
+            started.elapsed()
+        );
+        assert!(report.cancelled);
+        assert_eq!(report.batch_errors, 0, "取消不得被记为批次失败");
+        assert!(report.failed_batch_indices.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "取消后不得继续发包");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

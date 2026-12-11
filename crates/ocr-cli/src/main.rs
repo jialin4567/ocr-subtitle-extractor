@@ -60,6 +60,10 @@ fn merge_api(args: &ApiArgs) -> Result<ApiConfig> {
     if args.allow_thinking {
         api.disable_thinking = false;
     }
+    if let Some(v) = args.rpm {
+        // 0 与省略语义一致：不限速。
+        api.rpm = (v > 0).then_some(v);
+    }
     if let Some(raw) = args
         .extra_body
         .as_deref()
@@ -84,6 +88,9 @@ fn cmd_run(
     let mut cfg = RunConfig {
         input: args.input,
         roi: args.roi,
+        primary_alignment: args.primary_alignment,
+        secondary_roi: args.secondary_roi,
+        secondary_alignment: args.secondary_alignment,
         mode: args.mode,
         fps: args.fps,
         dedup_mode: args.dedup_mode,

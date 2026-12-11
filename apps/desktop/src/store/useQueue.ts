@@ -7,6 +7,7 @@ import type {
   ResumableTaskDto,
   RoiDto,
   RunSettings,
+  SubtitleAlignment,
   TaskDto,
   TaskProgress,
   TaskStatus,
@@ -16,6 +17,17 @@ import { useSettings } from "./useSettings";
 function errorText(err: unknown): string {
   const e = err as { message?: string; hint?: string };
   return e?.hint ? `${e.message ?? "操作失败"}（${e.hint}）` : String(e?.message ?? err);
+}
+
+export interface StartTaskOptions {
+  /** 该批视频统一使用内封 PGS 字幕轨直出 OCR（0-based）。 */
+  pgsSubtitleIndex?: number;
+  /** 主框区字幕位置标签；缺省 an2。 */
+  primaryAlignment?: SubtitleAlignment;
+  /** 副框区；PGS 直出模式下会被忽略。 */
+  secondaryRoi?: RoiDto;
+  /** 副框区字幕位置标签；缺省 an8。 */
+  secondaryAlignment?: SubtitleAlignment;
 }
 
 interface QueueState {
@@ -34,7 +46,7 @@ interface QueueState {
     roi: RoiDto | undefined,
     run: RunSettings,
     exp: ExportSettings,
-    pgsSubtitleIndex?: number,
+    options?: StartTaskOptions,
   ) => Promise<void>;
   pause: (taskId: string) => Promise<void>;
   resume: (taskId: string) => Promise<void>;
@@ -82,19 +94,24 @@ export const useQueue = create<QueueState>((set, get) => ({
     }
   },
   select: (taskId) => set({ selectedId: taskId }),
-  start: async (paths, roi, run, exp, pgsSubtitleIndex) => {
+  start: async (paths, roi, run, exp, options) => {
     set({ busy: true, error: undefined });
     try {
       // 保证后端流水线读到最新设置（防抖可能尚未落盘）。
       await useSettings.getState().flushSave();
+      const pgsIndex = options?.pgsSubtitleIndex;
       const created = await ipc.startTask({
         paths,
         roi,
+        primary_alignment: options?.primaryAlignment ?? "an2",
+        secondary_alignment: options?.secondaryAlignment ?? "an8",
         run,
         export: exp,
-        ...(pgsSubtitleIndex !== undefined
-          ? { pgs_subtitle_index: pgsSubtitleIndex }
+        // PGS 直出不做 ROI 裁切，副框区一律不传。
+        ...(pgsIndex === undefined && options?.secondaryRoi
+          ? { secondary_roi: options.secondaryRoi }
           : {}),
+        ...(pgsIndex !== undefined ? { pgs_subtitle_index: pgsIndex } : {}),
       });
       set((s) => ({ tasks: created.reduce(upsert, s.tasks), busy: false }));
     } catch (err) {

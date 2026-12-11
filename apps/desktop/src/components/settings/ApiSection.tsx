@@ -1,16 +1,17 @@
-import { useState } from "react";
+import { useEffect, useState, type ChangeEvent } from "react";
 import { Copy, Eye, EyeOff } from "lucide-react";
 
 import { copyText } from "../../lib/clipboard";
 import { maskKey } from "../../lib/mask";
 import { formatExtraBody, firstMissingApiField, parseExtraBody, validateApi } from "../../lib/settings";
 import { testConnection } from "../../ipc/commands";
-import type { IpcError } from "../../ipc/types";
+import type { Currency, IpcError } from "../../ipc/types";
 import { useProject } from "../../store/useProject";
 import { useSettings } from "../../store/useSettings";
 import { toast } from "../../store/useToast";
 import { Button } from "../ui/Button";
 import { Field } from "../ui/Field";
+import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";
 import styles from "./settings.module.css";
 
@@ -20,30 +21,84 @@ interface TestState {
   details?: string;
 }
 
+function costValue(event: ChangeEvent<HTMLInputElement>): number | undefined {
+  const raw = event.target.value.trim();
+  if (!raw) return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 export function ApiSection() {
-  const api = useSettings((s) => s.settings.api);
-  const mode = useSettings((s) => s.settings.run.mode);
-  const cost = useSettings((s) => s.settings.cost_per_million_tokens);
+  const settings = useSettings((s) => s.settings);
+  const api = settings.api;
+  const profiles = settings.profiles;
+  const currency = settings.currency;
+  const combinedCost = settings.cost_per_million_tokens;
+  const activeProfile = profiles.find((p) => p.id === settings.active_ocr_profile_id);
+  const mode = settings.run.mode;
   const setApi = useSettings((s) => s.setApi);
+  const setInputCost = useSettings((s) => s.setInputCost);
+  const setOutputCost = useSettings((s) => s.setOutputCost);
+  const setCurrency = useSettings((s) => s.setCurrency);
   const setCostPerMillionTokens = useSettings((s) => s.setCostPerMillionTokens);
+  const addProfile = useSettings((s) => s.addProfile);
+  const renameProfile = useSettings((s) => s.renameProfile);
+  const removeProfile = useSettings((s) => s.removeProfile);
+  const setActiveOcrProfileId = useSettings((s) => s.setActiveOcrProfileId);
+  const setActiveReviewProfileId = useSettings((s) => s.setActiveReviewProfileId);
   const preview = useProject((s) => s.preview);
   const [showKey, setShowKey] = useState(false);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<TestState | null>(null);
-  const [extraBody, setExtraBody] = useState(() => formatExtraBody(api.extra_body));
+  const activeProfileId = settings.active_ocr_profile_id;
+  const serializedExtraBody = formatExtraBody(api.extra_body);
+  const [extraBodyDraft, setExtraBodyDraft] = useState<{
+    profileId: string | undefined;
+    text: string;
+  }>(() => ({
+    profileId: activeProfileId,
+    text: serializedExtraBody,
+  }));
   const [extraBodyError, setExtraBodyError] = useState<string | undefined>();
+
+  useEffect(() => {
+    setExtraBodyDraft({
+      profileId: activeProfileId,
+      text: serializedExtraBody,
+    });
+    setExtraBodyError(undefined);
+  }, [activeProfileId, serializedExtraBody]);
 
   const errors = validateApi(api);
 
+  const profileOptions = [
+    {
+      value: "",
+      label: profiles.length > 0 ? "不使用配置档（手动 API）" : "默认（手动 API）",
+    },
+    ...profiles.map((profile) => ({ value: profile.id, label: profile.name || profile.id })),
+  ];
+
   const commitExtraBody = () => {
-    const parsed = parseExtraBody(extraBody);
+    // 失焦提交前校验草稿绑定的档位 ID 与当前活跃档位一致，防止切换档位时串写旧档草稿。
+    const currentProfileId = useSettings.getState().settings.active_ocr_profile_id;
+    if (
+      extraBodyDraft.profileId !== activeProfileId ||
+      extraBodyDraft.profileId !== currentProfileId
+    ) {
+      return;
+    }
+    const parsed = parseExtraBody(extraBodyDraft.text);
     if (parsed.error) {
       setExtraBodyError(parsed.error);
       return;
     }
     setExtraBodyError(undefined);
     // 保存前统一格式；留空时把字段置为 undefined。
-    setExtraBody(formatExtraBody(parsed.value));
+    setExtraBodyDraft({
+      profileId: activeProfileId,
+      text: formatExtraBody(parsed.value),
+    });
     setApi({ extra_body: parsed.value });
   };
 
@@ -90,6 +145,69 @@ export function ApiSection() {
 
   return (
     <>
+      <div className={styles.stack}>
+        <span className={styles.rowLabel}>供应商配置档</span>
+        <div className={styles.controlRow}>
+          <Select
+            aria-label="供应商配置档"
+            className={styles.grow}
+            value={settings.active_ocr_profile_id ?? ""}
+            options={profileOptions}
+            onChange={(event) => setActiveOcrProfileId(event.target.value || undefined)}
+          />
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              addProfile();
+              toast.success(
+                "已新增配置档",
+                profiles.length === 0 ? "当前 OCR 已切换到新档位" : undefined,
+              );
+            }}
+          >
+            新增配置档
+          </Button>
+        </div>
+        {activeProfile && (
+          <div className={styles.controlRow}>
+            <input
+              aria-label="配置档名称"
+              className={styles.profileName}
+              value={activeProfile.name}
+              placeholder="配置档名称"
+              spellCheck={false}
+              onChange={(event) => renameProfile(activeProfile.id, event.target.value)}
+            />
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={() => {
+                removeProfile(activeProfile.id);
+                toast.info("已删除配置档", "当前 API 保留为手动配置");
+              }}
+            >
+              删除
+            </Button>
+          </div>
+        )}
+        <div className={styles.stack}>
+          <span className={styles.rowLabel}>
+            AI 审阅默认档
+            <span className={styles.rowHint}> · 供后续审阅工作台复用</span>
+          </span>
+          <Select
+            aria-label="AI 审阅默认档"
+            value={settings.active_review_profile_id ?? ""}
+            options={[{ value: "", label: "未设置" }, ...profileOptions.slice(1)]}
+            onChange={(event) => setActiveReviewProfileId(event.target.value || undefined)}
+          />
+        </div>
+        <p className={styles.note}>
+          配置档保存独立的 API 与单价；切换档位会同步下方 API 与计价字段。
+        </p>
+      </div>
+
       <Field
         label="Base URL"
         htmlFor="settings-base_url"
@@ -154,6 +272,31 @@ export function ApiSection() {
         </div>
       </Field>
 
+      <Field
+        label="每分钟最大请求数（RPM）"
+        htmlFor="settings-rpm"
+        hint="留空或 0 表示不限速；用于避免中转站限流。"
+      >
+        <input
+          id="settings-rpm"
+          className={styles.number}
+          type="number"
+          min={0}
+          step={1}
+          placeholder="不限"
+          value={api.rpm ?? ""}
+          onChange={(event) => {
+            const raw = event.target.value.trim();
+            if (!raw) {
+              setApi({ rpm: undefined });
+              return;
+            }
+            const value = Number(raw);
+            if (Number.isInteger(value) && value >= 0) setApi({ rpm: value });
+          }}
+        />
+      </Field>
+
       <div className={styles.row}>
         <span className={styles.rowLabel}>
           使用 JSON 模式
@@ -190,41 +333,80 @@ export function ApiSection() {
         <textarea
           id="settings-extra-body"
           className={styles.textarea}
-          value={extraBody}
+          value={extraBodyDraft.text}
           placeholder='{"enable_thinking": false}'
           spellCheck={false}
           onChange={(event) => {
-            setExtraBody(event.target.value);
+            setExtraBodyDraft({
+              profileId: activeProfileId,
+              text: event.target.value,
+            });
             if (extraBodyError) setExtraBodyError(undefined);
           }}
           onBlur={commitExtraBody}
         />
       </Field>
 
-      <Field
-        label="每百万 Token 单价（元）"
-        htmlFor="settings-cost"
-        hint="留空不显示费用；填写后任务队列会自动估算花费"
-      >
-        <input
-          id="settings-cost"
-          className={styles.number}
-          type="number"
-          min={0}
-          step={0.1}
-          placeholder="例如 2"
-          value={cost ?? ""}
-          onChange={(event) => {
-            const raw = event.target.value.trim();
-            if (!raw) {
-              setCostPerMillionTokens(undefined);
-              return;
-            }
-            const value = Number(raw);
-            if (Number.isFinite(value) && value >= 0) setCostPerMillionTokens(value);
-          }}
-        />
-      </Field>
+      <div className={styles.stack}>
+        <span className={styles.rowLabel}>
+          费用单价（每百万 Token）
+          <span className={styles.rowHint}> · 输入/输出分开计价</span>
+        </span>
+        <div className={styles.controlRow}>
+          <span className={styles.rowHint}>输入</span>
+          <input
+            aria-label="输入单价（每百万 Token）"
+            className={styles.number}
+            type="number"
+            min={0}
+            step={0.01}
+            placeholder="例如 2"
+            value={settings.input_cost_per_million ?? ""}
+            onChange={(event) => setInputCost(costValue(event))}
+          />
+          <span className={styles.rowHint}>输出</span>
+          <input
+            aria-label="输出单价（每百万 Token）"
+            className={styles.number}
+            type="number"
+            min={0}
+            step={0.01}
+            placeholder="例如 8"
+            value={settings.output_cost_per_million ?? ""}
+            onChange={(event) => setOutputCost(costValue(event))}
+          />
+        </div>
+        <div className={styles.controlRow}>
+          <span className={styles.rowHint}>币种</span>
+          <Select
+            aria-label="计价币种"
+            value={currency}
+            options={[
+              { value: "CNY", label: "CNY ¥" },
+              { value: "USD", label: "USD $" },
+            ]}
+            onChange={(event) => setCurrency(event.target.value as Currency)}
+          />
+        </div>
+        {combinedCost !== undefined && (
+          <div className={styles.controlRow}>
+            <span className={styles.rowHint}>旧版统一单价（兜底）</span>
+            <span className={styles.mono}>
+              {combinedCost} / 百万 Token
+            </span>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setCostPerMillionTokens(undefined)}
+            >
+              清除
+            </Button>
+          </div>
+        )}
+        <p className={styles.note}>
+          留空不显示费用预估；未填分项单价时回退旧版统一单价。
+        </p>
+      </div>
 
       <div className={styles.inline}>
         <Button size="sm" variant="secondary" loading={testing} onClick={() => void runTest()}>

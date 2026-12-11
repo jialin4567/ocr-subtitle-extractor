@@ -12,6 +12,8 @@ function task(patch: Partial<TaskDto> & { status?: TaskStatus } = {}): TaskDto {
     name: "movie.mkv",
     status: "waiting",
     task_dir: "/tasks/movie-1700000000000",
+    primary_alignment: "an2",
+    secondary_alignment: "an8",
     run: DEFAULT_SETTINGS.run,
     export: DEFAULT_SETTINGS.export,
     progress: {
@@ -20,6 +22,8 @@ function task(patch: Partial<TaskDto> & { status?: TaskStatus } = {}): TaskDto {
       batches_done: 0,
       batches_total: 18,
       tokens: 0,
+      prompt_tokens: 0,
+      completion_tokens: 0,
     },
     resumable: false,
     ...patch,
@@ -46,6 +50,8 @@ describe("TaskRow", () => {
             batches_done: 2,
             batches_total: 18,
             tokens: 150_000,
+            prompt_tokens: 0,
+            completion_tokens: 0,
             model: "qwen-vl-max",
             decoder: "cuda",
           },
@@ -56,7 +62,66 @@ describe("TaskRow", () => {
     expect(screen.getByText("已采样 120 帧")).toBeInTheDocument();
     expect(screen.getByText("qwen-vl-max")).toBeInTheDocument();
     expect(screen.getByText("cuda")).toBeInTheDocument();
-    expect(screen.getByText("≈ ¥1.50")).toBeInTheDocument();
+    expect(screen.getByText("约 ¥1.50")).toBeInTheDocument();
+  });
+
+  it("任务完成时按分项 token 标注实际费用", () => {
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        input_cost_per_million: 2,
+        output_cost_per_million: 8,
+        currency: "CNY",
+      },
+    });
+    render(
+      <TaskRow
+        task={task({
+          status: "done",
+          progress: {
+            frames_extracted: 120,
+            frames_kept: 90,
+            batches_done: 18,
+            batches_total: 18,
+            tokens: 1_100_000,
+            prompt_tokens: 1_000_000,
+            completion_tokens: 100_000,
+          },
+        })}
+      />,
+    );
+
+    expect(screen.getByText("约 ¥2.80")).toBeInTheDocument();
+  });
+
+  it("未绑定历史计价快照时完成任务也不标为实际花费，且支持单侧分项单价", () => {
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        input_cost_per_million: 2,
+        output_cost_per_million: undefined,
+        currency: "USD",
+      },
+    });
+    render(
+      <TaskRow
+        task={task({
+          status: "done",
+          progress: {
+            frames_extracted: 120,
+            frames_kept: 90,
+            batches_done: 18,
+            batches_total: 18,
+            tokens: 1_100_000,
+            prompt_tokens: 1_000_000,
+            completion_tokens: 100_000,
+          },
+        })}
+      />,
+    );
+
+    expect(screen.getByText("约 $2.00")).toBeInTheDocument();
+    expect(screen.queryByText(/实际/)).not.toBeInTheDocument();
   });
 
   it("旧任务 failed_batches 为 0 时回退 batch_errors 标出失败批次", () => {
@@ -72,6 +137,8 @@ describe("TaskRow", () => {
             batches_done: 18,
             batches_total: 18,
             tokens: 1000,
+            prompt_tokens: 0,
+            completion_tokens: 0,
             failed_batches: 0,
             failed_batch_indices: [],
           },
@@ -95,6 +162,8 @@ describe("TaskRow", () => {
             batches_done: 12,
             batches_total: 18,
             tokens: 3456,
+            prompt_tokens: 0,
+            completion_tokens: 0,
             resumed_from: 12,
           },
         })}
@@ -150,6 +219,8 @@ describe("TaskRow", () => {
             batches_done: 1,
             batches_total: 6,
             tokens: 120,
+            prompt_tokens: 0,
+            completion_tokens: 0,
             decoder: "cuda",
           },
         })}

@@ -1,8 +1,10 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use serde_json::Value;
+use tokio::sync::Mutex;
 
 use crate::config::ApiConfig;
 use crate::error::{OcrError, Result};
@@ -189,6 +191,79 @@ impl RetryConfig {
     }
 }
 
+/// 主动 RPM 限速器：按 `60_000 / rpm` 毫秒的最小发包间隔平滑调度。
+///
+/// 在互斥锁内预约下一次允许发送的时间槽 `slot` 后立即释放锁，并在锁外分小步等待，
+/// 避免低 RPM 并发场景下长睡眠持锁导致取消卡死；`None` / `Some(0)` 表示不限速。
+#[derive(Debug, Clone)]
+pub struct RpmLimiter {
+    interval: Option<Duration>,
+    last: Arc<Mutex<Option<Instant>>>,
+}
+
+impl RpmLimiter {
+    const CANCEL_POLL_STEP: Duration = Duration::from_millis(50);
+
+    pub fn new(rpm: Option<u32>) -> Self {
+        let interval = match rpm {
+            Some(n) if n > 0 => Some(Duration::from_millis(60_000 / n as u64)),
+            _ => None,
+        };
+        Self {
+            interval,
+            last: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// 最小发包间隔；`None` 表示不限速。
+    pub fn interval(&self) -> Option<Duration> {
+        self.interval
+    }
+
+    /// 申请一次发送许可；支持协作式取消，立即中止排队并返回 `Err(OcrError::Cancelled)`。
+    pub async fn acquire_or_cancel<F: Fn() -> bool>(&self, is_cancelled: F) -> Result<()> {
+        if is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
+        let Some(interval) = self.interval else {
+            return Ok(());
+        };
+        let slot = {
+            let mut last = self.last.lock().await;
+            // 持锁后再次检查取消，已取消时绝不推进时间槽。
+            if is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
+            let now = Instant::now();
+            let slot = match *last {
+                Some(prev) => (prev + interval).max(now),
+                None => now,
+            };
+            *last = Some(slot);
+            slot
+        };
+        while Instant::now() < slot {
+            if is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
+            let remaining = slot.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remaining.min(Self::CANCEL_POLL_STEP)).await;
+        }
+        if is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// 申请一次发送许可；必要时睡眠到下一个可用时间点。
+    pub async fn acquire(&self) {
+        let _ = self.acquire_or_cancel(|| false).await;
+    }
+}
+
 /// `Retry-After` 解析：支持秒数与 HTTP-date；解析失败返回 `None`。
 pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     const MAX_SECS: f64 = 3600.0;
@@ -299,6 +374,46 @@ enum ChunkError {
     Http(String),
     /// JSON 或 id 集合错误：可二分拆图。
     Parse(String),
+    /// 协作式取消。
+    Cancelled,
+}
+
+async fn sleep_or_cancel<F: Fn() -> bool>(
+    delay: Duration,
+    is_cancelled: &F,
+) -> std::result::Result<(), ChunkError> {
+    let deadline = Instant::now() + delay;
+    while Instant::now() < deadline {
+        if is_cancelled() {
+            return Err(ChunkError::Cancelled);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(RpmLimiter::CANCEL_POLL_STEP)).await;
+    }
+    if is_cancelled() {
+        return Err(ChunkError::Cancelled);
+    }
+    Ok(())
+}
+
+async fn run_or_cancel<T, Fut, F>(fut: Fut, is_cancelled: &F) -> std::result::Result<T, ChunkError>
+where
+    Fut: std::future::Future<Output = T>,
+    F: Fn() -> bool,
+{
+    tokio::pin!(fut);
+    loop {
+        if is_cancelled() {
+            return Err(ChunkError::Cancelled);
+        }
+        tokio::select! {
+            res = &mut fut => return Ok(res),
+            _ = tokio::time::sleep(RpmLimiter::CANCEL_POLL_STEP) => {}
+        }
+    }
 }
 
 /// 全片识别汇总（并发批次合并后）。
@@ -325,11 +440,14 @@ pub struct VlmClient {
     json_object: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 是否已停止自动注入思考关闭字段；服务端拒绝时全局降级为 `true`。
     suppress_thinking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 主动 RPM 限速（与并发信号量、429 退避协同）。
+    rate_limiter: RpmLimiter,
 }
 
 impl VlmClient {
     pub fn new(api: ApiConfig, retry: RetryConfig, stitch_cfg: StitchConfig) -> Result<Self> {
         api.validate()?;
+        let rate_limiter = RpmLimiter::new(api.rpm);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(api.timeout_secs.max(1)))
             .build()
@@ -343,7 +461,13 @@ impl VlmClient {
             stitch_cfg,
             json_object,
             suppress_thinking,
+            rate_limiter,
         })
+    }
+
+    /// 当前主动限速的最小发包间隔（测试与日志使用）。
+    pub fn rpm_interval(&self) -> Option<Duration> {
+        self.rate_limiter.interval()
     }
 
     pub fn endpoint(&self) -> String {
@@ -356,6 +480,19 @@ impl VlmClient {
         rows: &[SpriteRow],
         mode: OcrMode,
     ) -> Result<RecognizeReport> {
+        self.recognize_all_with_cancel(rows, mode, || false).await
+    }
+
+    /// 支持协作式取消的全片识别。
+    pub async fn recognize_all_with_cancel<F>(
+        &self,
+        rows: &[SpriteRow],
+        mode: OcrMode,
+        is_cancelled: F,
+    ) -> Result<RecognizeReport>
+    where
+        F: Fn() -> bool + Send + Sync + Clone + 'static,
+    {
         if rows.is_empty() {
             return Ok(RecognizeReport::default());
         }
@@ -370,9 +507,12 @@ impl VlmClient {
         for (index, chunk) in chunks.into_iter().enumerate() {
             let semaphore = semaphore.clone();
             let client = client.clone();
+            let is_cancelled = is_cancelled.clone();
             set.spawn(async move {
                 let _permit = semaphore.acquire_owned().await;
-                let result = client.recognize_batch(&chunk, mode).await;
+                let result = client
+                    .recognize_batch_with_cancel(&chunk, mode, is_cancelled)
+                    .await;
                 (index, result)
             });
         }
@@ -397,6 +537,7 @@ impl VlmClient {
                     report.requests += outcome.requests;
                     report.latency += outcome.latency;
                 }
+                Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
                 Err(e) => {
                     tracing::error!(batch = index, error = %e, "批次失败，继续后续批次");
                     report.batch_errors.push((index as u32, e.to_string()));
@@ -408,6 +549,22 @@ impl VlmClient {
 
     /// 单批识别：内部按 `batch_size` 切分，并处理 429/网络重试与有界二分拆图。
     pub async fn recognize_batch(&self, rows: &[SpriteRow], mode: OcrMode) -> Result<BatchOutcome> {
+        self.recognize_batch_with_cancel(rows, mode, || false).await
+    }
+
+    /// 支持协作式取消的单批识别；取消时立即中止限速排队/退避等待并返回 `Err(OcrError::Cancelled)`。
+    pub async fn recognize_batch_with_cancel<F>(
+        &self,
+        rows: &[SpriteRow],
+        mode: OcrMode,
+        is_cancelled: F,
+    ) -> Result<BatchOutcome>
+    where
+        F: Fn() -> bool + Send + Sync,
+    {
+        if is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
         if rows.is_empty() {
             return Ok(BatchOutcome::default());
         }
@@ -417,9 +574,19 @@ impl VlmClient {
         let mut outcome = BatchOutcome::default();
 
         while let Some(chunk) = queue.pop_front() {
+            if is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
             let started = Instant::now();
-            match self.try_chunk(&chunk, mode, &mut outcome).await {
+            match self
+                .try_chunk(&chunk, mode, &mut outcome, &is_cancelled)
+                .await
+            {
                 Ok(segments) => outcome.segments.extend(segments),
+                Err(ChunkError::Cancelled) => {
+                    outcome.latency += started.elapsed();
+                    return Err(OcrError::Cancelled);
+                }
                 Err(ChunkError::Parse(reason)) => {
                     if chunk.len() > 1 {
                         // 有界二分：对半拆分，局部编号各自从 1 重新开始。
@@ -457,12 +624,16 @@ impl VlmClient {
         Ok(outcome)
     }
 
-    async fn try_chunk(
+    async fn try_chunk<F: Fn() -> bool + Send + Sync>(
         &self,
         chunk: &[SpriteRow],
         mode: OcrMode,
         outcome: &mut BatchOutcome,
+        is_cancelled: &F,
     ) -> std::result::Result<Vec<RecognizedSegment>, ChunkError> {
+        if is_cancelled() {
+            return Err(ChunkError::Cancelled);
+        }
         // 拼图是 CPU 密集操作，移出异步执行线程。
         let rows = chunk.to_vec();
         let stitch_cfg = self.stitch_cfg;
@@ -471,7 +642,8 @@ impl VlmClient {
             .map_err(|e| ChunkError::Http(format!("拼图任务异常：{e}")))?
             .map_err(|e| ChunkError::Http(format!("拼图渲染失败：{e}")))?;
         let n = chunk.len();
-        let (content, usage, requests) = self.send_chat(&sprite.jpeg, n, mode).await?;
+        let (content, usage, requests) =
+            self.send_chat(&sprite.jpeg, n, mode, is_cancelled).await?;
         outcome.usage.merge(usage);
         outcome.requests += requests;
 
@@ -512,11 +684,12 @@ impl VlmClient {
     }
 
     /// 发送一次（含重试）请求，返回 (模型原文, usage, 实际请求数)。
-    async fn send_chat(
+    async fn send_chat<F: Fn() -> bool + Send + Sync>(
         &self,
         jpeg: &[u8],
         n: usize,
         mode: OcrMode,
+        is_cancelled: &F,
     ) -> std::result::Result<(String, Usage, u32), ChunkError> {
         use std::sync::atomic::Ordering;
         let mut use_json = self.api.json_object && self.json_object.load(Ordering::SeqCst);
@@ -528,14 +701,21 @@ impl VlmClient {
         let mut requests = 0u32;
 
         loop {
+            // 每次实际发包（含重试）前先申请 RPM 令牌，取消时立即退出、不发包。
+            self.rate_limiter
+                .acquire_or_cancel(is_cancelled)
+                .await
+                .map_err(|_| ChunkError::Cancelled)?;
             requests += 1;
-            let response = self
-                .http
-                .post(&url)
-                .bearer_auth(&self.api.api_key)
-                .json(&body)
-                .send()
-                .await;
+            let response = run_or_cancel(
+                self.http
+                    .post(&url)
+                    .bearer_auth(&self.api.api_key)
+                    .json(&body)
+                    .send(),
+                is_cancelled,
+            )
+            .await?;
 
             match response {
                 Ok(resp) => {
@@ -561,7 +741,7 @@ impl VlmClient {
                             )
                         });
                         tracing::warn!(?delay, "收到 429，按 Retry-After/指数退避");
-                        tokio::time::sleep(delay).await;
+                        sleep_or_cancel(delay, is_cancelled).await?;
                         rate_attempt += 1;
                         continue;
                     }
@@ -569,7 +749,9 @@ impl VlmClient {
                     // 服务端拒绝思考关闭字段：仅移除自动注入字段并立即重试一次，
                     // 避免 `enable_thinking` / `reasoning_effort` 阻塞任务。
                     if matches!(status.as_u16(), 400 | 422) {
-                        let raw = resp.text().await.unwrap_or_default();
+                        let raw = run_or_cancel(resp.text(), is_cancelled)
+                            .await?
+                            .unwrap_or_default();
                         if self.api.disable_thinking
                             && !suppress_thinking
                             && thinking_related_rejection(&raw)
@@ -588,10 +770,7 @@ impl VlmClient {
                             body = self.make_body(jpeg, n, mode, false, suppress_thinking);
                             continue;
                         }
-                        return Err(ChunkError::Http(format!(
-                            "HTTP {status}：{}",
-                            truncate(&raw, 300)
-                        )));
+                        return Err(ChunkError::Http(http_error_message(status.as_u16(), &raw)));
                     }
 
                     if status.is_server_error() {
@@ -605,18 +784,18 @@ impl VlmClient {
                             self.retry.jitter_ratio,
                         );
                         tracing::warn!(?delay, %status, "5xx，退避重试");
-                        tokio::time::sleep(delay).await;
+                        sleep_or_cancel(delay, is_cancelled).await?;
                         net_attempt += 1;
                         continue;
                     }
 
                     // 响应体读取失败（超时/断连）同样进入网络重试。
-                    match resp.text().await {
+                    match run_or_cancel(resp.text(), is_cancelled).await? {
                         Ok(raw) => {
                             if !status.is_success() {
-                                return Err(ChunkError::Http(format!(
-                                    "HTTP {status}：{}",
-                                    truncate(&raw, 300)
+                                return Err(ChunkError::Http(http_error_message(
+                                    status.as_u16(),
+                                    &raw,
                                 )));
                             }
                             let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
@@ -643,7 +822,7 @@ impl VlmClient {
                                 self.retry.jitter_ratio,
                             );
                             tracing::warn!(?delay, error = %e, "读取响应失败，退避重试");
-                            tokio::time::sleep(delay).await;
+                            sleep_or_cancel(delay, is_cancelled).await?;
                             net_attempt += 1;
                         }
                     }
@@ -659,7 +838,7 @@ impl VlmClient {
                         self.retry.jitter_ratio,
                     );
                     tracing::warn!(?delay, error = %e, "网络错误，退避重试");
-                    tokio::time::sleep(delay).await;
+                    sleep_or_cancel(delay, is_cancelled).await?;
                     net_attempt += 1;
                 }
             }
@@ -679,6 +858,8 @@ impl VlmClient {
 
         let (content, usage) = loop {
             requests += 1;
+            // 每次实际发包（含重试）前先申请 RPM 令牌。
+            self.rate_limiter.acquire().await;
             let resp = self
                 .http
                 .post(self.endpoint())
@@ -726,10 +907,7 @@ impl VlmClient {
                         body = self.make_body(jpeg, n, mode, false, suppress_thinking);
                         continue;
                     }
-                    return Err(OcrError::Api(format!(
-                        "HTTP {status}：{}",
-                        truncate(&raw, 300)
-                    )));
+                    return Err(OcrError::Api(http_error_message(status.as_u16(), &raw)));
                 }
                 Ok(r) if r.status().is_server_error() => {
                     if net_attempt >= self.retry.network_max_retries {
@@ -765,10 +943,7 @@ impl VlmClient {
                         }
                     };
                     if !status.is_success() {
-                        return Err(OcrError::Api(format!(
-                            "HTTP {status}：{}",
-                            truncate(&raw, 300)
-                        )));
+                        return Err(OcrError::Api(http_error_message(status.as_u16(), &raw)));
                     }
                     let value: Value = serde_json::from_str(&raw)
                         .map_err(|e| OcrError::Api(format!("响应不是 JSON：{e}")))?;
@@ -829,6 +1004,32 @@ fn truncate(s: &str, max: usize) -> String {
         let t: String = s.chars().take(max).collect();
         format!("{t}…")
     }
+}
+
+/// 响应体是否表明额度/余额已耗尽。
+pub fn quota_exhausted(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("insufficient_quota")
+        || lower.contains("free quota exhausted")
+        || lower.contains("quota exhausted")
+}
+
+/// 统一构造 HTTP 错误文本：保留 `HTTP <status>：<body>` 前缀，并在额度耗尽时附加中文提示。
+///
+/// 只拼接一次前缀，避免 `API 请求失败：API 请求失败：...` 之类的重复。
+pub fn http_error_message(status: u16, raw: &str) -> String {
+    let detail = truncate(raw, 300);
+    let mut message = if detail.trim().is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}：{detail}")
+    };
+    if quota_exhausted(raw) {
+        message.push_str(
+            "\n提示：API 免费额度已用完或余额不足，请前往服务商控制台充值或关闭“仅使用免费额度”模式",
+        );
+    }
+    message
 }
 
 /// 供调用方把 `[OCR_FAILED]` 行转成占位字幕段。
@@ -1232,6 +1433,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn rpm_limiter_enforces_interval_and_none_does_not_block() {
+        // 6000 RPM = 10ms 最小间隔；连续三次申请至少跨过两个间隔。
+        let limiter = RpmLimiter::new(Some(6000));
+        assert_eq!(limiter.interval(), Some(Duration::from_millis(10)));
+        let started = Instant::now();
+        for _ in 0..3 {
+            limiter.acquire().await;
+        }
+        assert!(
+            started.elapsed() >= Duration::from_millis(18),
+            "连续请求间隔未被限制：{:?}",
+            started.elapsed()
+        );
+
+        // None / Some(0) 不限速，不得引入额外等待。
+        for rpm in [None, Some(0)] {
+            let limiter = RpmLimiter::new(rpm);
+            assert_eq!(limiter.interval(), None);
+            let started = Instant::now();
+            for _ in 0..20 {
+                limiter.acquire().await;
+            }
+            assert!(
+                started.elapsed() < Duration::from_millis(50),
+                "不限速路径不应阻塞：{:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn quota_error_message_adds_actionable_hint_once() {
+        let raw = r#"{"error":{"code":"insufficient_quota","message":"Free quota exhausted"}}"#;
+        let msg = http_error_message(403, raw);
+        assert!(msg.starts_with("HTTP 403："), "{msg}");
+        assert!(msg.contains("免费额度已用完或余额不足"), "{msg}");
+        assert!(msg.contains("充值或关闭"), "{msg}");
+        assert_eq!(msg.matches("HTTP 403").count(), 1, "前缀重复：{msg}");
+        assert!(!msg.contains("API 请求失败"), "不应重复错误前缀：{msg}");
+
+        let plain = http_error_message(500, "boom");
+        assert_eq!(plain, "HTTP 500：boom");
+        assert!(!quota_exhausted("boom"));
+    }
+
     #[test]
     fn retry_after_supports_seconds_and_http_date() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -1531,6 +1778,138 @@ mod tests {
             .unwrap();
         assert_eq!(outcome2.requests, 1);
         assert_eq!(server.hits.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn low_rpm_concurrent_acquire_or_cancel_aborts_immediately() {
+        use std::sync::atomic::AtomicBool;
+
+        // RPM=1 → 最小间隔 60s；并发等待期间取消必须在毫秒级返回，绝不能持锁睡满 60s。
+        let limiter = RpmLimiter::new(Some(1));
+        assert_eq!(limiter.interval(), Some(Duration::from_secs(60)));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 首个请求立即拿到时间槽。
+        limiter
+            .acquire_or_cancel(|| cancel.load(Ordering::Relaxed))
+            .await
+            .unwrap();
+
+        let mut join = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let limiter = limiter.clone();
+            let cancel = cancel.clone();
+            join.spawn(async move {
+                limiter
+                    .acquire_or_cancel(|| cancel.load(Ordering::Relaxed))
+                    .await
+            });
+        }
+
+        // 让并发任务都进入锁外分段等待，再触发取消。
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let cancel_started = Instant::now();
+        cancel.store(true, Ordering::Relaxed);
+
+        let mut results = Vec::new();
+        while let Some(res) = join.join_next().await {
+            results.push(res.unwrap());
+        }
+        assert_eq!(results.len(), 4);
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Err(OcrError::Cancelled))),
+            "并发等待取消均应返回 Cancelled：{results:?}"
+        );
+        assert!(
+            cancel_started.elapsed() < Duration::from_millis(500),
+            "取消响应过慢：{:?}",
+            cancel_started.elapsed()
+        );
+
+        // 已取消状态再调用不得推进时间槽；恢复未取消并新建限速器验证互不干扰。
+        let fresh = RpmLimiter::new(Some(60)); // 1s 间隔
+        fresh.acquire_or_cancel(|| false).await.unwrap();
+        let before = *fresh.last.lock().await;
+        assert!(matches!(
+            fresh.acquire_or_cancel(|| true).await,
+            Err(OcrError::Cancelled)
+        ));
+        let after = *fresh.last.lock().await;
+        assert_eq!(before, after, "已取消调用不得推进时间槽");
+    }
+
+    #[tokio::test]
+    async fn vlm_client_low_rpm_concurrent_cancel_stops_queued_requests() {
+        use std::sync::atomic::AtomicBool;
+
+        let server = start_mock(|_, _| {
+            let items = r#"[{"id":1,"zh":"ok","en":""}]"#;
+            (200, vec![], chat_response(items, 10))
+        })
+        .await;
+        let dir = temp_dir();
+        let mut api = api_for(&server.base);
+        api.rpm = Some(1); // 60s 间隔
+        api.concurrency = 4;
+        let client = Arc::new(
+            VlmClient::new(
+                api,
+                RetryConfig::fast(),
+                StitchConfig {
+                    width: 480,
+                    label_width: 60,
+                    batch_size: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let rows = rows(4, &dir);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut join = tokio::task::JoinSet::new();
+        for row in rows {
+            let client = client.clone();
+            let cancel = cancel.clone();
+            join.spawn(async move {
+                client
+                    .recognize_batch_with_cancel(&[row], OcrMode::Bilingual, move || {
+                        cancel.load(Ordering::Relaxed)
+                    })
+                    .await
+            });
+        }
+
+        // 等首包发出后取消，其余 3 批排队任务应在 500ms 内全部以 Cancelled 退出且不再发包。
+        let wait_started = Instant::now();
+        while server.hits.load(Ordering::SeqCst) == 0
+            && wait_started.elapsed() < Duration::from_secs(2)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+
+        let cancel_started = Instant::now();
+        cancel.store(true, Ordering::Relaxed);
+        let mut ok_count = 0usize;
+        let mut cancelled_count = 0usize;
+        while let Some(res) = join.join_next().await {
+            match res.unwrap() {
+                Ok(_) => ok_count += 1,
+                Err(OcrError::Cancelled) => cancelled_count += 1,
+                Err(other) => panic!("不应返回非取消错误：{other}"),
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert_eq!(cancelled_count, 3);
+        assert_eq!(
+            server.hits.load(Ordering::SeqCst),
+            1,
+            "取消后不得继续排队发包"
+        );
+        assert!(cancel_started.elapsed() < Duration::from_millis(500));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

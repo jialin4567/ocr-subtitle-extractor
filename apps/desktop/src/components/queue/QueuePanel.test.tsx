@@ -30,6 +30,8 @@ function task(patch: Partial<TaskDto> = {}): TaskDto {
     name: "movie.mkv",
     status: "paused",
     task_dir: "/tasks/movie-1700000000000",
+    primary_alignment: "an2",
+    secondary_alignment: "an8",
     run: DEFAULT_SETTINGS.run,
     export: DEFAULT_SETTINGS.export,
     progress: {
@@ -38,6 +40,8 @@ function task(patch: Partial<TaskDto> = {}): TaskDto {
       batches_done: 12,
       batches_total: 18,
       tokens: 100,
+      prompt_tokens: 0,
+      completion_tokens: 0,
       resumed_from: 12,
     },
     resumable: true,

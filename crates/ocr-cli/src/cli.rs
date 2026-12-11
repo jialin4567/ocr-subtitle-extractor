@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use ocr_core::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi};
+use ocr_core::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment};
 
 /// 跨平台长视频硬字幕 OCR 提取工具（阶段 1 CLI 原型）。
 ///
@@ -58,6 +58,9 @@ pub struct ApiArgs {
     /// 合并到请求体顶层的额外 JSON 对象（如 '{"top_k":1}'）
     #[arg(long, value_name = "JSON")]
     pub extra_body: Option<String>,
+    /// 每分钟最大请求数（主动限速；0 或省略表示不限速）
+    #[arg(long, value_name = "N")]
+    pub rpm: Option<u32>,
 }
 
 impl std::fmt::Debug for ApiArgs {
@@ -71,6 +74,7 @@ impl std::fmt::Debug for ApiArgs {
             .field("no_json_object", &self.no_json_object)
             .field("allow_thinking", &self.allow_thinking)
             .field("extra_body", &self.extra_body)
+            .field("rpm", &self.rpm)
             .finish()
     }
 }
@@ -99,6 +103,15 @@ pub struct RunArgs {
     /// 字幕区域相对比例 x,y,w,h（--resume 时可省略）
     #[arg(long, value_name = "x,y,w,h")]
     pub roi: Option<Roi>,
+    /// 主框区字幕位置标签（an1~an9，默认 an2 不加标签）
+    #[arg(long, default_value = "an2", value_name = "AN")]
+    pub primary_alignment: SubtitleAlignment,
+    /// 副框区相对比例 x,y,w,h；启用后主/副框区分别识别并按时间轴合并
+    #[arg(long, value_name = "x,y,w,h")]
+    pub secondary_roi: Option<Roi>,
+    /// 副框区字幕位置标签（an1~an9，默认 an8 位于画面上方）
+    #[arg(long, default_value = "an8", value_name = "AN")]
+    pub secondary_alignment: SubtitleAlignment,
     /// 识别模式
     #[arg(long, default_value = "bilingual", value_name = "MODE")]
     pub mode: OcrMode,

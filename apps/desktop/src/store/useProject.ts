@@ -7,8 +7,14 @@ import type {
   DetectFfmpegResult,
   PreviewFrameDto,
   RoiDto,
+  SubtitleAlignment,
   VideoMetaDto,
 } from "../ipc/types";
+
+/** 副框区默认位置：画面上方一行（双层字幕常见布局）。 */
+export const DEFAULT_SECONDARY_ROI: RoiDto = { x: 0.05, y: 0.04, w: 0.9, h: 0.1 };
+export const DEFAULT_PRIMARY_ALIGNMENT: SubtitleAlignment = "an2";
+export const DEFAULT_SECONDARY_ALIGNMENT: SubtitleAlignment = "an8";
 
 export interface ImportFailure {
   path: string;
@@ -30,6 +36,11 @@ interface ProjectState {
   /** 批量导入时的宽高比偏差（>5% 才返回），不阻断流程。 */
   aspectWarnings: AspectWarningDto[];
   roi: RoiDto;
+  /** 双框区（主字幕 + 副字幕）开关；默认关闭。 */
+  dualRoi: boolean;
+  secondaryRoi: RoiDto;
+  primaryAlignment: SubtitleAlignment;
+  secondaryAlignment: SubtitleAlignment;
   timeMs: number;
   ffmpeg?: DetectFfmpegResult;
   detecting: boolean;
@@ -44,6 +55,10 @@ interface ProjectState {
   seek: (timeMs: number) => Promise<void>;
   retryPreview: () => Promise<void>;
   setRoi: (roi: RoiDto) => void;
+  setDualRoi: (enabled: boolean) => void;
+  setSecondaryRoi: (roi: RoiDto) => void;
+  setPrimaryAlignment: (alignment: SubtitleAlignment) => void;
+  setSecondaryAlignment: (alignment: SubtitleAlignment) => void;
   clear: () => void;
 }
 
@@ -91,6 +106,10 @@ export const useProject = create<ProjectState>((set, get) => {
     importing: false,
     aspectWarnings: [],
     roi: { x: 0.05, y: 0.8, w: 0.9, h: 0.12 },
+    dualRoi: false,
+    secondaryRoi: { ...DEFAULT_SECONDARY_ROI },
+    primaryAlignment: DEFAULT_PRIMARY_ALIGNMENT,
+    secondaryAlignment: DEFAULT_SECONDARY_ALIGNMENT,
     timeMs: 0,
     detecting: false,
     requestId: 0,
@@ -216,6 +235,10 @@ export const useProject = create<ProjectState>((set, get) => {
       await requestPreview(video, get().timeMs);
     },
     setRoi: (roi) => set({ roi }),
+    setDualRoi: (dualRoi) => set({ dualRoi }),
+    setSecondaryRoi: (secondaryRoi) => set({ secondaryRoi }),
+    setPrimaryAlignment: (primaryAlignment) => set({ primaryAlignment }),
+    setSecondaryAlignment: (secondaryAlignment) => set({ secondaryAlignment }),
     clear: () => {
       if (pending !== undefined) {
         window.clearTimeout(pending);

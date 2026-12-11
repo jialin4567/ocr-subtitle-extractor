@@ -24,17 +24,33 @@ const HANDLES: HandleSpec[] = [
   { id: "w", left: "0%", top: "50%", cursor: "ew-resize", label: "左边中点" },
 ];
 
+const EMPTY_ROI: RoiDto = { x: 0, y: 0, w: 0, h: 0 };
+const noop = () => {};
+
 export interface RoiLayerProps {
   roi: RoiDto;
   onChange: (roi: RoiDto) => void;
+  /** 副框区：传入时同时渲染橙色框 2，可独立拖拽/缩放。 */
+  secondaryRoi?: RoiDto;
+  onSecondaryChange?: (roi: RoiDto) => void;
 }
 
-/** 暗色遮罩 + 8 个控制点；ROI 使用 0~1 相对比例，缩放窗口不漂移。 */
-export function RoiLayer({ roi, onChange }: RoiLayerProps) {
-  const boundsRef = useRef<HTMLDivElement>(null);
-  const { viewRoi, dragging, mode, begin, move, end } = useRoiDrag({ roi, onChange, boundsRef });
+type Drag = ReturnType<typeof useRoiDrag>;
+
+interface RoiBoxProps {
+  drag: Drag;
+  tone: "primary" | "secondary";
+  label: string;
+  onChange: (roi: RoiDto) => void;
+}
+
+function RoiBox({ drag, tone, label, onChange }: RoiBoxProps) {
+  const { viewRoi, dragging, mode, begin } = drag;
   const active = hasRoi(viewRoi);
+  if (!active) return null;
   const showBubble = dragging && mode !== "create" ? true : dragging;
+  const bubbleStyle =
+    viewRoi.y > 0.16 ? { top: "-30px" } : { top: "calc(100% + 8px)" };
 
   const nudge = (handle: RoiHandle, event: KeyboardEvent) => {
     const step = event.shiftKey ? 0.02 : 0.005;
@@ -43,8 +59,64 @@ export function RoiLayer({ roi, onChange }: RoiLayerProps) {
     if (dx === 0 && dy === 0) return;
     event.preventDefault();
     event.stopPropagation();
-    onChange(applyRoiDrag(roi, handle, dx, dy));
+    onChange(applyRoiDrag(viewRoi, handle, dx, dy));
   };
+
+  return (
+    <div
+      className={`${styles.box} ${tone === "secondary" ? styles.boxSecondary : ""}`}
+      style={{
+        left: `${viewRoi.x * 100}%`,
+        top: `${viewRoi.y * 100}%`,
+        width: `${viewRoi.w * 100}%`,
+        height: `${viewRoi.h * 100}%`,
+      }}
+      onPointerDown={(event) => begin("move", event)}
+      aria-label={`字幕区域（${label}）`}
+      role="group"
+    >
+      <span
+        className={`${styles.label} ${tone === "secondary" ? styles.labelSecondary : ""}`}
+        aria-hidden="true"
+      >
+        {label}
+      </span>
+      {showBubble && (
+        <span
+          className={`${styles.bubble} ${tone === "secondary" ? styles.bubbleSecondary : ""}`}
+          style={bubbleStyle}
+        >
+          {formatRoi(viewRoi)}
+        </span>
+      )}
+      {HANDLES.map((handle) => (
+        <button
+          key={handle.id}
+          type="button"
+          role="slider"
+          tabIndex={0}
+          aria-label={`${label}${handle.label}`}
+          aria-valuetext={formatRoi(viewRoi)}
+          className={`${styles.handle} ${tone === "secondary" ? styles.handleSecondary : ""}`}
+          style={{ left: handle.left, top: handle.top, cursor: handle.cursor }}
+          onPointerDown={(event) => begin(handle.id, event)}
+          onKeyDown={(event) => nudge(handle.id, event)}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** 暗色遮罩 + 8 个控制点；ROI 使用 0~1 相对比例，缩放窗口不漂移。 */
+export function RoiLayer({ roi, onChange, secondaryRoi, onSecondaryChange }: RoiLayerProps) {
+  const boundsRef = useRef<HTMLDivElement>(null);
+  const primary = useRoiDrag({ roi, onChange, boundsRef });
+  const secondary = useRoiDrag({
+    roi: secondaryRoi ?? EMPTY_ROI,
+    onChange: onSecondaryChange ?? noop,
+    boundsRef,
+  });
+  const primaryActive = hasRoi(primary.viewRoi);
 
   const moveWhole = (event: KeyboardEvent) => {
     if (event.target !== event.currentTarget) return;
@@ -64,53 +136,37 @@ export function RoiLayer({ roi, onChange }: RoiLayerProps) {
       aria-label="字幕区域选择"
       tabIndex={0}
       onPointerDown={(event) => {
-        if (!active) begin("create", event);
+        if (!primaryActive) primary.begin("create", event);
       }}
-      onPointerMove={move}
-      onPointerUp={end}
-      onPointerCancel={end}
-      onLostPointerCapture={end}
+      onPointerMove={(event) => {
+        primary.move(event);
+        secondary.move(event);
+      }}
+      onPointerUp={(event) => {
+        primary.end(event);
+        secondary.end(event);
+      }}
+      onPointerCancel={(event) => {
+        primary.end(event);
+        secondary.end(event);
+      }}
+      onLostPointerCapture={(event) => {
+        primary.end(event);
+        secondary.end(event);
+      }}
       onKeyDown={moveWhole}
     >
-      {!active && (
+      {!primaryActive && (
         <p className={styles.hint}>在画面上拖拽，框选字幕区域</p>
       )}
-      {active && (
-        <div
-          className={styles.box}
-          style={{
-            left: `${viewRoi.x * 100}%`,
-            top: `${viewRoi.y * 100}%`,
-            width: `${viewRoi.w * 100}%`,
-            height: `${viewRoi.h * 100}%`,
-          }}
-          onPointerDown={(event) => begin("move", event)}
-          aria-label="字幕区域"
-          role="group"
-        >
-          {showBubble && (
-            <span
-              className={styles.bubble}
-              style={viewRoi.y > 0.16 ? { top: "-30px" } : { top: "calc(100% + 8px)" }}
-            >
-              {formatRoi(viewRoi)}
-            </span>
-          )}
-          {HANDLES.map((handle) => (
-            <button
-              key={handle.id}
-              type="button"
-              role="slider"
-              tabIndex={0}
-              aria-label={handle.label}
-              aria-valuetext={formatRoi(viewRoi)}
-              className={styles.handle}
-              style={{ left: handle.left, top: handle.top, cursor: handle.cursor }}
-              onPointerDown={(event) => begin(handle.id, event)}
-              onKeyDown={(event) => nudge(handle.id, event)}
-            />
-          ))}
-        </div>
+      <RoiBox drag={primary} tone="primary" label="框1" onChange={onChange} />
+      {secondaryRoi && onSecondaryChange && (
+        <RoiBox
+          drag={secondary}
+          tone="secondary"
+          label="框2"
+          onChange={onSecondaryChange}
+        />
       )}
     </div>
   );

@@ -53,15 +53,20 @@ pub fn load_from(config_dir: &Path) -> IpcResult<Settings> {
     };
     let text = String::from_utf8(raw)
         .map_err(|_| IpcError::new("config", "settings.json 不是合法 UTF-8"))?;
-    let settings: Settings = serde_json::from_str(&text)
+    let mut settings: Settings = serde_json::from_str(&text)
         .map_err(|e| IpcError::new("config", format!("settings.json 解析失败：{e}")))?;
+    // 活跃 OCR 档命中时同步旧 `api` 字段，保证升级后的运行时与旧前端一致。
+    settings.sync_active_ocr_profile();
     settings.validate()?;
     Ok(settings)
 }
 
 /// 原子保存：先写同目录 tmp 并 fsync，再 rename 覆盖。
 pub fn save_to(config_dir: &Path, settings: &Settings) -> IpcResult<()> {
-    settings.validate()?;
+    // 落盘前也做一次同步，避免直接调用本函数的调用方写入不一致的 api/档位。
+    let mut snapshot = settings.clone();
+    snapshot.sync_active_ocr_profile();
+    snapshot.validate()?;
     fs::create_dir_all(config_dir).map_err(|e| {
         IpcError::new(
             "io",
@@ -70,7 +75,7 @@ pub fn save_to(config_dir: &Path, settings: &Settings) -> IpcResult<()> {
     })?;
     let path = settings_path(config_dir);
     let tmp = temp_path(config_dir);
-    let data = serde_json::to_vec_pretty(settings)
+    let data = serde_json::to_vec_pretty(&snapshot)
         .map_err(|e| IpcError::new("config", format!("序列化设置失败：{e}")))?;
 
     let write_result = (|| -> IpcResult<()> {
@@ -180,6 +185,65 @@ mod tests {
         fs::write(settings_path(&dir), b"{not json").unwrap();
         let err = load_from(&dir).unwrap_err();
         assert_eq!(err.code, "config");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_file_still_loads_and_uses_legacy_api() {
+        let dir = temp_dir("legacy");
+        fs::write(
+            settings_path(&dir),
+            br#"{
+                "api": {
+                    "base_url": "https://legacy.example.com/v1",
+                    "api_key": "sk-legacy-123456",
+                    "model": "legacy-model",
+                    "concurrency": 4,
+                    "timeout_secs": 120,
+                    "json_object": true
+                }
+            }"#,
+        )
+        .unwrap();
+        let settings = load_from(&dir).unwrap();
+        assert_eq!(settings.api.model, "legacy-model");
+        assert!(settings.profiles.is_empty());
+        assert!(settings.active_ocr_profile_id.is_none());
+        assert_eq!(settings.currency, "CNY");
+        assert!(settings.api.rpm.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_profile_is_synced_on_save_and_load() {
+        let dir = temp_dir("profiles");
+        let mut settings = Settings::default();
+        settings.api.model = "legacy".into();
+        settings.profiles.push(crate::dto::ProviderProfileDto {
+            id: "p1".into(),
+            name: "供应商 A".into(),
+            api: ApiSettings {
+                base_url: "https://a.example.com/v1".into(),
+                api_key: "sk-a-123456".into(),
+                model: "model-a".into(),
+                rpm: Some(90),
+                ..Default::default()
+            },
+            input_cost_per_million: Some(3.0),
+            output_cost_per_million: Some(12.0),
+            currency: "USD".into(),
+        });
+        settings.active_ocr_profile_id = Some("p1".into());
+        settings.active_review_profile_id = Some("p1".into());
+        save_to(&dir, &settings).unwrap();
+
+        let loaded = load_from(&dir).unwrap();
+        assert_eq!(loaded.api.model, "model-a");
+        assert_eq!(loaded.api.rpm, Some(90));
+        assert_eq!(loaded.input_cost_per_million, Some(3.0));
+        assert_eq!(loaded.output_cost_per_million, Some(12.0));
+        assert_eq!(loaded.currency, "USD");
+        assert_eq!(loaded.active_review_profile_id.as_deref(), Some("p1"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,79 @@
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { PreviewFrameDto, VideoMetaDto } from "../../ipc/types";
+import { PreviewCanvas } from "./PreviewCanvas";
+
+const preview: PreviewFrameDto = {
+  jpeg_base64: "ZmFrZQ==",
+  width: 1920,
+  height: 1080,
+  time_ms: 1000,
+};
+
+const video: VideoMetaDto = {
+  path: "/videos/movie.mkv",
+  width: 1920,
+  height: 1080,
+  duration_ms: 600_000,
+  fps: 24,
+  subtitle_streams: [],
+};
+
+describe("PreviewCanvas 双框区", () => {
+  beforeEach(() => {
+    // jsdom 未实现 matchMedia / ResizeObserver。
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+  });
+
+  afterEach(cleanup);
+
+  it("开启双框区时同时渲染蓝色框1与橙色框2", () => {
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        dualRoi
+        secondaryRoi={{ x: 0.05, y: 0.04, w: 0.9, h: 0.1 }}
+        onSecondaryRoiChange={() => {}}
+        onRetry={() => {}}
+      />,
+    );
+
+    expect(screen.getByLabelText("字幕区域（框1）")).toBeInTheDocument();
+    expect(screen.getByLabelText("字幕区域（框2）")).toBeInTheDocument();
+    expect(screen.getByText("框1")).toBeInTheDocument();
+    expect(screen.getByText("框2")).toBeInTheDocument();
+    // 每个框各有 8 个缩放控制点。
+    expect(screen.getAllByRole("slider")).toHaveLength(16);
+  });
+
+  it("关闭双框区时只渲染主框", () => {
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        dualRoi={false}
+        secondaryRoi={{ x: 0.05, y: 0.04, w: 0.9, h: 0.1 }}
+        onSecondaryRoiChange={() => {}}
+        onRetry={() => {}}
+      />,
+    );
+
+    expect(screen.queryByLabelText("字幕区域（框2）")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("slider")).toHaveLength(8);
+  });
+});

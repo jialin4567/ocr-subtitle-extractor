@@ -1,0 +1,207 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../ipc/commands", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../ipc/commands")>();
+  return {
+    ...actual,
+    saveSettings: vi.fn(async (settings) => settings),
+    testConnection: vi.fn(),
+  };
+});
+
+import type { ProviderProfileDto } from "../../ipc/types";
+import { DEFAULT_SETTINGS, useSettings } from "../../store/useSettings";
+import { useToastStore } from "../../store/useToast";
+import { ApiSection } from "./ApiSection";
+
+function profile(patch: Partial<ProviderProfileDto> & { id: string; name: string }): ProviderProfileDto {
+  return {
+    api: {
+      ...DEFAULT_SETTINGS.api,
+      base_url: `https://${patch.id}.example/v1`,
+      model: `model-${patch.id}`,
+      api_key: `sk-${patch.id}`,
+    },
+    currency: "CNY",
+    ...patch,
+  };
+}
+
+function seed(patch: Partial<typeof DEFAULT_SETTINGS> = {}) {
+  useSettings.setState({
+    settings: { ...DEFAULT_SETTINGS, ...patch },
+    loaded: false,
+    saving: false,
+    error: undefined,
+  });
+}
+
+describe("ApiSection 配置档与计价", () => {
+  afterEach(() => {
+    cleanup();
+    useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: false, error: undefined });
+    useToastStore.setState({ items: [] });
+    vi.clearAllMocks();
+  });
+
+  it("新增配置档时复制当前 API 并切换为活跃 OCR 档", () => {
+    seed({
+      api: {
+        ...DEFAULT_SETTINGS.api,
+        base_url: "https://api.example/v1",
+        model: "qwen-vl-max",
+        api_key: "sk-live",
+      },
+    });
+    render(<ApiSection />);
+
+    fireEvent.click(screen.getByRole("button", { name: "新增配置档" }));
+
+    const state = useSettings.getState().settings;
+    expect(state.profiles).toHaveLength(1);
+    expect(state.active_ocr_profile_id).toBe(state.profiles[0].id);
+    expect(state.profiles[0]).toMatchObject({
+      name: "配置档 1",
+      currency: "CNY",
+      api: { model: "qwen-vl-max", base_url: "https://api.example/v1" },
+    });
+    expect(screen.getByLabelText("配置档名称")).toHaveValue("配置档 1");
+  });
+
+  it("切换配置档会同步顶层 API、分项单价与币种", () => {
+    seed({
+      profiles: [
+        profile({ id: "p1", name: "人民币档", input_cost_per_million: 1, output_cost_per_million: 2 }),
+        profile({
+          id: "p2",
+          name: "美元档",
+          input_cost_per_million: 3,
+          output_cost_per_million: 4,
+          currency: "USD",
+        }),
+      ],
+      active_ocr_profile_id: "p1",
+      currency: "CNY",
+    });
+    render(<ApiSection />);
+
+    fireEvent.change(screen.getByLabelText("供应商配置档"), { target: { value: "p2" } });
+
+    const state = useSettings.getState().settings;
+    expect(state.active_ocr_profile_id).toBe("p2");
+    expect(state.api.model).toBe("model-p2");
+    expect(state.input_cost_per_million).toBe(3);
+    expect(state.output_cost_per_million).toBe(4);
+    expect(state.currency).toBe("USD");
+    expect(screen.getByLabelText("模型")).toHaveValue("model-p2");
+  });
+
+  it("支持重命名与删除当前配置档", () => {
+    seed({ profiles: [profile({ id: "p1", name: "旧名称" })], active_ocr_profile_id: "p1" });
+    render(<ApiSection />);
+
+    fireEvent.change(screen.getByLabelText("配置档名称"), { target: { value: "新名称" } });
+    expect(useSettings.getState().settings.profiles[0].name).toBe("新名称");
+
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    const afterDelete = useSettings.getState().settings;
+    expect(afterDelete.profiles).toHaveLength(0);
+    expect(afterDelete.active_ocr_profile_id).toBeUndefined();
+  });
+
+  it("RPM 留空/0 表示不限速，正整数写入设置", () => {
+    seed({ api: { ...DEFAULT_SETTINGS.api, rpm: undefined } });
+    render(<ApiSection />);
+
+    const rpm = screen.getByLabelText("每分钟最大请求数（RPM）");
+    fireEvent.change(rpm, { target: { value: "30" } });
+    expect(useSettings.getState().settings.api.rpm).toBe(30);
+
+    fireEvent.change(rpm, { target: { value: "0" } });
+    expect(useSettings.getState().settings.api.rpm).toBe(0);
+
+    fireEvent.change(rpm, { target: { value: "" } });
+    expect(useSettings.getState().settings.api.rpm).toBeUndefined();
+  });
+
+  it("输入/输出单价与币种会同步到活跃配置档", () => {
+    seed({ profiles: [profile({ id: "p1", name: "档位" })], active_ocr_profile_id: "p1" });
+    render(<ApiSection />);
+
+    fireEvent.change(screen.getByLabelText("输入单价（每百万 Token）"), {
+      target: { value: "2.5" },
+    });
+    fireEvent.change(screen.getByLabelText("输出单价（每百万 Token）"), {
+      target: { value: "7.5" },
+    });
+    fireEvent.change(screen.getByLabelText("计价币种"), { target: { value: "USD" } });
+
+    const state = useSettings.getState().settings;
+    expect(state.input_cost_per_million).toBe(2.5);
+    expect(state.output_cost_per_million).toBe(7.5);
+    expect(state.currency).toBe("USD");
+    expect(state.profiles[0]).toMatchObject({
+      input_cost_per_million: 2.5,
+      output_cost_per_million: 7.5,
+      currency: "USD",
+    });
+  });
+
+  it("切换配置档时同步重置 extra_body 草稿与错误提示且绝不串写", () => {
+    const p1 = profile({
+      id: "p1",
+      name: "档位 A",
+      api: {
+        ...DEFAULT_SETTINGS.api,
+        base_url: "https://p1.example/v1",
+        model: "model-p1",
+        api_key: "sk-p1",
+        extra_body: { top_k: 1 },
+      },
+    });
+    const p2 = profile({
+      id: "p2",
+      name: "档位 B",
+      api: {
+        ...DEFAULT_SETTINGS.api,
+        base_url: "https://p2.example/v1",
+        model: "model-p2",
+        api_key: "sk-p2",
+        extra_body: undefined,
+      },
+    });
+    seed({
+      profiles: [p1, p2],
+      active_ocr_profile_id: "p1",
+      api: p1.api,
+    });
+    render(<ApiSection />);
+
+    const textarea = screen.getByLabelText("自定义额外参数（extra_body JSON）");
+    expect(textarea).toHaveValue('{\n  "top_k": 1\n}');
+
+    // 在 A 档输入非法 JSON 产生错误提示，随后切到 B 档：B 档必须保持为空且无错误。
+    fireEvent.change(textarea, { target: { value: "{bad json" } });
+    fireEvent.blur(textarea);
+    expect(screen.getByText(/JSON 解析失败/)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("供应商配置档"), { target: { value: "p2" } });
+    expect(textarea).toHaveValue("");
+    expect(screen.queryByText(/JSON 解析失败/)).not.toBeInTheDocument();
+    expect(useSettings.getState().settings.profiles[1].api.extra_body).toBeUndefined();
+
+    // 在 B 档失焦也不能把 A 档数据写入 B 档。
+    fireEvent.blur(textarea);
+    expect(useSettings.getState().settings.profiles[1].api.extra_body).toBeUndefined();
+
+    // 切回 A 档应仍保留 A 档原本合法的 extra_body；若编辑 A 档草稿后外部先切档再触发旧 textarea blur，同样不能覆盖 B 档。
+    fireEvent.change(screen.getByLabelText("供应商配置档"), { target: { value: "p1" } });
+    expect(textarea).toHaveValue('{\n  "top_k": 1\n}');
+    fireEvent.change(textarea, { target: { value: '{"from_a": true}' } });
+    useSettings.getState().setActiveOcrProfileId("p2");
+    fireEvent.blur(textarea);
+    expect(useSettings.getState().settings.profiles[1].api.extra_body).toBeUndefined();
+    expect(useSettings.getState().settings.api.extra_body).toBeUndefined();
+  });
+});
