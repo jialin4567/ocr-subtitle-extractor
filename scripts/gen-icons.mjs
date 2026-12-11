@@ -135,27 +135,136 @@ function encodePng({ size, rgba }) {
   ]);
 }
 
+/**
+ * 生成 Windows rc.exe 可直接解析的 32bpp DIB 帧：
+ * BITMAPINFOHEADER + 自下而上的 BGRA XOR 数据 + 1bpp 自下而上的 AND 掩码。
+ * 小尺寸图标不能用 PNG 帧，否则部分 rc.exe 版本会报 RC2176 (old DIB)。
+ */
+function buildDib({ size, rgba }) {
+  const headerSize = 40;
+  const xorSize = size * size * 4;
+  const maskStride = Math.ceil(size / 32) * 4;
+  const andSize = maskStride * size;
+  const out = Buffer.alloc(headerSize + xorSize + andSize);
+
+  out.writeUInt32LE(headerSize, 0); // biSize
+  out.writeInt32LE(size, 4); // biWidth
+  out.writeInt32LE(size * 2, 8); // biHeight（XOR + AND 两段）
+  out.writeUInt16LE(1, 12); // biPlanes
+  out.writeUInt16LE(32, 14); // biBitCount
+  out.writeUInt32LE(0, 16); // biCompression = BI_RGB
+  out.writeUInt32LE(xorSize + andSize, 20); // biSizeImage
+  out.writeInt32LE(0, 24); // biXPelsPerMeter
+  out.writeInt32LE(0, 28); // biYPelsPerMeter
+  out.writeUInt32LE(0, 32); // biClrUsed
+  out.writeUInt32LE(0, 36); // biClrImportant
+
+  // XOR：自下而上，BGRA。
+  let p = headerSize;
+  for (let y = size - 1; y >= 0; y--) {
+    for (let x = 0; x < size; x++) {
+      const s = (y * size + x) * 4;
+      out[p++] = rgba[s + 2];
+      out[p++] = rgba[s + 1];
+      out[p++] = rgba[s];
+      out[p++] = rgba[s + 3];
+    }
+  }
+
+  // AND 掩码：alpha 为 0 的像素置 1（透明），行按 4 字节对齐并自下而上。
+  const maskBase = headerSize + xorSize;
+  for (let y = size - 1; y >= 0; y--) {
+    const row = maskBase + (size - 1 - y) * maskStride;
+    for (let x = 0; x < size; x++) {
+      if (rgba[(y * size + x) * 4 + 3] === 0) out[row + (x >> 3)] |= 0x80 >> (x & 7);
+    }
+  }
+  return out;
+}
+
+/** 校验 ICO 结构与每一帧的 DIB 头部，返回解析结果。 */
+function validateIco(buf) {
+  const fail = (msg) => {
+    throw new Error(`invalid icon.ico: ${msg}`);
+  };
+  if (buf.length < 6) fail("too short");
+  if (buf.readUInt16LE(0) !== 0) fail("reserved field");
+  if (buf.readUInt16LE(2) !== 1) fail("type != 1");
+  const count = buf.readUInt16LE(4);
+  if (count === 0 || count > 64) fail(`bad image count ${count}`);
+  let expectedOffset = 6 + count * 16;
+  const frames = [];
+  for (let i = 0; i < count; i++) {
+    const o = 6 + i * 16;
+    const size = buf[o] || 256;
+    if ((buf[o] || 256) !== (buf[o + 1] || 256)) fail(`frame ${i} not square`);
+    const planes = buf.readUInt16LE(o + 4);
+    const bpp = buf.readUInt16LE(o + 6);
+    const bytes = buf.readUInt32LE(o + 8);
+    const offset = buf.readUInt32LE(o + 12);
+    if (planes !== 1) fail(`frame ${i} planes=${planes}`);
+    if (offset !== expectedOffset) fail(`frame ${i} offset ${offset} != ${expectedOffset}`);
+    if (offset + bytes > buf.length) fail(`frame ${i} data out of range`);
+    expectedOffset += bytes;
+
+    const isPng = buf.subarray(offset, offset + 8).equals(PNG_SIG);
+    if (isPng) {
+      if (size < 256) fail(`frame ${i} (${size}px) must be DIB, not PNG`);
+      frames.push({ size, kind: "png" });
+      continue;
+    }
+    if (bpp !== 32) fail(`frame ${i} bpp=${bpp}`);
+    if (bytes < 40) fail(`frame ${i} DIB too short`);
+    const biSize = buf.readUInt32LE(offset);
+    const biWidth = buf.readInt32LE(offset + 4);
+    const biHeight = buf.readInt32LE(offset + 8);
+    const biPlanes = buf.readUInt16LE(offset + 12);
+    const biBitCount = buf.readUInt16LE(offset + 14);
+    const biCompression = buf.readUInt32LE(offset + 16);
+    const biSizeImage = buf.readUInt32LE(offset + 20);
+    if (biSize !== 40) fail(`frame ${i} biSize=${biSize}`);
+    if (biWidth !== size) fail(`frame ${i} biWidth=${biWidth}`);
+    if (biHeight !== size * 2) fail(`frame ${i} biHeight=${biHeight}`);
+    if (biPlanes !== 1) fail(`frame ${i} biPlanes=${biPlanes}`);
+    if (biBitCount !== 32) fail(`frame ${i} biBitCount=${biBitCount}`);
+    if (biCompression !== 0) fail(`frame ${i} biCompression=${biCompression}`);
+    const expectedBytes = 40 + size * size * 4 + Math.ceil(size / 32) * 4 * size;
+    if (bytes !== expectedBytes) fail(`frame ${i} bytes=${bytes} != ${expectedBytes}`);
+    if (biSizeImage !== expectedBytes - 40) fail(`frame ${i} biSizeImage=${biSizeImage}`);
+    frames.push({ size, kind: "dib" });
+  }
+  if (expectedOffset > buf.length) fail("trailing data truncated");
+  return frames;
+}
+
 function buildIco(images) {
+  // 256px 使用 PNG 压缩（Vista+ 标准做法），小尺寸使用 rc.exe 兼容的 32bpp DIB。
+  const frames = images.map(({ size, png, rgba }) => ({
+    size,
+    data: size >= 256 ? png : buildDib({ size, rgba }),
+  }));
   const header = Buffer.alloc(6);
   header.writeUInt16LE(0, 0);
   header.writeUInt16LE(1, 2);
-  header.writeUInt16LE(images.length, 4);
+  header.writeUInt16LE(frames.length, 4);
   const entries = [];
-  let offset = 6 + images.length * 16;
-  for (const { size, png } of images) {
+  let offset = 6 + frames.length * 16;
+  for (const { size, data } of frames) {
     const entry = Buffer.alloc(16);
     entry[0] = size >= 256 ? 0 : size;
     entry[1] = size >= 256 ? 0 : size;
-    entry[2] = 0;
+    entry[2] = 0; // bColorCount：>=8bpp 时为 0
     entry[3] = 0;
-    entry.writeUInt16LE(1, 4);
-    entry.writeUInt16LE(32, 6);
-    entry.writeUInt32BE(png.length, 8);
-    entry.writeUInt32BE(offset, 12);
+    entry.writeUInt16LE(1, 4); // wPlanes
+    entry.writeUInt16LE(32, 6); // wBitCount
+    entry.writeUInt32LE(data.length, 8); // 目录项必须为小端
+    entry.writeUInt32LE(offset, 12);
     entries.push(entry);
-    offset += png.length;
+    offset += data.length;
   }
-  return Buffer.concat([header, ...entries, ...images.map((i) => i.png)]);
+  const ico = Buffer.concat([header, ...entries, ...frames.map((f) => f.data)]);
+  validateIco(ico);
+  return ico;
 }
 
 function buildIcns(images) {
@@ -190,7 +299,8 @@ function buildIcns(images) {
 }
 
 const sourceImage = decodePng(readFileSync(source));
-const sizes = [16, 32, 48, 64, 128, 256, 512, 1024];
+const sizes = [16, 24, 32, 48, 64, 128, 256, 512, 1024];
+const icoSizes = [16, 24, 32, 48, 64, 128, 256];
 const resized = new Map();
 for (const size of sizes) {
   const image = resizeNearest(sourceImage, size);
@@ -207,7 +317,7 @@ for (const [name, size] of [
 }
 writeFileSync(
   join(iconDir, "icon.ico"),
-  buildIco([16, 32, 48, 64, 128, 256].map((size) => ({ size, png: resized.get(size).png }))),
+  buildIco(icoSizes.map((size) => ({ size, ...resized.get(size) }))),
 );
 writeFileSync(
   join(iconDir, "icon.icns"),
@@ -215,6 +325,7 @@ writeFileSync(
 );
 
 console.log(
-  `icons written: ${sizes.join(",")} px; ico=${readFileSync(join(iconDir, "icon.ico")).length}B ` +
+  `icons written: ${sizes.join(",")} px; ico(${icoSizes.join(",")})=` +
+    `${readFileSync(join(iconDir, "icon.ico")).length}B ` +
     `icns=${readFileSync(join(iconDir, "icon.icns")).length}B`,
 );
