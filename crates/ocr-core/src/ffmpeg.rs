@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use crate::error::{OcrError, Result};
 use crate::types::{Roi, VideoMeta};
 
-/// 外部 FFmpeg 工具位置（文档：不内置，优先 PATH，其次常见安装目录）。
+/// 外部 FFmpeg 工具位置（不内置；优先程序同目录，其次 PATH 与常见安装目录）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfmpegTools {
     pub ffmpeg: PathBuf,
@@ -15,41 +15,44 @@ pub struct FfmpegTools {
 }
 
 impl FfmpegTools {
-    /// 默认探测顺序：`OCR_FFMPEG_PATH`/`OCR_FFPROBE_PATH` → PATH → 常见目录。
+    /// 默认探测：同目录 / 同目录 `bin/` / PATH / 常见目录（env 显式变量优先）。
     pub fn detect() -> Result<Self> {
-        let ffmpeg = resolve_bin("ffmpeg", "OCR_FFMPEG_PATH").ok_or_else(|| {
-            OcrError::MissingDependency(
-                "未找到 ffmpeg：请安装并加入 PATH，或设置 OCR_FFMPEG_PATH".into(),
-            )
-        })?;
-        let ffprobe = resolve_bin("ffprobe", "OCR_FFPROBE_PATH").ok_or_else(|| {
-            OcrError::MissingDependency(
-                "未找到 ffprobe：通常与 ffmpeg 同目录，请一并安装或设置 OCR_FFPROBE_PATH".into(),
-            )
-        })?;
-        Ok(Self { ffmpeg, ffprobe })
+        Self::detect_with(None, None)
     }
 
     /// 显式指定路径（阶段 2 设置页）：显式项必须可执行，绝不静默忽略；
     /// 仅 `None` 时才回退自动探测。
+    ///
+    /// 只指定了 `ffmpeg` 或 `ffprobe` 之一时，优先从同目录推导另一个
+    /// （`ffmpeg` ↔ `ffprobe`），避免用户手动选择两次。
     pub fn detect_with(ffmpeg: Option<PathBuf>, ffprobe: Option<PathBuf>) -> Result<Self> {
-        let ffmpeg = match ffmpeg {
-            Some(p) => require_executable(&p, "ffmpeg")?,
-            None => resolve_bin("ffmpeg", "OCR_FFMPEG_PATH").ok_or_else(|| {
-                OcrError::MissingDependency(
-                    "未找到 ffmpeg：请安装并加入 PATH，或设置 OCR_FFMPEG_PATH".into(),
-                )
-            })?,
+        // 旧配置/未落盘的空字符串按“未设置”处理，避免空路径阻断自动探测。
+        let mut ffmpeg = match normalize_path(ffmpeg) {
+            Some(p) => Some(require_executable(&p, "ffmpeg")?),
+            None => None,
         };
-        let ffprobe = match ffprobe {
-            Some(p) => require_executable(&p, "ffprobe")?,
-            None => resolve_bin("ffprobe", "OCR_FFPROBE_PATH").ok_or_else(|| {
-                OcrError::MissingDependency(
-                    "未找到 ffprobe：通常与 ffmpeg 同目录，请一并安装或设置 OCR_FFPROBE_PATH"
-                        .into(),
-                )
-            })?,
+        let mut ffprobe = match normalize_path(ffprobe) {
+            Some(p) => Some(require_executable(&p, "ffprobe")?),
+            None => None,
         };
+
+        // 显式项互为同目录推导依据：手动只选 ffmpeg.exe 时自动带出 ffprobe.exe。
+        if ffprobe.is_none() {
+            ffprobe = ffmpeg.as_deref().and_then(|p| sibling_bin(p, "ffprobe"));
+        }
+        if ffmpeg.is_none() {
+            ffmpeg = ffprobe.as_deref().and_then(|p| sibling_bin(p, "ffmpeg"));
+        }
+
+        let ffmpeg = ffmpeg
+            .or_else(|| resolve_bin("ffmpeg", "OCR_FFMPEG_PATH"))
+            .ok_or_else(missing_ffmpeg)?;
+        // 未显式配置 ffprobe 时：环境变量 → ffmpeg 同目录 → 其他自动探测。
+        let ffprobe = ffprobe
+            .or_else(|| env_executable("OCR_FFPROBE_PATH"))
+            .or_else(|| sibling_bin(&ffmpeg, "ffprobe"))
+            .or_else(|| resolve_bin("ffprobe", "OCR_FFPROBE_PATH"))
+            .ok_or_else(missing_ffprobe)?;
         Ok(Self { ffmpeg, ffprobe })
     }
 
@@ -76,10 +79,53 @@ impl FfmpegTools {
     }
 }
 
+fn normalize_path(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty())
+}
+
+fn missing_ffmpeg() -> OcrError {
+    OcrError::MissingDependency(
+        "未找到 ffmpeg：请将 ffmpeg 与程序放在同一目录，或安装并加入 PATH，或设置 OCR_FFMPEG_PATH"
+            .into(),
+    )
+}
+
+fn missing_ffprobe() -> OcrError {
+    OcrError::MissingDependency(
+        "未找到 ffprobe：通常与 ffmpeg 同目录，请一并放到程序目录或设置 OCR_FFPROBE_PATH".into(),
+    )
+}
+
+fn env_executable(env_key: &str) -> Option<PathBuf> {
+    std::env::var_os(env_key)
+        .map(PathBuf::from)
+        .filter(|p| is_executable(p))
+}
+
+/// 当前可执行文件所在目录（`ocr-desktop.exe` 同目录即用户放置 ffmpeg 的位置）。
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// 自动探测顺序：env 显式变量 → 可执行文件同目录 → 同目录 `bin/` → PATH → 常见目录。
 fn resolve_bin(bin: &str, env_key: &str) -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os(env_key).map(PathBuf::from) {
-        if is_executable(&p) {
-            return Some(p);
+    let exe_dir = exe_dir();
+    resolve_bin_from(bin, env_key, exe_dir.as_deref())
+}
+
+fn resolve_bin_from(bin: &str, env_key: &str, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = env_executable(env_key) {
+        return Some(p);
+    }
+    // 便携发布：ffmpeg.exe 与 ocr-desktop.exe 同级，或放在其 bin/ 子目录。
+    if let Some(dir) = exe_dir {
+        if let Some(found) = candidate_in_dir(dir, bin) {
+            return Some(found);
+        }
+        if let Some(found) = candidate_in_dir(&dir.join("bin"), bin) {
+            return Some(found);
         }
     }
     if let Some(paths) = std::env::var_os("PATH") {
@@ -103,6 +149,15 @@ fn resolve_bin(bin: &str, env_key: &str) -> Option<PathBuf> {
     extras
         .into_iter()
         .find_map(|dir| candidate_in_dir(&dir, bin))
+}
+
+/// 在参照可执行文件同目录查找同类工具（`ffmpeg` ↔ `ffprobe`）。
+fn sibling_bin(reference: &Path, bin: &str) -> Option<PathBuf> {
+    let dir = reference.parent()?;
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    candidate_in_dir(dir, bin)
 }
 
 fn candidate_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
@@ -826,6 +881,81 @@ mod tests {
         let err =
             FfmpegTools::detect_with(None, Some(PathBuf::from("/no/such/ffprobe"))).unwrap_err();
         assert!(matches!(err, OcrError::MissingDependency(_)), "实际：{err}");
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("ocr-ffmpeg-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn exe_name(bin: &str) -> String {
+        if cfg!(windows) {
+            format!("{bin}.exe")
+        } else {
+            bin.to_string()
+        }
+    }
+
+    fn write_tool(dir: &Path, bin: &str) -> PathBuf {
+        let path = dir.join(exe_name(bin));
+        std::fs::write(&path, b"fake executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn resolve_bin_prefers_app_dir_then_bin_subdir() {
+        // 1) ffmpeg 与程序同目录：最高优先级（env 未设置时）。
+        let app_dir = temp_dir("app-dir");
+        let sibling = write_tool(&app_dir, "ffmpeg");
+        let found = resolve_bin_from("ffmpeg", "OCR_FFMPEG_PATH_TEST_UNSET", Some(&app_dir));
+        assert_eq!(found.as_deref(), Some(sibling.as_path()));
+
+        // 2) 同目录没有时，回退到 <exe_dir>/bin/。
+        let portable = temp_dir("portable-bin");
+        let bin_dir = portable.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bundled = write_tool(&bin_dir, "ffmpeg");
+        let found = resolve_bin_from("ffmpeg", "OCR_FFMPEG_PATH_TEST_UNSET", Some(&portable));
+        assert_eq!(found.as_deref(), Some(bundled.as_path()));
+
+        let _ = std::fs::remove_dir_all(&app_dir);
+        let _ = std::fs::remove_dir_all(&portable);
+    }
+
+    #[test]
+    fn detect_with_derives_sibling_from_either_tool() {
+        let dir = temp_dir("siblings");
+        let ffmpeg = write_tool(&dir, "ffmpeg");
+        let ffprobe = write_tool(&dir, "ffprobe");
+
+        // 只手动指定 ffmpeg：应自动带出同目录 ffprobe。
+        let tools = FfmpegTools::detect_with(Some(ffmpeg.clone()), None).unwrap();
+        assert_eq!(tools.ffmpeg, ffmpeg);
+        assert_eq!(tools.ffprobe, ffprobe);
+
+        // 只手动指定 ffprobe：反向推导同目录 ffmpeg。
+        let tools = FfmpegTools::detect_with(None, Some(ffprobe.clone())).unwrap();
+        assert_eq!(tools.ffmpeg, ffmpeg);
+        assert_eq!(tools.ffprobe, ffprobe);
+
+        // 旧配置里的空/空白路径按未设置处理，不能阻断同目录推导。
+        let tools =
+            FfmpegTools::detect_with(Some(PathBuf::from("  ")), Some(ffprobe.clone())).unwrap();
+        assert_eq!(tools.ffmpeg, ffmpeg);
+        assert_eq!(tools.ffprobe, ffprobe);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

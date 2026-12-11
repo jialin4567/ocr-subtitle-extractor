@@ -17,42 +17,25 @@ use crate::dto::*;
 use crate::runner;
 use crate::state::AppState;
 
-/// 只指定 ffmpeg 时，优先使用同目录的 ffprobe，避免手动选择两次。
-fn with_sibling_ffprobe(
-    ffmpeg: Option<PathBuf>,
-    ffprobe: Option<PathBuf>,
-) -> (Option<PathBuf>, Option<PathBuf>) {
-    let ffprobe = ffprobe.or_else(|| {
-        let name = if cfg!(windows) {
-            "ffprobe.exe"
-        } else {
-            "ffprobe"
-        };
-        ffmpeg
-            .as_ref()
-            .map(|p| p.with_file_name(name))
-            .filter(|p| p.is_file())
-    });
-    (ffmpeg, ffprobe)
-}
-
 fn detect_tools(
     ffmpeg_path: Option<PathBuf>,
     ffprobe_path: Option<PathBuf>,
 ) -> IpcResult<FfmpegTools> {
-    let (ffmpeg, ffprobe) = with_sibling_ffprobe(ffmpeg_path, ffprobe_path);
-    FfmpegTools::detect_with(ffmpeg, ffprobe).map_err(IpcError::from)
+    // 统一走 core 的探测逻辑：同目录便携 FFmpeg 自动发现、ffmpeg ↔ ffprobe
+    // 同目录推导均由 `FfmpegTools::detect_with` 保证，命令/预览/流水线行为一致。
+    FfmpegTools::detect_with(ffmpeg_path, ffprobe_path).map_err(IpcError::from)
 }
 
 #[tauri::command]
 pub async fn detect_ffmpeg(req: Option<DetectFfmpegRequest>) -> IpcResult<DetectFfmpegResult> {
     let req = req.unwrap_or_default();
-    let (ffmpeg, ffprobe) = with_sibling_ffprobe(req.ffmpeg_path, req.ffprobe_path);
-    let source = if ffmpeg.is_some() || ffprobe.is_some() {
+    let source = if req.ffmpeg_path.is_some() || req.ffprobe_path.is_some() {
         "manual"
     } else {
         "path"
     };
+    let ffmpeg = req.ffmpeg_path;
+    let ffprobe = req.ffprobe_path;
     tauri::async_runtime::spawn_blocking(move || {
         detect_tools(ffmpeg, ffprobe).map(|tools| {
             let version = tools.version();

@@ -27,17 +27,18 @@ export function FfmpegBanner() {
   const detect = useProject((s) => s.detect);
   const setFfmpegPaths = useSettings((s) => s.setFfmpegPaths);
   const save = useSettings((s) => s.save);
-  const settings = useSettings((s) => s.settings);
 
   if (ffmpeg?.ok || (!ffmpeg && detecting)) return null;
 
   const redetect = async (overrides?: { ffmpeg_path?: string; ffprobe_path?: string }) => {
     const result = await detect(overrides);
     if (result?.ok) {
+      // 始终合并内存中的最新设置，避免闭包里捕获的旧值覆盖刚修改的路径。
+      const current = useSettings.getState().settings;
       const next = {
-        ...useSettings.getState().settings,
-        ffmpeg_path: result.ffmpeg ?? settings.ffmpeg_path,
-        ffprobe_path: result.ffprobe ?? settings.ffprobe_path,
+        ...current,
+        ffmpeg_path: result.ffmpeg ?? current.ffmpeg_path,
+        ffprobe_path: result.ffprobe ?? current.ffprobe_path,
       };
       setFfmpegPaths({ ffmpeg_path: next.ffmpeg_path, ffprobe_path: next.ffprobe_path });
       await save(next);
@@ -60,10 +61,9 @@ export function FfmpegBanner() {
         directory: false,
       });
       if (typeof picked !== "string") return;
-      await redetect({
-        ffmpeg_path: picked,
-        ffprobe_path: useSettings.getState().settings.ffprobe_path,
-      });
+      // 只传 ffmpeg：后端会优先自动推导同目录 ffprobe，避免旧的/无效的
+      // ffprobe 设置阻止重新检测。
+      await redetect({ ffmpeg_path: picked });
     } catch (err) {
       toast.error("选择文件失败", errorText(err));
     }

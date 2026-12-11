@@ -452,11 +452,19 @@ impl Settings {
     }
 
     pub fn ffmpeg_pathbuf(&self) -> Option<PathBuf> {
-        self.ffmpeg_path.as_ref().map(PathBuf::from)
+        self.ffmpeg_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
     }
 
     pub fn ffprobe_pathbuf(&self) -> Option<PathBuf> {
-        self.ffprobe_path.as_ref().map(PathBuf::from)
+        self.ffprobe_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
     }
 }
 
