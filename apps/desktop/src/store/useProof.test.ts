@@ -83,6 +83,21 @@ describe("useProof 打开与编辑", () => {
     expect(state.opening).toBe(false);
   });
 
+  it("有识别结果时默认开启画面字幕对照，关闭文档后重置", async () => {
+    await openAbc();
+    expect(useProof.getState().comparisonEnabled).toBe(true);
+    expect(useProof.getState().viewerIndex).toBeUndefined();
+
+    useProof.getState().setViewerIndex(2);
+    useProof.getState().setComparisonEnabled(false);
+    expect(useProof.getState().viewerIndex).toBe(2);
+    expect(useProof.getState().comparisonEnabled).toBe(false);
+
+    useProof.getState().closeFile();
+    expect(useProof.getState().viewerIndex).toBeUndefined();
+    expect(useProof.getState().comparisonEnabled).toBe(false);
+  });
+
   it("打开失败时保留可读错误并返回 false", async () => {
     vi.mocked(ipc.loadSubtitleFile).mockRejectedValue({
       message: "读取字幕失败",
@@ -808,5 +823,79 @@ describe("useProof 生命周期与数据安全回归", () => {
     expect(ipc.saveSubtitleFile).not.toHaveBeenCalled();
     expect(useProof.getState().error).toBe(ASS_OVERWRITE_MESSAGE);
     expect(useProof.getState().dirty).toBe(true);
+  });
+
+  it("openFile 携带 onlyIfUnchanged 守卫时，异步读取期间若发生编辑或行内编辑则放弃自动覆盖", async () => {
+    await openAbc();
+    const guard = {
+      docGen: useProof.getState().docGen,
+      revision: useProof.getState().revision,
+    };
+
+    let resolveNext!: (v: { path: string; cues: SubtitleCueDto[] }) => void;
+    vi.mocked(ipc.loadSubtitleFile).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveNext = resolve;
+        }),
+    );
+
+    const autoOpen = useProof
+      .getState()
+      .openFile("/subs/b.srt", { onlyIfUnchanged: guard });
+    // 异步加载期间用户修改了当前文档。
+    useProof.getState().setCueText(1, "edited during auto load");
+    resolveNext({
+      path: "/subs/b.srt",
+      cues: [{ index: 1, start_ms: 0, end_ms: 1_000, text: "B" }],
+    });
+
+    expect(await autoOpen).toBe(false);
+    expect(useProof.getState().filePath).toBe("/subs/a.srt");
+    expect(useProof.getState().cues[0].text).toBe("edited during auto load");
+    expect(useProof.getState().dirty).toBe(true);
+    expect(useProof.getState().opening).toBe(false);
+    expect(useProof.getState().error).toBeUndefined();
+  });
+
+  it("openFile 携带 onlyIfUnchanged 守卫时，若出现活跃行内草稿或文档已切换则跳过提交", async () => {
+    await openAbc();
+    const guard = {
+      docGen: useProof.getState().docGen,
+      revision: useProof.getState().revision,
+    };
+
+    let resolveNext!: (v: { path: string; cues: SubtitleCueDto[] }) => void;
+    vi.mocked(ipc.loadSubtitleFile).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveNext = resolve;
+        }),
+    );
+
+    const autoOpen = useProof
+      .getState()
+      .openFile("/subs/b.srt", { onlyIfUnchanged: guard });
+    // 尚未回车提交，但已进入行内编辑草稿态。
+    useProof.getState().setInlineEditing(true);
+    resolveNext({
+      path: "/subs/b.srt",
+      cues: [{ index: 1, start_ms: 0, end_ms: 1_000, text: "B" }],
+    });
+
+    expect(await autoOpen).toBe(false);
+    expect(useProof.getState().filePath).toBe("/subs/a.srt");
+    expect(useProof.getState().inlineEditing).toBe(true);
+
+    // 取消行内编辑且文档未变时，自动加载正常生效。
+    useProof.getState().setInlineEditing(false);
+    vi.mocked(ipc.loadSubtitleFile).mockResolvedValueOnce({
+      path: "/subs/b.srt",
+      cues: [{ index: 1, start_ms: 0, end_ms: 1_000, text: "B" }],
+    });
+    expect(
+      await useProof.getState().openFile("/subs/b.srt", { onlyIfUnchanged: guard }),
+    ).toBe(true);
+    expect(useProof.getState().filePath).toBe("/subs/b.srt");
   });
 });

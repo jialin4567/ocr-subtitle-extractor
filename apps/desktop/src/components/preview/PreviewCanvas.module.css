@@ -20,6 +20,26 @@
   user-select: none;
 }
 
+/* 字幕对照层：半透明黑底白字，贴在 ROI 上方/下方，不遮住原字幕。 */
+.comparison {
+  position: absolute;
+  left: 50%;
+  z-index: 3;
+  max-width: 92%;
+  padding: 3px var(--sp-2);
+  border-radius: var(--r-sm);
+  background: rgba(0, 0, 0, 0.62);
+  color: #ffffff;
+  font-size: 13px;
+  line-height: var(--lh);
+  text-align: center;
+  white-space: pre-wrap;
+  word-break: break-word;
+  transform: translateX(-50%);
+  pointer-events: none;
+  user-select: none;
+}
+
 .placeholder {
   position: absolute;
   inset: 0;

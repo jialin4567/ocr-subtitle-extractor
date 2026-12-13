@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
@@ -16,6 +16,15 @@ vi.mock("./ipc/commands", async (importOriginal) => {
     listLogs: vi.fn().mockResolvedValue([]),
     loadSettings: vi.fn().mockResolvedValue(undefined),
     saveSettings: vi.fn(async (s) => s),
+    listTasks: vi.fn().mockResolvedValue([]),
+    probeVideo: vi.fn(),
+    probeSubtitleStreams: vi.fn().mockResolvedValue([]),
+    extractPreview: vi.fn().mockResolvedValue({
+      jpeg_base64: "frame",
+      width: 1920,
+      height: 1080,
+      time_ms: 0,
+    }),
     loadSubtitleFile: vi.fn(),
     saveSubtitleFile: vi.fn(),
   };
@@ -27,7 +36,9 @@ vi.mock("./ipc/events", () => ({
 }));
 
 import * as ipc from "./ipc/commands";
-import type { TaskDto } from "./ipc/types";
+import * as events from "./ipc/events";
+import type { TaskDto, VideoMetaDto } from "./ipc/types";
+import { useProject } from "./store/useProject";
 import { useProof } from "./store/useProof";
 import { useQueue } from "./store/useQueue";
 import { DEFAULT_SETTINGS, useSettings } from "./store/useSettings";
@@ -64,7 +75,18 @@ function doneTask(patch: Partial<TaskDto> = {}): TaskDto {
 describe("App 队列校对未保存切换保护", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+    vi.mocked(events.subscribeTaskEvents).mockResolvedValue(() => {});
+    vi.mocked(ipc.listTasks).mockResolvedValue([]);
     useToastStore.setState({ items: [] });
+    useProject.setState(useProject.getInitialState(), true);
     useProof.setState(useProof.getInitialState(), true);
     useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: true, saving: false });
     useQueue.setState({ tasks: [doneTask()], selectedId: undefined, busy: false });
@@ -88,7 +110,9 @@ describe("App 队列校对未保存切换保护", () => {
     });
 
     render(<App />);
-    fireEvent.click(screen.getByRole("button", { name: /校对/ }));
+    // 已载入字幕后默认停在识别结果 Tab，先切回任务队列再点「校对」。
+    fireEvent.click(screen.getByRole("button", { name: /^任务队列/ }));
+    fireEvent.click(screen.getByRole("button", { name: "校对" }));
 
     expect(await screen.findByText("有未保存的字幕修改")).toBeInTheDocument();
 
@@ -102,5 +126,193 @@ describe("App 队列校对未保存切换保护", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
     await waitFor(() => expect(ipc.loadSubtitleFile).toHaveBeenCalledWith("/videos/ep2.srt"));
     expect(useProof.getState().filePath).toBe("/videos/ep2.srt");
+  });
+
+  it("后台任务自动完成时，若正在行内编辑草稿则跳过自动覆盖并保留草稿", async () => {
+    let taskHandlers!: Parameters<typeof events.subscribeTaskEvents>[0];
+    vi.mocked(events.subscribeTaskEvents).mockImplementation(async (handlers) => {
+      taskHandlers = handlers;
+      return () => {};
+    });
+
+    const ep2 = doneTask({
+      task_id: "t-ep2",
+      path: "/videos/ep2.mkv",
+      name: "ep2.mkv",
+      srt_path: "/videos/ep2.srt",
+    });
+    vi.mocked(ipc.listTasks).mockResolvedValue([ep2]);
+    useProof.setState({
+      docGen: 1,
+      filePath: "/videos/ep1.srt",
+      cues: [{ index: 1, start_ms: 0, end_ms: 1_000, text: "EP1 原文" }],
+      dirty: false,
+    });
+
+    render(<App />);
+    await waitFor(() => expect(taskHandlers).toBeDefined());
+
+    // 在右侧「识别结果」双击进入行内编辑且尚未提交（dirty 仍为 false）。
+    fireEvent.doubleClick(screen.getByRole("button", { name: "第 1 条字幕" }));
+    const editor = screen.getByLabelText("编辑第 1 条字幕");
+    fireEvent.change(editor, { target: { value: "EP1 正在编辑的草稿" } });
+    expect(useProof.getState().inlineEditing).toBe(true);
+
+    // 后台任务完成触发自动加载对照。
+    await act(async () => {
+      taskHandlers.onState?.({ task_id: "t-ep2", status: "done" });
+    });
+    await waitFor(() => expect(ipc.listTasks).toHaveBeenCalled());
+
+    expect(ipc.loadSubtitleFile).not.toHaveBeenCalled();
+    expect(useProof.getState().filePath).toBe("/videos/ep1.srt");
+    expect(screen.getByLabelText("编辑第 1 条字幕")).toHaveValue("EP1 正在编辑的草稿");
+  });
+
+  it("后台任务自动加载异步返回前若用户编辑了当前文档，则放弃覆盖且不弹失败提示", async () => {
+    let taskHandlers!: Parameters<typeof events.subscribeTaskEvents>[0];
+    vi.mocked(events.subscribeTaskEvents).mockImplementation(async (handlers) => {
+      taskHandlers = handlers;
+      return () => {};
+    });
+
+    const ep2 = doneTask({
+      task_id: "t-ep2",
+      path: "/videos/ep2.mkv",
+      name: "ep2.mkv",
+      srt_path: "/videos/ep2.srt",
+    });
+    vi.mocked(ipc.listTasks).mockResolvedValue([ep2]);
+
+    let resolveAutoLoad!: (v: { path: string; cues: { index: number; start_ms: number; end_ms: number; text: string }[] }) => void;
+    vi.mocked(ipc.loadSubtitleFile).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAutoLoad = resolve;
+        }),
+    );
+
+    useProof.setState({
+      docGen: 1,
+      revision: 0,
+      filePath: "/videos/ep1.srt",
+      cues: [{ index: 1, start_ms: 0, end_ms: 1_000, text: "EP1 原文" }],
+      dirty: false,
+    });
+
+    render(<App />);
+    await waitFor(() => expect(taskHandlers).toBeDefined());
+
+    await act(async () => {
+      taskHandlers.onState?.({ task_id: "t-ep2", status: "done" });
+    });
+    await waitFor(() => expect(ipc.loadSubtitleFile).toHaveBeenCalledWith("/videos/ep2.srt"));
+
+    // 异步读取未返回前用户编辑了当前字幕。
+    await act(async () => {
+      useProof.getState().setCueText(1, "EP1 期间新编辑");
+      resolveAutoLoad({
+        path: "/videos/ep2.srt",
+        cues: [{ index: 1, start_ms: 0, end_ms: 1_000, text: "EP2" }],
+      });
+    });
+
+    await waitFor(() => expect(useProof.getState().opening).toBe(false));
+    expect(useProof.getState().filePath).toBe("/videos/ep1.srt");
+    expect(useProof.getState().cues[0].text).toBe("EP1 期间新编辑");
+    expect(
+      useToastStore.getState().items.some((item) => item.message === "加载字幕失败"),
+    ).toBe(false);
+  });
+
+  it("点击识别结果行跳帧时若 probeVideo 失败则通过 toast 提示", async () => {
+    const ep1Task = doneTask({
+      task_id: "t-ep1",
+      path: "/videos/ep1.mkv",
+      name: "ep1.mkv",
+      srt_path: "/videos/ep1.srt",
+    });
+    vi.mocked(ipc.listTasks).mockResolvedValue([ep1Task]);
+    useQueue.setState({ tasks: [ep1Task] });
+    useProof.setState({
+      docGen: 1,
+      filePath: "/videos/ep1.srt",
+      cues: [{ index: 1, start_ms: 1_000, end_ms: 3_000, text: "EP1 第一句" }],
+    });
+
+    vi.mocked(ipc.probeVideo).mockRejectedValueOnce({
+      message: "视频文件不存在",
+      hint: "可能已被移动",
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "第 1 条字幕" }));
+
+    await waitFor(() =>
+      expect(
+        useToastStore
+          .getState()
+          .items.some((item) => item.message === "跳帧失败" && item.details?.includes("视频文件不存在")),
+      ).toBe(true),
+    );
+    expect(ipc.extractPreview).not.toHaveBeenCalled();
+  });
+
+  it("点击识别结果行切换视频完成前若切了字幕文档，不再误跳帧", async () => {
+    const ep1Task = doneTask({
+      task_id: "t-ep1",
+      path: "/videos/ep1.mkv",
+      name: "ep1.mkv",
+      srt_path: "/videos/ep1.srt",
+    });
+    vi.mocked(ipc.listTasks).mockResolvedValue([ep1Task]);
+    useQueue.setState({ tasks: [ep1Task] });
+    useProof.setState({
+      docGen: 1,
+      filePath: "/videos/ep1.srt",
+      cues: [{ index: 1, start_ms: 1_000, end_ms: 3_000, text: "EP1 第一句" }],
+    });
+
+    let resolveProbe!: (v: VideoMetaDto) => void;
+    vi.mocked(ipc.probeVideo).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+
+    render(<App />);
+    await waitFor(() => expect(ipc.listTasks).toHaveBeenCalled());
+
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "第 1 条字幕" }));
+      await vi.waitFor(() => expect(ipc.probeVideo).toHaveBeenCalledTimes(1));
+
+      // 切换视频尚未完成时用户切到另一份字幕。
+      await act(async () => {
+        useProof.setState({
+          docGen: 2,
+          filePath: "/videos/ep2.srt",
+          cues: [{ index: 1, start_ms: 5_000, end_ms: 7_000, text: "EP2" }],
+        });
+        resolveProbe({
+          path: "/videos/ep1.mkv",
+          width: 1920,
+          height: 1080,
+          duration_ms: 60_000,
+          fps: 24,
+          subtitle_streams: [],
+        });
+        await vi.runAllTimersAsync();
+      });
+
+      // loadVideo 会提取 10% 处（6000ms）的预览，但绝不能再触发 cue 跳帧（1300ms）。
+      expect(ipc.extractPreview).not.toHaveBeenCalledWith(
+        expect.objectContaining({ time_ms: 1_300 }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

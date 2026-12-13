@@ -101,13 +101,64 @@ describe("ApiSection 配置档与计价", () => {
     seed({ profiles: [profile({ id: "p1", name: "旧名称" })], active_ocr_profile_id: "p1" });
     render(<ApiSection />);
 
-    fireEvent.change(screen.getByLabelText("配置档名称"), { target: { value: "新名称" } });
+    const input = screen.getByLabelText("配置档名称");
+    fireEvent.change(input, { target: { value: "新名称" } });
+    fireEvent.blur(input);
     expect(useSettings.getState().settings.profiles[0].name).toBe("新名称");
 
     fireEvent.click(screen.getByRole("button", { name: "删除" }));
     const afterDelete = useSettings.getState().settings;
     expect(afterDelete.profiles).toHaveLength(0);
     expect(afterDelete.active_ocr_profile_id).toBeUndefined();
+  });
+
+  it("配置档名称可清空全部字符后再输入新名称，回车提交", () => {
+    seed({ profiles: [profile({ id: "p1", name: "旧名称" })], active_ocr_profile_id: "p1" });
+    render(<ApiSection />);
+
+    const input = screen.getByLabelText("配置档名称");
+    // 逐字删除到空：受控草稿必须允许 value 为 ""，否则最后一个字符删不掉。
+    fireEvent.change(input, { target: { value: "旧名" } });
+    fireEvent.change(input, { target: { value: "旧" } });
+    fireEvent.change(input, { target: { value: "" } });
+    expect(input).toHaveValue("");
+    // 清空过程中不得把空名称写回 store。
+    expect(useSettings.getState().settings.profiles[0].name).toBe("旧名称");
+
+    fireEvent.change(input, { target: { value: "重写名称" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useSettings.getState().settings.profiles[0].name).toBe("重写名称");
+    expect(input).toHaveValue("重写名称");
+  });
+
+  it("配置档名称中文输入法组合态（isComposing / keyCode 229）回车不提交", () => {
+    seed({ profiles: [profile({ id: "p1", name: "旧名称" })], active_ocr_profile_id: "p1" });
+    render(<ApiSection />);
+
+    const input = screen.getByLabelText("配置档名称");
+    fireEvent.change(input, { target: { value: "中文档位" } });
+
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(useSettings.getState().settings.profiles[0].name).toBe("旧名称");
+
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(useSettings.getState().settings.profiles[0].name).toBe("旧名称");
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useSettings.getState().settings.profiles[0].name).toBe("中文档位");
+  });
+
+  it("清空配置档名称后失焦回退为原名", () => {
+    seed({ profiles: [profile({ id: "p1", name: "原名" })], active_ocr_profile_id: "p1" });
+    render(<ApiSection />);
+
+    const input = screen.getByLabelText("配置档名称");
+    fireEvent.change(input, { target: { value: "" } });
+    expect(input).toHaveValue("");
+    fireEvent.blur(input);
+
+    expect(input).toHaveValue("原名");
+    expect(useSettings.getState().settings.profiles[0].name).toBe("原名");
   });
 
   it("RPM 留空/0 表示不限速，正整数写入设置", () => {

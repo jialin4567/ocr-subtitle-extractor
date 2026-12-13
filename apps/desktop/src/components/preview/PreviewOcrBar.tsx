@@ -42,6 +42,11 @@ export interface PreviewOcrBarProps {
   secondaryAlignment?: SubtitleAlignment;
   onPrimaryAlignmentChange?: (value: SubtitleAlignment) => void;
   onSecondaryAlignmentChange?: (value: SubtitleAlignment) => void;
+  /** 是否已有识别结果可做「字幕对照」叠加。 */
+  comparisonAvailable?: boolean;
+  /** 画面字幕对照叠加开关。 */
+  comparisonEnabled?: boolean;
+  onComparisonChange?: (enabled: boolean) => void;
 }
 
 function errorText(err: unknown): string {
@@ -72,6 +77,9 @@ export function PreviewOcrBar({
   secondaryAlignment = "an8",
   onPrimaryAlignmentChange,
   onSecondaryAlignmentChange,
+  comparisonAvailable = false,
+  comparisonEnabled = false,
+  onComparisonChange,
 }: PreviewOcrBarProps) {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<PreviewOcrResultDto | undefined>();
@@ -148,25 +156,35 @@ export function PreviewOcrBar({
         </Button>
         <span className={styles.hint}>按当前帧与 ROI 试跑一次，不写入任务队列</span>
         <span className={styles.divider} aria-hidden="true" />
-        <span className={styles.label}>主框位置</span>
-        <AlignmentPicker
-          label="主框位置"
-          value={primaryAlignment}
-          onChange={(value) => onPrimaryAlignmentChange?.(value)}
-        />
         <span className={styles.label}>双框区</span>
         <Switch
           label="双框区"
           checked={dualRoi}
           onChange={(enabled) => onDualRoiChange?.(enabled)}
         />
+        {/* 单框区默认就是正常字幕位置（an2），不占空间展示九宫格；仅双框区才给框1/框2位置。 */}
         {dualRoi && (
           <>
-            <span className={styles.label}>副框位置</span>
             <AlignmentPicker
-              label="副框位置"
+              label="框1"
+              value={primaryAlignment}
+              onChange={(value) => onPrimaryAlignmentChange?.(value)}
+            />
+            <AlignmentPicker
+              label="框2"
               value={secondaryAlignment}
               onChange={(value) => onSecondaryAlignmentChange?.(value)}
+            />
+          </>
+        )}
+        {comparisonAvailable && (
+          <>
+            <span className={styles.divider} aria-hidden="true" />
+            <span className={styles.label}>字幕对照</span>
+            <Switch
+              label="字幕对照"
+              checked={comparisonEnabled}
+              onChange={(enabled) => onComparisonChange?.(enabled)}
             />
           </>
         )}

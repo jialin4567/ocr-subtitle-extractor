@@ -60,6 +60,8 @@ export function ApiSection() {
     text: serializedExtraBody,
   }));
   const [extraBodyError, setExtraBodyError] = useState<string | undefined>();
+  // 配置档名称使用本地草稿：允许输入过程中清空，避免 rename 拒绝空串导致删不掉最后一个字符。
+  const [nameDraft, setNameDraft] = useState(activeProfile?.name ?? "");
 
   useEffect(() => {
     setExtraBodyDraft({
@@ -68,6 +70,22 @@ export function ApiSection() {
     });
     setExtraBodyError(undefined);
   }, [activeProfileId, serializedExtraBody]);
+
+  useEffect(() => {
+    setNameDraft(activeProfile?.name ?? "");
+  }, [activeProfile?.id, activeProfile?.name]);
+
+  const commitProfileName = () => {
+    if (!activeProfile) return;
+    const next = nameDraft.trim();
+    if (next) {
+      if (next !== activeProfile.name) renameProfile(activeProfile.id, next);
+      setNameDraft(next);
+      return;
+    }
+    // 清空后失焦/回车：回退为原名称，绝不写入空档位名。
+    setNameDraft(activeProfile.name);
+  };
 
   const errors = validateApi(api);
 
@@ -174,10 +192,18 @@ export function ApiSection() {
             <input
               aria-label="配置档名称"
               className={styles.profileName}
-              value={activeProfile.name}
+              value={nameDraft}
               placeholder="配置档名称"
               spellCheck={false}
-              onChange={(event) => renameProfile(activeProfile.id, event.target.value)}
+              onChange={(event) => setNameDraft(event.target.value)}
+              onBlur={commitProfileName}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  commitProfileName();
+                }
+              }}
             />
             <Button
               size="sm"

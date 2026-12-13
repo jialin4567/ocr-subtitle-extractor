@@ -76,4 +76,50 @@ describe("PreviewCanvas 双框区", () => {
     expect(screen.queryByLabelText("字幕区域（框2）")).not.toBeInTheDocument();
     expect(screen.getAllByRole("slider")).toHaveLength(8);
   });
+
+  it("开启字幕对照时在画面上叠加识别文本，关闭或空文本时不显示", () => {
+    const { rerender } = render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        comparisonText="核对用识别字幕"
+        comparisonVisible
+        onRetry={() => {}}
+      />,
+    );
+
+    const overlay = screen.getByRole("note", { name: "字幕对照" });
+    expect(overlay).toHaveTextContent("核对用识别字幕");
+
+    rerender(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        comparisonText="核对用识别字幕"
+        comparisonVisible={false}
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("note", { name: "字幕对照" })).not.toBeInTheDocument();
+
+    rerender(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        comparisonText=""
+        comparisonVisible
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("note", { name: "字幕对照" })).not.toBeInTheDocument();
+  });
 });

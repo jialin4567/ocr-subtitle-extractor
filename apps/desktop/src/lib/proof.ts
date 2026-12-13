@@ -27,6 +27,17 @@ export function formatCueRange(cue: SubtitleCueDto): string {
   return `${formatTimecode(cue.start_ms)} --> ${formatTimecode(cue.end_ms)}`;
 }
 
+/** 点击识别结果行时的跳帧目标（毫秒）：起点 + 最多 300ms 的区间中点。 */
+export function cueSeekTargetMs(cue: SubtitleCueDto): number {
+  const duration = Math.max(0, cue.end_ms - cue.start_ms);
+  return Math.max(0, cue.start_ms + Math.min(300, duration / 2));
+}
+
+/** 去掉 ASS 覆盖标签（如 `{\an2}`）并把 `\N` 还原为换行，供对照层/列表纯文本展示。 */
+export function stripAssTags(text: string): string {
+  return text.replace(/\{[^}]*\}/g, "").replace(/\\N/gi, "\n");
+}
+
 /** 由文件扩展名推断当前字幕格式；未知扩展名回退 SRT。 */
 export function formatFromPath(path: string): SubtitleFormat {
   const ext = path.split(".").pop()?.toLowerCase();

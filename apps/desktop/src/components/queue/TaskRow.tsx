@@ -8,6 +8,7 @@ import {
   PauseCircle,
   Play,
   RotateCcw,
+  ScanLine,
   ScrollText,
   SpellCheck,
   Trash2,
@@ -39,6 +40,8 @@ export interface TaskRowProps {
   onReveal?: (taskId: string) => void;
   /** 加载该任务的 SRT 并切到字幕校对视图。 */
   onProofread?: (task: TaskDto) => void;
+  /** 加载该任务的 SRT 到右侧识别结果并跳帧对照。 */
+  onCompare?: (task: TaskDto) => void;
   onShowAspect?: () => void;
   onOpenLogs?: () => void;
 }
@@ -82,6 +85,7 @@ export function TaskRow({
   onOpenOutput,
   onReveal,
   onProofread,
+  onCompare,
   onShowAspect,
   onOpenLogs,
 }: TaskRowProps) {
@@ -271,13 +275,24 @@ export function TaskRow({
           </>
         )}
         {hasSubtitleOutput(task) && (
-          <button
-            type="button"
-            className={styles.action}
-            onClick={() => onProofread?.(task)}
-          >
-            <SpellCheck size={12} aria-hidden="true" /> 校对
-          </button>
+          <>
+            {onCompare && (
+              <button
+                type="button"
+                className={styles.action}
+                onClick={() => onCompare(task)}
+              >
+                <ScanLine size={12} aria-hidden="true" /> 对照
+              </button>
+            )}
+            <button
+              type="button"
+              className={styles.action}
+              onClick={() => onProofread?.(task)}
+            >
+              <SpellCheck size={12} aria-hidden="true" /> 校对
+            </button>
+          </>
         )}
         <span className={styles.spacer} />
         <button

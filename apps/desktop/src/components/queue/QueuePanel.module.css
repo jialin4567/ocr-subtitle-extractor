@@ -19,6 +19,37 @@
   color: var(--text-1);
 }
 
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+  padding: 0 var(--sp-1);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: var(--fw-title);
+  white-space: nowrap;
+}
+
+.tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-1);
+}
+
+.tab[data-active] {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+  color: var(--text-1);
+}
+
+.tab[data-active] .count {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
 .title {
   font-size: var(--fs-body);
   font-weight: var(--fw-title);

@@ -1,8 +1,64 @@
 .wrap {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: var(--sp-1);
   min-width: 0;
+}
+
+.trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+}
+
+.trigger:hover {
+  background: var(--bg-hover);
+}
+
+.trigger[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+}
+
+.triggerLabel {
+  color: var(--text-2);
+}
+
+.triggerValue {
+  color: var(--text-1);
+  font-weight: var(--fw-title);
+}
+
+.chev {
+  color: var(--text-2);
+}
+
+.chevOpen {
+  color: var(--accent);
+  transform: rotate(180deg);
+}
+
+.popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-dialog);
 }
 
 .grid {
@@ -16,8 +72,8 @@
 }
 
 .cell {
-  height: 20px;
-  padding: 0 5px;
+  height: 22px;
+  padding: 0 6px;
   border: 0;
   border-radius: 3px;
   background: transparent;
@@ -43,7 +99,7 @@
 }
 
 .value {
-  flex: none;
+  align-self: flex-end;
   color: var(--text-2);
   font-family: var(--font-mono);
   font-size: var(--fs-mono);

@@ -11,6 +11,7 @@ import {
   applyReviewSuggestion,
   applyReviewSuggestions,
   countReviewCategories,
+  cueSeekTargetMs,
   diffText,
   filterCues,
   formatCueRange,
@@ -20,6 +21,7 @@ import {
   hasSubtitleOutput,
   isReviewSuggestionStale,
   replaceExtension,
+  stripAssTags,
 } from "./proof";
 import { DEFAULT_SETTINGS } from "../store/useSettings";
 
@@ -278,5 +280,19 @@ describe("任务字幕产出判断", () => {
     expect(hasSubtitleOutput(task({ status: "partial", srt_path: "/v/a.srt" }))).toBe(true);
     expect(hasSubtitleOutput(task({ status: "error", srt_path: "/v/a.srt" }))).toBe(false);
     expect(hasSubtitleOutput(task({ status: "done" }))).toBe(false);
+  });
+});
+
+describe("识别结果跳帧与对照文本", () => {
+  it("跳帧目标取起点 + 最多 300ms 的区间中点", () => {
+    expect(cueSeekTargetMs({ index: 1, start_ms: 1_000, end_ms: 2_000, text: "" })).toBe(1_300);
+    expect(cueSeekTargetMs({ index: 1, start_ms: 1_000, end_ms: 1_200, text: "" })).toBe(1_100);
+    // 非法区间（end < start）回退到起点，绝不产生负时间。
+    expect(cueSeekTargetMs({ index: 1, start_ms: 500, end_ms: 100, text: "" })).toBe(500);
+  });
+
+  it("剥离 ASS 覆盖标签并还原换行", () => {
+    expect(stripAssTags("{\\an2}你好\\N世界")).toBe("你好\n世界");
+    expect(stripAssTags("plain text")).toBe("plain text");
   });
 });

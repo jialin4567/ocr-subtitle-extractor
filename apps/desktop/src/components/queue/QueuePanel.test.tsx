@@ -18,6 +18,7 @@ vi.mock("../../ipc/commands", async (importOriginal) => {
 import * as ipc from "../../ipc/commands";
 import type { TaskDto, VideoMetaDto } from "../../ipc/types";
 import { useProject } from "../../store/useProject";
+import { useProof } from "../../store/useProof";
 import { useQueue } from "../../store/useQueue";
 import { useSettings, DEFAULT_SETTINGS } from "../../store/useSettings";
 import { useToastStore } from "../../store/useToast";
@@ -87,10 +88,12 @@ describe("QueuePanel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: true, saving: false });
+    useProof.setState(useProof.getInitialState(), true);
   });
 
   afterEach(() => {
     cleanup();
+    useProof.setState(useProof.getInitialState(), true);
     useToastStore.setState({ items: [] });
   });
 
@@ -128,6 +131,41 @@ describe("QueuePanel", () => {
     expect(screen.getByText("宽高比偏差提醒")).toBeInTheDocument();
     expect(screen.getAllByText("8.5%").length).toBeGreaterThan(0);
     expect(screen.getByText("已暂停")).toBeInTheDocument();
+  });
+
+  it("右侧双 Tab 可切到识别结果，点击字幕行回传跳帧目标", () => {
+    const onSeekCue = vi.fn();
+    seed([task({ status: "done", resumable: false, srt_path: "/videos/movie.srt" })]);
+    useProof.setState({
+      filePath: "/videos/movie.srt",
+      cues: [
+        { index: 1, start_ms: 1_000, end_ms: 3_000, text: "第一句" },
+        { index: 2, start_ms: 5_000, end_ms: 5_200, text: "第二句" },
+      ],
+    });
+
+    render(
+      <QueuePanel
+        onSelectTask={noop}
+        onSelectVideo={noop}
+        onOpenLogs={noop}
+        onSeekCue={onSeekCue}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: /^任务队列/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^识别结果/ }));
+
+    expect(screen.getByText("第一句")).toBeInTheDocument();
+    expect(screen.getByText("第二句")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "第 2 条字幕" }));
+    expect(onSeekCue).toHaveBeenCalledWith(
+      expect.objectContaining({ index: 2, start_ms: 5_000 }),
+    );
   });
 
   it("点击任务行切换当前选中任务", () => {

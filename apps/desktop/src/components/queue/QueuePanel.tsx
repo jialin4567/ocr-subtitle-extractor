@@ -1,18 +1,22 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, Eraser, ListChecks, X } from "lucide-react";
 
-import type { TaskDto, VideoMetaDto } from "../../ipc/types";
+import type { SubtitleCueDto, TaskDto, VideoMetaDto } from "../../ipc/types";
 import { isEditableTarget } from "../../hooks/useHotkeys";
 import { firstWaitingTask, hasRunningTask } from "../../lib/queue";
 import { useProject } from "../../store/useProject";
+import { useProof } from "../../store/useProof";
 import { useQueue } from "../../store/useQueue";
 import { toast } from "../../store/useToast";
 import { Button } from "../ui/Button";
 import { Dialog } from "../ui/Dialog";
 import { Switch } from "../ui/Switch";
 import { AspectDialog } from "./AspectDialog";
+import { ResultsPanel } from "./ResultsPanel";
 import { TaskRow, isResumable } from "./TaskRow";
 import styles from "./QueuePanel.module.css";
+
+export type QueuePanelTab = "queue" | "results";
 
 export interface QueuePanelProps {
   onSelectTask: (task: TaskDto) => void;
@@ -20,6 +24,15 @@ export interface QueuePanelProps {
   onOpenLogs: () => void;
   /** 加载任务 SRT 并切到字幕校对视图。 */
   onProofread?: (task: TaskDto) => void;
+  /** 加载任务 SRT 到右侧识别结果并跳帧对照（不离开当前视图）。 */
+  onCompare?: (task: TaskDto) => void;
+  /** 右侧 Tab（受控）；缺省时组件内维护。 */
+  tab?: QueuePanelTab;
+  onTabChange?: (tab: QueuePanelTab) => void;
+  /** 点击识别结果字幕行：跳帧到对应时间点。 */
+  onSeekCue?: (cue: SubtitleCueDto) => void;
+  /** 切到全宽字幕校对视图继续深度校对。 */
+  onDeepProofread?: () => void;
 }
 
 function baseName(path: string): string {
@@ -33,6 +46,11 @@ export function QueuePanel({
   onSelectVideo,
   onOpenLogs,
   onProofread,
+  onCompare,
+  tab: tabProp,
+  onTabChange,
+  onSeekCue,
+  onDeepProofread,
 }: QueuePanelProps) {
   const tasks = useQueue((s) => s.tasks);
   const selectedId = useQueue((s) => s.selectedId);
@@ -50,7 +68,14 @@ export function QueuePanel({
   const currentVideo = useProject((s) => s.video);
   const removeVideos = useProject((s) => s.removeVideos);
   const aspectWarnings = useProject((s) => s.aspectWarnings);
+  const resultCount = useProof((s) => s.cues.length);
 
+  const [innerTab, setInnerTab] = useState<QueuePanelTab>("queue");
+  const tab = tabProp ?? innerTab;
+  const setTab = (next: QueuePanelTab) => {
+    if (onTabChange) onTabChange(next);
+    else setInnerTab(next);
+  };
   const [collapsed, setCollapsed] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<TaskDto | null>(null);
   const [deleteDir, setDeleteDir] = useState(false);
@@ -121,11 +146,29 @@ export function QueuePanel({
   return (
     <aside className={styles.panel} aria-label="任务队列" data-collapsed={collapsed || undefined}>
       <div className={styles.head}>
-        <ListChecks size={14} aria-hidden="true" />
-        <strong className={styles.title}>任务队列</strong>
-        <span className={styles.count}>{tasks.length}</span>
+        <button
+          type="button"
+          className={styles.tab}
+          data-active={tab === "queue" || undefined}
+          aria-pressed={tab === "queue"}
+          onClick={() => setTab("queue")}
+        >
+          <ListChecks size={14} aria-hidden="true" />
+          任务队列
+          <span className={styles.count}>{tasks.length}</span>
+        </button>
+        <button
+          type="button"
+          className={styles.tab}
+          data-active={tab === "results" || undefined}
+          aria-pressed={tab === "results"}
+          onClick={() => setTab("results")}
+        >
+          识别结果
+          <span className={styles.count}>{resultCount}</span>
+        </button>
         <span className={styles.spacer} />
-        {completed > 0 && (
+        {tab === "queue" && completed > 0 && (
           <button
             type="button"
             className={styles.headAction}
@@ -151,89 +194,96 @@ export function QueuePanel({
       </div>
 
       <div className={styles.body}>
-        {failedAspect.length > 0 && (
-          <button type="button" className={styles.aspectTip} onClick={() => setAspectOpen(true)}>
-            {failedAspect.length} 个视频宽高比偏差 &gt;5%，点击查看
-          </button>
-        )}
-
-        {pendingVideos.length > 0 && (
-          <section className={styles.pending} aria-label="待开始视频">
-            <div className={styles.pendingHead}>
-              <span className={styles.pendingTitle}>待开始</span>
-              <span className={styles.pendingCount}>{pendingVideos.length}</span>
-              <span className={styles.spacer} />
-              <button
-                type="button"
-                className={styles.headAction}
-                onClick={() => void removeVideos(pendingVideos.map((v) => v.path))}
-                title="清空所有待开始视频"
-              >
-                清空
-              </button>
-            </div>
-            <ul className={styles.pendingList}>
-              {pendingVideos.map((video: VideoMetaDto) => (
-                <li key={video.path} className={styles.pendingRow}>
-                  <button
-                    type="button"
-                    className={styles.pendingItem}
-                    data-active={selectedPendingPath === video.path || undefined}
-                    title={video.path}
-                    onClick={() => onSelectVideo(video.path)}
-                  >
-                    <span className={styles.pendingName}>{baseName(video.path)}</span>
-                    <span className={styles.pendingMeta}>
-                      {video.width}×{video.height}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.pendingRemove}
-                    aria-label={`移除待开始 ${baseName(video.path)}`}
-                    title="移除该待开始视频"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      void removeVideos([video.path]);
-                    }}
-                  >
-                    <X size={12} aria-hidden="true" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
-
-        {waitingNext && running && (
-          <p className={styles.queueHint}>当前完成后将自动开始：{waitingNext.name}</p>
-        )}
-
-        {tasks.length === 0 ? (
-          <p className={styles.empty}>还没有任务</p>
+        {tab === "results" ? (
+          <ResultsPanel onSeekCue={onSeekCue} onDeepProofread={onDeepProofread} />
         ) : (
-          <ul className={styles.list}>
-            {tasks.map((task) => (
-              <TaskRow
-                key={task.task_id}
-                task={task}
-                selected={task.task_id === selectedId}
-                aspectDeviation={warningMap.get(task.path)}
-                onSelect={(next) => {
-                  select(next.task_id);
-                  onSelectTask(next);
-                }}
-                onPause={(id) => void pause(id)}
-                onResume={(id) => void resume(id)}
-                onRemove={requestRemove}
-                onOpenOutput={(id) => void openOutput(id)}
-                onReveal={(id) => void revealOutput(id)}
-                onProofread={onProofread}
-                onShowAspect={() => setAspectOpen(true)}
-                onOpenLogs={onOpenLogs}
-              />
-            ))}
-          </ul>
+          <>
+            {failedAspect.length > 0 && (
+              <button type="button" className={styles.aspectTip} onClick={() => setAspectOpen(true)}>
+                {failedAspect.length} 个视频宽高比偏差 &gt;5%，点击查看
+              </button>
+            )}
+
+            {pendingVideos.length > 0 && (
+              <section className={styles.pending} aria-label="待开始视频">
+                <div className={styles.pendingHead}>
+                  <span className={styles.pendingTitle}>待开始</span>
+                  <span className={styles.pendingCount}>{pendingVideos.length}</span>
+                  <span className={styles.spacer} />
+                  <button
+                    type="button"
+                    className={styles.headAction}
+                    onClick={() => void removeVideos(pendingVideos.map((v) => v.path))}
+                    title="清空所有待开始视频"
+                  >
+                    清空
+                  </button>
+                </div>
+                <ul className={styles.pendingList}>
+                  {pendingVideos.map((video: VideoMetaDto) => (
+                    <li key={video.path} className={styles.pendingRow}>
+                      <button
+                        type="button"
+                        className={styles.pendingItem}
+                        data-active={selectedPendingPath === video.path || undefined}
+                        title={video.path}
+                        onClick={() => onSelectVideo(video.path)}
+                      >
+                        <span className={styles.pendingName}>{baseName(video.path)}</span>
+                        <span className={styles.pendingMeta}>
+                          {video.width}×{video.height}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.pendingRemove}
+                        aria-label={`移除待开始 ${baseName(video.path)}`}
+                        title="移除该待开始视频"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void removeVideos([video.path]);
+                        }}
+                      >
+                        <X size={12} aria-hidden="true" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            {waitingNext && running && (
+              <p className={styles.queueHint}>当前完成后将自动开始：{waitingNext.name}</p>
+            )}
+
+            {tasks.length === 0 ? (
+              <p className={styles.empty}>还没有任务</p>
+            ) : (
+              <ul className={styles.list}>
+                {tasks.map((task) => (
+                  <TaskRow
+                    key={task.task_id}
+                    task={task}
+                    selected={task.task_id === selectedId}
+                    aspectDeviation={warningMap.get(task.path)}
+                    onSelect={(next) => {
+                      select(next.task_id);
+                      onSelectTask(next);
+                    }}
+                    onPause={(id) => void pause(id)}
+                    onResume={(id) => void resume(id)}
+                    onRemove={requestRemove}
+                    onOpenOutput={(id) => void openOutput(id)}
+                    onReveal={(id) => void revealOutput(id)}
+                    onProofread={onProofread}
+                    onCompare={onCompare}
+                    onShowAspect={() => setAspectOpen(true)}
+                    onOpenLogs={onOpenLogs}
+                  />
+                ))}
+              </ul>
+            )}
+          </>
         )}
       </div>
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 import { EmptyDropzone } from "./components/EmptyDropzone";
@@ -6,7 +6,7 @@ import { FfmpegBanner } from "./components/FfmpegBanner";
 import { LogDrawer } from "./components/LogDrawer";
 import { ProofWorkbench } from "./components/proof/ProofWorkbench";
 import { UnsavedConfirmDialog } from "./components/proof/UnsavedConfirmDialog";
-import { QueuePanel } from "./components/queue/QueuePanel";
+import { QueuePanel, type QueuePanelTab } from "./components/queue/QueuePanel";
 import { TopBar, type WorkbenchView } from "./components/TopBar";
 import { PreviewCanvas } from "./components/preview/PreviewCanvas";
 import { PreviewOcrBar } from "./components/preview/PreviewOcrBar";
@@ -20,18 +20,19 @@ import { Tooltip } from "./components/ui/Tooltip";
 import { useHotkeys } from "./hooks/useHotkeys";
 import { isTauriRuntime } from "./ipc/commands";
 import { subscribeTaskEvents } from "./ipc/events";
-import type { Appearance, TaskDto, TaskStatus } from "./ipc/types";
+import type { Appearance, SubtitleCueDto, TaskDto, TaskStatus } from "./ipc/types";
 import {
   estimateEpisodeCost,
   formatMoney,
   resolvePricing,
 } from "./lib/cost";
+import { cueSeekTargetMs, stripAssTags } from "./lib/proof";
 import { describeRoi, formatRoi, hasRoi } from "./lib/roi";
 import { baseFileName, saveProofWithGuard } from "./lib/proofSave";
 import { firstMissingApiField, validateRun } from "./lib/settings";
 import { useLog } from "./store/useLog";
 import { useProject } from "./store/useProject";
-import { useProof } from "./store/useProof";
+import { useProof, type OpenFileOptions } from "./store/useProof";
 import { useQueue } from "./store/useQueue";
 import { useSettings } from "./store/useSettings";
 import { toast } from "./store/useToast";
@@ -101,6 +102,7 @@ export default function App() {
 
   const startQueue = useQueue((s) => s.start);
   const busy = useQueue((s) => s.busy);
+  const queueTasks = useQueue((s) => s.tasks);
   const loadTasks = useQueue((s) => s.loadTasks);
   const refreshResumables = useQueue((s) => s.refreshResumables);
   const patchProgress = useQueue((s) => s.patchProgress);
@@ -109,10 +111,66 @@ export default function App() {
   const loadLogs = useLog((s) => s.load);
 
   const [view, setView] = useState<WorkbenchView>("extract");
+  const [rightTab, setRightTab] = useState<QueuePanelTab>("queue");
   const openProofFile = useProof((s) => s.openFile);
   const proofFilePath = useProof((s) => s.filePath);
+  const proofCues = useProof((s) => s.cues);
+  const proofViewerIndex = useProof((s) => s.viewerIndex);
+  const comparisonEnabled = useProof((s) => s.comparisonEnabled);
+  const setComparisonEnabled = useProof((s) => s.setComparisonEnabled);
   const proofSaving = useProof((s) => s.saving);
   const [pendingProofTask, setPendingProofTask] = useState<TaskDto | null>(null);
+  // 未保存确认后：true 切到全宽校对，false 留在右侧识别结果对照。
+  const [pendingProofOpenView, setPendingProofOpenView] = useState(false);
+
+  /** 把任务 SRT 载入共享 useProof 文档；`openView` 决定是否切到全宽校对。 */
+  const loadProofDocument = useCallback(
+    async (
+      task: TaskDto,
+      openView: boolean,
+      openOptions?: OpenFileOptions,
+    ): Promise<boolean> => {
+      if (!task.srt_path) {
+        toast.error("该任务还没有导出的字幕");
+        return false;
+      }
+      const ok = await openProofFile(task.srt_path, openOptions);
+      if (!ok) {
+        const latest = useProof.getState();
+        const guard = openOptions?.onlyIfUnchanged;
+        const skippedByGuard =
+          guard !== undefined &&
+          (latest.docGen !== guard.docGen ||
+            latest.revision !== guard.revision ||
+            latest.inlineEditing);
+        if (!skippedByGuard && latest.error) {
+          toast.error("加载字幕失败", latest.error);
+        }
+        return false;
+      }
+      if (openView) setView("proof");
+      else setRightTab("results");
+      return true;
+    },
+    [openProofFile],
+  );
+
+  /** 任务完成 / 点击「对照」：自动载入对应 SRT，但不静默覆盖未保存的校对修改或活跃行内草稿。 */
+  const loadComparisonTask = useCallback(
+    async (task: TaskDto) => {
+      if (!task.srt_path) return;
+      const proof = useProof.getState();
+      if (proof.filePath === task.srt_path) {
+        setRightTab("results");
+        return;
+      }
+      if (proof.dirty || proof.inlineEditing) return;
+      await loadProofDocument(task, false, {
+        onlyIfUnchanged: { docGen: proof.docGen, revision: proof.revision },
+      });
+    },
+    [loadProofDocument],
+  );
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
@@ -164,7 +222,19 @@ export default function App() {
         const task = useQueue.getState().tasks.find((t) => t.task_id === s.task_id);
         if (TERMINAL.includes(s.status)) {
           // 拉取完整 DTO（srt_path / 失败条数 / 断点信息）。
-          void loadTasks();
+          void loadTasks().then(() => {
+            const updated = useQueue
+              .getState()
+              .tasks.find((t) => t.task_id === s.task_id);
+            // 完成 / 部分失败且已导出 SRT 时，自动载入右侧识别结果做同屏对照。
+            if (
+              updated &&
+              updated.srt_path &&
+              (updated.status === "done" || updated.status === "partial")
+            ) {
+              void loadComparisonTask(updated);
+            }
+          });
           const label = task?.name ?? s.task_id;
           setAnnouncement(`任务「${label}」${stateAnnouncement(s.status)}`);
           if (s.status === "done") toast.success(`任务完成：${label}`);
@@ -183,13 +253,18 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [patchProgress, setStatus, appendLog, loadTasks]);
+  }, [patchProgress, setStatus, appendLog, loadTasks, loadComparisonTask]);
 
   useEffect(() => {
     const root = document.documentElement;
     if (settings.appearance === "system") delete root.dataset.theme;
     else root.dataset.theme = settings.appearance;
   }, [settings.appearance]);
+
+  // 无论从任务卡还是「字幕校对」载入字幕，右侧始终同步展示识别结果。
+  useEffect(() => {
+    if (proofFilePath) setRightTab("results");
+  }, [proofFilePath]);
 
   // 视频被移出待开始列表后清理其 PGS 选择，避免路径复用时串用旧轨道。
   useEffect(() => {
@@ -311,6 +386,33 @@ export default function App() {
       )
     : undefined;
 
+  // 画面字幕对照：优先选中行，未选中时取当前播放头命中的字幕条。
+  const comparisonCue = useMemo(() => {
+    if (proofCues.length === 0) return undefined;
+    if (proofViewerIndex !== undefined) {
+      const selected = proofCues.find((cue) => cue.index === proofViewerIndex);
+      if (selected) return selected;
+    }
+    return proofCues.find(
+      (cue) => timeMs >= cue.start_ms && timeMs <= cue.end_ms,
+    );
+  }, [proofCues, proofViewerIndex, timeMs]);
+  // 只有当前预览视频对应任务的字幕已载入时才叠加，避免把别的视频字幕盖到画面上。
+  const comparisonAvailable = useMemo(
+    () =>
+      proofCues.length > 0 &&
+      Boolean(
+        video &&
+          proofFilePath &&
+          queueTasks.some(
+            (task) => task.path === video.path && task.srt_path === proofFilePath,
+          ),
+      ),
+    [proofCues.length, video, proofFilePath, queueTasks],
+  );
+  const comparisonText =
+    comparisonAvailable && comparisonCue ? stripAssTags(comparisonCue.text) : "";
+
   const start = useCallback(async () => {
     if (!ffmpegReady || videos.length === 0 || (roiNeeded && !roiReady)) {
       toast.error("还缺少开始条件", startHint);
@@ -398,19 +500,10 @@ export default function App() {
 
   const loadProofreadTask = useCallback(
     async (task: TaskDto) => {
-      if (!task.srt_path) {
-        toast.error("该任务还没有导出的字幕");
-        return;
-      }
-      const ok = await openProofFile(task.srt_path);
-      if (ok) {
-        setView("proof");
-        toast.success("已载入字幕", task.name);
-      } else {
-        toast.error("加载字幕失败", useProof.getState().error);
-      }
+      const ok = await loadProofDocument(task, true);
+      if (ok) toast.success("已载入字幕", task.name);
     },
-    [openProofFile],
+    [loadProofDocument],
   );
 
   const openProofread = useCallback(
@@ -419,7 +512,13 @@ export default function App() {
         toast.error("该任务还没有导出的字幕");
         return;
       }
-      if (useProof.getState().dirty) {
+      const proof = useProof.getState();
+      if (proof.filePath === task.srt_path) {
+        setView("proof");
+        return;
+      }
+      if (proof.dirty) {
+        setPendingProofOpenView(true);
         setPendingProofTask(task);
         return;
       }
@@ -428,20 +527,86 @@ export default function App() {
     [loadProofreadTask],
   );
 
+  /** 任务卡片「对照」：载入右侧识别结果 Tab，留在当前视图同屏跳帧对照。 */
+  const compareTask = useCallback(
+    async (task: TaskDto) => {
+      if (!task.srt_path) {
+        toast.error("该任务还没有导出的字幕");
+        return;
+      }
+      const proof = useProof.getState();
+      if (proof.dirty && proof.filePath !== task.srt_path) {
+        setPendingProofOpenView(false);
+        setPendingProofTask(task);
+        return;
+      }
+      await loadComparisonTask(task);
+    },
+    [loadComparisonTask],
+  );
+
+  const seekSeqRef = useRef(0);
+
+  /** 点击识别结果行：必要时切到对应视频，再按「起点 + 最多 300ms 中点」跳帧。 */
+  const seekToCue = useCallback(
+    async (cue: SubtitleCueDto) => {
+      const seq = ++seekSeqRef.current;
+      const { docGen: capturedDocGen, filePath: capturedFilePath } = useProof.getState();
+      try {
+        const task = useQueue
+          .getState()
+          .tasks.find((item) => item.srt_path === capturedFilePath);
+        if (task) {
+          const current = useProject.getState().video;
+          if (current?.path !== task.path) await selectVideo(task.path);
+        }
+        const latestProof = useProof.getState();
+        // 切换视频期间若字幕文档已切换或有更新的跳帧请求，不再误跳帧。
+        if (
+          seekSeqRef.current !== seq ||
+          latestProof.docGen !== capturedDocGen ||
+          latestProof.filePath !== capturedFilePath
+        ) {
+          return;
+        }
+        await seek(cueSeekTargetMs(cue));
+      } catch (err) {
+        const latestProof = useProof.getState();
+        if (
+          seekSeqRef.current !== seq ||
+          latestProof.docGen !== capturedDocGen ||
+          latestProof.filePath !== capturedFilePath
+        ) {
+          return;
+        }
+        const e = err as { message?: string; hint?: string };
+        const detail = e?.hint
+          ? `${e.message ?? "无法读取对应视频"}（${e.hint}）`
+          : String(e?.message ?? err);
+        toast.error("跳帧失败", detail);
+      }
+    },
+    [seek, selectVideo],
+  );
+
   const confirmProofSaveAndSwitch = useCallback(async () => {
     const target = pendingProofTask;
     if (!target) return;
     const ok = await saveProofWithGuard();
     if (!ok) return;
     setPendingProofTask(null);
-    await loadProofreadTask(target);
-  }, [loadProofreadTask, pendingProofTask]);
+    if (pendingProofOpenView) await loadProofreadTask(target);
+    else await loadProofDocument(target, false);
+  }, [loadProofDocument, loadProofreadTask, pendingProofOpenView, pendingProofTask]);
 
   const confirmProofDiscardAndSwitch = useCallback(async () => {
     const target = pendingProofTask;
     setPendingProofTask(null);
-    if (target) await loadProofreadTask(target);
-  }, [loadProofreadTask, pendingProofTask]);
+    if (target) {
+      if (pendingProofOpenView) await loadProofreadTask(target);
+      else await loadProofDocument(target, false);
+    }
+  }, [loadProofDocument, loadProofreadTask, pendingProofOpenView, pendingProofTask]);
 
   useHotkeys({
     onOpenFiles: () => void browseVideos(),
@@ -519,6 +684,8 @@ export default function App() {
                     dualRoi={dualRoi}
                     secondaryRoi={secondaryRoi}
                     onSecondaryRoiChange={setSecondaryRoi}
+                    comparisonText={comparisonText}
+                    comparisonVisible={comparisonAvailable && comparisonEnabled}
                     onRetry={() => void retryPreview()}
                   />
                   <div className={styles.controls}>
@@ -572,6 +739,9 @@ export default function App() {
                       secondaryAlignment={secondaryAlignment}
                       onPrimaryAlignmentChange={setPrimaryAlignment}
                       onSecondaryAlignmentChange={setSecondaryAlignment}
+                      comparisonAvailable={comparisonAvailable}
+                      comparisonEnabled={comparisonEnabled}
+                      onComparisonChange={setComparisonEnabled}
                     />
                   </div>
                 </>
@@ -592,6 +762,11 @@ export default function App() {
               onSelectVideo={(path) => void selectVideo(path)}
               onOpenLogs={() => setLogsOpen(true)}
               onProofread={(task) => void openProofread(task)}
+              onCompare={(task) => void compareTask(task)}
+              tab={rightTab}
+              onTabChange={setRightTab}
+              onSeekCue={(cue) => void seekToCue(cue)}
+              onDeepProofread={() => setView("proof")}
             />
           </div>
         </div>

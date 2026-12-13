@@ -214,7 +214,7 @@ describe("PreviewOcrBar 单帧试识别", () => {
     expect(screen.getByRole("button", { name: "试识别当前帧" })).toBeDisabled();
   });
 
-  it("双框区开关与主/副框九宫格位置选择器可独立操作", () => {
+  it("双框区开关与主/副框紧凑位置选择器可独立操作", () => {
     const onDualRoiChange = vi.fn();
     const onPrimaryAlignmentChange = vi.fn();
     const onSecondaryAlignmentChange = vi.fn();
@@ -232,16 +232,39 @@ describe("PreviewOcrBar 单帧试识别", () => {
     fireEvent.click(toggle);
     expect(onDualRoiChange).toHaveBeenCalledWith(false);
 
-    fireEvent.click(screen.getByRole("radio", { name: "主框位置 上中" }));
+    // 默认只有紧凑触发按钮，点击才展开九宫格。
+    fireEvent.click(screen.getByRole("button", { name: "框1：下中" }));
+    fireEvent.click(screen.getByRole("radio", { name: "框1 上中" }));
     expect(onPrimaryAlignmentChange).toHaveBeenCalledWith("an8");
 
-    fireEvent.click(screen.getByRole("radio", { name: "副框位置 右下" }));
+    fireEvent.click(screen.getByRole("button", { name: "框2：上中" }));
+    fireEvent.click(screen.getByRole("radio", { name: "框2 右下" }));
     expect(onSecondaryAlignmentChange).toHaveBeenCalledWith("an3");
   });
 
-  it("关闭双框区时隐藏副框位置选择器", () => {
+  it("单框区默认完全隐藏位置选择器", () => {
     renderBar({ dualRoi: false });
-    expect(screen.queryByRole("radiogroup", { name: "副框位置" })).not.toBeInTheDocument();
-    expect(screen.getByRole("radiogroup", { name: "主框位置" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^框1：/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^框2：/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radiogroup")).not.toBeInTheDocument();
+  });
+
+  it("有识别结果时提供「字幕对照」开关并可切换", () => {
+    const onComparisonChange = vi.fn();
+    renderBar({
+      comparisonAvailable: true,
+      comparisonEnabled: true,
+      onComparisonChange,
+    });
+
+    const toggle = screen.getByRole("switch", { name: "字幕对照" });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(toggle);
+    expect(onComparisonChange).toHaveBeenCalledWith(false);
+  });
+
+  it("没有识别结果时不显示「字幕对照」开关", () => {
+    renderBar();
+    expect(screen.queryByRole("switch", { name: "字幕对照" })).not.toBeInTheDocument();
   });
 });

@@ -109,6 +109,14 @@ export interface SaveSubtitleOptions {
   bom?: boolean;
 }
 
+export interface OpenFileOptions {
+  /** 自动加载守卫：仅当文档代次、编辑版本号未变化且无活跃行内草稿时才提交新文档。 */
+  onlyIfUnchanged?: {
+    docGen: number;
+    revision: number;
+  };
+}
+
 export interface StartReviewOptions {
   profileId?: string;
   modelOverride?: string;
@@ -145,6 +153,16 @@ interface ProofState {
   onlyModified: boolean;
   onlyIssues: boolean;
 
+  /** 右侧「识别结果」当前选中的字幕序号（1-based）；用于跳帧高亮与画面叠加。 */
+  viewerIndex?: number;
+  /** 画面「字幕对照」叠加开关；有识别结果时默认开启。 */
+  comparisonEnabled: boolean;
+  /** 右侧「识别结果」是否存在尚未提交的行内编辑草稿。 */
+  inlineEditing: boolean;
+  setViewerIndex: (index?: number) => void;
+  setComparisonEnabled: (enabled: boolean) => void;
+  setInlineEditing: (editing: boolean) => void;
+
   dictionaries: DictionaryInfoDto[];
   dictionaryDir?: string;
   langCode: string;
@@ -162,7 +180,7 @@ interface ProofState {
 
   error?: string;
 
-  openFile: (path: string) => Promise<boolean>;
+  openFile: (path: string, options?: OpenFileOptions) => Promise<boolean>;
   closeFile: () => void;
   setCueText: (cueIndex: number, text: string) => void;
   undoEdit: () => void;
@@ -202,12 +220,15 @@ function initialDocState() {
     filePath: undefined,
     cues: [] as SubtitleCueDto[],
     dirty: false,
+    inlineEditing: false,
     revision: 0,
     undo: [] as CueSnapshot[],
     modified: [] as number[],
     search: "",
     onlyModified: false,
     onlyIssues: false,
+    viewerIndex: undefined,
+    comparisonEnabled: false,
     spellIssues: [] as SpellcheckIssueDto[],
     spellChecked: false,
     spellError: undefined,
@@ -281,6 +302,18 @@ function isReviewActive(review: ReviewState): boolean {
   );
 }
 
+function matchesOpenGuard(
+  state: Pick<ProofState, "docGen" | "revision" | "inlineEditing">,
+  guard?: OpenFileOptions["onlyIfUnchanged"],
+): boolean {
+  if (!guard) return true;
+  return (
+    state.docGen === guard.docGen &&
+    state.revision === guard.revision &&
+    !state.inlineEditing
+  );
+}
+
 export const useProof = create<ProofState>((set, get) => {
   const pushUndo = (
     cues: SubtitleCueDto[],
@@ -319,13 +352,22 @@ export const useProof = create<ProofState>((set, get) => {
     spellchecking: false,
     error: undefined,
 
-    openFile: async (path) => {
-      const nextOpenGen = get().openGen + 1;
+    openFile: async (path, options) => {
+      const guard = options?.onlyIfUnchanged;
+      const before = get();
+      if (!matchesOpenGuard(before, guard)) {
+        return false;
+      }
+      const nextOpenGen = before.openGen + 1;
       set({ openGen: nextOpenGen, opening: true, error: undefined });
       try {
         const result = await ipc.loadSubtitleFile(path);
         const current = get();
         if (current.openGen !== nextOpenGen) {
+          return false;
+        }
+        if (!matchesOpenGuard(current, guard)) {
+          set({ opening: false });
           return false;
         }
         if (isReviewActive(current.review) && current.review.reviewId) {
@@ -342,10 +384,18 @@ export const useProof = create<ProofState>((set, get) => {
           opening: false,
           saving: false,
           spellchecking: false,
+          // 有识别结果时默认开启画面字幕对照，选中行先清空。
+          viewerIndex: undefined,
+          comparisonEnabled: result.cues.length > 0,
         });
         return true;
       } catch (err) {
-        if (get().openGen !== nextOpenGen) {
+        const current = get();
+        if (current.openGen !== nextOpenGen) {
+          return false;
+        }
+        if (!matchesOpenGuard(current, guard)) {
+          set({ opening: false });
           return false;
         }
         set({ opening: false, error: errorText(err) });
@@ -466,6 +516,9 @@ export const useProof = create<ProofState>((set, get) => {
     setSearch: (search) => set({ search }),
     setOnlyModified: (onlyModified) => set({ onlyModified }),
     setOnlyIssues: (onlyIssues) => set({ onlyIssues }),
+    setViewerIndex: (viewerIndex) => set({ viewerIndex }),
+    setComparisonEnabled: (comparisonEnabled) => set({ comparisonEnabled }),
+    setInlineEditing: (inlineEditing) => set({ inlineEditing }),
 
     loadDictionaries: async () => {
       set({ dictionariesLoading: true });

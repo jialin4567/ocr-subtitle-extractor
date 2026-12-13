@@ -1,3 +1,6 @@
+import { useEffect, useRef, useState } from "react";
+import { ChevronDown } from "lucide-react";
+
 import type { SubtitleAlignment } from "../../ipc/types";
 import styles from "./AlignmentPicker.module.css";
 
@@ -29,37 +32,92 @@ export function alignmentLabel(value: SubtitleAlignment): string {
 export interface AlignmentPickerProps {
   value: SubtitleAlignment;
   onChange: (value: SubtitleAlignment) => void;
-  /** 用途标签，如「主框位置」「副框位置」，用于无障碍与 title。 */
+  /** 用途标签，如「框1」「框2」，用于无障碍与 title。 */
   label: string;
 }
 
-/** 紧凑的 3×3 位置选择器，带中文位置标签。 */
+/**
+ * 紧凑的位置选择器：默认只显示一个「框1: 下中 ▾」触发按钮，
+ * 点击后弹出 3×3 九宫格浮层，选中 / 点击外部 / Esc 自动收起，不再平铺撑高工具栏。
+ */
 export function AlignmentPicker({ value, onChange, label }: AlignmentPickerProps) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setOpen(false);
+      triggerRef.current?.focus();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const select = (next: SubtitleAlignment) => {
+    onChange(next);
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+
   return (
-    <div className={styles.wrap} role="radiogroup" aria-label={label}>
-      <div className={styles.grid}>
-        {ALIGNMENT_CELLS.map((cell) => {
-          const checked = cell.value === value;
-          return (
-            <button
-              key={cell.value}
-              type="button"
-              role="radio"
-              aria-checked={checked}
-              aria-label={`${label} ${cell.label}`}
-              title={`${cell.label}（{\\${cell.value}}）`}
-              className={styles.cell}
-              data-active={checked || undefined}
-              onClick={() => onChange(cell.value)}
-            >
-              {cell.label}
-            </button>
-          );
-        })}
-      </div>
-      <span className={styles.value} title={`ASS 标签 {\\${value}}`}>
-        {`{\\${value}}`}
-      </span>
+    <div className={styles.wrap} ref={wrapRef}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={styles.trigger}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-label={`${label}：${alignmentLabel(value)}`}
+        title={`${label}位置：${alignmentLabel(value)}（{\\${value}}）`}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <span className={styles.triggerLabel}>{label}</span>
+        <span className={styles.triggerValue}>{alignmentLabel(value)}</span>
+        <ChevronDown
+          size={12}
+          className={open ? styles.chevOpen : styles.chev}
+          aria-hidden="true"
+        />
+      </button>
+
+      {open && (
+        <div className={styles.popover} role="dialog" aria-label={`${label} 位置选择`}>
+          <div className={styles.grid} role="radiogroup" aria-label={label}>
+            {ALIGNMENT_CELLS.map((cell) => {
+              const checked = cell.value === value;
+              return (
+                <button
+                  key={cell.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={checked}
+                  aria-label={`${label} ${cell.label}`}
+                  title={`${cell.label}（{\\${cell.value}}）`}
+                  className={styles.cell}
+                  data-active={checked || undefined}
+                  onClick={() => select(cell.value)}
+                >
+                  {cell.label}
+                </button>
+              );
+            })}
+          </div>
+          <span className={styles.value} title={`ASS 标签 {\\${value}}`}>
+            {`{\\${value}}`}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

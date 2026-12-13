@@ -18,6 +18,10 @@ export interface PreviewCanvasProps {
   dualRoi?: boolean;
   secondaryRoi?: RoiDto;
   onSecondaryRoiChange?: (roi: RoiDto) => void;
+  /** 画面「字幕对照」叠加文本（已剥离 ASS 标签）；空串不显示。 */
+  comparisonText?: string;
+  /** 是否显示字幕对照叠加层。 */
+  comparisonVisible?: boolean;
   onRetry: () => void;
 }
 
@@ -53,6 +57,8 @@ export function PreviewCanvas({
   dualRoi,
   secondaryRoi,
   onSecondaryRoiChange,
+  comparisonText,
+  comparisonVisible = false,
   onRetry,
 }: PreviewCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -79,6 +85,11 @@ export function PreviewCanvas({
       ? video.width / video.height
       : 16 / 9;
   const box = fitBox(size.width, size.height, ratio);
+  // 对照层贴在 ROI 上方/下方：避免完全盖住原字幕，方便逐字肉眼核对。
+  const overlayAbove = roi.y + roi.h / 2 > 0.55;
+  const overlayStyle = overlayAbove
+    ? { bottom: `calc(${Math.max(0, 1 - roi.y) * 100}% + 6px)` }
+    : { top: `calc(${Math.min(1, roi.y + roi.h) * 100}% + 6px)` };
 
   return (
     <div className={styles.canvas} ref={containerRef}>
@@ -99,6 +110,16 @@ export function PreviewCanvas({
             secondaryRoi={dualRoi ? secondaryRoi : undefined}
             onSecondaryChange={dualRoi ? onSecondaryRoiChange : undefined}
           />
+          {comparisonVisible && comparisonText && (
+            <div
+              className={styles.comparison}
+              style={overlayStyle}
+              role="note"
+              aria-label="字幕对照"
+            >
+              {comparisonText}
+            </div>
+          )}
         </div>
       )}
 
