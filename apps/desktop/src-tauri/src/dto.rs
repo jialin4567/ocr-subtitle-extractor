@@ -269,7 +269,7 @@ impl Default for ApiSettings {
             base_url: String::new(),
             api_key: String::new(),
             model: String::new(),
-            concurrency: 4,
+            concurrency: 12,
             timeout_secs: 120,
             json_object: true,
             disable_thinking: true,
@@ -412,6 +412,9 @@ pub struct RunSettings {
     pub stitch_width: u32,
     pub batch_size: u32,
     pub mode: OcrMode,
+    /// 仅 `en` 单语模式生效的目标语言（如“韩语”）；缺省为空表示“仅外文（自动）”。
+    #[serde(default)]
+    pub target_language: Option<String>,
 }
 
 impl Default for RunSettings {
@@ -421,9 +424,10 @@ impl Default for RunSettings {
             dedup_mode: DedupMode::Iou,
             iou_threshold: 0.80,
             mad_threshold: 0.02,
-            stitch_width: 1280,
-            batch_size: 18,
-            mode: OcrMode::Bilingual,
+            stitch_width: 1024,
+            batch_size: 12,
+            mode: OcrMode::Auto,
+            target_language: None,
         }
     }
 }
@@ -821,6 +825,9 @@ pub struct ResumableTaskDto {
     pub video_path: String,
     pub name: String,
     pub mode: OcrMode,
+    /// 仅 `en` 单语模式生效的目标语言；旧任务缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_language: Option<String>,
     /// 主框区字幕位置标签（默认 `an2`）。
     #[serde(default)]
     pub primary_alignment: SubtitleAlignment,
@@ -903,6 +910,9 @@ pub struct PreviewOcrFrameRequest {
     /// 语言模式，缺省使用当前设置。
     #[serde(default)]
     pub mode: Option<OcrMode>,
+    /// 仅 `en` 单语模式生效的目标语言；缺省回退当前设置。
+    #[serde(default)]
+    pub target_language: Option<String>,
     /// 覆盖当前 API 设置；缺省读取全局设置。
     #[serde(default)]
     pub api: Option<ApiSettings>,
@@ -1209,6 +1219,65 @@ mod tests {
         let err = IpcError::from(OcrError::Api("boom".into()));
         assert_eq!(err.code, "api");
         assert!(err.hint.is_some());
+    }
+
+    #[test]
+    fn run_settings_defaults_are_practical_sweet_spot() {
+        let run = RunSettings::default();
+        assert_eq!(run.batch_size, 12);
+        assert_eq!(run.stitch_width, 1024);
+        assert!(run.target_language.is_none());
+        assert_eq!(ApiSettings::default().concurrency, 12);
+        assert_eq!(run.mode, OcrMode::Auto);
+    }
+
+    #[test]
+    fn legacy_run_settings_missing_target_language_deserialize() {
+        let legacy = serde_json::json!({
+            "fps": 2.0,
+            "dedup_mode": "iou",
+            "iou_threshold": 0.8,
+            "mad_threshold": 0.02,
+            "stitch_width": 1280,
+            "batch_size": 18,
+            "mode": "foreign"
+        });
+        let run: RunSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(run.mode, OcrMode::En);
+        assert!(run.target_language.is_none());
+
+        // 新字段序列化后可选读取。
+        let run = RunSettings {
+            target_language: Some("韩语".into()),
+            ..RunSettings::default()
+        };
+        let back: RunSettings =
+            serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        assert_eq!(back.target_language.as_deref(), Some("韩语"));
+    }
+
+    #[test]
+    fn preview_request_accepts_auto_mode_and_target_language() {
+        let req: PreviewOcrFrameRequest = serde_json::from_value(serde_json::json!({
+            "path": "/v/a.mp4",
+            "timestamp_sec": 1.5,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "mode": "auto",
+            "target_language": "日语"
+        }))
+        .unwrap();
+        assert_eq!(req.mode, Some(OcrMode::Auto));
+        assert_eq!(req.target_language.as_deref(), Some("日语"));
+
+        // 旧前端缺少新字段时安全回退。
+        let legacy: PreviewOcrFrameRequest = serde_json::from_value(serde_json::json!({
+            "path": "/v/a.mp4",
+            "timestamp_sec": 1.5,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1}
+        }))
+        .unwrap();
+        assert!(legacy.mode.is_none());
+        assert!(legacy.target_language.is_none());
     }
 
     #[test]

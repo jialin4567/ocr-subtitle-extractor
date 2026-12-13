@@ -332,6 +332,7 @@ pub async fn list_resumable_tasks(
         }
         let run = RunSettings {
             mode: item.mode,
+            target_language: item.target_language.clone(),
             ..RunSettings::default()
         };
         let info = TaskDto {
@@ -819,11 +820,20 @@ fn crop_preview_jpeg(jpeg: &[u8], roi: &ocr_core::types::Roi) -> IpcResult<Vec<u
 }
 
 /// 单帧预览的主/副字幕映射：
+/// - `auto`：原样显示；中文/主语言进 `text`，外语进 `secondary_text`，
+///   仅外语时把外语提升为主字幕，避免前端提示“未识别到主字幕”；
 /// - `bilingual`：`zh -> text`、`en -> secondary_text`；
 /// - `zh`：`zh -> text`；
 /// - `en`：模型只填 `en`，必须放入主字幕 `text`，否则前端会提示“未识别到主字幕”。
 pub fn map_preview_texts(mode: ocr_core::types::OcrMode, zh: &str, en: &str) -> (String, String) {
     match mode {
+        OcrMode::Auto => {
+            if zh.is_empty() {
+                (en.to_string(), String::new())
+            } else {
+                (zh.to_string(), en.to_string())
+            }
+        }
         OcrMode::Bilingual => (zh.to_string(), en.to_string()),
         OcrMode::Zh => (zh.to_string(), String::new()),
         OcrMode::En => {
@@ -853,6 +863,10 @@ pub async fn preview_ocr_frame(
     let api = api_settings.to_api_config();
     let model = api.model.clone();
     let mode = req.mode.unwrap_or(settings.run.mode);
+    let target_language = req
+        .target_language
+        .clone()
+        .or_else(|| settings.run.target_language.clone());
     let stitch_width = req.stitch_width.unwrap_or(settings.run.stitch_width);
     let stitch_cfg = StitchConfig::for_width(stitch_width, 1);
     let roi = req.roi.to_roi();
@@ -872,7 +886,9 @@ pub async fn preview_ocr_frame(
     .map_err(|e| IpcError::new("io", format!("预览抽帧任务异常：{e}")))??;
 
     let client = tauri::async_runtime::spawn_blocking(move || {
-        VlmClient::new(api, RetryConfig::default(), stitch_cfg).map_err(IpcError::from)
+        VlmClient::new(api, RetryConfig::default(), stitch_cfg)
+            .map(|client| client.with_target_language(target_language))
+            .map_err(IpcError::from)
     })
     .await
     .map_err(|e| IpcError::new("io", format!("构造客户端异常：{e}")))??;
@@ -946,6 +962,29 @@ mod tests {
         // 空结果保持空。
         assert_eq!(
             map_preview_texts(OcrMode::En, "", ""),
+            (String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn preview_text_mapping_handles_auto_mode() {
+        // 双语：主语言/中文进主字幕，外语进副字幕。
+        assert_eq!(
+            map_preview_texts(OcrMode::Auto, "你好", "안녕하세요"),
+            ("你好".into(), "안녕하세요".into())
+        );
+        // 单语外语：提升为主字幕，避免“未识别到主字幕”。
+        assert_eq!(
+            map_preview_texts(OcrMode::Auto, "", "Bonjour"),
+            ("Bonjour".into(), String::new())
+        );
+        // 单语中文：只在主字幕。
+        assert_eq!(
+            map_preview_texts(OcrMode::Auto, "你好", ""),
+            ("你好".into(), String::new())
+        );
+        assert_eq!(
+            map_preview_texts(OcrMode::Auto, "", ""),
             (String::new(), String::new())
         );
     }

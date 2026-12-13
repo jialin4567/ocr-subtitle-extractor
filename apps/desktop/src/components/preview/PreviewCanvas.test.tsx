@@ -77,6 +77,47 @@ describe("PreviewCanvas 双框区", () => {
     expect(screen.getAllByRole("slider")).toHaveLength(8);
   });
 
+  it("框标签位于框外左上角，靠近画布顶部时翻到框外左下角", () => {
+    const { rerender } = render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.getByText("框1")).toHaveAttribute("data-placement", "above");
+
+    rerender(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.02, w: 0.9, h: 0.1 }}
+        onRoiChange={() => {}}
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.getByText("框1")).toHaveAttribute("data-placement", "below");
+  });
+
+  it("画布右上角叠加当前时间戳徽章", () => {
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        timeMs={244_000}
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.getByRole("timer")).toHaveTextContent("04:04 / 10:00");
+  });
+
   it("开启字幕对照时在画面上叠加识别文本，关闭或空文本时不显示", () => {
     const { rerender } = render(
       <PreviewCanvas

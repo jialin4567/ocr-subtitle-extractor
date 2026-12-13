@@ -316,3 +316,78 @@ describe("App 队列校对未保存切换保护", () => {
     }
   });
 });
+
+describe("App 区域设置栏与预估成本", () => {
+  const video: VideoMetaDto = {
+    path: "/videos/ep1.mkv",
+    width: 1920,
+    height: 1080,
+    duration_ms: 600_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+    vi.mocked(events.subscribeTaskEvents).mockResolvedValue(() => {});
+    vi.mocked(ipc.listTasks).mockResolvedValue([]);
+    vi.mocked(ipc.listResumableTasks).mockResolvedValue([]);
+    useToastStore.setState({ items: [] });
+    useProject.setState(
+      { ...useProject.getInitialState(), videos: [video], video },
+      true,
+    );
+    useProof.setState(useProof.getInitialState(), true);
+    useQueue.setState({ tasks: [], selectedId: undefined, busy: false });
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        input_cost_per_million: 2,
+        output_cost_per_million: 8,
+      },
+      loaded: true,
+      saving: false,
+    });
+  });
+
+  afterEach(cleanup);
+
+  it("画布上方显示区域设置栏，技术元数据收进视频信息徽章，可在像素级改框", () => {
+    render(<App />);
+
+    expect(screen.getByRole("region", { name: "区域设置" })).toBeInTheDocument();
+    expect(screen.getByText("底部双语区")).toBeInTheDocument();
+    expect(screen.getByText("底部单行")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重置" })).toBeInTheDocument();
+
+    // 技术参数不再平铺在底部，而是收进一个可悬停的「视频信息」徽章。
+    expect(screen.getByText("视频信息")).toBeInTheDocument();
+
+    // 1920 宽视频中把主框宽度微调到 480px → 归一化 w = 0.25。
+    const widthInput = screen.getByLabelText("主框 宽 (px)");
+    fireEvent.change(widthInput, { target: { value: "480" } });
+    fireEvent.blur(widthInput);
+    expect(useProject.getState().roi.w).toBeCloseTo(0.25);
+  });
+
+  it("预估成本药丸位于开始提取附近，并随双框区开关实时刷新", () => {
+    render(<App />);
+
+    // 600s × 2fps × 75% 去重 / 每批 12 行 = 75 批（双框区翻倍为 150 批）。
+    expect(screen.getByText(/本集预计约 75 批/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("switch", { name: "双框区" }));
+    expect(screen.getByText(/本集预计约 150 批/)).toBeInTheDocument();
+
+    // 开始提取按钮仍在成本药丸右侧，二者同处顶部工具栏。
+    expect(screen.getByRole("button", { name: /开始提取/ })).toBeInTheDocument();
+  });
+});

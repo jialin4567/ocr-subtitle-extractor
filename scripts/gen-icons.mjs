@@ -95,18 +95,45 @@ function decodePng(buf) {
   return { width, height, rgba: out };
 }
 
-function resizeNearest(img, size) {
+/**
+ * 双线性缩放（alpha 预乘），避免 nearest 在小尺寸下产生锯齿。
+ *
+ * 预览/打包图标来自 1024px 高清源图，16~256px 必须保持圆角与细线平滑；
+ * 预乘 alpha 可防止透明边缘出现黑边。
+ */
+function resizeImage(img, size) {
   const out = new Uint8Array(size * size * 4);
+  const scaleX = img.width / size;
+  const scaleY = img.height / size;
+  const sample = (x, y) => {
+    const cx = Math.min(img.width - 1, Math.max(0, x));
+    const cy = Math.min(img.height - 1, Math.max(0, y));
+    const i = (cy * img.width + cx) * 4;
+    return [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]];
+  };
   for (let y = 0; y < size; y++) {
-    const sy = Math.min(img.height - 1, Math.floor(((y + 0.5) * img.height) / size));
+    const fy = (y + 0.5) * scaleY - 0.5;
+    const y0 = Math.floor(fy);
+    const wy = fy - y0;
     for (let x = 0; x < size; x++) {
-      const sx = Math.min(img.width - 1, Math.floor(((x + 0.5) * img.width) / size));
-      const s = (sy * img.width + sx) * 4;
+      const fx = (x + 0.5) * scaleX - 0.5;
+      const x0 = Math.floor(fx);
+      const wx = fx - x0;
+      const p00 = sample(x0, y0);
+      const p10 = sample(x0 + 1, y0);
+      const p01 = sample(x0, y0 + 1);
+      const p11 = sample(x0 + 1, y0 + 1);
+      const w00 = (1 - wx) * (1 - wy);
+      const w10 = wx * (1 - wy);
+      const w01 = (1 - wx) * wy;
+      const w11 = wx * wy;
+      const a = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
       const d = (y * size + x) * 4;
-      out[d] = img.rgba[s];
-      out[d + 1] = img.rgba[s + 1];
-      out[d + 2] = img.rgba[s + 2];
-      out[d + 3] = img.rgba[s + 3];
+      if (a <= 0) continue;
+      out[d] = Math.round((p00[0] * p00[3] * w00 + p10[0] * p10[3] * w10 + p01[0] * p01[3] * w01 + p11[0] * p11[3] * w11) / a);
+      out[d + 1] = Math.round((p00[1] * p00[3] * w00 + p10[1] * p10[3] * w10 + p01[1] * p01[3] * w01 + p11[1] * p11[3] * w11) / a);
+      out[d + 2] = Math.round((p00[2] * p00[3] * w00 + p10[2] * p10[3] * w10 + p01[2] * p01[3] * w01 + p11[2] * p11[3] * w11) / a);
+      out[d + 3] = Math.round(a);
     }
   }
   return { size, rgba: out };
@@ -303,7 +330,7 @@ const sizes = [16, 24, 32, 48, 64, 128, 256, 512, 1024];
 const icoSizes = [16, 24, 32, 48, 64, 128, 256];
 const resized = new Map();
 for (const size of sizes) {
-  const image = resizeNearest(sourceImage, size);
+  const image = resizeImage(sourceImage, size);
   resized.set(size, { ...image, png: encodePng(image) });
 }
 
@@ -311,7 +338,7 @@ for (const [name, size] of [
   ["32x32.png", 32],
   ["128x128.png", 128],
   ["128x128@2x.png", 256],
-  ["icon.png", 512],
+  ["icon.png", 1024],
 ]) {
   writeFileSync(join(iconDir, name), resized.get(size).png);
 }

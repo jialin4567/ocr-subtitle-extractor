@@ -7,12 +7,10 @@ import type {
   OcrMode,
   PreviewOcrResultDto,
   RoiDto,
-  SubtitleAlignment,
 } from "../../ipc/types";
 import { formatDuration } from "../../lib/format";
 import { Button } from "../ui/Button";
 import { Switch } from "../ui/Switch";
-import { AlignmentPicker } from "./AlignmentPicker";
 import styles from "./PreviewOcrBar.module.css";
 
 export interface PreviewOcrBarProps {
@@ -22,6 +20,8 @@ export interface PreviewOcrBarProps {
   timeMs: number;
   roi: RoiDto;
   mode: OcrMode;
+  /** 仅 `en` 单语模式生效的目标语言（如“韩语”）。 */
+  targetLanguage?: string;
   /** 未框选有效 ROI 时禁用。 */
   hasRoi: boolean;
   /** 当前内存中的 API 设置快照（透传给后端确保立即生效）。 */
@@ -34,14 +34,6 @@ export interface PreviewOcrBarProps {
   ffprobePath?: string;
   /** 试识别前先清空设置防抖队列并等待落盘。 */
   onFlushSettings?: () => Promise<void>;
-  /** 双框区开关（主框 + 副框独立识别）。 */
-  dualRoi?: boolean;
-  onDualRoiChange?: (enabled: boolean) => void;
-  /** 主/副框区字幕位置标签。 */
-  primaryAlignment?: SubtitleAlignment;
-  secondaryAlignment?: SubtitleAlignment;
-  onPrimaryAlignmentChange?: (value: SubtitleAlignment) => void;
-  onSecondaryAlignmentChange?: (value: SubtitleAlignment) => void;
   /** 是否已有识别结果可做「字幕对照」叠加。 */
   comparisonAvailable?: boolean;
   /** 画面字幕对照叠加开关。 */
@@ -65,18 +57,13 @@ export function PreviewOcrBar({
   timeMs,
   roi,
   mode,
+  targetLanguage,
   hasRoi,
   api,
   stitchWidth,
   ffmpegPath,
   ffprobePath,
   onFlushSettings,
-  dualRoi = false,
-  onDualRoiChange,
-  primaryAlignment = "an2",
-  secondaryAlignment = "an8",
-  onPrimaryAlignmentChange,
-  onSecondaryAlignmentChange,
   comparisonAvailable = false,
   comparisonEnabled = false,
   onComparisonChange,
@@ -112,6 +99,7 @@ export function PreviewOcrBar({
         timestamp_sec: Math.round(targetTimeMs) / 1000,
         roi,
         mode,
+        ...(targetLanguage ? { target_language: targetLanguage } : {}),
         ...(api ? { api } : {}),
         ...(stitchWidth !== undefined ? { stitch_width: stitchWidth } : {}),
         ...(ffmpegPath ? { ffmpeg_path: ffmpegPath } : {}),
@@ -155,28 +143,6 @@ export function PreviewOcrBar({
           试识别当前帧
         </Button>
         <span className={styles.hint}>按当前帧与 ROI 试跑一次，不写入任务队列</span>
-        <span className={styles.divider} aria-hidden="true" />
-        <span className={styles.label}>双框区</span>
-        <Switch
-          label="双框区"
-          checked={dualRoi}
-          onChange={(enabled) => onDualRoiChange?.(enabled)}
-        />
-        {/* 单框区默认就是正常字幕位置（an2），不占空间展示九宫格；仅双框区才给框1/框2位置。 */}
-        {dualRoi && (
-          <>
-            <AlignmentPicker
-              label="框1"
-              value={primaryAlignment}
-              onChange={(value) => onPrimaryAlignmentChange?.(value)}
-            />
-            <AlignmentPicker
-              label="框2"
-              value={secondaryAlignment}
-              onChange={(value) => onSecondaryAlignmentChange?.(value)}
-            />
-          </>
-        )}
         {comparisonAvailable && (
           <>
             <span className={styles.divider} aria-hidden="true" />

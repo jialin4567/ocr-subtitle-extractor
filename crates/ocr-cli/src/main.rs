@@ -92,6 +92,7 @@ fn cmd_run(
         secondary_roi: args.secondary_roi,
         secondary_alignment: args.secondary_alignment,
         mode: args.mode,
+        target_language: args.target_language,
         fps: args.fps,
         dedup_mode: args.dedup_mode,
         dedup_iou_threshold: None,
@@ -117,6 +118,7 @@ fn cmd_run(
         if store.has_manifest() {
             let manifest = pipeline::load_and_validate_manifest(&store, &dir)?;
             cfg.mode = manifest.mode;
+            cfg.target_language = manifest.target_language.clone();
             cfg.fps = manifest.fps;
             cfg.dedup_mode = manifest.dedup_mode;
             cfg.stitch_width = manifest.stitch_width;
@@ -318,7 +320,8 @@ fn cmd_smoke_send(args: &SmokeArgs, api: ApiConfig) -> Result<()> {
             image.display()
         )));
     }
-    let client = VlmClient::new(api, RetryConfig::default(), StitchConfig::default())?;
+    let client = VlmClient::new(api, RetryConfig::default(), StitchConfig::default())?
+        .with_target_language(args.target_language.clone());
     println!(
         "endpoint: {}\n发送 {args} 行的一次真实请求…",
         client.endpoint(),
@@ -380,7 +383,10 @@ fn cmd_smoke(args: SmokeArgs) -> Result<()> {
     }
 
     if args.prompt_only {
-        println!("{}", prompt::preview(args.rows, args.mode));
+        println!(
+            "{}",
+            prompt::preview_with_language(args.rows, args.mode, args.target_language.as_deref())
+        );
         return Ok(());
     }
 
@@ -388,7 +394,14 @@ fn cmd_smoke(args: SmokeArgs) -> Result<()> {
     if args.send {
         return cmd_smoke_send(&args, api);
     }
-    let body = vlm::build_chat_request(&api, args.rows, args.mode, &[]);
+    let body = vlm::build_chat_request_with_language(
+        &api,
+        args.rows,
+        args.mode,
+        &[],
+        args.target_language.as_deref(),
+        false,
+    );
     let endpoint = if api.base_url.trim().is_empty() {
         "<未设置>".to_string()
     } else {
@@ -405,7 +418,7 @@ fn cmd_smoke(args: SmokeArgs) -> Result<()> {
     );
     println!(
         "----- PROMPT -----\n{}",
-        prompt::preview(args.rows, args.mode)
+        prompt::preview_with_language(args.rows, args.mode, args.target_language.as_deref())
     );
     println!(
         "\n----- REQUEST BODY -----\n{}",

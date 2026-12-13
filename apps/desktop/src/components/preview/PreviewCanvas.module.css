@@ -40,6 +40,26 @@
   user-select: none;
 }
 
+/* 画布右上角当前时间戳：等宽字体半透明徽章，不遮挡底部主体字幕。 */
+.timestamp {
+  position: absolute;
+  top: var(--sp-2);
+  right: var(--sp-2);
+  z-index: 4;
+  padding: 1px 7px;
+  border-radius: var(--r-sm);
+  background: rgba(0, 0, 0, 0.6);
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+  backdrop-filter: blur(4px);
+}
+
 .placeholder {
   position: absolute;
   inset: 0;
@@ -55,7 +75,7 @@
 .loading {
   position: absolute;
   top: var(--sp-2);
-  right: var(--sp-2);
+  left: var(--sp-2);
   z-index: 5;
   display: flex;
   align-items: center;

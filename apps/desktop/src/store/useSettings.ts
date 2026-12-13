@@ -16,7 +16,7 @@ export const DEFAULT_SETTINGS: Settings = {
     base_url: "",
     api_key: "",
     model: "",
-    concurrency: 4,
+    concurrency: 12,
     timeout_secs: 120,
     json_object: true,
     disable_thinking: true,
@@ -26,9 +26,10 @@ export const DEFAULT_SETTINGS: Settings = {
     dedup_mode: "iou",
     iou_threshold: 0.8,
     mad_threshold: 0.02,
-    stitch_width: 1280,
-    batch_size: 18,
-    mode: "bilingual",
+    stitch_width: 1024,
+    batch_size: 12,
+    mode: "auto",
+    target_language: undefined,
   },
   export: {
     mode: "bilingual",
@@ -100,6 +101,12 @@ function validCost(value: number | undefined): number | undefined {
 
 function normalizeCurrency(value: string | undefined): Currency {
   return value === "USD" ? "USD" : "CNY";
+}
+
+/** 空串/纯空白目标语言归一为 undefined（“仅外文（自动）”）。 */
+function normalizeTargetLanguage(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 function normalizeProfiles(profiles: ProviderProfileDto[] | undefined): ProviderProfileDto[] {
@@ -196,6 +203,10 @@ export const useSettings = create<SettingsState>((set, get) => {
           api: { ...DEFAULT_SETTINGS.api, ...definedFields(loaded.api) },
           run: { ...DEFAULT_SETTINGS.run, ...definedFields(loaded.run) },
           export: { ...DEFAULT_SETTINGS.export, ...definedFields(loaded.export) },
+        };
+        base.run = {
+          ...base.run,
+          target_language: normalizeTargetLanguage(base.run.target_language),
         };
         const active = base.active_ocr_profile_id?.trim();
         const review = base.active_review_profile_id?.trim();

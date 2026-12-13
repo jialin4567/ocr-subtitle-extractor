@@ -26,7 +26,7 @@ pub fn build_chat_request(
     mode: OcrMode,
     jpeg: &[u8],
 ) -> serde_json::Value {
-    build_chat_request_with(api, n, mode, jpeg, false)
+    build_chat_request_with_language(api, n, mode, jpeg, None, false)
 }
 
 /// 与 [`build_chat_request`] 相同，但允许调用方抑制自动注入的思考关闭字段。
@@ -40,6 +40,18 @@ pub fn build_chat_request_with(
     jpeg: &[u8],
     suppress_auto_thinking: bool,
 ) -> serde_json::Value {
+    build_chat_request_with_language(api, n, mode, jpeg, None, suppress_auto_thinking)
+}
+
+/// 完整构造视觉请求：额外携带 `en` 单语模式的目标语言（如“韩语”）。
+pub fn build_chat_request_with_language(
+    api: &ApiConfig,
+    n: usize,
+    mode: OcrMode,
+    jpeg: &[u8],
+    target_language: Option<&str>,
+    suppress_auto_thinking: bool,
+) -> serde_json::Value {
     let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
     let data_url = format!("data:image/jpeg;base64,{b64}");
     let mut body = serde_json::json!({
@@ -49,7 +61,7 @@ pub fn build_chat_request_with(
         "messages": [
             {"role": "system", "content": prompt::SYSTEM_PROMPT},
             {"role": "user", "content": [
-                {"type": "text", "text": prompt::user_message(n, mode)},
+                {"type": "text", "text": prompt::user_message_with_language(n, mode, target_language)},
                 {"type": "image_url", "image_url": {"url": data_url}},
             ]},
         ],
@@ -478,6 +490,8 @@ pub struct VlmClient {
     suppress_thinking: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 主动 RPM 限速（与并发信号量、429 退避协同）。
     rate_limiter: RpmLimiter,
+    /// 仅 `en` 单语模式生效的目标语言；`None` 表示“仅外文（自动）”。
+    target_language: Option<String>,
 }
 
 impl VlmClient {
@@ -498,7 +512,16 @@ impl VlmClient {
             json_object,
             suppress_thinking,
             rate_limiter,
+            target_language: None,
         })
+    }
+
+    /// 设置 `en` 单语模式的目标语言（链式调用）；空串按未指定处理。
+    pub fn with_target_language(mut self, target_language: Option<String>) -> Self {
+        self.target_language = target_language
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     /// 当前主动限速的最小发包间隔（测试与日志使用）。
@@ -716,7 +739,14 @@ impl VlmClient {
     ) -> Value {
         let mut api = self.api.clone();
         api.json_object = json_object;
-        build_chat_request_with(&api, n, mode, jpeg, suppress_thinking)
+        build_chat_request_with_language(
+            &api,
+            n,
+            mode,
+            jpeg,
+            self.target_language.as_deref(),
+            suppress_thinking,
+        )
     }
 
     /// 发送一次（含重试）请求，返回 (模型原文, usage, 实际请求数)。
@@ -1754,6 +1784,25 @@ mod tests {
         let body = build_chat_request(&api, 1, OcrMode::Zh, &[]);
         assert_eq!(body["reasoning_effort"], serde_json::json!("none"));
         assert!(body.get("enable_thinking").is_none());
+    }
+
+    #[test]
+    fn target_language_is_injected_only_for_en_mode() {
+        let api = ApiConfig::default();
+        let body = build_chat_request_with_language(&api, 3, OcrMode::En, &[], Some("韩语"), false);
+        let text = body["messages"][1]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("只提取画面中的韩语字幕并填入 en"), "{text}");
+
+        let body = build_chat_request_with_language(&api, 3, OcrMode::En, &[], None, false);
+        let text = body["messages"][1]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("外语/非中文字幕"), "{text}");
+
+        // auto 模式不得注入目标语言限定。
+        let body =
+            build_chat_request_with_language(&api, 3, OcrMode::Auto, &[], Some("韩语"), false);
+        let text = body["messages"][1]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("自动识别"), "{text}");
+        assert!(!text.contains("韩语"), "{text}");
     }
 
     #[test]

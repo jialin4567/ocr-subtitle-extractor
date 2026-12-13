@@ -17,7 +17,7 @@ export function AdvancedSection() {
 
   const restore = () => {
     resetRun();
-    setApi({ concurrency: 4, timeout_secs: 120 });
+    setApi({ concurrency: 12, timeout_secs: 120 });
     toast.info("已恢复高级参数默认值");
   };
 
@@ -103,7 +103,7 @@ export function AdvancedSection() {
         label="每批行数"
         htmlFor="settings-batch"
         error={errors.batch_size}
-        hint="范围 4~30，默认 18（行数越小单批越快，行数越大越省输入 Token）"
+        hint="范围 4~30，默认 12（行数越小单批越快，行数越大越省输入 Token）"
       >
         <input
           id="settings-batch"
@@ -122,7 +122,7 @@ export function AdvancedSection() {
         label="并发请求"
         htmlFor="settings-concurrency"
         error={errors.concurrency}
-        hint="范围 1~32，默认 4（建议配合 RPM 限速按服务商配额调节）"
+        hint="范围 1~32，默认 12（建议配合 RPM 限速按服务商配额调节）"
       >
         <input
           id="settings-concurrency"

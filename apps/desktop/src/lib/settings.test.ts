@@ -5,6 +5,8 @@ import {
   firstMissingApiField,
   formatExtraBody,
   parseExtraBody,
+  TARGET_LANGUAGES,
+  targetLanguageLabel,
   validateApi,
   validateRun,
 } from "./settings";
@@ -84,5 +86,23 @@ describe("设置即时校验", () => {
     expect(formatExtraBody({ enable_thinking: false })).toBe(
       '{\n  "enable_thinking": false\n}',
     );
+  });
+
+  it("目标语种提供 9 种语言，空值表示自动外文", () => {
+    expect(TARGET_LANGUAGES.map((item) => item.value)).toEqual([
+      "英语",
+      "日语",
+      "韩语",
+      "法语",
+      "德语",
+      "西班牙语",
+      "意大利语",
+      "俄语",
+      "泰语",
+    ]);
+    expect(targetLanguageLabel(undefined)).toBe("自动外文（不限）");
+    expect(targetLanguageLabel("   ")).toBe("自动外文（不限）");
+    expect(targetLanguageLabel("韩语")).toBe("韩语");
+    expect(targetLanguageLabel("自定义语言")).toBe("自定义语言");
   });
 });

@@ -3,11 +3,13 @@ import { FolderSearch, RefreshCw } from "lucide-react";
 
 import { isTauriRuntime } from "../../ipc/commands";
 import type { OcrMode } from "../../ipc/types";
+import { TARGET_LANGUAGES } from "../../lib/settings";
 import { useProject } from "../../store/useProject";
 import { useSettings } from "../../store/useSettings";
 import { toast } from "../../store/useToast";
 import { Button } from "../ui/Button";
 import { Segmented } from "../ui/Segmented";
+import { Select } from "../ui/Select";
 import styles from "./settings.module.css";
 
 function errorText(err: unknown): string {
@@ -81,13 +83,37 @@ export function RunSection() {
           label="识别模式"
           value={settings.run.mode}
           options={[
-            { value: "bilingual", label: "双语" },
-            { value: "zh", label: "仅中文" },
-            { value: "en", label: "仅英文" },
+            { value: "auto", label: "自动识别", title: "原样识别画面中的任意语言（单语或双语）" },
+            { value: "bilingual", label: "双语", title: "同时提取中文与外语字幕" },
+            { value: "zh", label: "仅中文", title: "只提取中文字幕" },
+            { value: "en", label: "仅外文", title: "只提取外语字幕，可进一步指定目标语种" },
           ]}
           onChange={(mode) => setRun({ mode })}
         />
+        <p className={styles.note}>
+          自动识别：画面出现什么语言就原样提取，适合语种未知或混排影片。
+        </p>
       </div>
+
+      {settings.run.mode === "en" && (
+        <div className={styles.stack}>
+          <span className={styles.rowLabel}>目标语种</span>
+          <Select
+            aria-label="目标语种"
+            value={settings.run.target_language ?? ""}
+            options={[
+              { value: "", label: "自动外文（不限）" },
+              ...TARGET_LANGUAGES.map((item) => ({ value: item.value, label: item.label })),
+            ]}
+            onChange={(event) =>
+              setRun({ target_language: event.target.value || undefined })
+            }
+          />
+          <p className={styles.note}>
+            选择具体语种后只提取该语言；保留「自动外文」则提取任意非中文外语。
+          </p>
+        </div>
+      )}
 
       <div className={styles.stack}>
         <div className={styles.row}>

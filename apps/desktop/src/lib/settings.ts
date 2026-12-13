@@ -1,5 +1,25 @@
 import type { ApiSettings, RunSettings } from "../ipc/types";
 
+/** `en` 单语模式可指定的目标语言；值直接传给后端 Prompt（如“韩语”）。 */
+export const TARGET_LANGUAGES = [
+  { value: "英语", label: "英语" },
+  { value: "日语", label: "日语" },
+  { value: "韩语", label: "韩语" },
+  { value: "法语", label: "法语" },
+  { value: "德语", label: "德语" },
+  { value: "西班牙语", label: "西班牙语" },
+  { value: "意大利语", label: "意大利语" },
+  { value: "俄语", label: "俄语" },
+  { value: "泰语", label: "泰语" },
+] as const;
+
+/** 目标语言代码 → 展示名；未知值原样返回，空值表示“自动外文（不限）”。 */
+export function targetLanguageLabel(value?: string): string {
+  const trimmed = value?.trim();
+  if (!trimmed) return "自动外文（不限）";
+  return TARGET_LANGUAGES.find((item) => item.value === trimmed)?.label ?? trimmed;
+}
+
 export type FieldErrors = Partial<Record<keyof RunSettings | keyof ApiSettings, string>>;
 
 /** 与后端 RunSettings::validate 对齐的前端即时校验。 */

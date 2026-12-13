@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    
+    <linearGradient id="bgGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1E2DB2" />
+      <stop offset="50%" stop-color="#4D2CCB" />
+      <stop offset="100%" stop-color="#8B23D8" />
+    </linearGradient>
+
+    
+    <filter id="laserGlow" x="-15%" y="-200%" width="130%" height="500%">
+      <feGaussianBlur stdDeviation="8" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#bgGrad)" />
+
+  
+  <g fill="none" stroke="#FFFFFF" stroke-width="22" stroke-linecap="butt" stroke-linejoin="round">
+    
+    <path d="M 104 188 L 104 132 A 28 28 0 0 1 132 104 L 188 104" />
+    
+    <path d="M 324 104 L 380 104 A 28 28 0 0 1 408 132 L 408 188" />
+    
+    <path d="M 104 324 L 104 380 A 28 28 0 0 0 132 408 L 188 408" />
+    
+    <path d="M 408 324 L 408 380 A 28 28 0 0 1 380 408 L 324 408" />
+  </g>
+
+  
+  <g fill="#FFFFFF">
+    <rect x="147" y="184" width="176" height="36" rx="18" />
+    <rect x="147" y="292" width="218" height="36" rx="18" />
+  </g>
+
+  
+  <g>
+    
+    <rect x="82" y="248" width="348" height="16" rx="8" fill="#00E5FF" opacity="0.8" filter="url(#laserGlow)" />
+    
+    <rect x="86" y="250" width="340" height="12" rx="6" fill="#00F0FF" />
+    
+    <rect x="90" y="253" width="332" height="6" rx="3" fill="#FFFFFF" />
+  </g>
+</svg>

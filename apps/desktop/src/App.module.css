@@ -35,8 +35,8 @@
   flex: 1;
   min-width: 0;
   min-height: 0;
-  padding: var(--sp-3);
-  gap: var(--sp-2);
+  padding: var(--sp-2);
+  gap: var(--sp-1);
   background: var(--bg-window);
 }
 
@@ -51,7 +51,7 @@
   flex-direction: column;
   flex: none;
   gap: var(--sp-1);
-  padding: var(--sp-2) var(--sp-2) var(--sp-1);
+  padding: var(--sp-1) var(--sp-2) var(--sp-2);
   border: 1px solid var(--border);
   border-radius: var(--r-md);
   background: var(--bg-surface);
@@ -60,31 +60,9 @@
 .metaRow {
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
+  gap: var(--sp-2);
   min-width: 0;
   flex-wrap: wrap;
-}
-
-.roiValue {
-  min-width: 0;
-  color: var(--text-2);
-  font-family: var(--font-mono);
-  font-size: var(--fs-mono);
-  font-variant-numeric: tabular-nums;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.costHint {
-  flex: none;
-  padding: 0 var(--sp-1);
-  border-radius: var(--r-sm);
-  background: var(--accent-weak);
-  color: var(--accent);
-  font-size: var(--fs-small);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 .rail {

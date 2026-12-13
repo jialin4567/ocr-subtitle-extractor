@@ -269,6 +269,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             if let Some(pm) = &primary_manifest {
                 secondary_cfg.input = cfg.input.clone().or_else(|| Some(pm.video.path.clone()));
                 secondary_cfg.mode = pm.mode;
+                secondary_cfg.target_language = pm.target_language.clone();
                 secondary_cfg.fps = pm.fps;
                 secondary_cfg.dedup_mode = pm.dedup_mode;
                 secondary_cfg.stitch_width = pm.stitch_width;
@@ -551,7 +552,8 @@ async fn run_single(
                 cfg.secondary_roi
             },
             cfg.secondary_alignment,
-        );
+        )
+        .with_target_language(cfg.target_language.clone());
         store.save_manifest(&manifest)?;
         report.frames_extracted = extraction.frames_extracted;
         let extract_message = if let Some(index) = cfg.pgs_subtitle_index {
@@ -645,11 +647,10 @@ async fn run_single(
             None
         } else {
             let stitch_cfg = StitchConfig::for_width(manifest.stitch_width, batch_size);
-            Some(Arc::new(VlmClient::new(
-                cfg.api.clone(),
-                RetryConfig::default(),
-                stitch_cfg,
-            )?))
+            Some(Arc::new(
+                VlmClient::new(cfg.api.clone(), RetryConfig::default(), stitch_cfg)?
+                    .with_target_language(manifest.target_language.clone()),
+            ))
         };
 
         let accumulated = Arc::new(Mutex::new(RecognitionState {

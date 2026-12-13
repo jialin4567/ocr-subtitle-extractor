@@ -10,13 +10,12 @@ import { QueuePanel, type QueuePanelTab } from "./components/queue/QueuePanel";
 import { TopBar, type WorkbenchView } from "./components/TopBar";
 import { PreviewCanvas } from "./components/preview/PreviewCanvas";
 import { PreviewOcrBar } from "./components/preview/PreviewOcrBar";
-import { RoiPresets } from "./components/preview/RoiPresets";
+import { RegionSettingsBar } from "./components/preview/RegionSettingsBar";
 import { SubtitleStreamsBanner } from "./components/preview/SubtitleStreamsBanner";
 import { Timeline } from "./components/preview/Timeline";
 import { VideoInfoBar } from "./components/preview/VideoInfoBar";
 import { SettingsDrawer } from "./components/settings/SettingsDrawer";
 import { ToastViewport } from "./components/ui/Toast";
-import { Tooltip } from "./components/ui/Tooltip";
 import { useHotkeys } from "./hooks/useHotkeys";
 import { isTauriRuntime } from "./ipc/commands";
 import { subscribeTaskEvents } from "./ipc/events";
@@ -27,9 +26,10 @@ import {
   resolvePricing,
 } from "./lib/cost";
 import { cueSeekTargetMs, stripAssTags } from "./lib/proof";
-import { describeRoi, formatRoi, hasRoi } from "./lib/roi";
+import { hasRoi } from "./lib/roi";
 import { baseFileName, saveProofWithGuard } from "./lib/proofSave";
 import { firstMissingApiField, validateRun } from "./lib/settings";
+import { formatDuration } from "./lib/format";
 import { useLog } from "./store/useLog";
 import { useProject } from "./store/useProject";
 import { useProof, type OpenFileOptions } from "./store/useProof";
@@ -386,6 +386,28 @@ export default function App() {
       )
     : undefined;
 
+  // 预估成本只在按 ROI 提取（非 PGS 直出）且已配置单价时展示。
+  const estimateCost = pgsSubtitleIndex === undefined ? episodeEstimate?.cost : undefined;
+  const estimateLabel =
+    video && episodeEstimate && estimateCost !== undefined
+      ? `本集预计约 ${episodeEstimate.batches} 批 · 约 ${formatMoney(estimateCost, pricing.currency)}`
+      : undefined;
+  const priceSummary =
+    pricing.input !== undefined || pricing.output !== undefined
+      ? `输入 ${formatMoney(pricing.input ?? 0, pricing.currency)}/M · 输出 ${formatMoney(
+          pricing.output ?? 0,
+          pricing.currency,
+        )}/M`
+      : pricing.combined !== undefined
+        ? `综合 ${formatMoney(pricing.combined, pricing.currency)}/M`
+        : "未配置单价";
+  const estimateDetail =
+    estimateLabel && video
+      ? `按 ${formatDuration(video.duration_ms)}、${settings.run.fps} fps 采样、每批 ${
+          settings.run.batch_size
+        } 行、${dualRoi ? "双框区（两套识别）" : "单框区"}与当前单价估算（${priceSummary}），实际以任务统计为准`
+      : undefined;
+
   // 画面字幕对照：优先选中行，未选中时取当前播放头命中的字幕条。
   const comparisonCue = useMemo(() => {
     if (proofCues.length === 0) return undefined;
@@ -655,6 +677,8 @@ export default function App() {
         }
         environmentBusy={detecting}
         onCheckEnvironment={() => void checkEnvironment()}
+        costLabel={estimateLabel}
+        costDetail={estimateDetail}
         view={view}
         onViewChange={setView}
       />
@@ -674,6 +698,19 @@ export default function App() {
                     ffmpegPath={settings.ffmpeg_path}
                     ffprobePath={settings.ffprobe_path}
                   />
+                  {pgsSubtitleIndex === undefined && (
+                    <RegionSettingsBar
+                      video={video}
+                      roi={roi}
+                      onRoiChange={setRoi}
+                      dualRoi={dualRoi}
+                      onDualRoiChange={setDualRoi}
+                      primaryAlignment={primaryAlignment}
+                      secondaryAlignment={secondaryAlignment}
+                      onPrimaryAlignmentChange={setPrimaryAlignment}
+                      onSecondaryAlignmentChange={setSecondaryAlignment}
+                    />
+                  )}
                   <PreviewCanvas
                     preview={preview}
                     video={video}
@@ -681,6 +718,7 @@ export default function App() {
                     error={previewError}
                     roi={roi}
                     onRoiChange={setRoi}
+                    timeMs={timeMs}
                     dualRoi={dualRoi}
                     secondaryRoi={secondaryRoi}
                     onSecondaryRoiChange={setSecondaryRoi}
@@ -697,48 +735,19 @@ export default function App() {
                     />
                     <div className={styles.metaRow}>
                       <VideoInfoBar video={video} />
-                      <Tooltip label={`精确坐标：${formatRoi(roi)}`} side="top" align="start">
-                        <span className={styles.roiValue}>ROI {describeRoi(roi)}</span>
-                      </Tooltip>
-                      {dualRoi && (
-                        <Tooltip
-                          label={`副框坐标：${formatRoi(secondaryRoi)}`}
-                          side="top"
-                          align="start"
-                        >
-                          <span className={styles.roiValue}>副框 {describeRoi(secondaryRoi)}</span>
-                        </Tooltip>
-                      )}
-                      <RoiPresets roi={roi} onChange={setRoi} />
-                      {pgsSubtitleIndex === undefined &&
-                        episodeEstimate &&
-                        episodeEstimate.cost !== undefined && (
-                          <span
-                            className={styles.costHint}
-                            title="按采样率、约 25% 去重率与每批经验 token 估算，实际以任务统计为准"
-                          >
-                            本集预计约 {episodeEstimate.batches} 批 · 约{" "}
-                            {formatMoney(episodeEstimate.cost, pricing.currency)}
-                          </span>
-                        )}
                     </div>
                     <PreviewOcrBar
                       path={video.path}
                       timeMs={timeMs}
                       roi={roi}
                       mode={settings.run.mode}
+                      targetLanguage={settings.run.target_language}
                       hasRoi={roiReady}
                       api={settings.api}
                       stitchWidth={settings.run.stitch_width}
                       ffmpegPath={settings.ffmpeg_path}
                       ffprobePath={settings.ffprobe_path}
                       onFlushSettings={flushSave}
-                      dualRoi={dualRoi}
-                      onDualRoiChange={setDualRoi}
-                      primaryAlignment={primaryAlignment}
-                      secondaryAlignment={secondaryAlignment}
-                      onPrimaryAlignmentChange={setPrimaryAlignment}
-                      onSecondaryAlignmentChange={setSecondaryAlignment}
                       comparisonAvailable={comparisonAvailable}
                       comparisonEnabled={comparisonEnabled}
                       onComparisonChange={setComparisonEnabled}

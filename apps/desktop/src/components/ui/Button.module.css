@@ -28,6 +28,7 @@
   background: var(--accent);
   color: var(--on-accent);
   border-color: var(--accent);
+  box-shadow: var(--shadow-control);
 }
 
 /* 禁用态改用中性灰底 + 深灰字，避免白字浅灰底对比度过低。 */
@@ -36,6 +37,7 @@
   background: var(--disabled-bg);
   border-color: var(--border);
   color: var(--disabled-text);
+  box-shadow: none;
 }
 
 .primary:not(:disabled):hover {
@@ -43,7 +45,7 @@
 }
 
 .secondary {
-  border-color: var(--border);
+  border-color: var(--border-strong);
   background: var(--bg-surface);
 }
 
@@ -64,6 +66,7 @@
 .ghost {
   background: transparent;
   color: var(--text-2);
+  border-color: transparent;
 }
 
 .ghost:not(:disabled):hover {

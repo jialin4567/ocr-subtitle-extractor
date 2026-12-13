@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { BookOpen, Download, Save } from "lucide-react";
+import { BookOpen, ChevronRight, Download, Save } from "lucide-react";
 
 import type { SubtitleCueDto } from "../../ipc/types";
 import { formatCueRange, stripAssTags } from "../../lib/proof";
@@ -150,7 +150,7 @@ export function ResultsPanel({ onSeekCue, onDeepProofread }: ResultsPanelProps) 
         <span className={styles.spacer} />
         <Button
           size="sm"
-          variant="primary"
+          variant="secondary"
           loading={saving}
           icon={<Save size={12} aria-hidden="true" />}
           onClick={() => void saveProofWithGuard()}
@@ -159,22 +159,25 @@ export function ResultsPanel({ onSeekCue, onDeepProofread }: ResultsPanelProps) 
         </Button>
         <Button
           size="sm"
-          variant="secondary"
+          variant="primary"
           disabled={saving}
           icon={<Download size={12} aria-hidden="true" />}
           onClick={() => void saveProofAsWithDialog("srt")}
         >
           导出 SRT
         </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          icon={<BookOpen size={12} aria-hidden="true" />}
-          onClick={onDeepProofread}
-        >
-          深度校对（词典 / AI 审阅）
-        </Button>
       </div>
+
+      <button type="button" className={styles.deepAction} onClick={onDeepProofread}>
+        <span className={styles.deepIcon} aria-hidden="true">
+          <BookOpen size={15} />
+        </span>
+        <span className={styles.deepText}>
+          <strong className={styles.deepTitle}>深度校对（词典 / AI 审阅）</strong>
+          <span className={styles.deepHint}>逐条检查拼写、语法与译文，支持多语种词典</span>
+        </span>
+        <ChevronRight size={15} className={styles.deepChevron} aria-hidden="true" />
+      </button>
 
       {cues.length === 0 ? (
         <div className={styles.empty}>

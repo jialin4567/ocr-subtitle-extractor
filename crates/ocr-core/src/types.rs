@@ -182,18 +182,77 @@ macro_rules! string_enum {
     };
 }
 
-string_enum!(OcrMode {
-    Bilingual => "bilingual",
-    Zh => "zh",
-    En => "en",
-} /// 识别模式（对应 Prompt 的 `{MODE}`）。
-);
-
 string_enum!(DedupMode {
     Iou => "iou",
     Mad => "mad",
 } /// 去重算法；`iou` 为默认，`mad` 仅作阶段 1 对照。
 );
+
+/// 识别模式（对应 Prompt 的 `{MODE}`）。
+///
+/// - `auto`：模糊自动识别，画面出现什么语言就原样提取（单语/双语、任意语种）；
+/// - `bilingual`：完整提取主语言（`zh`）与第二语言/外语（`en`）；
+/// - `zh`：仅中文/主语言；
+/// - `en`：仅外语/指定单语（配合 `target_language` 可限定韩语、日语等）。
+///
+/// `en` 额外接受旧值 `foreign`，保持 CLI/旧配置兼容。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrMode {
+    #[default]
+    Auto,
+    Bilingual,
+    Zh,
+    #[serde(alias = "foreign")]
+    En,
+}
+
+impl OcrMode {
+    pub const ALL: &'static [OcrMode] =
+        &[OcrMode::Auto, OcrMode::Bilingual, OcrMode::Zh, OcrMode::En];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OcrMode::Auto => "auto",
+            OcrMode::Bilingual => "bilingual",
+            OcrMode::Zh => "zh",
+            OcrMode::En => "en",
+        }
+    }
+
+    pub fn values_hint() -> String {
+        Self::ALL
+            .iter()
+            .map(|m| m.as_str())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+}
+
+impl fmt::Display for OcrMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OcrMode {
+    type Err = OcrError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(OcrMode::Auto),
+            "bilingual" => Ok(OcrMode::Bilingual),
+            "zh" => Ok(OcrMode::Zh),
+            // `foreign` 为旧值/别名，语义等同“仅外语”。
+            "en" | "foreign" => Ok(OcrMode::En),
+            other => Err(OcrError::config(format!(
+                "不支持的 OcrMode 取值 {:?}，可选：{}",
+                other,
+                OcrMode::values_hint()
+            ))),
+        }
+    }
+}
 
 string_enum!(ExportMode {
     Zh => "zh",
@@ -386,6 +445,9 @@ pub struct Manifest {
     #[serde(default = "default_secondary_alignment")]
     pub secondary_alignment: SubtitleAlignment,
     pub mode: OcrMode,
+    /// 仅 `en` 单语模式生效的目标语言；旧清单缺省为 `None`（仅外文自动）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_language: Option<String>,
     pub fps: f32,
     pub dedup_mode: DedupMode,
     pub stitch_width: u32,
@@ -423,6 +485,7 @@ impl Manifest {
             secondary_roi: None,
             secondary_alignment: SubtitleAlignment::An8,
             mode,
+            target_language: None,
             fps,
             dedup_mode,
             stitch_width,
@@ -430,6 +493,14 @@ impl Manifest {
             pgs_subtitle_index: None,
             frames,
         }
+    }
+
+    /// 记录 `en` 单语模式的目标语言（构建器链式调用）。
+    pub fn with_target_language(mut self, target_language: Option<String>) -> Self {
+        self.target_language = target_language
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     /// 标记该清单来自内封 PGS 字幕直出（构建器链式调用）。
@@ -657,6 +728,29 @@ mod tests {
     }
 
     #[test]
+    fn ocr_mode_serde_defaults_and_legacy_alias() {
+        assert_eq!(OcrMode::default(), OcrMode::Auto);
+        assert_eq!(serde_json::to_string(&OcrMode::Auto).unwrap(), "\"auto\"");
+        assert_eq!(
+            serde_json::from_str::<OcrMode>("\"auto\"").unwrap(),
+            OcrMode::Auto
+        );
+        assert_eq!(
+            serde_json::from_str::<OcrMode>("\"bilingual\"").unwrap(),
+            OcrMode::Bilingual
+        );
+        // 旧值 `foreign` 必须继续解析为“仅外语”。
+        assert_eq!(
+            serde_json::from_str::<OcrMode>("\"foreign\"").unwrap(),
+            OcrMode::En
+        );
+        assert_eq!("foreign".parse::<OcrMode>().unwrap(), OcrMode::En);
+        assert_eq!("AUTO".parse::<OcrMode>().unwrap(), OcrMode::Auto);
+        assert_eq!(OcrMode::values_hint(), "auto / bilingual / zh / en");
+        assert!("klingon".parse::<OcrMode>().is_err());
+    }
+
+    #[test]
     fn manifest_dual_roi_defaults_are_backward_compatible() {
         let legacy_json = r#"{
             "schema_version": 1,
@@ -680,16 +774,20 @@ mod tests {
         assert_eq!(legacy.primary_alignment, SubtitleAlignment::An2);
         assert!(legacy.secondary_roi.is_none());
         assert_eq!(legacy.secondary_alignment, SubtitleAlignment::An8);
+        assert!(legacy.target_language.is_none());
 
-        let dual = legacy.with_dual_roi(
-            SubtitleAlignment::An1,
-            Some(Roi::new(0.1, 0.05, 0.8, 0.1)),
-            SubtitleAlignment::An9,
-        );
+        let dual = legacy
+            .with_dual_roi(
+                SubtitleAlignment::An1,
+                Some(Roi::new(0.1, 0.05, 0.8, 0.1)),
+                SubtitleAlignment::An9,
+            )
+            .with_target_language(Some(" 韩语 ".into()));
         let roundtrip: Manifest =
             serde_json::from_str(&serde_json::to_string(&dual).unwrap()).unwrap();
         assert_eq!(roundtrip.primary_alignment, SubtitleAlignment::An1);
         assert_eq!(roundtrip.secondary_roi, Some(Roi::new(0.1, 0.05, 0.8, 0.1)));
         assert_eq!(roundtrip.secondary_alignment, SubtitleAlignment::An9);
+        assert_eq!(roundtrip.target_language.as_deref(), Some("韩语"));
     }
 }

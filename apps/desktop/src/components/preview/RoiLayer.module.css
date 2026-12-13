@@ -46,24 +46,38 @@
   box-shadow: none;
 }
 
+/* 框外左上角徽章：半透明深底白字，绝不与框内字幕重叠。 */
 .label {
   position: absolute;
-  top: 0;
   left: 0;
+  bottom: 100%;
   z-index: 4;
-  padding: 0 4px;
-  border-bottom-right-radius: var(--r-sm);
-  background: var(--roi-stroke);
-  color: var(--on-accent);
+  margin-bottom: 4px;
+  padding: 1px 7px;
+  border: 1px solid rgba(255, 255, 255, 0.32);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #ffffff;
   font-size: 10px;
+  font-weight: 600;
   line-height: 14px;
   white-space: nowrap;
   pointer-events: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+}
+
+/* 靠近画布顶部（roi.y < 0.06）时自动翻到框外左下角，避免被顶部裁切。 */
+.labelBelow {
+  bottom: auto;
+  top: 100%;
+  margin-top: 4px;
+  margin-bottom: 0;
 }
 
 .labelSecondary {
-  background: var(--roi-secondary-stroke);
-  color: #1d1d1f;
+  border-color: var(--roi-secondary-stroke);
+  background: rgba(0, 0, 0, 0.78);
+  color: #ffffff;
 }
 
 .bubbleSecondary {
@@ -103,16 +117,20 @@
   position: absolute;
   left: 50%;
   top: 50%;
-  width: var(--handle-size);
-  height: var(--handle-size);
+  width: 10px;
+  height: 10px;
   transform: translate(-50%, -50%);
-  border: 1px solid var(--roi-stroke);
-  border-radius: 1px;
-  background: var(--handle-fill);
+  /* 2px 实心白描边 + 深色外阴影：暗黑视频背景上依旧清晰易拖。 */
+  border: 2px solid #ffffff;
+  border-radius: 2px;
+  background: var(--roi-stroke);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.55),
+    0 1px 4px rgba(0, 0, 0, 0.85);
 }
 
 .handleSecondary::after {
-  border-color: var(--roi-secondary-stroke);
+  background: var(--roi-secondary-stroke);
 }
 
 .handle:hover {

@@ -124,6 +124,7 @@ mod tests {
         let dir = temp_dir("missing");
         let settings = load_from(&dir).unwrap();
         assert_eq!(settings.run.fps, 2.0);
+        assert_eq!(settings.run.mode, ocr_core::types::OcrMode::Auto);
         assert_eq!(settings.appearance, Appearance::System);
         let _ = fs::remove_dir_all(&dir);
     }

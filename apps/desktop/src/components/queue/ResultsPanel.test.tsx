@@ -49,6 +49,18 @@ describe("ResultsPanel 识别结果对照", () => {
     expect(useProof.getState().viewerIndex).toBe(2);
   });
 
+  it("导出 SRT 为主操作、保存为次操作，深度校对为可点击卡片入口", () => {
+    const onDeepProofread = vi.fn();
+    render(<ResultsPanel onDeepProofread={onDeepProofread} />);
+
+    const exportButton = screen.getByRole("button", { name: "导出 SRT" });
+    const saveButton = screen.getByRole("button", { name: "保存" });
+    expect(exportButton.className).not.toBe(saveButton.className);
+
+    fireEvent.click(screen.getByRole("button", { name: /深度校对（词典 \/ AI 审阅）/ }));
+    expect(onDeepProofread).toHaveBeenCalledTimes(1);
+  });
+
   it("双击字幕行进入行内编辑，回车提交到共享 useProof 文档", () => {
     render(<ResultsPanel />);
 

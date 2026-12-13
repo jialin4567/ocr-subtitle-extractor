@@ -23,15 +23,17 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  height: 26px;
+  height: 36px;
   padding: 0 var(--sp-1);
-  border: 1px solid transparent;
-  border-radius: var(--r-sm);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
   background: transparent;
   color: var(--text-2);
   font-size: var(--fs-small);
-  font-weight: var(--fw-title);
+  font-weight: 500;
   white-space: nowrap;
+  transition: color var(--motion-fast) var(--ease), background var(--motion-fast) var(--ease);
 }
 
 .tab:hover {
@@ -40,14 +42,15 @@
 }
 
 .tab[data-active] {
-  border-color: var(--accent);
-  background: var(--accent-weak);
+  border-bottom-color: var(--accent);
+  background: transparent;
   color: var(--text-1);
+  font-weight: var(--fw-title);
 }
 
 .tab[data-active] .count {
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--accent-weak);
+  color: var(--accent);
 }
 
 .title {

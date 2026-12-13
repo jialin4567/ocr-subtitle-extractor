@@ -15,7 +15,7 @@ pub struct ApiConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
-    /// 并发数，文档默认 4，允许 1~32。
+    /// 并发数，实战甜点默认 12，允许 1~32（不影响准确率，按服务商配额调节）。
     pub concurrency: u8,
     /// 单请求超时（秒）。
     pub timeout_secs: u64,
@@ -59,7 +59,7 @@ impl Default for ApiConfig {
             base_url: String::new(),
             api_key: String::new(),
             model: String::new(),
-            concurrency: 4,
+            concurrency: 12,
             timeout_secs: 120,
             json_object: true,
             disable_thinking: true,
@@ -166,6 +166,10 @@ pub struct RunConfig {
     #[serde(default = "default_secondary_alignment")]
     pub secondary_alignment: SubtitleAlignment,
     pub mode: OcrMode,
+    /// 仅 `en` 单语模式生效的目标语言（如 `"韩语"` / `"日语"` / `"英语"`）。
+    /// `None` 或空串表示“仅外文（自动）”。
+    #[serde(default)]
+    pub target_language: Option<String>,
     pub fps: f32,
     pub dedup_mode: DedupMode,
     /// 覆盖去重阈值（None 使用引擎默认：IoU 0.80 / MAD 0.02）。
@@ -202,12 +206,13 @@ impl Default for RunConfig {
             secondary_roi: None,
             secondary_alignment: SubtitleAlignment::An8,
             mode: OcrMode::Bilingual,
+            target_language: None,
             fps: 2.0,
             dedup_mode: DedupMode::Iou,
             dedup_iou_threshold: None,
             dedup_mad_threshold: None,
-            stitch_width: 1280,
-            batch_size: 18,
+            stitch_width: 1024,
+            batch_size: 12,
             export: ExportMode::Bilingual,
             encoding: Encoding::Utf8,
             output: None,
@@ -350,6 +355,14 @@ impl RunConfig {
             "识别/导出   : {} / {} / {}\n",
             self.mode, self.export, self.encoding
         ));
+        if let Some(lang) = self
+            .target_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && self.mode == OcrMode::En)
+        {
+            s.push_str(&format!("目标语言    : {lang}（仅 en 单语模式）\n"));
+        }
         s.push_str(&format!(
             "抽帧/去重   : fps={} mode={}\n",
             self.fps, self.dedup_mode
@@ -460,5 +473,44 @@ mod tests {
             ..api
         };
         assert!(api.validate().is_err());
+    }
+
+    #[test]
+    fn defaults_match_practical_sweet_spot() {
+        let cfg = RunConfig::default();
+        assert_eq!(cfg.api.concurrency, 12);
+        assert_eq!(cfg.batch_size, 12);
+        assert_eq!(cfg.stitch_width, 1024);
+        // 新默认值仍在文档约束内。
+        let mut cfg = cfg;
+        cfg.api.base_url = "https://example.com/v1".into();
+        cfg.api.api_key = "k".into();
+        cfg.api.model = "m".into();
+        cfg.input = Some(PathBuf::from("/tmp/nonexistent.mp4"));
+        // 校验会检查输入文件是否存在，这里只校验参数区间本身。
+        assert!((1..=32).contains(&cfg.api.concurrency));
+        assert!((4..=30).contains(&cfg.batch_size));
+        assert!((512..=4096).contains(&cfg.stitch_width));
+    }
+
+    #[test]
+    fn target_language_is_optional_for_legacy_config_json() {
+        let cfg = RunConfig::default();
+        assert!(cfg.target_language.is_none());
+
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        let object = value.as_object_mut().unwrap();
+        // 模拟升级前写下的 RunConfig：没有 target_language 字段。
+        object.remove("target_language");
+        let restored: RunConfig = serde_json::from_value(value).unwrap();
+        assert!(restored.target_language.is_none());
+
+        let cfg = RunConfig {
+            target_language: Some("韩语".into()),
+            ..RunConfig::default()
+        };
+        let roundtrip: RunConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(roundtrip.target_language.as_deref(), Some("韩语"));
     }
 }

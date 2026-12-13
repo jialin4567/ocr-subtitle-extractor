@@ -115,6 +115,9 @@ pub struct RunArgs {
     /// 识别模式
     #[arg(long, default_value = "bilingual", value_name = "MODE")]
     pub mode: OcrMode,
+    /// 仅 en 单语模式生效的目标语言（如 韩语/日语/英语）；省略表示仅外文（自动）
+    #[arg(long, value_name = "LANG")]
+    pub target_language: Option<String>,
     /// 抽帧率（1~5）
     #[arg(long, default_value_t = 2.0, value_name = "FPS")]
     pub fps: f32,
@@ -122,10 +125,10 @@ pub struct RunArgs {
     #[arg(long, default_value = "iou", value_name = "MODE")]
     pub dedup_mode: DedupMode,
     /// 拼图宽度（px）
-    #[arg(long, default_value_t = 1280, value_name = "PX")]
+    #[arg(long, default_value_t = 1024, value_name = "PX")]
     pub stitch_width: u32,
     /// 每张拼图行数（4~30）
-    #[arg(long, default_value_t = 18, value_name = "N")]
+    #[arg(long, default_value_t = 12, value_name = "N")]
     pub batch_size: u32,
     /// SRT 导出模式
     #[arg(long, default_value = "bilingual", value_name = "MODE")]
@@ -173,6 +176,9 @@ pub struct SmokeArgs {
     /// 识别模式，用于渲染 User Message
     #[arg(long, default_value = "bilingual", value_name = "MODE")]
     pub mode: OcrMode,
+    /// 仅 en 单语模式生效的目标语言（如 韩语/日语）；省略表示仅外文（自动）
+    #[arg(long, value_name = "LANG")]
+    pub target_language: Option<String>,
     /// 仅打印 Prompt，不打印请求体
     #[arg(long)]
     pub prompt_only: bool,

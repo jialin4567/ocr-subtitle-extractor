@@ -3,6 +3,7 @@ import { ImageOff } from "lucide-react";
 
 import { useReducedMotion } from "../../hooks/useReducedMotion";
 import type { PreviewFrameDto, RoiDto, VideoMetaDto } from "../../ipc/types";
+import { formatDuration } from "../../lib/format";
 import { Button } from "../ui/Button";
 import { RoiLayer } from "./RoiLayer";
 import styles from "./PreviewCanvas.module.css";
@@ -14,6 +15,8 @@ export interface PreviewCanvasProps {
   error?: string;
   roi: RoiDto;
   onRoiChange: (roi: RoiDto) => void;
+  /** 当前播放头位置（毫秒），用于画布右上角时间戳徽章。 */
+  timeMs?: number;
   /** 双框区开关；开启时同时显示副框区。 */
   dualRoi?: boolean;
   secondaryRoi?: RoiDto;
@@ -54,6 +57,7 @@ export function PreviewCanvas({
   error,
   roi,
   onRoiChange,
+  timeMs = 0,
   dualRoi,
   secondaryRoi,
   onSecondaryRoiChange,
@@ -104,6 +108,15 @@ export function PreviewCanvas({
             alt="视频预览帧"
             draggable={false}
           />
+          {video && (
+            <span
+              className={styles.timestamp}
+              role="timer"
+              aria-label={`当前播放 ${formatDuration(timeMs)} / ${formatDuration(video.duration_ms)}`}
+            >
+              {formatDuration(timeMs)} / {formatDuration(video.duration_ms)}
+            </span>
+          )}
           <RoiLayer
             roi={roi}
             onChange={onRoiChange}

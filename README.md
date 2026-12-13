@@ -6,7 +6,7 @@
 ## 核心特性
 
 - **抽帧去重**：按固定 FPS 抽帧，Otsu + 前景 IoU（可切换 MAD）过滤静帧，仅识别字幕变化帧。
-- **拼图识别**：多帧纵向拼接为 Sprite Sheet，一次请求识别一批（默认 18 行），显著降低 Token 成本。
+- **拼图识别**：多帧纵向拼接为 Sprite Sheet，一次请求识别一批（默认 12 行），显著降低 Token 成本。
 - **OpenAI 兼容接口**：支持任意中转站/自建网关，可关闭 `response_format=json_object`。
 - **断点续跑**：`manifest.json` 原子写入、`results.jsonl` 逐批 fsync；暂停/崩溃/取消后从已完成批次继续，进度不回退。
 - **双语导出**：中文、英文或双语 SRT，UTF-8（可带 BOM）。
@@ -86,8 +86,14 @@ ocr probe movie.mkv --json
 # 完整提取（参数校验与执行计划）
 ocr run movie.mkv --roi 0.08,0.86,0.84,0.10 --dry-run
 ocr run movie.mkv --roi 0.08,0.86,0.84,0.10 \
-  --mode bilingual --fps 2 --batch-size 18 --stitch-width 1280 \
+  --mode bilingual --fps 2 --batch-size 12 --stitch-width 1024 \
   --export bilingual -o movie.srt
+
+# 自动识别任意语言（单语/双语）
+ocr run movie.mkv --roi 0.08,0.86,0.84,0.10 --mode auto
+
+# 仅提取指定外语（如韩语）
+ocr run movie.mkv --roi 0.08,0.86,0.84,0.10 --mode en --target-language 韩语
 
 # 断点续跑
 ocr run --resume ./tasks/movie-1700000000000
@@ -105,9 +111,25 @@ ocr smoke --image sprite.jpg --rows 18 --send
 API 配置环境变量：`OCR_API_BASE` / `OCR_API_KEY` / `OCR_MODEL`（兼容 `OPENAI_BASE_URL` /
 `OPENAI_API_KEY`），也可用 `--api-base` / `--api-key` / `--model` 等参数覆盖。
 
-常用参数：`--mode zh|en|bilingual`、`--fps 1..5`、`--dedup-mode iou|mad`、
-`--batch-size 15..20`、`--stitch-width 512..4096`、`--task-dir <dir>`、`--timeout`、
+常用参数：`--mode auto|zh|en|bilingual`、`--target-language <语言>`（仅 `en` 生效）、
+`--fps 1..5`、`--dedup-mode iou|mad`、`--batch-size 4..30`、
+`--stitch-width 512..4096`、`--task-dir <dir>`、`--timeout`、
 `--concurrency`、`--no-json-object`。
+
+## 推荐参数与速度/准确率说明
+
+以下默认值为实战甜点区；旧 `settings.json` / 旧 CLI 参数完全兼容，未填写的字段仍按新默认值生效。
+
+| 参数 | 范围 | 默认 | 说明 |
+| :-- | :-- | :-- | :-- |
+| 并发请求 `concurrency` | `1~32` | `12` | **不影响识别准确率**，只影响吞吐。按服务商配额调节；配合 RPM 限速可显著减少 429。 |
+| 每批行数 `batch_size` | `4~30` | `12` | 行数越小（`8~12`）越准且单批返回更快；行数越大（`15~20`）越省输入 Token。一般不建议超过 `20`，过大易出现漏行、错位或整批重试。 |
+| 拼图宽度 `stitch_width` | `512~4096` | `1024` | `1024px` 比 `1280px` 约省 30% 视觉 Token，且字幕依旧清晰；极低分辨率片源再考虑 `1280`。 |
+
+- **并发**：多批并行请求，不改变单张拼图的识别结果。建议从 `12` 起，按中转站 RPM/TPM 与报错情况增减；遇到 429 优先降低并发或设置 `rpm`。
+- **每批行数**：准确率优先选 `8~12`；长片想压成本可选 `15~20`，但需关注失败行与 429 重试。不要为了省 Token 盲目堆到 `30`。
+- **拼图宽度**：`1024` 是清晰度与成本的最佳平衡；`1280` 仅适合小字号/低对比度片源。宽度越大，视觉 Token 与单请求耗时越高。
+- **识别模式**：`auto` 自动识别画面中的任意语言（单语或双语）；`bilingual` 固定提取两种语言；`zh`/`en` 为指定单语。`en` 可再配合 `--target-language 韩语` 只提取某一种外语。
 
 ### 退出码
 
@@ -149,8 +171,9 @@ Linux / Windows 打包会分别合并 `apps/desktop/src-tauri/tauri.linux.conf.j
 `source scripts/dev-env.sh` 会为无 root 的本机开发环境注入本地 rustc/webkit/ffmpeg 路径；
 CI 与常规环境无需执行。
 
-Release 构建启用 `strip + thin LTO + codegen-units=1`，进一步压缩体积。图标可由
-`node scripts/gen-icons.mjs` 从 `apps/desktop/src-tauri/icons/icon.png` 重新生成。
+Release 构建启用 `strip + thin LTO + codegen-units=1`，进一步压缩体积。图标源文件为
+`apps/desktop/src-tauri/icons/app-icon.svg`（同时供前端 TopBar 使用），将其栅格化为
+1024px `icon.png` 后执行 `node scripts/gen-icons.mjs` 可重新生成全部 PNG / ICO / ICNS。
 
 ## CI / 发布
 

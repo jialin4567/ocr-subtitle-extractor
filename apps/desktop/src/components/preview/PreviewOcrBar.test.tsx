@@ -61,8 +61,34 @@ describe("PreviewOcrBar 单帧试识别", () => {
     });
   });
 
-  it("显式透传内存中的设置快照并在调用前先 flush 设置", async () => {
+  it("自动识别模式与目标语种透传给 preview_ocr_frame", async () => {
     vi.mocked(previewOcrFrame).mockResolvedValue(result());
+    renderBar({ mode: "auto" });
+
+    fireEvent.click(screen.getByRole("button", { name: "试识别当前帧" }));
+    expect(await screen.findByText("你好世界")).toBeInTheDocument();
+    expect(previewOcrFrame).toHaveBeenLastCalledWith({
+      path: "/videos/movie.mkv",
+      timestamp_sec: 12.345,
+      roi: ROI,
+      mode: "auto",
+    });
+
+    cleanup();
+    vi.mocked(previewOcrFrame).mockClear();
+    renderBar({ mode: "en", targetLanguage: "韩语" });
+    fireEvent.click(screen.getByRole("button", { name: "试识别当前帧" }));
+    expect(await screen.findByText("你好世界")).toBeInTheDocument();
+    expect(previewOcrFrame).toHaveBeenLastCalledWith({
+      path: "/videos/movie.mkv",
+      timestamp_sec: 12.345,
+      roi: ROI,
+      mode: "en",
+      target_language: "韩语",
+    });
+  });
+
+  it("显式透传内存中的设置快照并在调用前先 flush 设置", async () => {    vi.mocked(previewOcrFrame).mockResolvedValue(result());
     const api = {
       base_url: "https://example.com/v1",
       api_key: "sk-live-123456",
@@ -212,41 +238,6 @@ describe("PreviewOcrBar 单帧试识别", () => {
   it("未框选 ROI 时禁用试识别", () => {
     renderBar({ hasRoi: false });
     expect(screen.getByRole("button", { name: "试识别当前帧" })).toBeDisabled();
-  });
-
-  it("双框区开关与主/副框紧凑位置选择器可独立操作", () => {
-    const onDualRoiChange = vi.fn();
-    const onPrimaryAlignmentChange = vi.fn();
-    const onSecondaryAlignmentChange = vi.fn();
-    renderBar({
-      dualRoi: true,
-      primaryAlignment: "an2",
-      secondaryAlignment: "an8",
-      onDualRoiChange,
-      onPrimaryAlignmentChange,
-      onSecondaryAlignmentChange,
-    });
-
-    const toggle = screen.getByRole("switch", { name: "双框区" });
-    expect(toggle).toHaveAttribute("aria-checked", "true");
-    fireEvent.click(toggle);
-    expect(onDualRoiChange).toHaveBeenCalledWith(false);
-
-    // 默认只有紧凑触发按钮，点击才展开九宫格。
-    fireEvent.click(screen.getByRole("button", { name: "框1：下中" }));
-    fireEvent.click(screen.getByRole("radio", { name: "框1 上中" }));
-    expect(onPrimaryAlignmentChange).toHaveBeenCalledWith("an8");
-
-    fireEvent.click(screen.getByRole("button", { name: "框2：上中" }));
-    fireEvent.click(screen.getByRole("radio", { name: "框2 右下" }));
-    expect(onSecondaryAlignmentChange).toHaveBeenCalledWith("an3");
-  });
-
-  it("单框区默认完全隐藏位置选择器", () => {
-    renderBar({ dualRoi: false });
-    expect(screen.queryByRole("button", { name: /^框1：/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^框2：/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("radiogroup")).not.toBeInTheDocument();
   });
 
   it("有识别结果时提供「字幕对照」开关并可切换", () => {

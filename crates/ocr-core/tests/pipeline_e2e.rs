@@ -134,6 +134,7 @@ fn run_cfg(api: ApiConfig, video: Option<PathBuf>, task_dir: PathBuf) -> RunConf
         secondary_roi: None,
         secondary_alignment: ocr_core::types::SubtitleAlignment::An8,
         mode: OcrMode::Bilingual,
+        target_language: None,
         fps: SAMPLE_FPS,
         dedup_mode: DedupMode::Iou,
         dedup_iou_threshold: None,

@@ -51,6 +51,8 @@ function RoiBox({ drag, tone, label, onChange }: RoiBoxProps) {
   const showBubble = dragging && mode !== "create" ? true : dragging;
   const bubbleStyle =
     viewRoi.y > 0.16 ? { top: "-30px" } : { top: "calc(100% + 8px)" };
+  // 靠近画布顶部时把标签放到框外左下角，避免被裁切或压住框内字幕。
+  const labelBelow = viewRoi.y < 0.06;
 
   const nudge = (handle: RoiHandle, event: KeyboardEvent) => {
     const step = event.shiftKey ? 0.02 : 0.005;
@@ -76,7 +78,10 @@ function RoiBox({ drag, tone, label, onChange }: RoiBoxProps) {
       role="group"
     >
       <span
-        className={`${styles.label} ${tone === "secondary" ? styles.labelSecondary : ""}`}
+        className={`${styles.label} ${labelBelow ? styles.labelBelow : ""} ${
+          tone === "secondary" ? styles.labelSecondary : ""
+        }`}
+        data-placement={labelBelow ? "below" : "above"}
         aria-hidden="true"
       >
         {label}

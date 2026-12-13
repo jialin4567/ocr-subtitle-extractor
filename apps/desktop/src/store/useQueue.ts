@@ -201,5 +201,11 @@ export function isLoadingStatus(status: TaskStatus): boolean {
 }
 
 export function modeLabel(mode: OcrMode): string {
-  return mode === "bilingual" ? "双语" : mode === "zh" ? "仅中文" : "仅英文";
+  return mode === "auto"
+    ? "自动识别"
+    : mode === "bilingual"
+      ? "双语"
+      : mode === "zh"
+        ? "仅中文"
+        : "仅外文";
 }

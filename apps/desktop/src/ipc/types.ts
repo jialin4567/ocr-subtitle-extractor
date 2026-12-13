@@ -1,7 +1,7 @@
 // 与 Rust `src-tauri/src/dto.rs` 一一对应；字段名保持 snake_case。
 
 export type DedupMode = "iou" | "mad";
-export type OcrMode = "bilingual" | "zh" | "en";
+export type OcrMode = "auto" | "bilingual" | "zh" | "en";
 export type ExportMode = "bilingual" | "zh" | "en";
 export type Encoding = "utf8" | "utf8bom";
 export type Appearance = "system" | "light" | "dark";
@@ -118,6 +118,8 @@ export interface RunSettings {
   stitch_width: number;
   batch_size: number;
   mode: OcrMode;
+  /** 仅 `en` 单语模式生效的目标语言（如“韩语”）；缺省表示“仅外文（自动）”。 */
+  target_language?: string;
 }
 
 export interface ExportSettings {
@@ -291,6 +293,8 @@ export interface ResumableTaskDto {
   video_path: string;
   name: string;
   mode: OcrMode;
+  /** 仅 `en` 单语模式生效的目标语言；旧任务缺省为 undefined。 */
+  target_language?: string;
   /** 主框区字幕位置标签（默认 `an2`）。 */
   primary_alignment: SubtitleAlignment;
   /** 副框区；旧 manifest 未持久化时为 undefined。 */
@@ -326,6 +330,8 @@ export interface PreviewOcrFrameRequest {
   timestamp_sec: number;
   roi: RoiDto;
   mode?: OcrMode;
+  /** 仅 `en` 单语模式生效的目标语言；缺省回退当前设置。 */
+  target_language?: string;
   /** 覆盖当前 API 设置；缺省读取全局设置。 */
   api?: ApiSettings;
   /** 覆盖拼图宽度；缺省读取当前设置。 */

@@ -10,6 +10,7 @@ export interface TooltipProps {
   align?: "center" | "start" | "end";
   /** 受控显示；缺省时仅 hover 显示，保证同一时刻只出现一个 Tooltip。 */
   open?: boolean;
+  className?: string;
 }
 
 /**
@@ -24,13 +25,14 @@ export function Tooltip({
   side = "bottom",
   align = "center",
   open,
+  className,
 }: TooltipProps) {
   const [hovered, setHovered] = useState(false);
   const visible = open ?? hovered;
 
   return (
     <span
-      className={styles.wrap}
+      className={className ? `${styles.wrap} ${className}` : styles.wrap}
       data-tip={label}
       data-side={side}
       data-align={align}

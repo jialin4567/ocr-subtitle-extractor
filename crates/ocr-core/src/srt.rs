@@ -379,6 +379,29 @@ mod tests {
     }
 
     #[test]
+    fn bilingual_mode_exports_auto_results_from_either_slot() {
+        // auto 模式单语结果可能落在 zh 或 en；Bilingual（全部/原样）必须都完整输出。
+        let segs = vec![
+            Segment {
+                start_ms: 0,
+                end_ms: 500,
+                zh: "中文字幕".into(),
+                en: String::new(),
+            },
+            Segment {
+                start_ms: 600,
+                end_ms: 900,
+                zh: String::new(),
+                en: "안녕하세요".into(),
+            },
+        ];
+        let text = render_srt(&segs, ExportMode::Bilingual);
+        assert!(text.contains("中文字幕"), "{text}");
+        assert!(text.contains("안녕하세요"), "{text}");
+        assert_eq!(text.matches(" --> ").count(), 2, "{text}");
+    }
+
+    #[test]
     fn failure_marker_survives_every_export_mode() {
         let segs = vec![Segment {
             start_ms: 100,

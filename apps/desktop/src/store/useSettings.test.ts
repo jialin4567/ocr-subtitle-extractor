@@ -21,8 +21,7 @@ function withKey(api_key: string): Settings {
   return { ...DEFAULT_SETTINGS, api: { ...DEFAULT_SETTINGS.api, base_url: "https://x/v1", model: "m", api_key } };
 }
 
-describe("useSettings 防抖与 flush", () => {
-  beforeEach(async () => {
+describe("useSettings 防抖与 flush", () => {  beforeEach(async () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
     useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: false, saving: false, error: undefined });
@@ -145,5 +144,55 @@ describe("useSettings 防抖与 flush", () => {
     second.resolve(withKey("sk-BBBBBBBBBBBB"));
     await flushB;
     expect(useSettings.getState().settings.api.api_key).toBe("sk-BBBBBBBBBBBB");
+  });
+});
+
+describe("useSettings 多语种自动识别默认值与兼容", () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: false, saving: false, error: undefined });
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it("新默认参数贴合并发 12 / 每批 12 / 拼图 1024 / 自动识别", () => {
+    expect(DEFAULT_SETTINGS.api.concurrency).toBe(12);
+    expect(DEFAULT_SETTINGS.run.batch_size).toBe(12);
+    expect(DEFAULT_SETTINGS.run.stitch_width).toBe(1024);
+    expect(DEFAULT_SETTINGS.run.mode).toBe("auto");
+    expect(DEFAULT_SETTINGS.run.target_language).toBeUndefined();
+  });
+
+  it("旧 settings.json 缺少 mode/target_language 时回退自动识别", async () => {
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      run: {
+        ...DEFAULT_SETTINGS.run,
+        mode: undefined,
+        target_language: "   ",
+      },
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    const loaded = useSettings.getState().settings;
+    expect(loaded.run.mode).toBe("auto");
+    expect(loaded.run.target_language).toBeUndefined();
+  });
+
+  it("旧 settings.json 的既有 mode 与 target_language 原样保留", async () => {
+    const legacy: Settings = {
+      ...DEFAULT_SETTINGS,
+      run: { ...DEFAULT_SETTINGS.run, mode: "en", target_language: "韩语" },
+    };
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    const loaded = useSettings.getState().settings;
+    expect(loaded.run.mode).toBe("en");
+    expect(loaded.run.target_language).toBe("韩语");
   });
 });

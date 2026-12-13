@@ -94,6 +94,7 @@ pub fn build_run_config(
         secondary_roi,
         secondary_alignment,
         mode: run.mode,
+        target_language: run.target_language.clone(),
         fps: run.fps,
         dedup_mode: run.dedup_mode,
         dedup_iou_threshold: Some(run.iou_threshold),
@@ -312,6 +313,7 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
             video_path: manifest.video.path.display().to_string(),
             name,
             mode: manifest.mode,
+            target_language: manifest.target_language.clone(),
             primary_alignment: manifest.primary_alignment,
             secondary_roi,
             secondary_alignment: manifest.secondary_alignment,
@@ -1027,7 +1029,7 @@ mod tests {
         let root = temp_dir("resume");
         let dir = root.join("1700000000000-000001-ep1");
         let store = TaskStore::open(&dir).unwrap();
-        let manifest = manifest_with(18, 40);
+        let manifest = manifest_with(18, 40).with_target_language(Some("韩语".into()));
         store.save_manifest(&manifest).unwrap();
         store.append_result(&valid_record(&manifest, 0)).unwrap();
         // 空 items / 模式不符 / 越界记录均不得计入进度。
@@ -1048,6 +1050,7 @@ mod tests {
         assert_eq!(item.batches_total, 3);
         assert_eq!(item.frames_kept, 40);
         assert_eq!(item.name, "ep1.mp4");
+        assert_eq!(item.target_language.as_deref(), Some("韩语"));
         assert_eq!(item.status, TaskStatus::Paused);
 
         // 补齐剩余有效批次后，不再出现在可续跑列表。

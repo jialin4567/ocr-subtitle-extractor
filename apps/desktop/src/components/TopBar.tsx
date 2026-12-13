@@ -1,4 +1,14 @@
-import { Cpu, Monitor, Moon, Play, Plus, ScrollText, Settings, Sun } from "lucide-react";
+import {
+  Coins,
+  Cpu,
+  Monitor,
+  Moon,
+  Play,
+  Plus,
+  ScrollText,
+  Settings,
+  Sun,
+} from "lucide-react";
 
 import type { Appearance, VideoMetaDto } from "../ipc/types";
 import { Button } from "./ui/Button";
@@ -27,6 +37,10 @@ export interface TopBarProps {
   environmentLabel?: string;
   environmentBusy?: boolean;
   onCheckEnvironment?: () => void;
+  /** 当前集的预估成本药丸（如「本集预计约 50 批 · 约 ¥0.24」）。 */
+  costLabel?: string;
+  /** 预估依据说明，悬停药丸时展示。 */
+  costDetail?: string;
   view: WorkbenchView;
   onViewChange: (view: WorkbenchView) => void;
 }
@@ -59,6 +73,8 @@ export function TopBar({
   environmentLabel,
   environmentBusy,
   onCheckEnvironment,
+  costLabel,
+  costDetail,
   view,
   onViewChange,
 }: TopBarProps) {
@@ -66,17 +82,27 @@ export function TopBar({
 
   return (
     <header className={styles.bar}>
+      <img
+        className={styles.brandIcon}
+        src="/app-icon.svg"
+        alt=""
+        width={22}
+        height={22}
+        draggable={false}
+      />
       <strong className={styles.brand}>OCR 字幕</strong>
 
-      <Segmented<WorkbenchView>
-        label="切换工作台视图"
-        value={view}
-        onChange={onViewChange}
-        options={[
-          { value: "extract", label: "提取", title: "字幕提取 · Ctrl/⌘ + 1" },
-          { value: "proof", label: "字幕校对", title: "字幕校对 · Ctrl/⌘ + 2" },
-        ]}
-      />
+      <div className={styles.viewSwitch}>
+        <Segmented<WorkbenchView>
+          label="切换工作台视图"
+          value={view}
+          onChange={onViewChange}
+          options={[
+            { value: "extract", label: "提取", title: "字幕提取 · Ctrl/⌘ + 1" },
+            { value: "proof", label: "字幕校对", title: "字幕校对 · Ctrl/⌘ + 2" },
+          ]}
+        />
+      </div>
 
       <Tooltip label={addHint ?? "添加视频 · Ctrl/⌘ + O"}>
         <Button
@@ -148,13 +174,29 @@ export function TopBar({
         />
       </Tooltip>
 
+      {costLabel && (
+        <Tooltip label={costDetail ?? costLabel} align="end" className={styles.costWrap}>
+          <span
+            className={styles.costPill}
+            role="note"
+            aria-label={costDetail ?? costLabel}
+            title={costDetail ?? costLabel}
+          >
+            <Coins size={12} aria-hidden="true" />
+            <span className={styles.costText}>{costLabel}</span>
+          </span>
+        </Tooltip>
+      )}
+
       <Tooltip
         label={canStart ? "开始提取 · Ctrl/⌘ + Enter" : (startHint ?? "无法开始提取")}
         align="end"
+        className={styles.startWrap}
       >
         <Button
           variant="primary"
           size="sm"
+          className={styles.startBtn}
           loading={starting}
           onClick={onStart}
           disabled={!canStart}

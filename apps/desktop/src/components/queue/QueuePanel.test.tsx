@@ -158,6 +158,14 @@ describe("QueuePanel", () => {
       "true",
     );
     fireEvent.click(screen.getByRole("button", { name: /^识别结果/ }));
+    expect(screen.getByRole("button", { name: /^识别结果/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: /^任务队列/ })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
 
     expect(screen.getByText("第一句")).toBeInTheDocument();
     expect(screen.getByText("第二句")).toBeInTheDocument();
