@@ -6,18 +6,36 @@ use std::time::Instant;
 use crate::error::{OcrError, Result};
 use crate::types::{DedupAction, DedupDecision, DedupMode, FrameEntry};
 
-/// 去重内部相似度计算的降采样目标宽度上限（仅用于比较，落盘仍用原分辨率）。
-pub const SIMILARITY_MAX_WIDTH: u32 = 320;
+/// 去重内部相似度计算的降采样目标高度上限（仅用于比较，落盘仍用原分辨率）。
+///
+/// 字幕多为 2~4 个汉字，高度压得过低会把细笔画抹平成一片模糊；因此降采样
+/// 只把高度收敛到 64~96px，宽度随高度等比缩放（极端宽帧再做额外横向压缩）。
+pub const SIMILARITY_TARGET_HEIGHT: u32 = 96;
+/// 相似度计算时的高度硬下限：低于该高度不再继续纵向缩放。
+pub const SIMILARITY_MIN_HEIGHT: u32 = 64;
+/// 仅当原图高度超过该值时才启用降采样；较矮的 ROI 保持原样。
+pub const SIMILARITY_DOWNSCALE_MAX_HEIGHT: u32 = 128;
+/// 极端宽帧的横向硬上限：只做额外横向压缩，绝不牺牲纵向保底高度。
+pub const SIMILARITY_MAX_WIDTH: u32 = 1280;
 /// Otsu 阈值滑窗保留的有效样本数（≤5 帧的中位数）。
 pub const OTSU_WINDOW: usize = 5;
 /// 相似度分布分桶边界。
 pub const SIM_BUCKET_LOW: f32 = 0.6;
 pub const SIM_BUCKET_HIGH: f32 = 0.8;
+/// Otsu 前景占比的可信上限：超过即视为「背景被整体吞成前景」（明亮背景）。
+pub const OTSU_MAX_FG_RATIO: f32 = 0.5;
 
 /// 生产环境安全上限：关键帧超过 3000 张强制落盘（文档 §3 阶段二 4）。
 pub const DEFAULT_MAX_IN_MEMORY_FRAMES: usize = 3000;
 /// 空白帧判定的前景像素占比下限（宁松勿严）。
 pub const DEFAULT_MIN_FG_RATIO: f32 = 0.0005;
+/// 默认连续空白帧数：2 fps 下 1 帧即 0.5s，足够区分前后两句短字幕。
+pub const DEFAULT_BLANK_HOLD: u32 = 1;
+/// 边缘/梯度文本笔画掩码的梯度下限。
+///
+/// 在 3×3 盒式平滑之后，明亮背景上的 ±10 独立随机噪点梯度通常 < 8；取 16
+/// 可确保平滑背景噪点不会大量越过阈值，同时远低于字幕笔画的强梯度。
+pub const EDGE_MIN_GRADIENT: u16 = 16;
 
 // ---------------------------------------------------------------------------
 // 灰度帧
@@ -97,7 +115,7 @@ impl Default for DedupConfig {
             iou_threshold: 0.80,
             mad_threshold: 0.02,
             min_fg_ratio: DEFAULT_MIN_FG_RATIO,
-            blank_hold: 2,
+            blank_hold: DEFAULT_BLANK_HOLD,
         }
     }
 }
@@ -111,7 +129,10 @@ impl DedupConfig {
         }
     }
 
-    /// 双锚点中「与上一帧足够相似」的阈值（略高于段首阈值，避免链式漂移）。
+    /// 历史双锚点中「与上一帧足够相似」的阈值。
+    ///
+    /// 流式去重已改为单锚点（低于 `similarity_threshold` 必切段），该接口
+    /// 仅保留以兼容既有公共 API 与外部诊断脚本，不再参与去重决策。
     pub fn prev_similarity_threshold(&self) -> f32 {
         match self.mode {
             DedupMode::Iou => (self.iou_threshold + 0.08).min(0.95),
@@ -119,7 +140,10 @@ impl DedupConfig {
         }
     }
 
-    /// 双锚点中「与段首仍属于同一字幕」的下限阈值。
+    /// 历史双锚点中「与段首仍属于同一字幕」的下限阈值。
+    ///
+    /// 与 [`Self::prev_similarity_threshold`] 一样仅作兼容保留，不再参与
+    /// 去重决策，避免低分帧被链式规则静默丢弃。
     pub fn floor_similarity_threshold(&self) -> f32 {
         match self.mode {
             DedupMode::Iou => (self.iou_threshold - 0.15).max(0.50),
@@ -247,6 +271,10 @@ pub fn binarize_with(gray: &GrayFrame, threshold: u8) -> Vec<bool> {
 ///
 /// 内部把二值掩码打包成 `u64` 位图，用 `(a & b).count_ones()` 与
 /// `(a | b).count_ones()` 统计交集 / 并集，便于编译器生成位并行指令。
+///
+/// 两个掩码都为空（`union == 0`）时返回 `0.0`，绝不返回 `1.0`：空掩码
+/// 本身不携带任何「相似」证据，误判重复会静默丢帧。需要更保守时由
+/// [`similarity`] 及流式相似度计算回退到 MAD 相似度。
 pub fn foreground_iou(a: &[bool], b: &[bool]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -260,7 +288,7 @@ pub fn foreground_iou(a: &[bool], b: &[bool]) -> f32 {
         union += (x | y).count_ones() as u64;
     }
     if union == 0 {
-        1.0
+        0.0
     } else {
         inter as f32 / union as f32
     }
@@ -288,47 +316,267 @@ pub fn mad(a: &[u8], b: &[u8]) -> f32 {
     sum as f32 / (a.len() as f32 * 255.0)
 }
 
-/// 去重内部快速 2x 盒式降采样：仅在宽 `> 320` 且高 `> 16` 时逐级减半，
-/// 直到宽度 `<= 320`。只用于相似度计算；原分辨率 RGB 帧保持不变用于落盘。
+/// 去重内部盒式降采样：只做「保笔画」的温和缩放。
+///
+/// - 原图高度 `<= 128` 时不缩放，保留原始分辨率（短 ROI 不会被压成一条线）；
+/// - 高度 `> 128` 时按整数倍缩到 `64~96px`，宽度随高度等比缩放；
+/// - 仅当等比缩放后宽度仍 `> SIMILARITY_MAX_WIDTH` 时追加横向压缩，
+///   纵向高度保持不变。
+///
+/// 只用于相似度计算；原分辨率 RGB 帧保持不变用于落盘。
 pub fn downsample_for_similarity(gray: GrayFrame) -> GrayFrame {
-    if gray.width <= SIMILARITY_MAX_WIDTH || gray.height <= 16 {
-        return gray;
+    let GrayFrame {
+        width,
+        height,
+        data,
+    } = gray;
+    if width == 0 || height == 0 {
+        return GrayFrame::new(width, height, data);
     }
-    let mut cur_w = gray.width;
-    let mut cur_h = gray.height;
-    let mut cur = gray.data;
-    while cur_w > SIMILARITY_MAX_WIDTH {
-        let next_w = cur_w / 2;
-        let next_h = (cur_h / 2).max(1);
-        let mut next = Vec::with_capacity((next_w * next_h) as usize);
-        for y in 0..next_h {
-            let sy0 = (y * 2).min(cur_h - 1);
-            let sy1 = (y * 2 + 1).min(cur_h - 1);
-            for x in 0..next_w {
-                let sx0 = (x * 2).min(cur_w - 1);
-                let sx1 = (x * 2 + 1).min(cur_w - 1);
-                let sum = cur[(sy0 * cur_w + sx0) as usize] as u32
-                    + cur[(sy0 * cur_w + sx1) as usize] as u32
-                    + cur[(sy1 * cur_w + sx0) as usize] as u32
-                    + cur[(sy1 * cur_w + sx1) as usize] as u32;
-                next.push((sum / 4) as u8);
+
+    // 纵向缩放因子：优先保证输出高度落在 [SIMILARITY_MIN_HEIGHT, TARGET]。
+    let target_fy = if height > SIMILARITY_DOWNSCALE_MAX_HEIGHT {
+        height.div_ceil(SIMILARITY_TARGET_HEIGHT).max(1)
+    } else {
+        1
+    };
+    let min_fy = (height / SIMILARITY_MIN_HEIGHT).max(1);
+    let fy = target_fy.min(min_fy);
+
+    // 横向先与纵向等比；极端宽帧再单独追加横向因子，绝不降低高度。
+    let mut fx = fy;
+    // 用 div_ceil 判断，避免 2561 这类宽度在 fx=2 时得到 1281 而漏掉一次压缩。
+    while fx < width && width.div_ceil(fx) > SIMILARITY_MAX_WIDTH {
+        fx += 1;
+    }
+
+    if fx <= 1 && fy <= 1 {
+        return GrayFrame::new(width, height, data);
+    }
+
+    let (width_us, height_us) = (width as usize, height as usize);
+    let next_w = width.div_ceil(fx);
+    let next_h = height.div_ceil(fy);
+    let (fx_us, fy_us) = (fx as usize, fy as usize);
+    let mut next = Vec::with_capacity((next_w as usize) * (next_h as usize));
+    for y in 0..next_h as usize {
+        let sy0 = (y * fy_us).min(height_us - 1);
+        let sy1 = ((y + 1) * fy_us).min(height_us);
+        for x in 0..next_w as usize {
+            let sx0 = (x * fx_us).min(width_us - 1);
+            let sx1 = ((x + 1) * fx_us).min(width_us);
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                let row = sy * width_us;
+                for sx in sx0..sx1 {
+                    sum += data[row + sx] as u64;
+                    count += 1;
+                }
+            }
+            next.push((sum / count.max(1)) as u8);
+        }
+    }
+    GrayFrame::new(next_w, next_h, next)
+}
+
+/// 3×3 盒式均值平滑（边界像素取可用邻居）。
+///
+/// 作用：抹掉 ±10 量级的逐像素随机噪点，同时对字幕笔画的强边缘几乎无损，
+/// 让后续边缘掩码只在真实笔画处触发，避免明亮背景噪点导致过分割。
+fn box_blur3x3(gray: &GrayFrame) -> Vec<u8> {
+    let (w, h) = (gray.width as usize, gray.height as usize);
+    if w == 0 || h == 0 || gray.data.len() != w * h {
+        return gray.data.clone();
+    }
+    let data = &gray.data;
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        for x in 0..w {
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for yy in y0..=y1 {
+                let row = yy * w;
+                for xx in x0..=x1 {
+                    sum += data[row + xx] as u32;
+                    count += 1;
+                }
+            }
+            out[y * w + x] = (sum / count.max(1)) as u8;
+        }
+    }
+    out
+}
+
+/// 同一尺度灰度图上的局部梯度强度（中央差分 `|dx| + |dy|`，截断到 255）。
+///
+/// 字幕笔画（白字黑边 / 黄字 / 灰字）在平滑背景上具有显著局部梯度，
+/// 而大面积明亮背景（亮墙 / 天空 / 渐变）梯度接近 0，因此该掩码不会被
+/// 「背景占 99% 前景」的全局 Otsu 结果带偏。
+fn gradient_magnitude(data: &[u8], width: u32, height: u32) -> Vec<u16> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || data.len() != w * h {
+        return Vec::new();
+    }
+    let mut grad = vec![0u16; w * h];
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let dx = data[y * w + xp].abs_diff(data[y * w + xm]) as u16;
+            let dy = data[yp * w + x].abs_diff(data[ym * w + x]) as u16;
+            grad[y * w + x] = (dx + dy).min(255);
+        }
+    }
+    grad
+}
+
+/// 基于梯度分布（均值 + 1.5 倍标准差）与硬下限的自适应阈值。
+///
+/// 稀疏文字的大量 0 梯度不会把阈值拉得过低；1.5σ 提高对成片随机噪点的
+/// 容忍度，`EDGE_MIN_GRADIENT` 再挡住平滑渐变，避免纯背景被当成笔画。
+fn edge_threshold(grad: &[u16]) -> u16 {
+    if grad.is_empty() {
+        return 255;
+    }
+    let n = grad.len() as f64;
+    let sum: f64 = grad.iter().map(|&v| v as f64).sum();
+    let mean = sum / n;
+    let variance = grad
+        .iter()
+        .map(|&v| {
+            let d = v as f64 - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let std = variance.max(0.0).sqrt();
+    (mean + 1.5 * std)
+        .ceil()
+        .max(EDGE_MIN_GRADIENT as f64)
+        .min(255.0) as u16
+}
+
+/// 3x3 膨胀：把细笔画边缘连成更稳定的文本块，降低亚像素抖动对 IoU 的影响。
+fn dilate3x3(mask: &[bool], width: u32, height: u32) -> Vec<bool> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || mask.len() != w * h {
+        return Vec::new();
+    }
+    let mut out = vec![false; w * h];
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        for x in 0..w {
+            if !mask[y * w + x] {
+                continue;
+            }
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            for yy in y0..=y1 {
+                let row = yy * w;
+                for xx in x0..=x1 {
+                    out[row + xx] = true;
+                }
             }
         }
-        cur = next;
-        cur_w = next_w;
-        cur_h = next_h;
     }
-    GrayFrame::new(cur_w, cur_h, cur)
+    out
+}
+
+/// 边缘/梯度文本笔画掩码，阈值与掩码均在同一尺度灰度图上计算。
+///
+/// 先做一次 3×3 盒式平滑，再计算梯度：独立随机噪点被显著削弱，字幕笔画
+/// 的强边缘基本保留，从而避免明亮背景 ±10 噪声被当作笔画导致过分割。
+fn edge_stroke_mask(gray: &GrayFrame) -> Vec<bool> {
+    let smoothed = box_blur3x3(gray);
+    let grad = gradient_magnitude(&smoothed, gray.width, gray.height);
+    if grad.is_empty() {
+        return Vec::new();
+    }
+    let threshold = edge_threshold(&grad);
+    let mask: Vec<bool> = grad.iter().map(|&v| v > threshold).collect();
+    dilate3x3(&mask, gray.width, gray.height)
+}
+
+/// 两个掩码的 IoU；两边都为空时返回 `None`（没有可比证据，交由 MAD 回退）。
+fn mask_iou(a: &[bool], b: &[bool]) -> Option<f32> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let has_a = a.iter().any(|&bit| bit);
+    let has_b = b.iter().any(|&bit| bit);
+    if !has_a && !has_b {
+        return None;
+    }
+    Some(foreground_iou(a, b))
+}
+
+fn mask_fg_ratio(mask: &[bool]) -> f32 {
+    if mask.is_empty() {
+        return 0.0;
+    }
+    mask.iter().filter(|&&bit| bit).count() as f32 / mask.len() as f32
+}
+
+/// 全图 Otsu 是否可信：前景占比合理（不是空掩码，也没有把静态背景整体吞掉）。
+///
+/// 明亮背景（亮墙 / 天空 / 渐变）下 Otsu 常把 90%+ 的背景划成前景，
+/// 两句完全不同的短字幕仍会得到 ~0.98 的虚高 IoU，此类掩码必须让位给
+/// 边缘笔画掩码。
+fn otsu_masks_reliable(a: &[bool], b: &[bool]) -> bool {
+    let ra = mask_fg_ratio(a);
+    let rb = mask_fg_ratio(b);
+    ra > 0.0 && rb > 0.0 && ra <= OTSU_MAX_FG_RATIO && rb <= OTSU_MAX_FG_RATIO
+}
+
+/// IoU 模式核心：可信 Otsu 优先，背景主导时改用边缘/梯度笔画掩码。
+///
+/// - 暗背景 / 正常对比度：Otsu 前景占比小且稳定，直接用它，避免边缘
+///   轮廓对轻微位移过于敏感；此时**惰性跳过**边缘计算，每帧省两次
+///   梯度 + 膨胀；
+/// - 明亮背景：Otsu 前景占比异常高，改用边缘掩码，使不同短字幕的笔画
+///   差异真正拉低分数；
+/// - Otsu 双空：需要边缘掩码补齐证据；
+/// - 单边为空 / 前景占比正常：直接采用 Otsu 差异，不额外计算边缘；
+/// - 两类掩码都为空时回退 MAD，绝不返回 1.0 静默判重。
+fn iou_similarity(prev: &GrayFrame, cur: &GrayFrame, otsu: Option<u8>) -> f32 {
+    let (otsu_a, otsu_b) = match otsu {
+        Some(t) => (binarize_with(prev, t), binarize_with(cur, t)),
+        None => (binarize(prev), binarize(cur)),
+    };
+    let otsu_iou = mask_iou(&otsu_a, &otsu_b);
+    if otsu_masks_reliable(&otsu_a, &otsu_b) {
+        return otsu_iou.unwrap_or(0.0);
+    }
+
+    let fg_a = mask_fg_ratio(&otsu_a);
+    let fg_b = mask_fg_ratio(&otsu_b);
+    // 惰性边缘计算：仅当 Otsu 前景占比过高（明亮背景）或双空时才算梯度。
+    let needs_edge =
+        fg_a > OTSU_MAX_FG_RATIO || fg_b > OTSU_MAX_FG_RATIO || (fg_a == 0.0 && fg_b == 0.0);
+    if !needs_edge {
+        return otsu_iou.unwrap_or(0.0);
+    }
+
+    let edge = mask_iou(&edge_stroke_mask(prev), &edge_stroke_mask(cur));
+    match (edge, otsu_iou) {
+        (Some(edge), _) => edge,
+        (None, Some(otsu)) => otsu,
+        (None, None) => (1.0 - mad(&prev.data, &cur.data)).clamp(0.0, 1.0),
+    }
 }
 
 /// 相似度分数（0~1，越大越相似），供决策与日志。
 pub fn similarity(prev: &GrayFrame, cur: &GrayFrame, cfg: &DedupConfig) -> f32 {
     match cfg.mode {
-        DedupMode::Iou => {
-            let a = binarize(prev);
-            let b = binarize(cur);
-            foreground_iou(&a, &b)
-        }
+        DedupMode::Iou => iou_similarity(prev, cur, None),
         DedupMode::Mad => 1.0 - mad(&prev.data, &cur.data),
     }
 }
@@ -344,13 +592,7 @@ fn similarity_with_otsu(
     otsu: Option<u8>,
 ) -> f32 {
     match cfg.mode {
-        DedupMode::Iou => {
-            let (a, b) = match otsu {
-                Some(t) => (binarize_with(prev, t), binarize_with(cur, t)),
-                None => (binarize(prev), binarize(cur)),
-            };
-            foreground_iou(&a, &b)
-        }
+        DedupMode::Iou => iou_similarity(prev, cur, otsu),
         DedupMode::Mad => 1.0 - mad(&prev.data, &cur.data),
     }
 }
@@ -427,16 +669,14 @@ pub struct ScoredVerdict {
     pub timestamp_ms: u64,
 }
 
-/// 有状态去重器：同时维护「段首锚点」与「上一帧」双锚点。
+/// 有状态去重器：只维护「段首锚点」。
 ///
-/// - 与段首 `sim_anchor >= threshold` 直接判重；
-/// - 否则若与上一帧高度相似（缓动背景）且仍高于下限，仍判重，防止链式漂移；
-/// - 任一条件不满足才切新段，并重置 `anchor = cur`。
+/// - 与段首 `sim_anchor >= threshold` 判重；
+/// - `sim_anchor < threshold` 一律切新段并重置 `anchor = cur`，绝不因
+///   「与上一帧相似」在低分时强制丢弃（那会把不同短字幕串成一句）。
 pub struct DedupStream {
     cfg: DedupConfig,
     anchor: Option<GrayFrame>,
-    /// 上一帧（非空白）的降采样灰度帧，用于防链式漂移。
-    prev_frame: Option<GrayFrame>,
     /// 当前字幕段已持续的帧数（含段首帧）。
     current_segment_len: u32,
     blank_run: u32,
@@ -455,7 +695,6 @@ impl DedupStream {
         Self {
             cfg,
             anchor: None,
-            prev_frame: None,
             current_segment_len: 0,
             blank_run: 0,
             first_blank_ms: 0,
@@ -508,7 +747,6 @@ impl DedupStream {
             let verdict = if !self.closed && self.blank_run >= self.cfg.blank_hold.max(1) {
                 self.closed = true;
                 self.anchor = None;
-                self.prev_frame = None;
                 self.settle_segment();
                 FrameVerdict::SegmentEnd
             } else {
@@ -522,14 +760,13 @@ impl DedupStream {
         }
 
         self.blank_run = 0;
-        // 仅在非空白帧上积累 Otsu 阈值，纯色帧不进入滑窗。
-        self.update_otsu(&frame.data);
         // 只在去重内部降采样：原分辨率帧仍由 pipeline 用于落盘。
         let cur = downsample_for_similarity(frame);
+        // Otsu 阈值必须与掩码生成在同一尺度的降采样图上计算，消除尺度失配。
+        self.update_otsu(&cur.data);
 
         if self.closed || self.anchor.is_none() {
-            self.anchor = Some(cur.clone());
-            self.prev_frame = Some(cur);
+            self.anchor = Some(cur);
             self.closed = false;
             self.current_segment_len = 1;
             self.stats.kept_frames += 1;
@@ -548,19 +785,8 @@ impl DedupStream {
         self.record_similarity(sim_anchor);
 
         let threshold = self.cfg.similarity_threshold();
-        let duplicate = if sim_anchor >= threshold {
-            true
-        } else if let Some(prev) = self.prev_frame.as_ref() {
-            // 段首已偏离，但若与上一帧仍高度相似且未跌破下限，视为同一句的缓动背景。
-            let sim_prev = similarity_with_otsu(prev, &cur, &self.cfg, otsu);
-            sim_prev >= self.cfg.prev_similarity_threshold()
-                && sim_anchor >= self.cfg.floor_similarity_threshold()
-        } else {
-            false
-        };
-
-        self.prev_frame = Some(cur.clone());
-        if duplicate {
+        // 单锚点：低于阈值必定切段，绝不在低分时用「与上一帧相似」强行丢弃。
+        if sim_anchor >= threshold {
             self.current_segment_len += 1;
             ScoredVerdict {
                 verdict: FrameVerdict::Duplicate,
@@ -917,6 +1143,142 @@ mod tests {
         GrayFrame::new(width, height, data)
     }
 
+    // ------------------------------------------------------------------
+    // 回归夹具：1728x161 明亮背景 + 2~4 个「伪汉字」笔画。
+    // ------------------------------------------------------------------
+
+    const BRIGHT_W: u32 = 1728;
+    const BRIGHT_H: u32 = 161;
+    const BRIGHT_BG: u8 = 205;
+    const BRIGHT_INK: u8 = 24;
+
+    fn fill_rect(
+        data: &mut [u8],
+        dims: (u32, u32),
+        x: u32,
+        y: u32,
+        rect_w: u32,
+        rect_h: u32,
+        value: u8,
+    ) {
+        let (width, height) = dims;
+        let x1 = (x + rect_w).min(width);
+        let y1 = (y + rect_h).min(height);
+        for yy in y..y1 {
+            let row = (yy * width) as usize;
+            for xx in x..x1 {
+                data[row + xx as usize] = value;
+            }
+        }
+    }
+
+    fn glyph_hash(mut value: u32) -> u32 {
+        value ^= value >> 16;
+        value = value.wrapping_mul(0x7feb_352d);
+        value ^= value >> 15;
+        value = value.wrapping_mul(0x846c_a68b);
+        value ^= value >> 16;
+        value
+    }
+
+    /// 在 44x52 的字符格内画几条横/竖笔画，模拟汉字的高局部梯度。
+    fn draw_fake_glyph(data: &mut [u8], width: u32, height: u32, x0: u32, y0: u32, seed: u32) {
+        for k in 0..6u32 {
+            let v = glyph_hash(seed.wrapping_add(k.wrapping_mul(0x9e37_79b9)));
+            let sx = x0 + v % 34;
+            let sy = y0 + (v >> 8) % 42;
+            let len = 12 + (v >> 16) % 20;
+            if v & 1 == 0 {
+                fill_rect(data, (width, height), sx, sy, len, 4, BRIGHT_INK);
+            } else {
+                fill_rect(data, (width, height), sx, sy, 4, len, BRIGHT_INK);
+            }
+        }
+    }
+
+    /// 明亮近纯色背景（轻微横向亮度渐变）+ 指定数量的伪汉字。
+    fn bright_sentence_frame(glyphs: u32, seed: u32) -> GrayFrame {
+        let (width, height) = (BRIGHT_W, BRIGHT_H);
+        let mut data = Vec::with_capacity((width * height) as usize);
+        for _y in 0..height {
+            for x in 0..width {
+                let lift = (x * 4 / width) as u8;
+                data.push(BRIGHT_BG - 2 + lift);
+            }
+        }
+        let cell_w = 52u32;
+        let start_x = width.saturating_sub(glyphs * cell_w) / 2;
+        let y0 = height.saturating_sub(56) / 2 + 2;
+        for i in 0..glyphs {
+            draw_fake_glyph(
+                &mut data,
+                width,
+                height,
+                start_x + i * cell_w + 4,
+                y0,
+                seed.wrapping_add(i.wrapping_mul(0x85eb_ca6b)),
+            );
+        }
+        GrayFrame::new(width, height, data)
+    }
+
+    /// 同一句字幕 + 背景 ±2 压缩噪点（文字保持不动）。
+    fn bright_sentence_frame_noisy(glyphs: u32, seed: u32, noise_seed: u32) -> GrayFrame {
+        let mut frame = bright_sentence_frame(glyphs, seed);
+        let (width, height) = (frame.width, frame.height);
+        for y in 0..height {
+            for x in 0..width {
+                let index = (y * width + x) as usize;
+                if frame.data[index] >= BRIGHT_BG - 8 {
+                    let noise = glyph_hash(
+                        noise_seed ^ x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663),
+                    ) % 5;
+                    frame.data[index] =
+                        (frame.data[index] as i16 + noise as i16 - 2).clamp(0, 255) as u8;
+                }
+            }
+        }
+        frame
+    }
+
+    // ------------------------------------------------------------------
+    // 320x96 明亮背景 + 固定笔画 + 逐帧独立 ±10 均匀噪声夹具。
+    // ------------------------------------------------------------------
+
+    const SMALL_W: u32 = 320;
+    const SMALL_H: u32 = 96;
+
+    /// 确定性均匀噪声，范围 `[-amp, amp]`。
+    fn uniform_noise(seed: u32, index: usize) -> i16 {
+        let v = glyph_hash(seed ^ (index as u32).wrapping_mul(2_654_435_761));
+        (v % 21) as i16 - 10
+    }
+
+    /// 320x96 明亮背景 + 指定数量固定笔画；`noise` 为 `Some(seed)` 时叠加
+    /// 每个像素独立 ±10 均匀噪声（两帧用不同 seed 即逐帧独立噪声）。
+    fn small_bright_frame(glyphs: u32, seed: u32, noise: Option<u32>) -> GrayFrame {
+        let (width, height) = (SMALL_W, SMALL_H);
+        let mut data = vec![BRIGHT_BG; (width * height) as usize];
+        let cell_w = 56u32;
+        let start_x = width.saturating_sub(glyphs * cell_w) / 2;
+        for i in 0..glyphs {
+            draw_fake_glyph(
+                &mut data,
+                width,
+                height,
+                start_x + i * cell_w + 6,
+                20,
+                seed.wrapping_add(i.wrapping_mul(0x85eb_ca6b)),
+            );
+        }
+        if let Some(noise_seed) = noise {
+            for (index, value) in data.iter_mut().enumerate() {
+                *value = (*value as i16 + uniform_noise(noise_seed, index)).clamp(0, 255) as u8;
+            }
+        }
+        GrayFrame::new(width, height, data)
+    }
+
     #[test]
     fn otsu_separates_two_clusters() {
         let data: Vec<u8> = std::iter::repeat(10)
@@ -1008,32 +1370,36 @@ mod tests {
     }
 
     #[test]
-    fn stream_closes_segment_on_confirmed_blank() {
+    fn stream_closes_segment_on_single_blank() {
         let mut stream = DedupStream::new(DedupConfig::default());
         let a = bar_frame(40, 10, 4, 6);
         let blank = bar_frame(40, 10, 0, 0);
 
         assert_eq!(stream.push(a.clone(), 0).verdict, FrameVerdict::NewSegment);
         assert_eq!(stream.push(a.clone(), 500).verdict, FrameVerdict::Duplicate);
-        // 第一帧空白只记为候选，不关闭
+        // 默认 blank_hold = 1：2 fps 下 1 帧空白（0.5s）即确认字幕结束。
         let v1 = stream.push(blank.clone(), 1000);
-        assert_eq!(v1.verdict, FrameVerdict::Blank);
-        // 连续第二帧空白确认字幕结束，end 回填为首个空白帧时间
-        let v2 = stream.push(blank.clone(), 1500);
-        assert_eq!(v2.verdict, FrameVerdict::SegmentEnd);
-        assert_eq!(v2.timestamp_ms, 1000);
+        assert_eq!(v1.verdict, FrameVerdict::SegmentEnd);
+        assert_eq!(v1.timestamp_ms, 1000, "end 应回填为首个空白帧时间");
+        // 字幕段已关闭，后续空白不再重复发 SegmentEnd。
+        assert_eq!(
+            stream.push(blank.clone(), 1500).verdict,
+            FrameVerdict::Blank
+        );
         // 空白后同句重新出现 → 新段（不并入旧段）
         assert_eq!(stream.push(a, 2000).verdict, FrameVerdict::NewSegment);
     }
 
     #[test]
-    fn single_blank_flicker_does_not_fragment() {
+    fn single_blank_resets_anchor_and_keeps_next_subtitle() {
         let mut stream = DedupStream::new(DedupConfig::default());
+        assert_eq!(DedupConfig::default().blank_hold, 1);
         let a = bar_frame(40, 10, 4, 6);
         let blank = bar_frame(40, 10, 0, 0);
         assert_eq!(stream.push(a.clone(), 0).verdict, FrameVerdict::NewSegment);
-        assert_eq!(stream.push(blank, 500).verdict, FrameVerdict::Blank);
-        assert_eq!(stream.push(a, 1000).verdict, FrameVerdict::Duplicate);
+        // 0.5s 空白立即重置锚点，避免前后两句短字幕被串到同一段。
+        assert_eq!(stream.push(blank, 500).verdict, FrameVerdict::SegmentEnd);
+        assert_eq!(stream.push(a, 1000).verdict, FrameVerdict::NewSegment);
     }
 
     #[test]
@@ -1137,11 +1503,10 @@ mod tests {
     }
 
     #[test]
-    fn dual_anchor_prevents_chain_drift() {
+    fn single_anchor_splits_when_anchor_drifts_below_threshold() {
         let mut stream = DedupStream::new(DedupConfig::default());
-        // k=0 起段；k=1..=21 逐帧右移 1px。段首相似度在 k=12 已跌破 0.8，
-        // 但与上一帧始终约 0.98，且未跌破下限 0.65，故必须继续判重。
-        for k in 0..=21 {
+        // k=0 起段；k=1..=11 与段首仍 >= 0.8，继续判重。
+        for k in 0..=11 {
             let verdict = stream.push(drift_frame(k), k as u64 * 500);
             if k == 0 {
                 assert_eq!(verdict.verdict, FrameVerdict::NewSegment);
@@ -1149,15 +1514,20 @@ mod tests {
                 assert_eq!(
                     verdict.verdict,
                     FrameVerdict::Duplicate,
-                    "k={k} 发生链式漂移切段，score={}",
+                    "k={k} 与段首仍应判重，score={}",
                     verdict.score
                 );
             }
         }
-        // k=22：与段首 IoU≈0.639 跌破下限 0.65，应正确切段。
-        let verdict = stream.push(drift_frame(22), 22 * 500);
+        // k=12：与段首 IoU 已跌破 0.8。即使与上一帧（k=11）高度相似，
+        // 单锚点规则也必须切段，绝不在低分时链式吞帧。
+        let verdict = stream.push(drift_frame(12), 12 * 500);
         assert_eq!(verdict.verdict, FrameVerdict::NewSegment);
-        assert!(verdict.score < 0.65, "score={}", verdict.score);
+        assert!(verdict.score < 0.80, "score={}", verdict.score);
+        // k=13 相对新锚点（k=12）恢复判重。
+        let verdict = stream.push(drift_frame(13), 13 * 500);
+        assert_eq!(verdict.verdict, FrameVerdict::Duplicate);
+        assert!(verdict.score >= 0.80, "score={}", verdict.score);
     }
 
     #[test]
@@ -1192,14 +1562,15 @@ mod tests {
                 }
             }
             if union == 0 {
-                1.0
+                0.0
             } else {
                 inter as f32 / union as f32
             }
         }
 
         assert_eq!(foreground_iou(&[], &[]), 0.0);
-        assert_eq!(foreground_iou(&[false; 7], &[false; 7]), 1.0);
+        // 两边都为空时绝不返回 1.0（空掩码不构成「相似」证据）。
+        assert_eq!(foreground_iou(&[false; 7], &[false; 7]), 0.0);
         assert_eq!(foreground_iou(&[true; 7], &[true; 7]), 1.0);
         assert_eq!(foreground_iou(&[true; 7], &[true; 6]), 0.0);
 
@@ -1287,22 +1658,189 @@ mod tests {
     }
 
     #[test]
-    fn similarity_downsample_caps_width_and_preserves_uniform_frames() {
-        let wide = GrayFrame::new(1280, 100, vec![200; 1280 * 100]);
-        let reduced = downsample_for_similarity(wide);
-        assert!(reduced.width <= SIMILARITY_MAX_WIDTH, "{}", reduced.width);
-        assert_eq!(reduced.height, 25);
+    fn similarity_downsample_preserves_stroke_height() {
+        // 典型字幕 ROI 1728x161：只缩 2x 到 864x81（高度 64~96），
+        // 不再像旧实现那样压成 216x20 把 2~4 个汉字抹平。
+        let typical = GrayFrame::new(1728, 161, vec![200; 1728 * 161]);
+        let reduced = downsample_for_similarity(typical);
+        assert_eq!(reduced.width, 864);
+        assert!(
+            (SIMILARITY_MIN_HEIGHT..=SIMILARITY_TARGET_HEIGHT).contains(&reduced.height),
+            "height={}",
+            reduced.height
+        );
         assert_eq!(
             reduced.data.len(),
             (reduced.width * reduced.height) as usize
         );
         assert!(reduced.data.iter().all(|&v| v == 200));
 
-        // 窄帧/矮帧保持原样（不触发降采样）。
+        // 高度 <= 128 的 ROI 保持原分辨率（不触发纵向缩放）。
+        let shallow = GrayFrame::new(1280, 100, vec![200; 1280 * 100]);
+        assert_eq!(downsample_for_similarity(shallow.clone()), shallow);
+        let at_limit = GrayFrame::new(1280, 128, vec![10; 1280 * 128]);
+        assert_eq!(downsample_for_similarity(at_limit.clone()), at_limit);
+
+        // 高度刚超过 128：缩到 64~96，宽度等比。
+        let just_over = GrayFrame::new(1280, 129, vec![50; 1280 * 129]);
+        let reduced = downsample_for_similarity(just_over);
+        assert_eq!(reduced.width, 640);
+        assert!(
+            (SIMILARITY_MIN_HEIGHT..=SIMILARITY_TARGET_HEIGHT).contains(&reduced.height),
+            "height={}",
+            reduced.height
+        );
+
+        // 极端宽帧只追加横向压缩，纵向高度仍保底。
+        let ultra_wide = GrayFrame::new(3840, 161, vec![80; 3840 * 161]);
+        let reduced = downsample_for_similarity(ultra_wide);
+        assert!(reduced.width <= SIMILARITY_MAX_WIDTH, "{}", reduced.width);
+        assert!(
+            (SIMILARITY_MIN_HEIGHT..=SIMILARITY_TARGET_HEIGHT).contains(&reduced.height),
+            "height={}",
+            reduced.height
+        );
+
+        // 窄帧/矮帧保持原样。
         let small = GrayFrame::new(100, 20, vec![10; 2000]);
         assert_eq!(downsample_for_similarity(small.clone()), small);
         let short = GrayFrame::new(1280, 16, vec![10; 1280 * 16]);
         assert_eq!(downsample_for_similarity(short.clone()), short);
+    }
+
+    #[test]
+    fn bright_background_short_subtitles_switch_creates_new_segments() {
+        let cfg = DedupConfig::default();
+        let mut stream = DedupStream::new(cfg);
+        // 不同短句（2/2/3/4 字），每句持续 2 帧（2 fps 下约 1.0s）。
+        let sentences = [(2u32, 0x11u32), (2, 0x77), (3, 0x22), (4, 0x33)];
+        let mut timestamp = 0u64;
+        for (glyphs, seed) in sentences {
+            let frame = bright_sentence_frame(glyphs, seed);
+            let first = stream.push(frame.clone(), timestamp);
+            assert_eq!(
+                first.verdict,
+                FrameVerdict::NewSegment,
+                "{glyphs} 字短句切换被误判为 Duplicate，score={}",
+                first.score
+            );
+            timestamp += 500;
+            let second = stream.push(frame, timestamp);
+            assert_eq!(
+                second.verdict,
+                FrameVerdict::Duplicate,
+                "{glyphs} 字同一句第二帧应判重，score={}",
+                second.score
+            );
+            timestamp += 500;
+        }
+        assert_eq!(stream.finish().kept_frames, sentences.len() as u64);
+
+        // 明亮背景下 2 字 vs 4 字必须明显低于 0.6。
+        let two = downsample_for_similarity(bright_sentence_frame(2, 0x11));
+        let four = downsample_for_similarity(bright_sentence_frame(4, 0x33));
+        let score = similarity(&two, &four, &cfg);
+        assert!(score < 0.6, "明亮背景 2 字 vs 4 字 IoU 仍偏高：{score}");
+
+        // 同一句字幕在背景噪点下仍应保持 >= 0.85，避免反向误切。
+        let clean = downsample_for_similarity(bright_sentence_frame(2, 0x11));
+        let noisy = downsample_for_similarity(bright_sentence_frame_noisy(2, 0x11, 0x99));
+        let stable = similarity(&clean, &noisy, &cfg);
+        assert!(stable >= 0.85, "同一句在噪点下相似度骤降：{stable}");
+    }
+
+    #[test]
+    fn one_blank_frame_between_short_subtitles_resets_anchor() {
+        let mut stream = DedupStream::new(DedupConfig::default());
+        let blank = GrayFrame::new(
+            BRIGHT_W,
+            BRIGHT_H,
+            vec![BRIGHT_BG; (BRIGHT_W * BRIGHT_H) as usize],
+        );
+        let a = bright_sentence_frame(2, 0x11);
+        let b = bright_sentence_frame(3, 0x22);
+        let c = bright_sentence_frame(4, 0x33);
+
+        assert_eq!(stream.push(a, 0).verdict, FrameVerdict::NewSegment);
+        // 0.5s 空白（2 fps 下的 1 帧）立即关闭上一段并重置锚点。
+        assert_eq!(
+            stream.push(blank.clone(), 500).verdict,
+            FrameVerdict::SegmentEnd
+        );
+        assert_eq!(stream.push(b, 1000).verdict, FrameVerdict::NewSegment);
+        assert_eq!(stream.push(blank, 1500).verdict, FrameVerdict::SegmentEnd);
+        assert_eq!(stream.push(c, 2000).verdict, FrameVerdict::NewSegment);
+        assert_eq!(stream.finish().kept_frames, 3);
+    }
+
+    #[test]
+    fn last_three_seconds_two_short_subtitles_are_kept() {
+        let mut stream = DedupStream::new(DedupConfig::default());
+        let first = bright_sentence_frame(2, 0x51);
+        let second = bright_sentence_frame(4, 0x62);
+        let start_ms = 110_000u64;
+
+        // 113s 视频末尾 3 秒、2 fps：前 3 帧一句，后 3 帧另一句，中间无空白。
+        for k in 0..3u64 {
+            let expected = if k == 0 {
+                FrameVerdict::NewSegment
+            } else {
+                FrameVerdict::Duplicate
+            };
+            let verdict = stream.push(first.clone(), start_ms + k * 500);
+            assert_eq!(verdict.verdict, expected, "首句 k={k}");
+        }
+        for k in 0..3u64 {
+            let expected = if k == 0 {
+                FrameVerdict::NewSegment
+            } else {
+                FrameVerdict::Duplicate
+            };
+            let verdict = stream.push(second.clone(), start_ms + (3 + k) * 500);
+            assert_eq!(
+                verdict.verdict, expected,
+                "末句 k={k}，score={}",
+                verdict.score
+            );
+        }
+
+        let stats = stream.finish();
+        assert_eq!(stats.kept_frames, 2, "末尾两句短字幕都必须保留");
+        assert_eq!(stats.single_frame_segments, 0);
+    }
+
+    #[test]
+    fn empty_masks_on_non_blank_frames_fall_back_to_mad() {
+        // 平滑纵向渐变：范围足够大（非空白），但梯度只有 2，低于笔画下限。
+        let build = |ascending: bool| {
+            let (width, height) = (8u32, 16u32);
+            let mut data = Vec::with_capacity((width * height) as usize);
+            for y in 0..height {
+                let value = if ascending {
+                    100 + y as u8
+                } else {
+                    115 - y as u8
+                };
+                data.extend(std::iter::repeat(value).take(width as usize));
+            }
+            GrayFrame::new(width, height, data)
+        };
+        let a = build(true);
+        let b = build(false);
+        assert!(!is_blank(&a, DEFAULT_MIN_FG_RATIO));
+        assert!(!is_blank(&b, DEFAULT_MIN_FG_RATIO));
+        assert!(edge_stroke_mask(&a).iter().all(|&bit| !bit));
+        assert!(edge_stroke_mask(&b).iter().all(|&bit| !bit));
+
+        // otsu = 255 让 Otsu 掩码也全空；union == 0 时不得返回 1.0。
+        let cfg = DedupConfig::default();
+        let score = similarity_with_otsu(&a, &b, &cfg, Some(255));
+        assert!(score < 0.999, "空掩码不得返回 1.0：{score}");
+        let expected = 1.0 - mad(&a.data, &b.data);
+        assert!(
+            (score - expected).abs() < 1e-6,
+            "应回退 MAD：score={score} expected={expected}"
+        );
     }
 
     #[test]
@@ -1326,5 +1864,76 @@ mod tests {
             assert!(len <= OTSU_WINDOW, "滑窗长度越界：{len}");
         }
         assert!(stream.effective_otsu_threshold().is_some());
+    }
+
+    #[test]
+    fn bright_pm10_independent_noise_keeps_same_subtitle_similar() {
+        let cfg = DedupConfig::default();
+        // 320x96 明亮背景（灰度 205）+ 固定暗色笔画；两帧各自独立的 ±10 均匀噪声。
+        let a = small_bright_frame(3, 0xA1, Some(0x1234_5678));
+        let b = small_bright_frame(3, 0xA1, Some(0x8765_4321));
+        let score = similarity(&a, &b, &cfg);
+        assert!(score >= 0.85, "同一句在 ±10 独立噪声下不应误切：{score}");
+    }
+
+    #[test]
+    fn bright_pm10_noise_still_splits_different_short_sentences() {
+        let cfg = DedupConfig::default();
+        let two = small_bright_frame(2, 0x11, Some(0xAAAA_0001));
+        let four = small_bright_frame(4, 0x33, Some(0xAAAA_0002));
+        let score = similarity(&two, &four, &cfg);
+        assert!(score < 0.6, "明亮背景 2 字 vs 4 字仍应切段：{score}");
+    }
+
+    #[test]
+    fn downsample_handles_extreme_dimensions_without_panic() {
+        for (width, height) in [(1u32, 1u32), (1, 129), (2561, 80)] {
+            let frame = GrayFrame::new(width, height, vec![17u8; (width * height) as usize]);
+            let reduced = downsample_for_similarity(frame);
+            assert!(
+                reduced.width <= SIMILARITY_MAX_WIDTH,
+                "{width}x{height} 降采样输出宽度越界：{}",
+                reduced.width
+            );
+            assert_eq!(
+                reduced.data.len(),
+                (reduced.width * reduced.height) as usize,
+                "{width}x{height} 输出数据长度不匹配"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_blank_hold_two_tolerates_single_blank_flicker() {
+        let cfg = DedupConfig {
+            blank_hold: 2,
+            ..Default::default()
+        };
+        let mut stream = DedupStream::new(cfg);
+        let text = bright_sentence_frame(2, 0x11);
+        let blank = GrayFrame::new(
+            BRIGHT_W,
+            BRIGHT_H,
+            vec![BRIGHT_BG; (BRIGHT_W * BRIGHT_H) as usize],
+        );
+
+        assert_eq!(
+            stream.push(text.clone(), 0).verdict,
+            FrameVerdict::NewSegment
+        );
+        // 单帧空白闪烁：未达 blank_hold=2，只记 Blank，字幕段不关闭。
+        assert_eq!(stream.push(blank.clone(), 500).verdict, FrameVerdict::Blank);
+        assert_eq!(
+            stream.push(text.clone(), 1000).verdict,
+            FrameVerdict::Duplicate,
+            "单帧闪烁后同句不应被切成新段"
+        );
+        // 连续两帧空白才确认结束。
+        assert_eq!(
+            stream.push(blank.clone(), 1500).verdict,
+            FrameVerdict::Blank
+        );
+        assert_eq!(stream.push(blank, 2000).verdict, FrameVerdict::SegmentEnd);
+        assert_eq!(stream.finish().kept_frames, 1);
     }
 }

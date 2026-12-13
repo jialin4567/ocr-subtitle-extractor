@@ -85,7 +85,7 @@ jobs:
             ## 下载说明
 
             - **macOS**：`aarch64` 对应 Apple Silicon，`x86_64` 对应 Intel；下载 `.dmg`。
-            - **Windows**：下载 `.msi` 或 `.exe` 安装包。
+            - **Windows**：下载 `.msi` 或 `.exe` 安装包；想要免安装可直接下 `ocr-windows-x64-portable_*.zip`，解压即用（绿色便携版）。
             - **CLI**：各平台 `ocr-*.tar.gz` / `ocr-*.zip`，解压后独立运行，需系统已安装 FFmpeg。
             - 安装包与 CLI 均未签名，属于自用/小范围分发构建。
 
@@ -110,6 +110,111 @@ jobs:
       - name: Build CLI
         shell: bash
         run: cargo build --release -p ocr-cli --target ${{ matrix.target }}
+
+      # Windows 绿色免安装便携版：单层目录 ocr-windows-x64-portable/ 内放桌面端 + CLI + 中文说明。
+      - name: Package Windows portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $version = $env:TAG -replace '^v', ''
+          $outName = "ocr-windows-x64-portable_$version"
+          $releaseDir = "target/$($env:TARGET)/release"
+
+          # Tauri 的 exe 名称随 productName 变化（tauri.windows.conf.json 会覆盖为
+          # "OCR Subtitle Extractor"），这里动态探测真实产物，避免写死文件名导致 CI 找不到。
+          $candidates = @()
+          foreach ($dir in @($releaseDir, "target/release", "apps/desktop/src-tauri/$releaseDir", "apps/desktop/src-tauri/target/release")) {
+            if (Test-Path $dir) {
+              $candidates += Get-ChildItem -Path $dir -Filter *.exe -File -ErrorAction SilentlyContinue |
+                Where-Object {
+                  $_.Name -ne 'ocr.exe' -and
+                  $_.Name -notlike 'build-script*' -and
+                  $_.Name -notlike '*_build.exe' -and
+                  $_.Name -notlike '*.dll.exe'
+                } |
+                ForEach-Object { [pscustomobject]@{ File = $_; Dir = $dir } }
+            }
+          }
+          if ($candidates.Count -eq 0) { throw "未找到桌面端 exe（已搜索 $releaseDir 等目录）" }
+
+          $preferred = @('OCR Subtitle Extractor.exe', 'ocr-desktop.exe', 'ocr-subtitle.exe')
+          $desktop = $null
+          foreach ($name in $preferred) {
+            $hit = $candidates | Where-Object { $_.File.Name -eq $name } | Select-Object -First 1
+            if ($hit) { $desktop = $hit; break }
+          }
+          if (-not $desktop) {
+            $desktop = $candidates | Sort-Object { $_.File.LastWriteTimeUtc } -Descending | Select-Object -First 1
+          }
+          $desktopExe = $desktop.File
+          Write-Host "使用桌面端产物: $($desktopExe.FullName) ($([math]::Round($desktopExe.Length / 1MB, 1)) MB)"
+
+          $cliExe = Join-Path $releaseDir 'ocr.exe'
+          if (-not (Test-Path $cliExe)) { $cliExe = 'target/release/ocr.exe' }
+          if (-not (Test-Path $cliExe)) { throw "未找到 CLI ocr.exe: $cliExe" }
+
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'portable'
+          Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+          $stage = Join-Path $stageRoot 'ocr-windows-x64-portable'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item $desktopExe.FullName (Join-Path $stage 'ocr-desktop.exe') -Force
+          Copy-Item $cliExe (Join-Path $stage 'ocr.exe') -Force
+
+          $readme = @'
+          OCR 字幕提取 — Windows 绿色免安装便携版
+          =======================================
+
+          ① 免安装，解压即用
+             把本压缩包解压到任意目录后，双击 ocr-desktop.exe 即可运行；
+             也可在命令行使用 ocr.exe（用法：ocr.exe --help）。
+             不需要时删除整个文件夹即完成卸载。
+
+          ② 缓存便携：任务数据留在程序同级 data/tasks
+             程序位于可写目录，或在程序同级目录新建一个名为 portable 的空文件时，
+             任务帧缓存与中间结果会自动保存在程序同级 data/tasks 目录；
+             应用配置（设置项）仍保存在系统用户配置目录。
+
+          ③ FFmpeg 自动识别，无需配置环境变量
+             把 ffmpeg.exe 与 ffprobe.exe 放在程序同级目录，
+             或放在同级的 bin/ 子目录下，程序会自动识别并使用；
+             无需修改系统环境变量或 PATH。
+
+          ④ 运行环境
+             首次运行依赖系统自带的 Microsoft Edge WebView2 Runtime，
+             Windows 10 / Windows 11 通常已预装；若提示缺失，请到微软官网下载安装。
+
+          提示：本程序未签名，若出现“Windows 已保护你的电脑”，
+                点击「更多信息 → 仍要运行」即可。
+          '@
+          $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+          [System.IO.File]::WriteAllText(
+            (Join-Path $stage 'README-便携版说明.txt'),
+            ($readme -replace "`r?`n", "`r`n"),
+            $utf8Bom
+          )
+
+          if (Test-Path "$outName.zip") { Remove-Item "$outName.zip" -Force }
+          Compress-Archive -Path $stage -DestinationPath "$outName.zip" -CompressionLevel Optimal
+          Write-Host "已生成 $outName.zip:"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "$outName.zip"))
+          try {
+            $zip.Entries | ForEach-Object {
+              Write-Host "  $($_.FullName)  $([math]::Round($_.Length / 1KB, 1)) KB"
+            }
+          } finally {
+            # 显式释放 Zip 文件句柄，避免后续 gh release upload 因文件被占用而失败。
+            $zip.Dispose()
+          }
+
+          gh release upload $env:TAG "$outName.zip" --clobber
 
       - name: Package and upload CLI
         shell: bash

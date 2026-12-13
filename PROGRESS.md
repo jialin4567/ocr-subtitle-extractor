@@ -2,6 +2,21 @@
 
 > 更新时间：2026-12-13
 
+## v1.0.1 更新记录（2026-12-13）
+
+### 1. 去重漏检修复（短字幕与视频末尾字幕）
+- `crates/ocr-core/src/dedup.rs`：相似度比较改为「按高度保底降采样」（`SIMILARITY_TARGET_HEIGHT = 96` / `SIMILARITY_MIN_HEIGHT = 64`，仅高度 > 128px 才缩放），避免 2~4 字短字幕的细笔画被横向压扁后误判为重复。
+- 流式去重收敛为单锚点（低于 `similarity_threshold` 必切段），移除历史双锚点中可能导致链式静默丢帧的放行规则；`prev_similarity_threshold` / `floor_similarity_threshold` 仅作公共 API 兼容保留。
+- 空掩码 IoU 返回 `0.0` 而非 `1.0`（空掩码不构成“相似”证据），并回退 MAD 相似度；`blank_hold` 默认降为 1（2 fps 下仍可区分前后两句短字幕）。
+- 补齐边缘/梯度笔画掩码与单元测试，修复视频末尾最后一句字幕被误判重复而漏检。
+
+### 2. Windows 绿色免安装便携版 ZIP
+- `.github/workflows/release.yml` 新增 `Package Windows portable ZIP` 步骤（`if: runner.os == 'Windows'`）：动态探测 Tauri 实际产物名（优先 `OCR Subtitle Extractor.exe`，兼容 `ocr-desktop.exe` / `ocr-subtitle.exe`，兜底取最新 exe）与 CLI `ocr.exe`，输出 `ocr-windows-x64-portable_<version>.zip`。
+- 压缩包内为单层目录 `ocr-windows-x64-portable/`：`ocr-desktop.exe` + `ocr.exe` + `README-便携版说明.txt`（UTF-8 with BOM，含解压即用、便携模式、随包 FFmpeg 自动识别、WebView2 依赖说明），并通过 `gh release upload --clobber` 纳入 Release assets；Release 说明同步补充便携版下载入口。
+
+### 3. 版本号统一至 `1.0.1`
+- `Cargo.toml`（workspace）与 `Cargo.lock`（workspace crate）、`apps/desktop/package.json` 与 `package-lock.json`（仅 root package 自身版本）、`apps/desktop/src-tauri/tauri.conf.json` 统一升级为 **`1.0.1`**；全仓测试无硬编码 `1.0.0` 版本断言需同步。
+
 ## 2026-12-11 已完成工作汇总
 
 ### 1. 环境与跨平台打包修复
