@@ -263,6 +263,19 @@ async fn cli_run_resume_and_smoke_send() {
     .await
     .unwrap();
     assert!(first.status.success(), "stderr={}", stderr(&first));
+    let first_err = stderr(&first);
+    for expected in [
+        "dedup 统计：总帧 ",
+        "拼图：宽 ",
+        "ocr 批次 1/",
+        "ocr 完成：有字幕 ",
+        "merge 完成：相邻相同字幕合并后 ",
+    ] {
+        assert!(
+            first_err.contains(expected),
+            "CLI stderr 缺少结构化日志 `{expected}`：\n{first_err}"
+        );
+    }
     assert!(srt.is_file());
     let text = std::fs::read_to_string(&srt).unwrap();
     let cues = text.matches(" --> ").count();

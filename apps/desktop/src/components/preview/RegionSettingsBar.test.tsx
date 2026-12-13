@@ -151,6 +151,8 @@ describe("区域设置栏", () => {
 
     const { rerender } = renderBar({ dualRoi: false, onDualRoiChange });
     const toggle = screen.getByRole("switch", { name: "双框区" });
+    const label = screen.getByText("双框区");
+    expect(label.parentElement).toBe(toggle.parentElement);
     expect(toggle).toHaveAttribute("aria-checked", "false");
     fireEvent.click(toggle);
     expect(onDualRoiChange).toHaveBeenCalledWith(true);

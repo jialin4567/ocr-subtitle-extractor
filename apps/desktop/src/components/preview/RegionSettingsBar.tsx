@@ -175,8 +175,10 @@ export function RegionSettingsBar({
         onChange={onRoiChange}
       />
       <span className={styles.spacer} />
-      <span className={styles.dualLabel}>双框区</span>
-      <Switch label="双框区" checked={dualRoi} onChange={onDualRoiChange} />
+      <span className={styles.dualToggle}>
+        <span className={styles.dualLabel}>双框区</span>
+        <Switch label="双框区" checked={dualRoi} onChange={onDualRoiChange} />
+      </span>
       {dualRoi && (
         <div className={styles.alignments}>
           <AlignmentPicker

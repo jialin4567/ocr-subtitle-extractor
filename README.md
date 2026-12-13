@@ -3,6 +3,16 @@
 面向电影、电视剧等长视频的硬字幕提取：外部 FFmpeg 抽帧 + 智能去重 + 拼图 OCR，输出双语 SRT。
 提供 **Tauri v2 桌面端**（Win / macOS）与 **Rust CLI**，不依赖 Python，安装包保持轻量。
 
+## 界面预览
+
+### 主界面：视频同屏对照、双 ROI 框选与批量队列
+
+![主界面同屏对照工作区](docs/screenshots/main-workspace.png)
+
+### 字幕校对工作台：时间轴编辑、离线拼写检查与独立 AI 审阅
+
+![字幕校对工作台](docs/screenshots/proofread-workbench.png)
+
 ## 核心特性
 
 - **抽帧去重**：按固定 FPS 抽帧，Otsu + 前景 IoU（可切换 MAD）过滤静帧，仅识别字幕变化帧。
@@ -58,7 +68,7 @@ scripts/gen-icons.mjs  由源 PNG 生成 ICO/ICNS 及多尺寸 PNG
 **macOS**（提示“已损坏，无法打开”或“无法验证开发者”）：
 
 ```bash
-xattr -cr "/Applications/OCR 字幕提取.app"
+xattr -cr "/Applications/OCR Subtitle Extractor.app"
 ```
 
 随后右键 App →“打开”；或前往 系统设置 → 隐私与安全性 → 仍要打开。
@@ -179,8 +189,8 @@ Release 构建启用 `strip + thin LTO + codegen-units=1`，进一步压缩体�
 
 - `.github/workflows/ci.yml`：push / PR 运行前端构建+测试，Rust fmt/clippy/test（Ubuntu + FFmpeg），
   并在 macOS / Windows 上做全仓 `cargo check`（覆盖 Windows `CREATE_NO_WINDOW` 分支）。
-- `.github/workflows/release.yml`：推送 `v*.*.*` tag 或手动触发，构建 macOS（arm64/x86_64）与
-  Windows x64 安装包，并附带 `ocr-<tag>-<target>.tar.gz|zip` CLI 压缩包，自动上传 GitHub Release。
+- `.github/workflows/release.yml`：推送 `v*` tag 或手动触发，在 `macos-latest`（`aarch64` / `x86_64` 交叉编译）与
+  `windows-latest`（`x86_64`）上构建桌面端安装包，并附带 `ocr-<tag>-<target>.tar.gz|zip` CLI 压缩包，自动上传 GitHub Release。
 - `.github/workflows/windows-test-build.yml`：仅 `workflow_dispatch` 手动触发的 Windows 内部测试构建，
   上传 `ocr.exe`、`ocr-desktop.exe` 与 NSIS/MSI 安装包为 Actions Artifact（保留 14 天），不创建 Release。
   在仓库 Actions 页面选择该工作流点击 “Run workflow” 即可，产物在对应 run 页面底部下载。

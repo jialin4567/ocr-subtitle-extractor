@@ -396,6 +396,8 @@ pub struct BatchOutcome {
     pub usage: Usage,
     pub requests: u32,
     pub latency: Duration,
+    /// 本批出现模型返回格式错误（解析失败，触发拆图或单帧失败）的次数。
+    pub parse_failures: u32,
 }
 
 /// 冒烟请求结果（`ocr smoke --send`）。
@@ -647,6 +649,8 @@ impl VlmClient {
                     return Err(OcrError::Cancelled);
                 }
                 Err(ChunkError::Parse(reason)) => {
+                    // 记录模型返回格式错误/整批解析失败，供识别总计日志统计真实失败批数。
+                    outcome.parse_failures += 1;
                     if chunk.len() > 1 {
                         // 有界二分：对半拆分，局部编号各自从 1 重新开始。
                         let mid = chunk.len() / 2;

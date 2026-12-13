@@ -1,8 +1,18 @@
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::error::{OcrError, Result};
 use crate::types::{DedupAction, DedupDecision, DedupMode, FrameEntry};
+
+/// 去重内部相似度计算的降采样目标宽度上限（仅用于比较，落盘仍用原分辨率）。
+pub const SIMILARITY_MAX_WIDTH: u32 = 320;
+/// Otsu 阈值滑窗保留的有效样本数（≤5 帧的中位数）。
+pub const OTSU_WINDOW: usize = 5;
+/// 相似度分布分桶边界。
+pub const SIM_BUCKET_LOW: f32 = 0.6;
+pub const SIM_BUCKET_HIGH: f32 = 0.8;
 
 /// 生产环境安全上限：关键帧超过 3000 张强制落盘（文档 §3 阶段二 4）。
 pub const DEFAULT_MAX_IN_MEMORY_FRAMES: usize = 3000;
@@ -100,12 +110,89 @@ impl DedupConfig {
             DedupMode::Mad => 1.0 - self.mad_threshold,
         }
     }
+
+    /// 双锚点中「与上一帧足够相似」的阈值（略高于段首阈值，避免链式漂移）。
+    pub fn prev_similarity_threshold(&self) -> f32 {
+        match self.mode {
+            DedupMode::Iou => (self.iou_threshold + 0.08).min(0.95),
+            DedupMode::Mad => 1.0 - (self.mad_threshold * 0.6),
+        }
+    }
+
+    /// 双锚点中「与段首仍属于同一字幕」的下限阈值。
+    pub fn floor_similarity_threshold(&self) -> f32 {
+        match self.mode {
+            DedupMode::Iou => (self.iou_threshold - 0.15).max(0.50),
+            DedupMode::Mad => 1.0 - (self.mad_threshold * 2.0),
+        }
+    }
+}
+
+/// 一次流式去重的完整统计，供日志与报告消费。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DedupStats {
+    /// 进入去重器的总帧数（含空白帧）。
+    pub total_frames: u64,
+    /// 保留为关键帧的帧数（即 NewSegment 次数）。
+    pub kept_frames: u64,
+    /// 仅含单帧的短字幕段数（含流结束时最后一段结算）。
+    pub single_frame_segments: u64,
+    pub sim_lt_06: u64,
+    pub sim_06_08: u64,
+    pub sim_ge_08: u64,
+    pub elapsed_ms: u64,
+}
+
+impl DedupStats {
+    pub fn kept_percent(&self) -> f32 {
+        if self.total_frames == 0 {
+            0.0
+        } else {
+            self.kept_frames as f32 * 100.0 / self.total_frames as f32
+        }
+    }
+
+    pub fn single_percent(&self) -> f32 {
+        if self.kept_frames == 0 {
+            0.0
+        } else {
+            self.single_frame_segments as f32 * 100.0 / self.kept_frames as f32
+        }
+    }
+
+    /// 单行诊断日志（桌面端 `task://log` 与 CLI 共用同一格式）。
+    pub fn summary(&self) -> String {
+        format!(
+            "dedup 统计：总帧 {}，保留 {}（{:.1}%），单帧段 {}（{:.1}%），相似度分布 [<0.6: {} | 0.6-0.8: {} | >=0.8: {}]，耗时 {} ms",
+            self.total_frames,
+            self.kept_frames,
+            self.kept_percent(),
+            self.single_frame_segments,
+            self.single_percent(),
+            self.sim_lt_06,
+            self.sim_06_08,
+            self.sim_ge_08,
+            self.elapsed_ms
+        )
+    }
 }
 
 /// Otsu 自适应阈值，返回使类间方差最大的阈值（0~255）。
+///
+/// 无有效双峰（纯色 / 均匀背景）时返回 255，与历史行为一致。
 pub fn otsu_threshold(gray: &[u8]) -> u8 {
     if gray.is_empty() {
         return 0;
+    }
+    otsu_threshold_var(gray).unwrap_or(255)
+}
+
+/// Otsu 自适应阈值；仅当存在有效双峰（`best_var > 0`）时返回 `Some`。
+///
+/// 供流式去重的阈值滑窗过滤纯色帧，避免把 255 哨兵值混入中位数。
+pub fn otsu_threshold_var(gray: &[u8]) -> Option<u8> {
+    if gray.is_empty() {
+        return None;
     }
     let mut hist = [0u32; 256];
     for &v in gray {
@@ -139,11 +226,11 @@ pub fn otsu_threshold(gray: &[u8]) -> u8 {
             best_t = t as u8;
         }
     }
-    // 无有效双峰（纯色 / 均匀 Y=16 / 纯灰 / 纯白）：返回 255，前景为空。
+    // 无有效双峰（纯色 / 均匀 Y=16 / 纯灰 / 纯白）：返回 None，前景为空。
     if best_var <= 0.0 {
-        255
+        None
     } else {
-        best_t
+        Some(best_t)
     }
 }
 
@@ -157,19 +244,20 @@ pub fn binarize_with(gray: &GrayFrame, threshold: u8) -> Vec<bool> {
 }
 
 /// 前景像素 IoU（交并比），抵抗动态背景干扰。
+///
+/// 内部把二值掩码打包成 `u64` 位图，用 `(a & b).count_ones()` 与
+/// `(a | b).count_ones()` 统计交集 / 并集，便于编译器生成位并行指令。
 pub fn foreground_iou(a: &[bool], b: &[bool]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
-    let mut inter = 0usize;
-    let mut union = 0usize;
-    for (x, y) in a.iter().zip(b) {
-        if *x || *y {
-            union += 1;
-            if *x && *y {
-                inter += 1;
-            }
-        }
+    let ba = pack_bitmap(a);
+    let bb = pack_bitmap(b);
+    let mut inter = 0u64;
+    let mut union = 0u64;
+    for (x, y) in ba.iter().zip(&bb) {
+        inter += (x & y).count_ones() as u64;
+        union += (x | y).count_ones() as u64;
     }
     if union == 0 {
         1.0
@@ -178,17 +266,59 @@ pub fn foreground_iou(a: &[bool], b: &[bool]) -> f32 {
     }
 }
 
+/// 将 `bool` 掩码按小端序打包为 `u64` 位图（每 64 像素一个字）。
+fn pack_bitmap(bits: &[bool]) -> Vec<u64> {
+    let mut words = vec![0u64; bits.len().div_ceil(64)];
+    for (index, &bit) in bits.iter().enumerate() {
+        if bit {
+            words[index / 64] |= 1u64 << (index % 64);
+        }
+    }
+    words
+}
+
 /// 灰度绝对差均值，归一化到 0~1（MAD 对照模式）。
+///
+/// 使用 `u8::abs_diff` 避免 `i32` 转换，便于 SIMD 自动向量化。
 pub fn mad(a: &[u8], b: &[u8]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 1.0;
     }
-    let sum: u64 = a
-        .iter()
-        .zip(b)
-        .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64)
-        .sum();
+    let sum: u64 = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u64).sum();
     sum as f32 / (a.len() as f32 * 255.0)
+}
+
+/// 去重内部快速 2x 盒式降采样：仅在宽 `> 320` 且高 `> 16` 时逐级减半，
+/// 直到宽度 `<= 320`。只用于相似度计算；原分辨率 RGB 帧保持不变用于落盘。
+pub fn downsample_for_similarity(gray: GrayFrame) -> GrayFrame {
+    if gray.width <= SIMILARITY_MAX_WIDTH || gray.height <= 16 {
+        return gray;
+    }
+    let mut cur_w = gray.width;
+    let mut cur_h = gray.height;
+    let mut cur = gray.data;
+    while cur_w > SIMILARITY_MAX_WIDTH {
+        let next_w = cur_w / 2;
+        let next_h = (cur_h / 2).max(1);
+        let mut next = Vec::with_capacity((next_w * next_h) as usize);
+        for y in 0..next_h {
+            let sy0 = (y * 2).min(cur_h - 1);
+            let sy1 = (y * 2 + 1).min(cur_h - 1);
+            for x in 0..next_w {
+                let sx0 = (x * 2).min(cur_w - 1);
+                let sx1 = (x * 2 + 1).min(cur_w - 1);
+                let sum = cur[(sy0 * cur_w + sx0) as usize] as u32
+                    + cur[(sy0 * cur_w + sx1) as usize] as u32
+                    + cur[(sy1 * cur_w + sx0) as usize] as u32
+                    + cur[(sy1 * cur_w + sx1) as usize] as u32;
+                next.push((sum / 4) as u8);
+            }
+        }
+        cur = next;
+        cur_w = next_w;
+        cur_h = next_h;
+    }
+    GrayFrame::new(cur_w, cur_h, cur)
 }
 
 /// 相似度分数（0~1，越大越相似），供决策与日志。
@@ -197,6 +327,28 @@ pub fn similarity(prev: &GrayFrame, cur: &GrayFrame, cfg: &DedupConfig) -> f32 {
         DedupMode::Iou => {
             let a = binarize(prev);
             let b = binarize(cur);
+            foreground_iou(&a, &b)
+        }
+        DedupMode::Mad => 1.0 - mad(&prev.data, &cur.data),
+    }
+}
+
+/// 相似度分数（可指定统一 Otsu 阈值）。
+///
+/// 流式去重使用滑窗中位数阈值，使相邻帧二值化口径一致，降低背景瞬时闪烁
+/// 造成的阈值抖动；`None` 时退化为逐帧 Otsu。
+fn similarity_with_otsu(
+    prev: &GrayFrame,
+    cur: &GrayFrame,
+    cfg: &DedupConfig,
+    otsu: Option<u8>,
+) -> f32 {
+    match cfg.mode {
+        DedupMode::Iou => {
+            let (a, b) = match otsu {
+                Some(t) => (binarize_with(prev, t), binarize_with(cur, t)),
+                None => (binarize(prev), binarize(cur)),
+            };
             foreground_iou(&a, &b)
         }
         DedupMode::Mad => 1.0 - mad(&prev.data, &cur.data),
@@ -275,14 +427,27 @@ pub struct ScoredVerdict {
     pub timestamp_ms: u64,
 }
 
-/// 有状态去重器：始终与「当前字幕段首帧」比较，避免动态背景中逐帧漂移。
+/// 有状态去重器：同时维护「段首锚点」与「上一帧」双锚点。
+///
+/// - 与段首 `sim_anchor >= threshold` 直接判重；
+/// - 否则若与上一帧高度相似（缓动背景）且仍高于下限，仍判重，防止链式漂移；
+/// - 任一条件不满足才切新段，并重置 `anchor = cur`。
 pub struct DedupStream {
     cfg: DedupConfig,
     anchor: Option<GrayFrame>,
+    /// 上一帧（非空白）的降采样灰度帧，用于防链式漂移。
+    prev_frame: Option<GrayFrame>,
+    /// 当前字幕段已持续的帧数（含段首帧）。
+    current_segment_len: u32,
     blank_run: u32,
     first_blank_ms: u64,
     /// 当前字幕段是否已因确认空白而关闭。
     closed: bool,
+    /// 最近至多 5 个有效 Otsu 阈值（仅 `best_var > 0` 的非纯色帧）。
+    otsu_window: VecDeque<u8>,
+    stats: DedupStats,
+    started: Instant,
+    finished: bool,
 }
 
 impl DedupStream {
@@ -290,10 +455,16 @@ impl DedupStream {
         Self {
             cfg,
             anchor: None,
+            prev_frame: None,
+            current_segment_len: 0,
             blank_run: 0,
             first_blank_ms: 0,
             // 片头空白不应误发 SegmentEnd：初始视为「无未闭合字幕段」。
             closed: true,
+            otsu_window: VecDeque::with_capacity(OTSU_WINDOW),
+            stats: DedupStats::default(),
+            started: Instant::now(),
+            finished: false,
         }
     }
 
@@ -301,16 +472,44 @@ impl DedupStream {
         self.cfg
     }
 
+    /// 实时统计快照（`elapsed_ms` 随调用时刻更新，`finish` 后冻结）。
+    pub fn stats(&self) -> DedupStats {
+        let mut stats = self.stats;
+        if !self.finished {
+            stats.elapsed_ms = self.started.elapsed().as_millis() as u64;
+        }
+        stats
+    }
+
+    /// 流结束：结算最后一段（单帧段计入统计）并冻结耗时。
+    pub fn finish(&mut self) -> DedupStats {
+        if !self.finished {
+            self.settle_segment();
+            self.stats.elapsed_ms = self.started.elapsed().as_millis() as u64;
+            self.finished = true;
+        }
+        self.stats
+    }
+
+    /// 当前 Otsu 阈值滑窗中位数（仅用于测试与诊断）。
+    pub fn effective_otsu_threshold(&self) -> Option<u8> {
+        self.median_otsu()
+    }
+
     pub fn push(&mut self, frame: GrayFrame, timestamp_ms: u64) -> ScoredVerdict {
+        self.stats.total_frames += 1;
+
         if is_blank(&frame, self.cfg.min_fg_ratio) {
             if self.blank_run == 0 {
                 self.first_blank_ms = timestamp_ms;
             }
             self.blank_run += 1;
-            // 空白帧不更新锚点：防止字幕淡入淡出把同一句拆成多段。
+            // 空白帧不更新锚点/上一帧：防止字幕淡入淡出把同一句拆成多段。
             let verdict = if !self.closed && self.blank_run >= self.cfg.blank_hold.max(1) {
                 self.closed = true;
                 self.anchor = None;
+                self.prev_frame = None;
+                self.settle_segment();
                 FrameVerdict::SegmentEnd
             } else {
                 FrameVerdict::Blank
@@ -323,30 +522,98 @@ impl DedupStream {
         }
 
         self.blank_run = 0;
+        // 仅在非空白帧上积累 Otsu 阈值，纯色帧不进入滑窗。
+        self.update_otsu(&frame.data);
+        // 只在去重内部降采样：原分辨率帧仍由 pipeline 用于落盘。
+        let cur = downsample_for_similarity(frame);
+
         if self.closed || self.anchor.is_none() {
-            self.anchor = Some(frame);
+            self.anchor = Some(cur.clone());
+            self.prev_frame = Some(cur);
             self.closed = false;
+            self.current_segment_len = 1;
+            self.stats.kept_frames += 1;
             return ScoredVerdict {
                 verdict: FrameVerdict::NewSegment,
                 score: 1.0,
                 timestamp_ms,
             };
         }
-        let anchor = self.anchor.as_ref().expect("anchor 已确认存在");
-        let score = similarity(anchor, &frame, &self.cfg);
-        if score >= self.cfg.similarity_threshold() {
+
+        let otsu = self.median_otsu();
+        let sim_anchor = {
+            let anchor = self.anchor.as_ref().expect("anchor 已确认存在");
+            similarity_with_otsu(anchor, &cur, &self.cfg, otsu)
+        };
+        self.record_similarity(sim_anchor);
+
+        let threshold = self.cfg.similarity_threshold();
+        let duplicate = if sim_anchor >= threshold {
+            true
+        } else if let Some(prev) = self.prev_frame.as_ref() {
+            // 段首已偏离，但若与上一帧仍高度相似且未跌破下限，视为同一句的缓动背景。
+            let sim_prev = similarity_with_otsu(prev, &cur, &self.cfg, otsu);
+            sim_prev >= self.cfg.prev_similarity_threshold()
+                && sim_anchor >= self.cfg.floor_similarity_threshold()
+        } else {
+            false
+        };
+
+        self.prev_frame = Some(cur.clone());
+        if duplicate {
+            self.current_segment_len += 1;
             ScoredVerdict {
                 verdict: FrameVerdict::Duplicate,
-                score,
+                score: sim_anchor,
                 timestamp_ms,
             }
         } else {
-            self.anchor = Some(frame);
+            self.settle_segment();
+            self.anchor = Some(cur);
+            self.current_segment_len = 1;
+            self.stats.kept_frames += 1;
             ScoredVerdict {
                 verdict: FrameVerdict::NewSegment,
-                score,
+                score: sim_anchor,
                 timestamp_ms,
             }
+        }
+    }
+
+    fn settle_segment(&mut self) {
+        if self.current_segment_len > 0 {
+            if self.current_segment_len == 1 {
+                self.stats.single_frame_segments += 1;
+            }
+            self.current_segment_len = 0;
+        }
+    }
+
+    fn update_otsu(&mut self, gray: &[u8]) {
+        if let Some(threshold) = otsu_threshold_var(gray) {
+            if self.otsu_window.len() >= OTSU_WINDOW {
+                self.otsu_window.pop_front();
+            }
+            self.otsu_window.push_back(threshold);
+        }
+    }
+
+    fn median_otsu(&self) -> Option<u8> {
+        if self.otsu_window.is_empty() {
+            return None;
+        }
+        let mut values: Vec<u8> = self.otsu_window.iter().copied().collect();
+        values.sort_unstable();
+        Some(values[values.len() / 2])
+    }
+
+    fn record_similarity(&mut self, score: f32) {
+        if score < SIM_BUCKET_LOW {
+            self.stats.sim_lt_06 += 1;
+        } else if score < SIM_BUCKET_HIGH {
+            self.stats.sim_06_08 += 1;
+        } else {
+            self.stats.sim_ge_08 += 1;
         }
     }
 }
@@ -862,5 +1129,202 @@ mod tests {
         let b = frame(&[0, 0, 0, 10]);
         let d = decide(1, &a, &b, &cfg);
         assert_eq!(d.action, DedupAction::Drop);
+    }
+
+    /// 200x20 黑底、100px 宽白条；`offset` 为白条水平偏移（模拟同一句字幕的背景缓动）。
+    fn drift_frame(offset: u32) -> GrayFrame {
+        bar_frame(200, 20, offset, 100)
+    }
+
+    #[test]
+    fn dual_anchor_prevents_chain_drift() {
+        let mut stream = DedupStream::new(DedupConfig::default());
+        // k=0 起段；k=1..=21 逐帧右移 1px。段首相似度在 k=12 已跌破 0.8，
+        // 但与上一帧始终约 0.98，且未跌破下限 0.65，故必须继续判重。
+        for k in 0..=21 {
+            let verdict = stream.push(drift_frame(k), k as u64 * 500);
+            if k == 0 {
+                assert_eq!(verdict.verdict, FrameVerdict::NewSegment);
+            } else {
+                assert_eq!(
+                    verdict.verdict,
+                    FrameVerdict::Duplicate,
+                    "k={k} 发生链式漂移切段，score={}",
+                    verdict.score
+                );
+            }
+        }
+        // k=22：与段首 IoU≈0.639 跌破下限 0.65，应正确切段。
+        let verdict = stream.push(drift_frame(22), 22 * 500);
+        assert_eq!(verdict.verdict, FrameVerdict::NewSegment);
+        assert!(verdict.score < 0.65, "score={}", verdict.score);
+    }
+
+    #[test]
+    fn baseline_crossing_splits_segment_even_if_previous_is_similar() {
+        let mut stream = DedupStream::new(DedupConfig::default());
+        let left = bar_frame(200, 20, 0, 40);
+        let right = bar_frame(200, 20, 160, 40);
+        assert_eq!(
+            stream.push(left.clone(), 0).verdict,
+            FrameVerdict::NewSegment
+        );
+        assert_eq!(stream.push(left, 500).verdict, FrameVerdict::Duplicate);
+        // 完全不同位置：段首与上一帧都远超下限 → 必须切段。
+        assert_eq!(
+            stream.push(right, 1000).verdict,
+            FrameVerdict::NewSegment,
+            "跨底线应切段"
+        );
+    }
+
+    #[test]
+    fn foreground_iou_bitmap_matches_naive_algorithm() {
+        fn naive(a: &[bool], b: &[bool]) -> f32 {
+            let mut inter = 0usize;
+            let mut union = 0usize;
+            for (x, y) in a.iter().zip(b) {
+                if *x || *y {
+                    union += 1;
+                    if *x && *y {
+                        inter += 1;
+                    }
+                }
+            }
+            if union == 0 {
+                1.0
+            } else {
+                inter as f32 / union as f32
+            }
+        }
+
+        assert_eq!(foreground_iou(&[], &[]), 0.0);
+        assert_eq!(foreground_iou(&[false; 7], &[false; 7]), 1.0);
+        assert_eq!(foreground_iou(&[true; 7], &[true; 7]), 1.0);
+        assert_eq!(foreground_iou(&[true; 7], &[true; 6]), 0.0);
+
+        for len in [1usize, 63, 64, 65, 127, 128, 129, 300] {
+            let a: Vec<bool> = (0..len).map(|i| i % 3 != 0).collect();
+            let b: Vec<bool> = (0..len).map(|i| (i + 1) % 5 != 0).collect();
+            assert_eq!(
+                foreground_iou(&a, &b),
+                naive(&a, &b),
+                "长度 {len} 的位图 IoU 与原算法不等价"
+            );
+        }
+    }
+
+    #[test]
+    fn mad_uses_u8_abs_diff_and_handles_extremes() {
+        // 0 与 255 的差用 u8::abs_diff 计算，不得经过 i32 溢出。
+        assert_eq!(mad(&[0, 255], &[255, 0]), 1.0);
+        assert_eq!(mad(&[10, 20], &[20, 10]), 20.0 / (2.0 * 255.0));
+        assert_eq!(mad(&[0, 0], &[0, 0]), 0.0);
+        assert_eq!(mad(&[1, 2, 3], &[1, 2]), 1.0);
+    }
+
+    #[test]
+    fn dedup_stats_counts_single_frame_segments_and_similarity_buckets() {
+        let mut stream = DedupStream::new(DedupConfig::default());
+        // 段 1：k=0（段首）+ k=1（dup, ~0.98 → ge08）。
+        assert_eq!(
+            stream.push(drift_frame(0), 0).verdict,
+            FrameVerdict::NewSegment
+        );
+        assert_eq!(
+            stream.push(drift_frame(1), 500).verdict,
+            FrameVerdict::Duplicate
+        );
+        // k=12：段首 ~0.786（mid），与上一帧（k=1）差距大 → 新段。
+        assert_eq!(
+            stream.push(drift_frame(12), 1000).verdict,
+            FrameVerdict::NewSegment
+        );
+        // k=13：与段首（k=12）~0.98 → ge08 dup。
+        assert_eq!(
+            stream.push(drift_frame(13), 1500).verdict,
+            FrameVerdict::Duplicate
+        );
+        // k=24：段首（k=12）~0.786（mid）→ 新段。
+        assert_eq!(
+            stream.push(drift_frame(24), 2000).verdict,
+            FrameVerdict::NewSegment
+        );
+        // k=50：段首（k=24）~0.587（lt06）→ 新段。
+        assert_eq!(
+            stream.push(drift_frame(50), 2500).verdict,
+            FrameVerdict::NewSegment
+        );
+
+        let stats = stream.finish();
+        assert_eq!(stats.total_frames, 6);
+        assert_eq!(stats.kept_frames, 4);
+        // k=24 段（len=1）在 k=50 切段时结算；k=50 段（len=1）在 finish 结算。
+        assert_eq!(stats.single_frame_segments, 2);
+        assert_eq!(stats.sim_lt_06, 1);
+        assert_eq!(stats.sim_06_08, 2);
+        assert_eq!(stats.sim_ge_08, 2);
+        // finish 后统计快照应保持稳定（elapsed_ms 已冻结）。
+        let again = stream.finish();
+        assert_eq!(stats.elapsed_ms, again.elapsed_ms);
+    }
+
+    #[test]
+    fn dedup_stats_summary_matches_required_log_format() {
+        let stats = DedupStats {
+            total_frames: 100,
+            kept_frames: 80,
+            single_frame_segments: 10,
+            sim_lt_06: 3,
+            sim_06_08: 5,
+            sim_ge_08: 7,
+            elapsed_ms: 250,
+        };
+        assert_eq!(
+            stats.summary(),
+            "dedup 统计：总帧 100，保留 80（80.0%），单帧段 10（12.5%），相似度分布 [<0.6: 3 | 0.6-0.8: 5 | >=0.8: 7]，耗时 250 ms"
+        );
+    }
+
+    #[test]
+    fn similarity_downsample_caps_width_and_preserves_uniform_frames() {
+        let wide = GrayFrame::new(1280, 100, vec![200; 1280 * 100]);
+        let reduced = downsample_for_similarity(wide);
+        assert!(reduced.width <= SIMILARITY_MAX_WIDTH, "{}", reduced.width);
+        assert_eq!(reduced.height, 25);
+        assert_eq!(
+            reduced.data.len(),
+            (reduced.width * reduced.height) as usize
+        );
+        assert!(reduced.data.iter().all(|&v| v == 200));
+
+        // 窄帧/矮帧保持原样（不触发降采样）。
+        let small = GrayFrame::new(100, 20, vec![10; 2000]);
+        assert_eq!(downsample_for_similarity(small.clone()), small);
+        let short = GrayFrame::new(1280, 16, vec![10; 1280 * 16]);
+        assert_eq!(downsample_for_similarity(short.clone()), short);
+    }
+
+    #[test]
+    fn otsu_var_rejects_uniform_frames_and_accepts_bimodal() {
+        assert!(otsu_threshold_var(&[128; 64]).is_none());
+        assert_eq!(otsu_threshold(&[128; 64]), 255);
+        let bimodal: Vec<u8> = std::iter::repeat(10)
+            .take(50)
+            .chain(std::iter::repeat(240).take(50))
+            .collect();
+        assert!(otsu_threshold_var(&bimodal).is_some());
+    }
+
+    #[test]
+    fn otsu_window_keeps_at_most_five_valid_thresholds() {
+        let mut stream = DedupStream::new(DedupConfig::default());
+        for k in 0..8u32 {
+            // 每一帧都是非纯色，滑窗应始终只保留最近 5 个有效阈值。
+            let _ = stream.push(drift_frame(k), k as u64 * 100);
+            let len = stream.otsu_window.len();
+            assert!(len <= OTSU_WINDOW, "滑窗长度越界：{len}");
+        }
+        assert!(stream.effective_otsu_threshold().is_some());
     }
 }

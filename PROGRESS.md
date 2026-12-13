@@ -1,6 +1,6 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-11
+> 更新时间：2026-12-13
 
 ## 2026-12-11 已完成工作汇总
 
@@ -40,21 +40,29 @@
 
 ---
 
-## 当前全量测试基线（2026-12-11 实测）
+## v1.0.0 正式发版里程碑（2026-12-13）
 
-- **Rust 工作区（`cargo test --workspace`）**：**191** 项测试全部通过
-  - `ocr-cli` 集成测试（`cli_e2e`）：2 通过
-  - `ocr-core` 单元测试：107 通过
-  - `ocr-core` 集成测试（`ffmpeg_media`）：4 通过
-  - `ocr-core` 集成测试（`pipeline_e2e`）：5 通过
-  - `ocr-desktop` 单元测试：73 通过
-- **前端工作区（`npm --prefix apps/desktop test`）**：**32** 个测试文件 / **192** 项测试全部通过（`tsc --noEmit && vite build` 构建通过）
-- **代码格式与静态检查**：`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 全部通过
+### 1. 去重引擎优化与 5 条结构化诊断日志
+- **去重引擎升级（`crates/ocr-core/src/dedup.rs`）**：落地防链式漂移双锚点（段首锚点 + 上一帧 + 下限保护）、内部 2x 降采样平滑（`SIMILARITY_MAX_WIDTH = 320`）、`u8::abs_diff` MAD 向量化、`u64` 位图 IoU、Otsu 有效双峰滑窗中位数（`OTSU_WINDOW = 5`）与 `DedupStats`。
+- **全链路 5 条诊断日志（`pipeline.rs` / `vlm.rs` / `ocr-cli/main.rs` / `runner.rs`）**：通过 `ProgressEvent.message` 同时透传至桌面端 `task://log` 与 CLI stderr，涵盖 `dedup 统计`、`拼图`、`ocr 批次 i/N 完成`、`ocr 完成`（含 `parse_failures` 真实解析失败批次数）及 `merge 完成`，并补全单元测试与 `cli_e2e` 集成断言。
+
+### 2. UI 排版与文档截图
+- 修复 `RegionSettingsBar` 窄窗口下「双框区」标签与开关折行错位问题，使用 `inline-flex + nowrap` 容器包裹。
+- 新增实机截图 [main-workspace.png](docs/screenshots/main-workspace.png) 与 [proofread-workbench.png](docs/screenshots/proofread-workbench.png)，并在 [README.md](README.md) 顶部展示主界面同屏对照与字幕校对工作台。
+
+### 3. 版本升级至 `1.0.0` 与 Release 工作流加固
+- 统一将 `Cargo.toml` / `Cargo.lock`、`apps/desktop/package.json` / `package-lock.json` 与 `apps/desktop/src-tauri/tauri.conf.json` 版本号升级至 **`1.0.0`**。
+- 加固 `.github/workflows/release.yml`：触发器收敛为 `on.push.tags: ["v*"]`；macOS 双架构（`aarch64-apple-darwin` / `x86_64-apple-darwin`）均在 `macos-latest` 上通过 `rustup target add` 编译，并传入 `--config src-tauri/tauri.macos-test.conf.json` 覆盖 ASCII `productName` 以避免 `bundle_dmg.sh` 中文卷标问题；使用 PyYAML 校验工作流语法合法。
 
 ---
 
-## 明天待续计划（2026-12-12）
+## 当前全量测试基线（2026-12-13 实测）
 
-1. **Windows 真机实测 `ocr-windows-test-7`**：重点验证中韩双语 + 多行换行、双框区 `{\an8}`、MKV 软字幕导出与 PGS 直出、字幕校对工作台及独立模型 AI 审阅全流程。
-2. **真机体验微调**：根据实测反馈评估词典 `.aff` 词缀展开、`.ass` 原位无损保留样式头/样式字段等可选增强项。
-3. **基准测试与发版准备**：跑完 8 类视频片段基准测试并准备 `v0.1.0` / `v0.2.0` 正式发布。
+- **Rust 工作区（`cargo test --workspace`）**：**221** 项测试全部通过（0 failed / 0 ignored）
+  - `ocr-cli` 集成测试（`cli_e2e`）：2 通过
+  - `ocr-core` 单元测试：129 通过
+  - `ocr-core` 集成测试（`ffmpeg_media`）：4 通过
+  - `ocr-core` 集成测试（`pipeline_e2e`）：5 通过
+  - `ocr-desktop` 单元测试：81 通过
+- **前端工作区（`npm --prefix apps/desktop test`）**：**36** 个测试文件 / **253** 项测试全部通过（`tsc --noEmit && vite build` 构建通过）
+- **代码格式与静态检查**：`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 全部通过

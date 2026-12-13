@@ -142,13 +142,21 @@ fn cmd_run(
         .with_cancel(cancel)
         .with_progress(|event| {
             use pipeline::PipelineStage;
+            // 结构化统计日志与桌面端 `task://log` 共用同一 message，直接打印。
+            if let Some(message) = &event.message {
+                eprintln!("[{}] {message}", event.stage.as_str());
+            }
             match event.stage {
-                PipelineStage::Extract if event.frames_extracted > 0 => eprintln!(
-                    "[抽帧] 已读 {} 帧，保留 {} 关键帧",
-                    event.frames_extracted, event.frames_kept
-                ),
+                PipelineStage::Extract if event.message.is_none() && event.frames_extracted > 0 => {
+                    eprintln!(
+                        "[抽帧] 已读 {} 帧，保留 {} 关键帧",
+                        event.frames_extracted, event.frames_kept
+                    )
+                }
                 PipelineStage::Recognize
-                    if event.batches_done > 0 && event.batches_done % 10 == 0 =>
+                    if event.message.is_none()
+                        && event.batches_done > 0
+                        && event.batches_done % 10 == 0 =>
                 {
                     eprintln!(
                         "[识别] 批次 {}/{}，累计 tokens {}",
@@ -156,7 +164,7 @@ fn cmd_run(
                     )
                 }
                 PipelineStage::Export => {}
-                PipelineStage::Done => eprintln!(
+                PipelineStage::Done if event.message.is_none() => eprintln!(
                     "[完成] 批次 {}/{}，tokens {}",
                     event.batches_done, event.batches_total, event.tokens
                 ),

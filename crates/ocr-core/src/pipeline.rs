@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::config::RunConfig;
-use crate::dedup::{DedupConfig, DedupStream, FrameVerdict, GrayFrame, KeyframeCollector};
+use crate::dedup::{
+    DedupConfig, DedupStats, DedupStream, FrameVerdict, GrayFrame, KeyframeCollector,
+};
 use crate::error::{OcrError, Result};
 use crate::ffmpeg::{self, FfmpegTools, FramePipeSpec, FrameReader};
 use crate::srt;
@@ -153,6 +155,10 @@ pub struct PipelineReport {
     pub batch_errors: usize,
     /// 整批失败批次的 0-based 索引（供前端进度条标橙）。
     pub failed_batch_indices: Vec<usize>,
+    /// 出现过模型返回格式错误（解析失败后拆图/标记失败）的批次数。
+    pub parse_failed_batches: usize,
+    /// 本次抽帧去重统计（续跑或 PGS 直出时为 `None`）。
+    pub dedup: Option<DedupStats>,
 }
 
 impl PipelineReport {
@@ -175,6 +181,8 @@ struct RecognitionState {
     requests: u32,
     batch_errors: usize,
     failed_batch_indices: Vec<usize>,
+    /// 本批次曾出现解析失败（拆图或单帧失败）的批次数。
+    parse_failed_batches: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -338,6 +346,10 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     report.failed_rows += secondary_report.failed_rows;
     report.items_parsed += secondary_report.items_parsed;
     report.batch_errors += secondary_report.batch_errors;
+    report.parse_failed_batches += secondary_report.parse_failed_batches;
+    if report.dedup.is_none() {
+        report.dedup = secondary_report.dedup;
+    }
     report.failed_batch_indices.extend(
         secondary_report
             .failed_batch_indices
@@ -393,6 +405,21 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     report.output = Some(output.clone());
     report.task_dir = task_dir.clone();
     report.total = started.elapsed();
+    // 合并汇总：双框区合并排序导出完成后输出最终条数。
+    hooks.emit(ProgressEvent {
+        stage: PipelineStage::Export,
+        frames_extracted: report.frames_extracted,
+        frames_kept: report.frames_kept as usize,
+        batches_done: report.batches_skipped + report.batches_run,
+        batches_total: report.batches_total,
+        tokens: report.usage.total_tokens,
+        prompt_tokens: report.usage.prompt_tokens,
+        completion_tokens: report.usage.completion_tokens,
+        failed_batches: report.batch_errors,
+        failed_batch_indices: report.failed_batch_indices.clone(),
+        message: Some(merge_summary_line(entries.len())),
+        ..Default::default()
+    });
     hooks.emit(ProgressEvent {
         stage: PipelineStage::Done,
         frames_extracted: report.frames_extracted,
@@ -517,6 +544,7 @@ async fn run_single(
         };
         stages.extract = started_extract.elapsed();
         resolved_decoder = Some(extraction.decoder.clone());
+        let dedup_stats = extraction.dedup_stats;
 
         if extraction.cancelled {
             report.cancelled = true;
@@ -580,6 +608,18 @@ async fn run_single(
             decoder: resolved_decoder.clone(),
             ..Default::default()
         });
+        // 去重诊断：PGS 直出未经过去重，不输出该行。
+        if cfg.pgs_subtitle_index.is_none() {
+            report.dedup = Some(dedup_stats);
+            hooks.emit(ProgressEvent {
+                stage: PipelineStage::Extract,
+                frames_extracted: extraction.frames_extracted,
+                frames_kept: manifest.frames.len(),
+                message: Some(dedup_stats.summary()),
+                decoder: resolved_decoder.clone(),
+                ..Default::default()
+            });
+        }
         (manifest, cfg.mode, cfg.batch_size as usize)
     };
 
@@ -590,6 +630,21 @@ async fn run_single(
     report.frames_kept = frames.len() as u64;
     let total_batches = plan_batch_count(&frames, batch_size as u32);
     report.batches_total = total_batches;
+
+    // 拼图汇总：进入识别前给出 sprite 尺寸/批数，便于排查图片切分问题。
+    hooks.emit(ProgressEvent {
+        stage: PipelineStage::Recognize,
+        frames_extracted: report.frames_extracted,
+        frames_kept: frames.len(),
+        batches_total: total_batches,
+        message: Some(picture_summary_line(
+            manifest.stitch_width,
+            batch_size,
+            total_batches,
+        )),
+        decoder: resolved_decoder.clone(),
+        ..Default::default()
+    });
 
     // ---- 阶段三：断点续跑 + 并发识别 + 逐批落盘 ----
     let (loaded, dropped) = store.load_results()?;
@@ -610,6 +665,17 @@ async fn run_single(
         }
     }
     report.batches_skipped = completed.len();
+    // 续跑跳过的批次里已含解析失败标记时，也要计入识别总计的失败批次。
+    let initial_parse_failed = records
+        .values()
+        .filter(|record| {
+            record
+                .items
+                .iter()
+                .any(|item| item.zh.trim() == OCR_FAILED_MARKER)
+        })
+        .count();
+    report.parse_failed_batches = initial_parse_failed;
     // 续跑进度必须从已完成批次恢复，而不是归零。
     hooks.emit(ProgressEvent {
         stage: PipelineStage::Recognize,
@@ -659,6 +725,7 @@ async fn run_single(
             requests: 0,
             batch_errors: 0,
             failed_batch_indices: Vec::new(),
+            parse_failed_batches: initial_parse_failed,
         }));
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(
@@ -729,6 +796,12 @@ async fn run_single(
                         Err(OcrError::Cancelled) => return Ok(None),
                         Err(err) => return Err(err),
                     };
+                    let non_empty_rows = outcome
+                        .segments
+                        .iter()
+                        .filter(|seg| !seg.zh.trim().is_empty() || !seg.en.trim().is_empty())
+                        .count();
+                    let batch_parse_failed = outcome.parse_failures > 0;
                     let record = batch_record_from_outcome(
                         batch_index,
                         first_id,
@@ -761,6 +834,9 @@ async fn run_single(
                         state.usage.completion_tokens += outcome.usage.completion_tokens;
                         state.usage.total_tokens += outcome.usage.total_tokens;
                         state.requests += outcome.requests;
+                        if batch_parse_failed {
+                            state.parse_failed_batches += 1;
+                        }
                         (
                             state.done,
                             state.usage.total_tokens,
@@ -780,12 +856,12 @@ async fn run_single(
                             tokens: total_tokens,
                             prompt_tokens,
                             completion_tokens,
-                            message: Some(format!(
-                                "批次 #{} 完成：{} 行，{} token，耗时 {} ms",
-                                batch_index + 1,
-                                chunk.len(),
+                            message: Some(batch_completed_line(
+                                batch_index as usize + 1,
+                                total,
+                                batch_started.elapsed().as_millis() as u64,
+                                non_empty_rows,
                                 outcome.usage.total_tokens,
-                                batch_started.elapsed().as_millis()
                             )),
                             batch_index: Some(batch_index),
                             batch_requests: Some(outcome.requests),
@@ -875,6 +951,7 @@ async fn run_single(
         report.usage = state.usage;
         report.batch_errors = state.batch_errors;
         report.failed_batch_indices = state.failed_batch_indices.clone();
+        report.parse_failed_batches = state.parse_failed_batches;
         report.batches_skipped = completed.len();
         // 实际新完成的批次数（取消/整批失败时小于调度数）。
         report.batches_run = records.len().saturating_sub(completed.len());
@@ -907,6 +984,31 @@ async fn run_single(
         return Ok((report, Vec::new()));
     }
 
+    // 识别总计：所有批次完成后输出真实字幕/空白/失败批次统计。
+    // `failed_batches` 字段保持「整批失败」语义；统计行另计入模型返回格式错误批次。
+    let (non_empty_frames, blank_frames) = count_recognized_frames(&frames, &records);
+    let total_failed_batches = report.batch_errors + report.parse_failed_batches;
+    hooks.emit(ProgressEvent {
+        stage: PipelineStage::Recognize,
+        frames_extracted: report.frames_extracted,
+        frames_kept: frames.len(),
+        batches_done: records.len(),
+        batches_total: total_batches,
+        tokens: report.usage.total_tokens,
+        prompt_tokens: report.usage.prompt_tokens,
+        completion_tokens: report.usage.completion_tokens,
+        failed_batches: report.batch_errors,
+        failed_batch_indices: report.failed_batch_indices.clone(),
+        decoder: resolved_decoder.clone(),
+        message: Some(recognition_summary_line(
+            non_empty_frames,
+            blank_frames,
+            total_failed_batches,
+            stages.recognize.as_millis() as u64,
+        )),
+        ..Default::default()
+    });
+
     // ---- 阶段四：合并 → <300ms 归并 → 位置标签 → SRT 导出 ----
     let started_export = Instant::now();
     let raw_segments = build_segments(&frames, &records, &mut report);
@@ -916,6 +1018,7 @@ async fn run_single(
     if !pgs_mode {
         srt::merge_adjacent(&mut segments);
     }
+    let merged_count = segments.len();
     let entries = srt::with_alignment(segments, alignment);
     let body = srt::render_srt_aligned(&entries, cfg.export);
     report.segments_exported = body.matches(" --> ").count();
@@ -936,6 +1039,22 @@ async fn run_single(
             .map_err(|e| OcrError::Store(format!("导出任务异常：{e}")))??;
         }
         report.output = Some(output.clone());
+        // 合并汇总：单框区最终 SRT 导出完成后输出。
+        hooks.emit(ProgressEvent {
+            stage: PipelineStage::Export,
+            frames_extracted: report.frames_extracted,
+            frames_kept: frames.len(),
+            batches_done: records.len(),
+            batches_total: total_batches,
+            tokens: report.usage.total_tokens,
+            prompt_tokens: report.usage.prompt_tokens,
+            completion_tokens: report.usage.completion_tokens,
+            failed_batches: report.batch_errors,
+            failed_batch_indices: report.failed_batch_indices.clone(),
+            decoder: resolved_decoder.clone(),
+            message: Some(merge_summary_line(merged_count)),
+            ..Default::default()
+        });
         report.stages = stages;
         report.total = started.elapsed();
         hooks.emit(ProgressEvent {
@@ -972,6 +1091,8 @@ struct Extraction {
     cancelled: bool,
     /// 实际生效的解码器标签（如 `cuda` / `d3d11va` / `qsv` / `cpu` / `pgs`）。
     decoder: String,
+    /// 本次去重统计（PGS 直出为默认零值）。
+    dedup_stats: DedupStats,
 }
 
 /// PGS 图形字幕直出：抽取 `.sup` → 渲染每条字幕画面 → 生成带原生时间戳的关键帧清单。
@@ -988,6 +1109,7 @@ fn extract_pgs_frames(
             frames_extracted: 0,
             cancelled: true,
             decoder: "pgs".into(),
+            dedup_stats: DedupStats::default(),
         });
     }
     hooks.emit(ProgressEvent {
@@ -1006,6 +1128,7 @@ fn extract_pgs_frames(
             frames_extracted: 0,
             cancelled: true,
             decoder: "pgs".into(),
+            dedup_stats: DedupStats::default(),
         });
     }
     let frames_dir = task_dir.join("frames");
@@ -1019,6 +1142,7 @@ fn extract_pgs_frames(
             frames_extracted: outcome.frames.len() as u64,
             cancelled: true,
             decoder: "pgs".into(),
+            dedup_stats: DedupStats::default(),
         });
     }
     let frames = pgs_rendered_to_entries(&outcome.frames)?;
@@ -1038,6 +1162,7 @@ fn extract_pgs_frames(
         frames_extracted: count,
         cancelled: false,
         decoder: "pgs".into(),
+        dedup_stats: DedupStats::default(),
     })
 }
 
@@ -1152,11 +1277,13 @@ fn extract_keyframes(
 
     if cancelled {
         let _ = decisions.flush();
+        let dedup_stats = stream.finish();
         return Ok(Extraction {
             frames: Vec::new(),
             frames_extracted: extracted,
             cancelled: true,
             decoder,
+            dedup_stats,
         });
     }
 
@@ -1166,6 +1293,8 @@ fn extract_keyframes(
     // 正常收尾：最后一段延伸到最后一帧之后一个采样周期。
     let tail_ms = (1000.0 / fps.max(0.001) as f64).round() as u64;
     collector.finish(last_ts + tail_ms)?;
+    // 流结束结算最后一段（单帧段计入统计）并冻结去重耗时。
+    let dedup_stats = stream.finish();
     let buffer = collector.into_buffer();
     // 关键帧必须全部落盘后才能写 manifest。
     let mut buffer = buffer;
@@ -1175,6 +1304,7 @@ fn extract_keyframes(
         frames_extracted: extracted,
         cancelled: false,
         decoder,
+        dedup_stats,
     })
 }
 
@@ -1389,6 +1519,72 @@ pub fn plan_batch_count(frames: &[FrameEntry], batch_size: u32) -> usize {
     frames.len().div_ceil(batch_size as usize)
 }
 
+/// 拼图汇总日志行（进入识别前输出）。
+fn picture_summary_line(width: u32, rows_per_img: usize, total_batches: usize) -> String {
+    format!(
+        "拼图：宽 {width}，每张 {rows_per_img} 帧，共 {total_batches} 张，每批 {rows_per_img} 行，共 {total_batches} 批"
+    )
+}
+
+/// 单批识别完成日志行（`idx` 为 1-based 批号）。
+fn batch_completed_line(
+    idx: usize,
+    total: usize,
+    elapsed_ms: u64,
+    non_empty_rows: usize,
+    tokens: u64,
+) -> String {
+    format!(
+        "ocr 批次 {idx}/{total} 完成，耗时 {elapsed_ms} ms，识别出字幕 {non_empty_rows} 条（{tokens} token）"
+    )
+}
+
+/// 识别总计日志行。
+fn recognition_summary_line(
+    non_empty_frames: usize,
+    blank_frames: usize,
+    failed_batches: usize,
+    elapsed_ms: u64,
+) -> String {
+    format!(
+        "ocr 完成：有字幕 {non_empty_frames} 帧，空白 {blank_frames}，解析失败 {failed_batches} 批，总耗时 {elapsed_ms} ms"
+    )
+}
+
+/// SRT 合并汇总日志行。
+fn merge_summary_line(merged_count: usize) -> String {
+    format!("merge 完成：相邻相同字幕合并后 {merged_count} 条")
+}
+
+/// 统计 manifest 帧中有字幕 / 空白的帧数（失败占位不计入任一侧）。
+fn count_recognized_frames(
+    frames: &[FrameEntry],
+    records: &BTreeMap<u32, BatchRecord>,
+) -> (usize, usize) {
+    let mut items: BTreeMap<u32, &SubtitleItem> = BTreeMap::new();
+    for record in records.values() {
+        for item in &record.items {
+            items.insert(item.id, item);
+        }
+    }
+    let mut non_empty = 0usize;
+    let mut blank = 0usize;
+    for frame in frames {
+        let Some(item) = items.get(&frame.id) else {
+            continue;
+        };
+        if item.zh.trim() == OCR_FAILED_MARKER || item.en.trim() == OCR_FAILED_MARKER {
+            continue;
+        }
+        if item.is_empty() {
+            blank += 1;
+        } else {
+            non_empty += 1;
+        }
+    }
+    (non_empty, blank)
+}
+
 /// 阶段 1 的「预估批次」：仅依据已知参数给出提示，不读取视频。
 pub fn estimate_batches(duration_ms: u64, fps: f32, batch_size: u32) -> u64 {
     let frames = (duration_ms as f64 / 1000.0 * fps as f64).ceil() as u64;
@@ -1453,6 +1649,129 @@ mod tests {
         assert_eq!(plan_batch_count(&frames, 18), 3);
         assert_eq!(plan_batch_count(&[], 18), 0);
         assert_eq!(estimate_batches(60_000, 2.0, 18), 7);
+    }
+
+    #[test]
+    fn structured_statistics_log_lines_match_required_format() {
+        assert_eq!(
+            picture_summary_line(1024, 18, 3),
+            "拼图：宽 1024，每张 18 帧，共 3 张，每批 18 行，共 3 批"
+        );
+        assert_eq!(
+            batch_completed_line(1, 3, 1234, 5, 678),
+            "ocr 批次 1/3 完成，耗时 1234 ms，识别出字幕 5 条（678 token）"
+        );
+        assert_eq!(
+            recognition_summary_line(40, 2, 1, 5000),
+            "ocr 完成：有字幕 40 帧，空白 2，解析失败 1 批，总耗时 5000 ms"
+        );
+        assert_eq!(
+            merge_summary_line(12),
+            "merge 完成：相邻相同字幕合并后 12 条"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_only_run_emits_picture_recognition_and_merge_logs() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-logs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("frames")).unwrap();
+
+        let frames: Vec<FrameEntry> = (1..=2u32)
+            .map(|id| {
+                std::fs::write(dir.join(format!("frames/{id:06}.jpg")), b"img").unwrap();
+                FrameEntry {
+                    id,
+                    start_ms: id as u64 * 1000,
+                    end_ms: id as u64 * 1000 + 500,
+                    image: PathBuf::from(format!("frames/{id:06}.jpg")),
+                }
+            })
+            .collect();
+        let store = TaskStore::open(&dir).unwrap();
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mp4"),
+                width: 320,
+                height: 240,
+                duration_ms: 3000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            2,
+            frames,
+        );
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 2,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![
+                    SubtitleItem {
+                        id: 1,
+                        zh: "第一句".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 2,
+                        zh: "第二句".into(),
+                        en: String::new(),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let messages = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = messages.clone();
+        let hooks = PipelineHooks::default().with_progress(move |ev| {
+            if let Some(message) = &ev.message {
+                sink.lock().unwrap().push(message.clone());
+            }
+        });
+        let cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(dir.join("out.srt")),
+            ..Default::default()
+        };
+        let report = run_with(&cfg, hooks).await.expect("仅导出应成功");
+        let logs = messages.lock().unwrap().clone();
+
+        assert!(
+            logs.iter()
+                .any(|m| m == "拼图：宽 512，每张 2 帧，共 1 张，每批 2 行，共 1 批"),
+            "缺少拼图汇总：{logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|m| m.starts_with("ocr 完成：有字幕 2 帧，空白 0，解析失败 0 批，总耗时 ")),
+            "缺少识别总计：{logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|m| m == "merge 完成：相邻相同字幕合并后 2 条"),
+            "缺少合并汇总：{logs:?}"
+        );
+        assert_eq!(report.segments_exported, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

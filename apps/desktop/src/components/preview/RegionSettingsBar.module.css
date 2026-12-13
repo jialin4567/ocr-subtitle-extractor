@@ -92,6 +92,14 @@
   min-width: var(--sp-2);
 }
 
+.dualToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .dualLabel {
   flex: none;
   color: var(--text-2);

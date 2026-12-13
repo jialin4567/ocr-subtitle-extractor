@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - "v*.*.*"
+      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -17,16 +17,20 @@ jobs:
   release:
     name: Release ${{ matrix.target }}
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-latest
             target: aarch64-apple-darwin
+            tauri_args: --bundles dmg,app --config src-tauri/tauri.macos-test.conf.json
           - platform: macos-latest
             target: x86_64-apple-darwin
+            tauri_args: --bundles dmg,app --config src-tauri/tauri.macos-test.conf.json
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
+            tauri_args: --bundles nsis,msi
     steps:
       - uses: actions/checkout@v4
 
@@ -39,6 +43,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Ensure macOS cross-compile target installed
+        if: runner.os == 'macOS'
+        shell: bash
+        run: rustup target add ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -60,13 +69,14 @@ jobs:
           fi
 
       # 未购买签名证书：构建未签名安装包，Release 说明中给出放行步骤。
+      # macOS 显式传入 tauri.macos-test.conf.json 覆盖 productName 为 ASCII，避免中文卷标导致 bundle_dmg.sh 失败。
       - name: Build desktop bundles
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/desktop
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} ${{ matrix.tauri_args }}
           tagName: ${{ steps.tag.outputs.tag }}
           releaseName: "OCR 字幕提取 ${{ steps.tag.outputs.tag }}"
           releaseDraft: false
@@ -84,7 +94,7 @@ jobs:
             若提示“已损坏，无法打开”或“无法验证开发者”，执行：
 
             ```bash
-            xattr -cr "/Applications/OCR 字幕提取.app"
+            xattr -cr "/Applications/OCR Subtitle Extractor.app"
             ```
 
             随后右键 App →“打开”；或到 系统设置 → 隐私与安全性 → 仍要打开。
