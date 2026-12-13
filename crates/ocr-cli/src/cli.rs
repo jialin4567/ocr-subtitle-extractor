@@ -43,7 +43,7 @@ pub struct ApiArgs {
     /// 视觉模型名
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
-    /// API 并发数（3~5）
+    /// API 并发数（1~32）
     #[arg(long, value_name = "N")]
     pub concurrency: Option<u8>,
     /// 单请求超时秒数
@@ -124,7 +124,7 @@ pub struct RunArgs {
     /// 拼图宽度（px）
     #[arg(long, default_value_t = 1280, value_name = "PX")]
     pub stitch_width: u32,
-    /// 每张拼图行数（15~20）
+    /// 每张拼图行数（4~30）
     #[arg(long, default_value_t = 18, value_name = "N")]
     pub batch_size: u32,
     /// SRT 导出模式
@@ -167,7 +167,7 @@ pub struct SmokeArgs {
     /// 手工拼图（纵向 Sprite Sheet）路径，用于校验可读性与行数
     #[arg(long, value_name = "IMAGE")]
     pub image: Option<PathBuf>,
-    /// 本批行数（15~20）
+    /// 本批行数（4~30）
     #[arg(long, default_value_t = 18, value_name = "N")]
     pub rows: usize,
     /// 识别模式，用于渲染 User Message

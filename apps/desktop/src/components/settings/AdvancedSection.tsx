@@ -99,13 +99,18 @@ export function AdvancedSection() {
         {errors.stitch_width && <p className={styles.errorText}>{errors.stitch_width}</p>}
       </div>
 
-      <Field label="每批行数" htmlFor="settings-batch" error={errors.batch_size} hint="范围 15~20，默认 18">
+      <Field
+        label="每批行数"
+        htmlFor="settings-batch"
+        error={errors.batch_size}
+        hint="范围 4~30，默认 18（行数越小单批越快，行数越大越省输入 Token）"
+      >
         <input
           id="settings-batch"
           className={styles.range}
           type="range"
-          min={15}
-          max={20}
+          min={4}
+          max={30}
           step={1}
           value={run.batch_size}
           onChange={(event) => setRun({ batch_size: Number(event.target.value) })}
@@ -117,14 +122,14 @@ export function AdvancedSection() {
         label="并发请求"
         htmlFor="settings-concurrency"
         error={errors.concurrency}
-        hint="范围 3~5，默认 4"
+        hint="范围 1~32，默认 4（建议配合 RPM 限速按服务商配额调节）"
       >
         <input
           id="settings-concurrency"
           className={styles.range}
           type="range"
-          min={3}
-          max={5}
+          min={1}
+          max={32}
           step={1}
           value={settings.api.concurrency}
           onChange={(event) => setApi({ concurrency: Number(event.target.value) })}

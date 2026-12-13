@@ -220,7 +220,7 @@ export function ApiSection() {
         <div className={styles.stack}>
           <span className={styles.rowLabel}>
             AI 审阅默认档
-            <span className={styles.rowHint}> · 供后续审阅工作台复用</span>
+            <span className={styles.rowHint}> · 字幕校对 AI 审阅默认使用</span>
           </span>
           <Select
             aria-label="AI 审阅默认档"

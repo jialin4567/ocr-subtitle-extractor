@@ -15,7 +15,7 @@ pub struct ApiConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
-    /// 并发数，文档默认 4，允许 3~5。
+    /// 并发数，文档默认 4，允许 1~32。
     pub concurrency: u8,
     /// 单请求超时（秒）。
     pub timeout_secs: u64,
@@ -120,9 +120,9 @@ impl ApiConfig {
                 "缺少模型名（--model 或 OCR_MODEL）".into(),
             ));
         }
-        if !(3..=5).contains(&self.concurrency) {
+        if !(1..=32).contains(&self.concurrency) {
             return Err(OcrError::Config(format!(
-                "并发数应在 3~5，实际 {}",
+                "并发数应在 1~32，实际 {}",
                 self.concurrency
             )));
         }
@@ -268,9 +268,9 @@ impl RunConfig {
                 self.fps
             )));
         }
-        if !(15..=20).contains(&self.batch_size) {
+        if !(4..=30).contains(&self.batch_size) {
             return Err(OcrError::Config(format!(
-                "--batch-size 应在 15~20，实际 {}",
+                "--batch-size 应在 4~30，实际 {}",
                 self.batch_size
             )));
         }
@@ -294,9 +294,9 @@ impl RunConfig {
                 self.stitch_width
             )));
         }
-        if !(3..=5).contains(&self.api.concurrency) {
+        if !(1..=32).contains(&self.api.concurrency) {
             return Err(OcrError::Config(format!(
-                "--concurrency 应在 3~5，实际 {}",
+                "--concurrency 应在 1~32，实际 {}",
                 self.api.concurrency
             )));
         }
@@ -433,5 +433,32 @@ mod tests {
             ..api
         };
         assert!(api.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_accepts_widened_concurrency_bounds() {
+        let api = ApiConfig {
+            base_url: "https://example.com/v1".into(),
+            api_key: "k".into(),
+            model: "m".into(),
+            concurrency: 1,
+            ..Default::default()
+        };
+        assert!(api.validate().is_ok());
+        let api = ApiConfig {
+            concurrency: 32,
+            ..api
+        };
+        assert!(api.validate().is_ok());
+        let api = ApiConfig {
+            concurrency: 0,
+            ..api
+        };
+        assert!(api.validate().is_err());
+        let api = ApiConfig {
+            concurrency: 33,
+            ..api
+        };
+        assert!(api.validate().is_err());
     }
 }

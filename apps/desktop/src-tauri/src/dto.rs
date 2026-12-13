@@ -298,8 +298,8 @@ impl ApiSettings {
         if self.base_url.trim().is_empty() {
             return Err(IpcError::new("config", "缺少 API Base URL"));
         }
-        if !(3..=5).contains(&self.concurrency) {
-            return Err(IpcError::new("config", "并发数应在 3~5"));
+        if !(1..=32).contains(&self.concurrency) {
+            return Err(IpcError::new("config", "并发数应在 1~32"));
         }
         if self.timeout_secs == 0 || self.timeout_secs > 3600 {
             return Err(IpcError::new("config", "请求超时应在 1~3600 秒"));
@@ -433,8 +433,8 @@ impl RunSettings {
         if !(1.0..=5.0).contains(&self.fps) || !self.fps.is_finite() {
             return Err(IpcError::new("config", "fps 应在 1~5"));
         }
-        if !(15..=20).contains(&self.batch_size) {
-            return Err(IpcError::new("config", "每批行数应在 15~20"));
+        if !(4..=30).contains(&self.batch_size) {
+            return Err(IpcError::new("config", "每批行数应在 4~30"));
         }
         if !(0.5..=0.99).contains(&self.iou_threshold) || !self.iou_threshold.is_finite() {
             return Err(IpcError::new("config", "IoU 阈值应在 0.50~0.99"));
@@ -1218,7 +1218,13 @@ mod tests {
         run.fps = 6.0;
         assert!(run.validate().is_err());
         run = RunSettings::default();
-        run.batch_size = 21;
+        run.batch_size = 3;
+        assert!(run.validate().is_err());
+        run.batch_size = 4;
+        assert!(run.validate().is_ok());
+        run.batch_size = 30;
+        assert!(run.validate().is_ok());
+        run.batch_size = 31;
         assert!(run.validate().is_err());
         // 与 ocr-core 的 512..=4096 对齐。
         run = RunSettings::default();
@@ -1228,6 +1234,24 @@ mod tests {
         assert!(run.validate().is_ok());
         run.stitch_width = 4097;
         assert!(run.validate().is_err());
+    }
+
+    #[test]
+    fn api_settings_concurrency_accepts_widened_bounds() {
+        let mut api = ApiSettings {
+            base_url: "https://example.com/v1".into(),
+            api_key: "k".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        api.concurrency = 1;
+        assert!(api.validate().is_ok());
+        api.concurrency = 32;
+        assert!(api.validate().is_ok());
+        api.concurrency = 0;
+        assert!(api.validate().is_err());
+        api.concurrency = 33;
+        assert!(api.validate().is_err());
     }
 
     #[test]

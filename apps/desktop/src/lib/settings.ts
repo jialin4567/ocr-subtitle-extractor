@@ -8,8 +8,8 @@ export function validateRun(run: RunSettings): FieldErrors {
   if (!Number.isFinite(run.fps) || run.fps < 1 || run.fps > 5) {
     errors.fps = "fps 应在 1~5";
   }
-  if (!Number.isInteger(run.batch_size) || run.batch_size < 15 || run.batch_size > 20) {
-    errors.batch_size = "每批行数应在 15~20";
+  if (!Number.isInteger(run.batch_size) || run.batch_size < 4 || run.batch_size > 30) {
+    errors.batch_size = "每批行数应在 4~30";
   }
   if (!Number.isFinite(run.iou_threshold) || run.iou_threshold < 0.5 || run.iou_threshold > 0.99) {
     errors.iou_threshold = "IoU 阈值应在 0.50~0.99";
@@ -32,8 +32,8 @@ export function validateApi(api: ApiSettings): FieldErrors {
   }
   if (!api.model.trim()) errors.model = "缺少模型名";
   if (!api.api_key.trim()) errors.api_key = "缺少 API Key";
-  if (!Number.isInteger(api.concurrency) || api.concurrency < 3 || api.concurrency > 5) {
-    errors.concurrency = "并发数应在 3~5";
+  if (!Number.isInteger(api.concurrency) || api.concurrency < 1 || api.concurrency > 32) {
+    errors.concurrency = "并发数应在 1~32";
   }
   if (!Number.isInteger(api.timeout_secs) || api.timeout_secs < 1 || api.timeout_secs > 3600) {
     errors.timeout_secs = "请求超时应在 1~3600 秒";

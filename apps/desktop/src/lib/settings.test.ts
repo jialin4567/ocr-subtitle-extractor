@@ -38,11 +38,20 @@ describe("设置即时校验", () => {
 
   it("范围外参数给出字段级错误", () => {
     expect(validateRun({ ...run, fps: 9 }).fps).toMatch(/1~5/);
-    expect(validateRun({ ...run, batch_size: 21 }).batch_size).toMatch(/15~20/);
+    expect(validateRun({ ...run, batch_size: 31 }).batch_size).toMatch(/4~30/);
+    expect(validateRun({ ...run, batch_size: 3 }).batch_size).toMatch(/4~30/);
     expect(validateRun({ ...run, iou_threshold: 0.2 }).iou_threshold).toMatch(/0.50/);
     expect(validateRun({ ...run, mad_threshold: 0.5 }).mad_threshold).toMatch(/0.000/);
     expect(validateApi({ ...api, base_url: "ftp://x" }).base_url).toMatch(/http/);
-    expect(validateApi({ ...api, concurrency: 8 }).concurrency).toMatch(/3~5/);
+    expect(validateApi({ ...api, concurrency: 33 }).concurrency).toMatch(/1~32/);
+    expect(validateApi({ ...api, concurrency: 0 }).concurrency).toMatch(/1~32/);
+  });
+
+  it("放宽后的上下限边界值合法", () => {
+    expect(validateRun({ ...run, batch_size: 4 })).toEqual({});
+    expect(validateRun({ ...run, batch_size: 30 })).toEqual({});
+    expect(validateApi({ ...api, concurrency: 1 })).toEqual({});
+    expect(validateApi({ ...api, concurrency: 32 })).toEqual({});
   });
 
   it("缺失字段按 Base URL → 模型 → Key 的顺序返回", () => {

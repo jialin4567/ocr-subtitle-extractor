@@ -11,7 +11,7 @@ use crate::types::FrameEntry;
 /// 避免单点 PGS、极窄/极矮 ROI 或测试连接图触发 `invalid_parameter_error`。
 pub const MIN_VLM_SIDE: u32 = 32;
 
-/// 拼图参数：每批 15~20 行（默认 18），总宽默认 1280，左侧编号 + 4px 分隔线。
+/// 拼图参数：每批 4~30 行（默认 18），总宽默认 1280，左侧编号 + 4px 分隔线。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StitchConfig {
     pub width: u32,
@@ -55,9 +55,9 @@ impl StitchConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.batch_size < 1 || self.batch_size > 20 {
+        if self.batch_size < 1 || self.batch_size > 30 {
             return Err(OcrError::Config(format!(
-                "batch_size 应在 1~20，实际 {}",
+                "batch_size 应在 1~30，实际 {}",
                 self.batch_size
             )));
         }
