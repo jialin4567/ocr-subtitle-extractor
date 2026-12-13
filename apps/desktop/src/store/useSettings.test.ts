@@ -164,6 +164,33 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     expect(DEFAULT_SETTINGS.run.stitch_width).toBe(1024);
     expect(DEFAULT_SETTINGS.run.mode).toBe("auto");
     expect(DEFAULT_SETTINGS.run.target_language).toBeUndefined();
+    expect(DEFAULT_SETTINGS.review_concurrency).toBe(6);
+    expect(DEFAULT_SETTINGS.review_batch_size).toBe(20);
+  });
+
+  it("旧 settings.json 缺少 AI 审阅并发/每批条数时回退 6 / 20", async () => {
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      review_concurrency: undefined,
+      review_batch_size: undefined,
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    const loaded = useSettings.getState().settings;
+    expect(loaded.review_concurrency).toBe(6);
+    expect(loaded.review_batch_size).toBe(20);
+  });
+
+  it("AI 审阅并发与每批条数越界时钳制到合法范围", () => {
+    useSettings.getState().setReviewConcurrency(0);
+    expect(useSettings.getState().settings.review_concurrency).toBe(1);
+    useSettings.getState().setReviewConcurrency(99);
+    expect(useSettings.getState().settings.review_concurrency).toBe(32);
+    useSettings.getState().setReviewBatchSize(1);
+    expect(useSettings.getState().settings.review_batch_size).toBe(5);
+    useSettings.getState().setReviewBatchSize(999);
+    expect(useSettings.getState().settings.review_batch_size).toBe(200);
   });
 
   it("旧 settings.json 缺少 mode/target_language 时回退自动识别", async () => {

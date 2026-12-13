@@ -34,8 +34,9 @@ use crate::state::AppState;
 /// AI 审阅批次进度事件名。
 pub const EVENT_REVIEW_PROGRESS: &str = "proof://review_progress";
 
-const DEFAULT_BATCH_SIZE: usize = 20;
+const MIN_BATCH_SIZE: usize = 5;
 const MAX_BATCH_SIZE: usize = 200;
+const MAX_REVIEW_CONCURRENCY: usize = 32;
 
 // ---------------------------------------------------------------------------
 // 文件辅助
@@ -390,6 +391,28 @@ struct ReviewUsage {
     total_tokens: u64,
 }
 
+impl ReviewUsage {
+    fn add(&mut self, other: ReviewUsage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.total_tokens += other.total_tokens;
+    }
+}
+
+#[derive(Debug)]
+struct BatchOutcome {
+    batch_index: usize,
+    result: Result<(String, ReviewUsage), ReviewFailure>,
+}
+
+fn clamp_review_concurrency(value: usize) -> usize {
+    value.clamp(1, MAX_REVIEW_CONCURRENCY)
+}
+
+fn clamp_review_batch_size(value: usize) -> usize {
+    value.clamp(MIN_BATCH_SIZE, MAX_BATCH_SIZE)
+}
+
 #[derive(Debug)]
 enum ReviewFailure {
     Cancelled,
@@ -550,7 +573,40 @@ async fn run_review(
     language: Option<String>,
     review_id: String,
     cancel: Arc<AtomicBool>,
+    concurrency: usize,
 ) {
+    run_review_core(
+        api,
+        cues,
+        batch_size,
+        total,
+        selected,
+        language,
+        review_id,
+        cancel,
+        concurrency,
+        |payload| emit_progress(&app, payload),
+    )
+    .await;
+}
+
+/// 并发执行选中的审阅批次：信号量限制在途请求数，JoinSet 汇总结果。
+/// 每批完成/失败立即累加 Token 并发出进度事件，`done: true` 只在全部结束后发一次。
+#[allow(clippy::too_many_arguments)]
+async fn run_review_core<F>(
+    api: ApiConfig,
+    cues: Vec<SubtitleCueDto>,
+    batch_size: usize,
+    total: usize,
+    selected: Vec<usize>,
+    language: Option<String>,
+    review_id: String,
+    cancel: Arc<AtomicBool>,
+    concurrency: usize,
+    emit: F,
+) where
+    F: Fn(&ReviewProgressPayload),
+{
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(api.timeout_secs.max(1)))
         .build()
@@ -558,137 +614,146 @@ async fn run_review(
         Ok(client) => client,
         Err(err) => {
             if let Some(batch_index) = selected.first().copied() {
-                emit_progress(
-                    &app,
-                    &ReviewProgressPayload {
-                        review_id: review_id.clone(),
-                        batch_index,
-                        total_batches: total,
-                        suggestions: Vec::new(),
-                        tokens: 0,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        error: Some(format!("创建 HTTP 客户端失败：{err}")),
-                        done: true,
-                        cancelled: false,
-                    },
-                );
+                emit(&ReviewProgressPayload {
+                    review_id,
+                    batch_index,
+                    total_batches: total,
+                    suggestions: Vec::new(),
+                    tokens: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    error: Some(format!("创建 HTTP 客户端失败：{err}")),
+                    done: true,
+                    cancelled: false,
+                });
             }
             return;
         }
     };
+
+    let api = Arc::new(api);
+    let cues = Arc::new(cues);
+    let language = Arc::new(language);
     let limiter = RpmLimiter::new(api.rpm);
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(clamp_review_concurrency(
+        concurrency,
+    )));
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut last_index = selected.first().copied().unwrap_or(0);
+
+    for batch_index in selected.iter().copied() {
+        let client = client.clone();
+        let api = Arc::clone(&api);
+        let cues = Arc::clone(&cues);
+        let language = Arc::clone(&language);
+        let cancel = Arc::clone(&cancel);
+        let limiter = limiter.clone();
+        let semaphore = Arc::clone(&semaphore);
+        tasks.spawn(async move {
+            let result = async {
+                let _permit = semaphore
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ReviewFailure::Cancelled)?;
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(ReviewFailure::Cancelled);
+                }
+                limiter
+                    .acquire_or_cancel(|| cancel.load(Ordering::SeqCst))
+                    .await
+                    .map_err(|_| ReviewFailure::Cancelled)?;
+                let range = batch_range(batch_index, batch_size, cues.len());
+                let batch = cues[range].to_vec();
+                call_review_batch(&client, &api, &batch, language.as_deref(), &cancel).await
+            }
+            .await;
+            BatchOutcome {
+                batch_index,
+                result,
+            }
+        });
+    }
+
     let mut usage = ReviewUsage::default();
-    let language = language.as_deref();
+    let mut cancelled = false;
 
-    for (position, batch_index) in selected.iter().copied().enumerate() {
-        let is_last = position + 1 == selected.len();
-        if cancel.load(Ordering::SeqCst) {
-            emit_progress(
-                &app,
-                &ReviewProgressPayload {
+    while let Some(joined) = tasks.join_next().await {
+        let outcome = match joined {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // 任务 panic 时仅上报错误；最终仍由末尾统一发出唯一的 done 事件。
+                emit(&ReviewProgressPayload {
                     review_id: review_id.clone(),
-                    batch_index,
+                    batch_index: last_index,
                     total_batches: total,
                     suggestions: Vec::new(),
                     tokens: usage.total_tokens,
                     prompt_tokens: usage.prompt_tokens,
                     completion_tokens: usage.completion_tokens,
-                    error: None,
-                    done: true,
-                    cancelled: true,
-                },
-            );
-            return;
-        }
-        if limiter
-            .acquire_or_cancel(|| cancel.load(Ordering::SeqCst))
-            .await
-            .is_err()
-        {
-            emit_progress(
-                &app,
-                &ReviewProgressPayload {
-                    review_id: review_id.clone(),
-                    batch_index,
-                    total_batches: total,
-                    suggestions: Vec::new(),
-                    tokens: usage.total_tokens,
-                    prompt_tokens: usage.prompt_tokens,
-                    completion_tokens: usage.completion_tokens,
-                    error: None,
-                    done: true,
-                    cancelled: true,
-                },
-            );
-            return;
-        }
-
-        let range = batch_range(batch_index, batch_size, cues.len());
-        let batch = cues[range].to_vec();
-        match call_review_batch(&client, &api, &batch, language, &cancel).await {
+                    error: Some(format!("审阅任务异常退出：{err}")),
+                    done: false,
+                    cancelled: false,
+                });
+                continue;
+            }
+        };
+        last_index = outcome.batch_index;
+        match outcome.result {
             Ok((raw, batch_usage)) => {
-                usage.prompt_tokens += batch_usage.prompt_tokens;
-                usage.completion_tokens += batch_usage.completion_tokens;
-                usage.total_tokens += batch_usage.total_tokens;
+                usage.add(batch_usage);
+                let range = batch_range(outcome.batch_index, batch_size, cues.len());
+                let batch = cues[range].to_vec();
                 let (suggestions, error) =
-                    match parse_review_response(&raw, &batch, &review_id, batch_index) {
+                    match parse_review_response(&raw, &batch, &review_id, outcome.batch_index) {
                         Ok(suggestions) => (suggestions, None),
                         Err(err) => (Vec::new(), Some(err)),
                     };
-                emit_progress(
-                    &app,
-                    &ReviewProgressPayload {
-                        review_id: review_id.clone(),
-                        batch_index,
-                        total_batches: total,
-                        suggestions,
-                        tokens: usage.total_tokens,
-                        prompt_tokens: usage.prompt_tokens,
-                        completion_tokens: usage.completion_tokens,
-                        error,
-                        done: is_last,
-                        cancelled: false,
-                    },
-                );
+                emit(&ReviewProgressPayload {
+                    review_id: review_id.clone(),
+                    batch_index: outcome.batch_index,
+                    total_batches: total,
+                    suggestions,
+                    tokens: usage.total_tokens,
+                    prompt_tokens: usage.prompt_tokens,
+                    completion_tokens: usage.completion_tokens,
+                    error,
+                    done: false,
+                    cancelled: false,
+                });
             }
             Err(ReviewFailure::Cancelled) => {
-                emit_progress(
-                    &app,
-                    &ReviewProgressPayload {
-                        review_id: review_id.clone(),
-                        batch_index,
-                        total_batches: total,
-                        suggestions: Vec::new(),
-                        tokens: usage.total_tokens,
-                        prompt_tokens: usage.prompt_tokens,
-                        completion_tokens: usage.completion_tokens,
-                        error: None,
-                        done: true,
-                        cancelled: true,
-                    },
-                );
-                return;
+                cancelled = true;
             }
             Err(ReviewFailure::Failed(err)) => {
-                emit_progress(
-                    &app,
-                    &ReviewProgressPayload {
-                        review_id: review_id.clone(),
-                        batch_index,
-                        total_batches: total,
-                        suggestions: Vec::new(),
-                        tokens: usage.total_tokens,
-                        prompt_tokens: usage.prompt_tokens,
-                        completion_tokens: usage.completion_tokens,
-                        error: Some(redact_secret(&err, &api.api_key)),
-                        done: is_last,
-                        cancelled: false,
-                    },
-                );
+                emit(&ReviewProgressPayload {
+                    review_id: review_id.clone(),
+                    batch_index: outcome.batch_index,
+                    total_batches: total,
+                    suggestions: Vec::new(),
+                    tokens: usage.total_tokens,
+                    prompt_tokens: usage.prompt_tokens,
+                    completion_tokens: usage.completion_tokens,
+                    error: Some(redact_secret(&err, &api.api_key)),
+                    done: false,
+                    cancelled: false,
+                });
             }
         }
     }
+
+    // 所有选中批次均已收尾；无论成功、失败还是取消，都只在此处发出终态。
+    emit(&ReviewProgressPayload {
+        review_id,
+        batch_index: last_index,
+        total_batches: total,
+        suggestions: Vec::new(),
+        tokens: usage.total_tokens,
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        error: None,
+        done: true,
+        cancelled: cancelled || cancel.load(Ordering::SeqCst),
+    });
 }
 
 #[tauri::command]
@@ -703,10 +768,9 @@ pub async fn start_ai_review(
     apply_model_override(&mut api_settings, req.model_override.as_deref());
     api_settings.validate()?;
 
-    let batch_size = req
-        .batch_size
-        .unwrap_or(DEFAULT_BATCH_SIZE)
-        .clamp(1, MAX_BATCH_SIZE);
+    let batch_size = clamp_review_batch_size(req.batch_size.unwrap_or(settings.review_batch_size));
+    let concurrency =
+        clamp_review_concurrency(req.concurrency.unwrap_or(settings.review_concurrency));
     let total = total_batches(req.cues.len(), batch_size);
     let selected = plan_batch_indices(total, req.batch_indices.as_deref())
         .map_err(|err| IpcError::new("config", err))?;
@@ -740,6 +804,7 @@ pub async fn start_ai_review(
             language,
             task_review_id.clone(),
             cancel,
+            concurrency,
         )
         .await;
         registry.finish(&task_review_id);
@@ -958,5 +1023,140 @@ mod tests {
         );
         let results = server.await.unwrap();
         assert_eq!(results, vec![(true, true), (true, false)]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_review_aggregates_tokens_and_emits_done_only_once() {
+        use std::collections::HashSet;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const BATCHES: usize = 6;
+        const BATCH_SIZE: usize = 5;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+
+        let server = {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            tokio::spawn(async move {
+                for _ in 0..BATCHES {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let active = Arc::clone(&active);
+                    let max_active = Arc::clone(&max_active);
+                    tokio::spawn(async move {
+                        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(current, Ordering::SeqCst);
+                        let mut req_bytes = Vec::new();
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            let n = socket.read(&mut buf).await.unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                            req_bytes.extend_from_slice(&buf[..n]);
+                            if let Some(hdr_end) =
+                                req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let headers = String::from_utf8_lossy(&req_bytes[..hdr_end]);
+                                let content_len = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req_bytes.len() >= hdr_end + 4 + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let body = r#"{"choices":[{"message":{"content":"{\"suggestions\":[]}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(resp.as_bytes()).await.unwrap();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            })
+        };
+
+        let cues: Vec<SubtitleCueDto> = (0..BATCHES * BATCH_SIZE)
+            .map(|i| SubtitleCueDto {
+                index: i + 1,
+                start_ms: i as u64 * 1_000,
+                end_ms: (i as u64 + 1) * 1_000,
+                text: format!("line {i}"),
+            })
+            .collect();
+        let api = ApiConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-review-123456".into(),
+            model: "review-model".into(),
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let selected: Vec<usize> = (0..BATCHES).collect();
+
+        run_review_core(
+            api,
+            cues,
+            BATCH_SIZE,
+            BATCHES,
+            selected,
+            None,
+            "review-concurrent".into(),
+            cancel,
+            3,
+            move |payload| sink.lock().unwrap().push(payload.clone()),
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("测试 HTTP 服务应在超时前完成")
+            .unwrap();
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), BATCHES + 1, "{events:?}");
+        let done: Vec<_> = events.iter().filter(|event| event.done).collect();
+        assert_eq!(done.len(), 1, "done 事件必须且只能触发一次");
+        assert!(events.last().unwrap().done, "done 必须是最后一条事件");
+        assert!(!done[0].cancelled);
+
+        let final_event = events.last().unwrap();
+        assert_eq!(final_event.total_batches, BATCHES);
+        assert_eq!(final_event.tokens, BATCHES as u64 * 15);
+        assert_eq!(final_event.prompt_tokens, BATCHES as u64 * 10);
+        assert_eq!(final_event.completion_tokens, BATCHES as u64 * 5);
+
+        let completed: HashSet<usize> = events
+            .iter()
+            .filter(|event| !event.done)
+            .map(|event| event.batch_index)
+            .collect();
+        assert_eq!(completed.len(), BATCHES);
+        assert!(events
+            .iter()
+            .filter(|event| !event.done)
+            .all(|event| event.tokens > 0 && event.tokens <= BATCHES as u64 * 15));
+
+        let peak = max_active.load(Ordering::SeqCst);
+        assert!(
+            (2..=3).contains(&peak),
+            "并发审阅应同时发出 2~3 个请求，实际峰值 {peak}"
+        );
     }
 }

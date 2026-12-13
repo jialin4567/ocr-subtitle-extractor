@@ -16,6 +16,7 @@ import {
   formatFromPath,
   isReviewSuggestionStale,
 } from "../lib/proof";
+import { clampReviewBatchSize, clampReviewConcurrency } from "../lib/settings";
 import { useSettings } from "./useSettings";
 
 function errorText(err: unknown): string {
@@ -28,18 +29,9 @@ function uniqueSorted(values: number[]): number[] {
 }
 
 const UNDO_LIMIT = 50;
-const DEFAULT_REVIEW_BATCH_SIZE = 20;
-const MAX_REVIEW_BATCH_SIZE = 200;
 
 export const ASS_OVERWRITE_MESSAGE =
   "ASS 原文件暂不支持原位保留样式覆盖，请另存为新文件";
-
-function clampReviewBatchSize(value?: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    return DEFAULT_REVIEW_BATCH_SIZE;
-  }
-  return Math.min(MAX_REVIEW_BATCH_SIZE, Math.max(1, Math.trunc(value)));
-}
 
 /** 撤销栈中的一帧：字幕、已修改行、脏标记与拼写问题一起回滚；AI 审阅应用时一并保留建议列表。 */
 export interface CueSnapshot {
@@ -121,6 +113,8 @@ export interface StartReviewOptions {
   profileId?: string;
   modelOverride?: string;
   batchSize?: number;
+  /** 本次审阅并发请求数；缺省跟随设置。 */
+  concurrency?: number;
   language?: string;
   batchIndices?: number[];
 }
@@ -669,11 +663,19 @@ export const useProof = create<ProofState>((set, get) => {
         : settings.active_review_profile_id;
       const modelOverride = effectiveOptions?.modelOverride?.trim() || undefined;
       // 重试失败批次严格沿用原始 batchSize，保证批号与分批范围一一对应。
-      const batchSize = isRetry
-        ? (prevReview.lastOptions?.batchSize ?? effectiveOptions?.batchSize)
-        : effectiveOptions?.batchSize;
+      const batchSize = clampReviewBatchSize(
+        isRetry
+          ? (prevReview.lastOptions?.batchSize ?? effectiveOptions?.batchSize)
+          : effectiveOptions?.batchSize ?? settings.review_batch_size,
+      );
+      // 重试失败批次同样沿用首次审阅的并发请求数。
+      const concurrency = clampReviewConcurrency(
+        isRetry
+          ? (prevReview.lastOptions?.concurrency ?? effectiveOptions?.concurrency)
+          : effectiveOptions?.concurrency ?? settings.review_concurrency,
+      );
       const language = effectiveOptions?.language?.trim() || undefined;
-      const effectiveBatchSize = clampReviewBatchSize(batchSize);
+      const effectiveBatchSize = batchSize;
 
       let baselineTexts: Record<number, string>;
       if (isRetry && prevReview.baselineTexts && retryIndices) {
@@ -693,6 +695,7 @@ export const useProof = create<ProofState>((set, get) => {
         profileId,
         modelOverride,
         batchSize,
+        concurrency,
         language,
       };
       const capturedReqGen = reviewReqGen + 1;
@@ -748,6 +751,7 @@ export const useProof = create<ProofState>((set, get) => {
           ...(profileId ? { profile_id: profileId } : {}),
           ...(modelOverride ? { model_override: modelOverride } : {}),
           ...(batchSize ? { batch_size: batchSize } : {}),
+          concurrency,
           ...(language ? { language } : {}),
           ...(isRetry && retryIndices ? { batch_indices: retryIndices } : {}),
         });

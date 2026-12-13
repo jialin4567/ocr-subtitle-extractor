@@ -521,6 +521,22 @@ pub struct Settings {
     /// 当前 OCR 档位的计价币种，默认 "CNY"。
     #[serde(default = "default_currency")]
     pub currency: String,
+    /// AI 审阅独立并发请求数；旧 settings.json 缺省为 6。
+    #[serde(default = "default_review_concurrency")]
+    pub review_concurrency: usize,
+    /// AI 审阅默认每批条数；旧 settings.json 缺省为 20。
+    #[serde(default = "default_review_batch_size")]
+    pub review_batch_size: usize,
+}
+
+/// AI 审阅默认并发请求数。
+pub fn default_review_concurrency() -> usize {
+    6
+}
+
+/// AI 审阅默认每批条数。
+pub fn default_review_batch_size() -> usize {
+    20
 }
 
 impl Default for Settings {
@@ -542,6 +558,8 @@ impl Default for Settings {
             input_cost_per_million: None,
             output_cost_per_million: None,
             currency: default_currency(),
+            review_concurrency: default_review_concurrency(),
+            review_batch_size: default_review_batch_size(),
         }
     }
 }
@@ -564,6 +582,12 @@ impl Settings {
         validate_cost(self.input_cost_per_million, "输入")?;
         validate_cost(self.output_cost_per_million, "输出")?;
         validate_currency(&self.currency)?;
+        if !(1..=32).contains(&self.review_concurrency) {
+            return Err(IpcError::new("config", "AI 审阅并发请求数应在 1~32"));
+        }
+        if !(5..=200).contains(&self.review_batch_size) {
+            return Err(IpcError::new("config", "AI 审阅每批条数应在 5~200"));
+        }
         for profile in &self.profiles {
             profile.validate()?;
         }
@@ -1168,6 +1192,9 @@ pub struct StartAiReviewRequest {
     pub model_override: Option<String>,
     #[serde(default)]
     pub batch_size: Option<usize>,
+    /// 本次审阅并发请求数；缺省使用 `settings.review_concurrency`，钳制到 1~32。
+    #[serde(default)]
+    pub concurrency: Option<usize>,
     #[serde(default)]
     pub language: Option<String>,
     /// 仅重试指定批次（0-based `batch_index`）；缺省审阅全部批次。
@@ -1396,6 +1423,9 @@ mod tests {
         assert!(settings.output_cost_per_million.is_none());
         assert_eq!(settings.currency, "CNY");
         assert!(settings.api.rpm.is_none());
+        // AI 审阅并发/批量设置在旧配置下回退新默认值。
+        assert_eq!(settings.review_concurrency, 6);
+        assert_eq!(settings.review_batch_size, 20);
 
         // 旧版进度事件缺少新字段时也必须能反序列化。
         let payload: ProgressPayload = serde_json::from_value(serde_json::json!({
@@ -1413,6 +1443,50 @@ mod tests {
         assert!(payload.failed_batch_indices.is_empty());
         assert_eq!(payload.prompt_tokens, 0);
         assert_eq!(payload.completion_tokens, 0);
+    }
+
+    #[test]
+    fn review_settings_defaults_and_ranges_are_checked() {
+        let settings = Settings::default();
+        assert_eq!(settings.review_concurrency, 6);
+        assert_eq!(settings.review_batch_size, 20);
+        assert!(settings.validate().is_ok());
+
+        let mut settings = Settings::default();
+        for value in [1, 6, 32] {
+            settings.review_concurrency = value;
+            assert!(settings.validate().is_ok());
+        }
+        for value in [0, 33] {
+            settings.review_concurrency = value;
+            assert!(settings.validate().is_err());
+        }
+        settings.review_concurrency = 6;
+        for value in [5, 20, 200] {
+            settings.review_batch_size = value;
+            assert!(settings.validate().is_ok());
+        }
+        for value in [4, 201] {
+            settings.review_batch_size = value;
+            assert!(settings.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn start_ai_review_request_concurrency_is_optional() {
+        let legacy: StartAiReviewRequest = serde_json::from_value(serde_json::json!({
+            "cues": [],
+            "batch_size": 20
+        }))
+        .unwrap();
+        assert!(legacy.concurrency.is_none());
+
+        let explicit: StartAiReviewRequest = serde_json::from_value(serde_json::json!({
+            "cues": [],
+            "concurrency": 8
+        }))
+        .unwrap();
+        assert_eq!(explicit.concurrency, Some(8));
     }
 
     #[test]

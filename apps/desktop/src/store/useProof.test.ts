@@ -348,12 +348,36 @@ describe("useProof AI 审阅状态（3B-2b 预留）", () => {
     expect(ipc.startAiReview).toHaveBeenCalledWith({
       cues: CUES,
       batch_size: 10,
+      concurrency: 6,
       language: "en",
     });
     expect(useProof.getState().review).toMatchObject({
       reviewId: "review-1",
       totalBatches: 3,
       reviewing: true,
+    });
+  });
+
+  it("默认每批条数与并发请求数跟随设置", async () => {
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        review_concurrency: 9,
+        review_batch_size: 35,
+      },
+      loaded: true,
+    });
+    await openAbc();
+    vi.mocked(ipc.startAiReview).mockResolvedValue({
+      review_id: "review-settings",
+      total_batches: 1,
+    });
+
+    await useProof.getState().startReview();
+    expect(ipc.startAiReview).toHaveBeenCalledWith({
+      cues: CUES,
+      batch_size: 35,
+      concurrency: 9,
     });
   });
 
@@ -439,14 +463,15 @@ describe("useProof AI 审阅状态（3B-2b 预留）", () => {
     await useProof.getState().startReview({
       profileId: "p-review",
       modelOverride: "gpt-4o",
-      batchSize: 1,
+      batchSize: 5,
       language: "中文",
     });
     expect(ipc.startAiReview).toHaveBeenLastCalledWith({
       cues: CUES,
       profile_id: "p-review",
       model_override: "gpt-4o",
-      batch_size: 1,
+      batch_size: 5,
+      concurrency: 6,
       language: "中文",
     });
 
@@ -497,7 +522,8 @@ describe("useProof AI 审阅状态（3B-2b 预留）", () => {
       cues: CUES,
       profile_id: "p-review",
       model_override: "gpt-4o",
-      batch_size: 1,
+      batch_size: 5,
+      concurrency: 6,
       language: "中文",
       batch_indices: [1],
     });
@@ -778,37 +804,47 @@ describe("useProof 生命周期与数据安全回归", () => {
 
   it("重试失败批次锁定原始 batchSize 并为重试批次更新 baselineTexts", async () => {
     await openAbc();
+    // 扩充到 12 条字幕，使用每批 5 条得到 3 个批次（batch 1 = 第 6~10 条）。
+    useProof.setState({
+      cues: Array.from({ length: 12 }, (_, i) => ({
+        index: i + 1,
+        start_ms: i * 1_000,
+        end_ms: (i + 1) * 1_000,
+        text: `line ${i + 1}`,
+      })),
+    });
     vi.mocked(ipc.startAiReview)
-      .mockResolvedValueOnce({ review_id: "r-1", total_batches: 2 })
-      .mockResolvedValueOnce({ review_id: "r-2", total_batches: 2 });
+      .mockResolvedValueOnce({ review_id: "r-1", total_batches: 3 })
+      .mockResolvedValueOnce({ review_id: "r-2", total_batches: 3 });
 
-    await useProof.getState().startReview({ batchSize: 1 });
+    await useProof.getState().startReview({ batchSize: 5 });
     useProof.getState().applyReviewProgress(
-      progress({ review_id: "r-1", batch_index: 0, total_batches: 2 }),
+      progress({ review_id: "r-1", batch_index: 0, total_batches: 3 }),
     );
     useProof.getState().applyReviewProgress(
       progress({
         review_id: "r-1",
         batch_index: 1,
-        total_batches: 2,
+        total_batches: 3,
         error: "HTTP 500",
         done: true,
       }),
     );
 
-    // 重试前手动修改第 2 条字幕（属于 batch 1）。
-    useProof.getState().setCueText(2, "Hello wrld");
+    // 重试前手动修改第 7 条字幕（属于 batch 1）。
+    useProof.getState().setCueText(7, "Hello wrld");
 
-    // 即便传入不同的 batchSize，也必须锁定原始 batchSize=1。
+    // 即便传入不同的 batchSize，也必须锁定原始 batchSize=5。
     await useProof.getState().startReview({ batchIndices: [1], batchSize: 50 });
     expect(ipc.startAiReview).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        batch_size: 1,
+        batch_size: 5,
+        concurrency: 6,
         batch_indices: [1],
       }),
     );
-    expect(useProof.getState().review.baselineTexts?.[2]).toBe("Hello wrld");
-    expect(useProof.getState().review.baselineTexts?.[1]).toBe("teh cat");
+    expect(useProof.getState().review.baselineTexts?.[7]).toBe("Hello wrld");
+    expect(useProof.getState().review.baselineTexts?.[6]).toBe("line 6");
   });
 
   it("ASS 原文件禁止直接原位保存", async () => {

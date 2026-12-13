@@ -1,7 +1,11 @@
 import { create } from "zustand";
 
 import * as ipc from "../ipc/commands";
-import { validateRun } from "../lib/settings";
+import {
+  clampReviewBatchSize,
+  clampReviewConcurrency,
+  validateRun,
+} from "../lib/settings";
 import type {
   ApiSettings,
   Currency,
@@ -40,6 +44,8 @@ export const DEFAULT_SETTINGS: Settings = {
   auto_clean_frames: false,
   profiles: [],
   currency: "CNY",
+  review_concurrency: 6,
+  review_batch_size: 20,
 };
 
 interface SettingsState {
@@ -75,6 +81,10 @@ interface SettingsState {
   setActiveOcrProfileId: (id?: string) => void;
   /** AI 审阅默认档（当前仅持久化，供后续工作台复用）。 */
   setActiveReviewProfileId: (id?: string) => void;
+  /** AI 审阅并发请求数（1~32）。 */
+  setReviewConcurrency: (value: number) => void;
+  /** AI 审阅默认每批条数（5~200）。 */
+  setReviewBatchSize: (value: number) => void;
   resetRun: () => void;
 }
 
@@ -216,6 +226,8 @@ export const useSettings = create<SettingsState>((set, get) => {
           input_cost_per_million: validCost(base.input_cost_per_million),
           output_cost_per_million: validCost(base.output_cost_per_million),
           currency: normalizeCurrency(base.currency),
+          review_concurrency: clampReviewConcurrency(base.review_concurrency),
+          review_batch_size: clampReviewBatchSize(base.review_batch_size),
           profiles: normalizeProfiles(base.profiles),
           active_ocr_profile_id: active || undefined,
           active_review_profile_id: review || undefined,
@@ -402,6 +414,24 @@ export const useSettings = create<SettingsState>((set, get) => {
         settings: {
           ...s.settings,
           active_review_profile_id: id || undefined,
+        },
+      }));
+      scheduleSave();
+    },
+    setReviewConcurrency: (value) => {
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          review_concurrency: clampReviewConcurrency(value),
+        },
+      }));
+      scheduleSave();
+    },
+    setReviewBatchSize: (value) => {
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          review_batch_size: clampReviewBatchSize(value),
         },
       }));
       scheduleSave();

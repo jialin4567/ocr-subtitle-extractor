@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, RotateCcw, Sparkles, Square } from "lucide-react";
 
 import type { ReviewCategory, ReviewSuggestionDto } from "../../ipc/types";
@@ -10,6 +10,7 @@ import {
   isReviewSuggestionStale,
   type ReviewCategoryFilter,
 } from "../../lib/proof";
+import { clampReviewBatchSize } from "../../lib/settings";
 import { useProof } from "../../store/useProof";
 import { useSettings } from "../../store/useSettings";
 import { toast } from "../../store/useToast";
@@ -31,7 +32,7 @@ const DEFAULT_BATCH_SIZE = 20;
 function clampBatchSize(raw: string): number {
   const num = Number(raw);
   if (!Number.isFinite(num)) return DEFAULT_BATCH_SIZE;
-  return Math.min(200, Math.max(1, Math.trunc(num)));
+  return clampReviewBatchSize(num);
 }
 
 function SuggestionDiffBefore({
@@ -108,10 +109,20 @@ export function AiReviewPanel() {
 
   const [profileId, setProfileId] = useState<string>(defaultProfileId);
   const [modelOverride, setModelOverride] = useState<string>("");
-  const [batchSizeDraft, setBatchSizeDraft] = useState<string>(String(DEFAULT_BATCH_SIZE));
+  const [batchSizeDraft, setBatchSizeDraft] = useState<string>(() =>
+    String(clampReviewBatchSize(settings.review_batch_size)),
+  );
+  const batchSizeTouched = useRef(false);
   const [language, setLanguage] = useState<string>("");
   const [categoryFilter, setCategoryFilter] = useState<ReviewCategoryFilter>("all");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+
+  // 用户未手动改过每批条数时，跟随设置中的 AI 审阅默认值。
+  useEffect(() => {
+    if (!batchSizeTouched.current) {
+      setBatchSizeDraft(String(clampReviewBatchSize(settings.review_batch_size)));
+    }
+  }, [settings.review_batch_size]);
 
   useEffect(() => {
     setProfileId((current) => {
@@ -210,6 +221,7 @@ export function AiReviewPanel() {
 
   const handleStart = async () => {
     const batchSize = clampBatchSize(batchSizeDraft);
+    batchSizeTouched.current = true;
     setBatchSizeDraft(String(batchSize));
     await flushSave();
     await startReview({
@@ -224,6 +236,7 @@ export function AiReviewPanel() {
     if (failedBatches.length === 0) return;
     // 重试失败批次必须锁定原始 batchSize，保证批号与分批区间对应。
     const batchSize = review.lastOptions?.batchSize ?? clampBatchSize(batchSizeDraft);
+    batchSizeTouched.current = true;
     setBatchSizeDraft(String(batchSize));
     if (review.baselineTexts) {
       const hasEditedCueInRetry = failedBatches.some((batchIdx) => {
@@ -329,12 +342,15 @@ export function AiReviewPanel() {
             type="number"
             className={styles.batchInput}
             aria-label="每批条数"
-            min={1}
+            min={5}
             max={200}
             step={1}
             value={batchSizeDraft}
             disabled={review.reviewing}
-            onChange={(event) => setBatchSizeDraft(event.target.value)}
+            onChange={(event) => {
+              batchSizeTouched.current = true;
+              setBatchSizeDraft(event.target.value);
+            }}
             onBlur={() => setBatchSizeDraft(String(clampBatchSize(batchSizeDraft)))}
           />
         </label>

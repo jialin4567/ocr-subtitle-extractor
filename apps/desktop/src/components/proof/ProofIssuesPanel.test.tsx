@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../ipc/commands", () => ({
@@ -121,6 +121,35 @@ describe("ProofIssuesPanel 拼写检查", () => {
 });
 
 describe("ProofIssuesPanel AI 审阅完整交互", () => {
+  it("每批条数默认跟随设置，用户手动改过后不再被设置覆盖", async () => {
+    useSettings.setState({
+      settings: { ...DEFAULT_SETTINGS, review_batch_size: 42 },
+      loaded: false,
+    });
+    render(<ProofIssuesPanel onManageDictionaries={vi.fn()} />);
+    fireEvent.click(screen.getByRole("tab", { name: /AI 审阅/ }));
+
+    const input = screen.getByLabelText("每批条数") as HTMLInputElement;
+    expect(input.value).toBe("42");
+
+    act(() => {
+      useSettings.setState({
+        settings: { ...DEFAULT_SETTINGS, review_batch_size: 55 },
+        loaded: false,
+      });
+    });
+    await waitFor(() => expect(input.value).toBe("55"));
+
+    fireEvent.change(input, { target: { value: "15" } });
+    act(() => {
+      useSettings.setState({
+        settings: { ...DEFAULT_SETTINGS, review_batch_size: 80 },
+        loaded: false,
+      });
+    });
+    expect(input.value).toBe("15");
+  });
+
   it("控制栏默认选中 active_review_profile_id 并透传审阅参数，运行中展示停止按钮与进度", async () => {
     useSettings.setState({
       settings: {
@@ -154,6 +183,7 @@ describe("ProofIssuesPanel AI 审阅完整交互", () => {
         profile_id: "p-rev",
         model_override: "claude-sonnet",
         batch_size: 15,
+        concurrency: 6,
         language: "English",
       }),
     );

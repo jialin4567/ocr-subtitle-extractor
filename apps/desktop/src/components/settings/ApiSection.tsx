@@ -3,7 +3,7 @@ import { Copy, Eye, EyeOff } from "lucide-react";
 
 import { copyText } from "../../lib/clipboard";
 import { maskKey } from "../../lib/mask";
-import { formatExtraBody, firstMissingApiField, parseExtraBody, validateApi } from "../../lib/settings";
+import { formatExtraBody, firstMissingApiField, parseExtraBody, validateApi, validateReviewSettings } from "../../lib/settings";
 import { testConnection } from "../../ipc/commands";
 import type { Currency, IpcError } from "../../ipc/types";
 import { useProject } from "../../store/useProject";
@@ -46,6 +46,8 @@ export function ApiSection() {
   const removeProfile = useSettings((s) => s.removeProfile);
   const setActiveOcrProfileId = useSettings((s) => s.setActiveOcrProfileId);
   const setActiveReviewProfileId = useSettings((s) => s.setActiveReviewProfileId);
+  const setReviewConcurrency = useSettings((s) => s.setReviewConcurrency);
+  const setReviewBatchSize = useSettings((s) => s.setReviewBatchSize);
   const preview = useProject((s) => s.preview);
   const [showKey, setShowKey] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -88,6 +90,7 @@ export function ApiSection() {
   };
 
   const errors = validateApi(api);
+  const reviewErrors = validateReviewSettings(settings);
 
   const profileOptions = [
     {
@@ -229,6 +232,40 @@ export function ApiSection() {
             onChange={(event) => setActiveReviewProfileId(event.target.value || undefined)}
           />
         </div>
+        <Field
+          label="AI 审阅并发请求"
+          htmlFor="settings-review-concurrency"
+          hint="同时发起的审阅请求数量，范围 1~32，默认 6"
+          error={reviewErrors.review_concurrency}
+        >
+          <input
+            id="settings-review-concurrency"
+            className={styles.number}
+            type="number"
+            min={1}
+            max={32}
+            step={1}
+            value={settings.review_concurrency}
+            onChange={(event) => setReviewConcurrency(Number(event.target.value))}
+          />
+        </Field>
+        <Field
+          label="AI 审阅每批条数"
+          htmlFor="settings-review-batch-size"
+          hint="默认每次审阅的字幕条数，范围 5~200，默认 20"
+          error={reviewErrors.review_batch_size}
+        >
+          <input
+            id="settings-review-batch-size"
+            className={styles.number}
+            type="number"
+            min={5}
+            max={200}
+            step={1}
+            value={settings.review_batch_size}
+            onChange={(event) => setReviewBatchSize(Number(event.target.value))}
+          />
+        </Field>
         <p className={styles.note}>
           配置档保存独立的 API 与单价；切换档位会同步下方 API 与计价字段。
         </p>

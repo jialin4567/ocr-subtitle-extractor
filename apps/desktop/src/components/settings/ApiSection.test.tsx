@@ -176,6 +176,29 @@ describe("ApiSection 配置档与计价", () => {
     expect(useSettings.getState().settings.api.rpm).toBeUndefined();
   });
 
+  it("AI 审阅并发与每批条数写入设置并钳制范围", () => {
+    seed({
+      review_concurrency: 6,
+      review_batch_size: 20,
+    });
+    render(<ApiSection />);
+
+    const concurrency = screen.getByLabelText("AI 审阅并发请求");
+    const batchSize = screen.getByLabelText("AI 审阅每批条数");
+    expect(concurrency).toHaveValue(6);
+    expect(batchSize).toHaveValue(20);
+
+    fireEvent.change(concurrency, { target: { value: "12" } });
+    fireEvent.change(batchSize, { target: { value: "50" } });
+    expect(useSettings.getState().settings.review_concurrency).toBe(12);
+    expect(useSettings.getState().settings.review_batch_size).toBe(50);
+
+    fireEvent.change(concurrency, { target: { value: "99" } });
+    fireEvent.change(batchSize, { target: { value: "1" } });
+    expect(useSettings.getState().settings.review_concurrency).toBe(32);
+    expect(useSettings.getState().settings.review_batch_size).toBe(5);
+  });
+
   it("输入/输出单价与币种会同步到活跃配置档", () => {
     seed({ profiles: [profile({ id: "p1", name: "档位" })], active_ocr_profile_id: "p1" });
     render(<ApiSection />);

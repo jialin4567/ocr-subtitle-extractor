@@ -1,4 +1,62 @@
-import type { ApiSettings, RunSettings } from "../ipc/types";
+import type { ApiSettings, RunSettings, Settings } from "../ipc/types";
+
+/** AI 审阅并发请求数范围与默认值（与 Rust `Settings` 对齐）。 */
+export const REVIEW_CONCURRENCY_MIN = 1;
+export const REVIEW_CONCURRENCY_MAX = 32;
+export const REVIEW_CONCURRENCY_DEFAULT = 6;
+/** AI 审阅每批条数范围与默认值（与 Rust `Settings` 对齐）。 */
+export const REVIEW_BATCH_SIZE_MIN = 5;
+export const REVIEW_BATCH_SIZE_MAX = 200;
+export const REVIEW_BATCH_SIZE_DEFAULT = 20;
+
+export type ReviewSettingsErrors = Partial<
+  Record<"review_concurrency" | "review_batch_size", string>
+>;
+
+function clampInteger(value: number | undefined, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+
+export function clampReviewConcurrency(value?: number): number {
+  return clampInteger(
+    value,
+    REVIEW_CONCURRENCY_MIN,
+    REVIEW_CONCURRENCY_MAX,
+    REVIEW_CONCURRENCY_DEFAULT,
+  );
+}
+
+export function clampReviewBatchSize(value?: number): number {
+  return clampInteger(
+    value,
+    REVIEW_BATCH_SIZE_MIN,
+    REVIEW_BATCH_SIZE_MAX,
+    REVIEW_BATCH_SIZE_DEFAULT,
+  );
+}
+
+/** 与后端 `Settings::validate` 对齐的 AI 审阅设置即时校验。 */
+export function validateReviewSettings(
+  settings: Pick<Settings, "review_concurrency" | "review_batch_size">,
+): ReviewSettingsErrors {
+  const errors: ReviewSettingsErrors = {};
+  if (
+    !Number.isInteger(settings.review_concurrency) ||
+    settings.review_concurrency < REVIEW_CONCURRENCY_MIN ||
+    settings.review_concurrency > REVIEW_CONCURRENCY_MAX
+  ) {
+    errors.review_concurrency = "AI 审阅并发请求数应在 1~32";
+  }
+  if (
+    !Number.isInteger(settings.review_batch_size) ||
+    settings.review_batch_size < REVIEW_BATCH_SIZE_MIN ||
+    settings.review_batch_size > REVIEW_BATCH_SIZE_MAX
+  ) {
+    errors.review_batch_size = "AI 审阅每批条数应在 5~200";
+  }
+  return errors;
+}
 
 /** `en` 单语模式可指定的目标语言；值直接传给后端 Prompt（如“韩语”）。 */
 export const TARGET_LANGUAGES = [

@@ -8,6 +8,7 @@ import {
   TARGET_LANGUAGES,
   targetLanguageLabel,
   validateApi,
+  validateReviewSettings,
   validateRun,
 } from "./settings";
 
@@ -54,6 +55,24 @@ describe("设置即时校验", () => {
     expect(validateRun({ ...run, batch_size: 30 })).toEqual({});
     expect(validateApi({ ...api, concurrency: 1 })).toEqual({});
     expect(validateApi({ ...api, concurrency: 32 })).toEqual({});
+  });
+
+  it("AI 审阅并发与每批条数默认值、边界校验正确", () => {
+    expect(validateReviewSettings({ review_concurrency: 6, review_batch_size: 20 })).toEqual({});
+    expect(validateReviewSettings({ review_concurrency: 1, review_batch_size: 5 })).toEqual({});
+    expect(validateReviewSettings({ review_concurrency: 32, review_batch_size: 200 })).toEqual({});
+    expect(
+      validateReviewSettings({ review_concurrency: 0, review_batch_size: 4 }).review_concurrency,
+    ).toMatch(/1~32/);
+    expect(
+      validateReviewSettings({ review_concurrency: 0, review_batch_size: 4 }).review_batch_size,
+    ).toMatch(/5~200/);
+    expect(
+      validateReviewSettings({ review_concurrency: 33, review_batch_size: 201 }),
+    ).toEqual({
+      review_concurrency: expect.stringMatching(/1~32/),
+      review_batch_size: expect.stringMatching(/5~200/),
+    });
   });
 
   it("缺失字段按 Base URL → 模型 → Key 的顺序返回", () => {

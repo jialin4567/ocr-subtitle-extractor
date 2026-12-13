@@ -153,6 +153,10 @@ export interface Settings {
   output_cost_per_million?: number;
   /** 当前 OCR 档位的计价币种。 */
   currency: Currency;
+  /** AI 审阅独立并发请求数（1~32，默认 6）。 */
+  review_concurrency: number;
+  /** AI 审阅默认每批条数（5~200，默认 20）。 */
+  review_batch_size: number;
 }
 
 export type TaskStatus =
@@ -529,6 +533,8 @@ export interface StartAiReviewRequest {
   profile_id?: string;
   model_override?: string;
   batch_size?: number;
+  /** 本次审阅并发请求数；缺省使用设置中的 `review_concurrency`。 */
+  concurrency?: number;
   language?: string;
   /** 仅重试指定批次（0-based）；缺省审阅全部批次。 */
   batch_indices?: number[];
