@@ -1266,6 +1266,14 @@ mod tests {
     #[test]
     fn builtin_sample_is_jpeg() {
         assert!(BUILTIN_SAMPLE_JPEG.starts_with(&[0xFF, 0xD8]));
+        // 测试连接样图必须满足 VLM 最小宽高（千问/豆包要求 > 10px）。
+        let img = image::load_from_memory(BUILTIN_SAMPLE_JPEG).expect("内置样图应可解码");
+        assert!(
+            img.width() >= 32 && img.height() >= 32,
+            "内置样图尺寸过小：{}x{}",
+            img.width(),
+            img.height()
+        );
     }
 
     #[test]

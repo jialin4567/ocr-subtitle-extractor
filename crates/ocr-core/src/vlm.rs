@@ -884,9 +884,11 @@ impl VlmClient {
     /// 冒烟：发一次真实请求并返回原文/解析结果/token 统计。
     pub async fn smoke(&self, jpeg: &[u8], n: usize, mode: OcrMode) -> Result<SmokeResult> {
         use std::sync::atomic::Ordering;
+        // 测试连接可能传入内置样图或很小的预览图，统一补边到模型最小尺寸。
+        let jpeg = stitch::ensure_min_bounds(jpeg)?;
         let mut use_json = self.api.json_object && self.json_object.load(Ordering::SeqCst);
         let mut suppress_thinking = self.suppress_thinking.load(Ordering::SeqCst);
-        let mut body = self.make_body(jpeg, n, mode, use_json, suppress_thinking);
+        let mut body = self.make_body(&jpeg, n, mode, use_json, suppress_thinking);
         let started = Instant::now();
         let mut requests = 0u32;
         let mut rate_attempt = 0u32;
@@ -934,13 +936,13 @@ impl VlmClient {
                     {
                         suppress_thinking = true;
                         self.suppress_thinking.store(true, Ordering::SeqCst);
-                        body = self.make_body(jpeg, n, mode, use_json, suppress_thinking);
+                        body = self.make_body(&jpeg, n, mode, use_json, suppress_thinking);
                         continue;
                     }
                     if use_json {
                         use_json = false;
                         self.json_object.store(false, Ordering::SeqCst);
-                        body = self.make_body(jpeg, n, mode, false, suppress_thinking);
+                        body = self.make_body(&jpeg, n, mode, false, suppress_thinking);
                         continue;
                     }
                     return Err(OcrError::Api(http_error_message(status.as_u16(), &raw)));

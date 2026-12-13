@@ -5,6 +5,12 @@ use image::{Rgb, RgbImage};
 use crate::error::{OcrError, Result};
 use crate::types::FrameEntry;
 
+/// VLM 对输入图像的最小边长。
+///
+/// 千问/豆包等模型要求宽高大于 10px，部分实现要求至少 28px；统一按 32px 兜底，
+/// 避免单点 PGS、极窄/极矮 ROI 或测试连接图触发 `invalid_parameter_error`。
+pub const MIN_VLM_SIDE: u32 = 32;
+
 /// 拼图参数：每批 15~20 行（默认 18），总宽默认 1280，左侧编号 + 4px 分隔线。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StitchConfig {
@@ -299,10 +305,38 @@ pub fn render_single_jpeg(jpeg: &[u8], cfg: &StitchConfig) -> Result<SpriteInfo>
     render_scaled(&[scaled], cfg)
 }
 
+/// 若 JPEG 宽或高小于 [`MIN_VLM_SIDE`]，在右下角补黑边到最小边长（不拉伸内容）。
+///
+/// 供 `smoke` 等直接发送外部 JPEG 的入口兜底；拼图/预览路径在 `render_scaled`
+/// 内已保证尺寸。尺寸已达标时原样返回，避免重复编码。
+pub fn ensure_min_bounds(jpeg: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(jpeg)
+        .map_err(|e| OcrError::Media(format!("读取 VLM 输入图失败：{e}")))?
+        .to_rgb8();
+    if img.width() >= MIN_VLM_SIDE && img.height() >= MIN_VLM_SIDE {
+        return Ok(jpeg.to_vec());
+    }
+    let canvas_w = img.width().max(MIN_VLM_SIDE);
+    let canvas_h = img.height().max(MIN_VLM_SIDE);
+    let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, Rgb([0, 0, 0]));
+    image::imageops::replace(&mut canvas, &img, 0, 0);
+
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92);
+    encoder
+        .encode_image(&canvas)
+        .map_err(|e| OcrError::Media(format!("VLM 输入图补边编码失败：{e}")))?;
+    Ok(out)
+}
+
 fn render_scaled(scaled: &[RgbImage], cfg: &StitchConfig) -> Result<SpriteInfo> {
     let sep_total = cfg.separator_px * (scaled.len().saturating_sub(1)) as u32;
     let total_h: u32 = scaled.iter().map(|i| i.height()).sum::<u32>() + sep_total;
-    let mut canvas = RgbImage::from_pixel(cfg.width, total_h.max(1), Rgb([0, 0, 0]));
+    // 极窄/极矮 ROI 或单点 PGS 图形缩放后可能只剩几像素；右下补黑边到最小边长，
+    // 不拉伸内容，也不改变已有布局坐标。
+    let out_w = cfg.width.max(MIN_VLM_SIDE);
+    let out_h = total_h.max(1).max(MIN_VLM_SIDE);
+    let mut canvas = RgbImage::from_pixel(out_w, out_h, Rgb([0, 0, 0]));
 
     let sep_color = Rgb([255, 215, 0]);
     let mut y = 0u32;
@@ -469,6 +503,46 @@ mod tests {
             .count();
         assert!(white > 10, "编号点阵像素过少：{white}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extreme_aspect_ratio_is_padded_to_vlm_min() {
+        let dir = temp_dir("vlm-min");
+        // 4000x1 的极扁行缩放到内容宽后高度只有 2px，必须补边到 MIN_VLM_SIDE。
+        let rows = vec![write_row_image(&dir, "wide.png", 4000, 1, 0)];
+        let cfg = StitchConfig {
+            width: 256,
+            label_width: 64,
+            separator_px: 4,
+            batch_size: 1,
+            jpeg_quality: 85,
+        };
+        let info = render_sprite(&rows, &cfg).unwrap();
+        assert!(info.width >= MIN_VLM_SIDE);
+        assert_eq!(info.height, MIN_VLM_SIDE);
+        let img = image::load_from_memory(&info.jpeg).unwrap().to_rgb8();
+        assert!(img.width() >= MIN_VLM_SIDE && img.height() >= MIN_VLM_SIDE);
+        assert_eq!(img.width(), 256, "补边不应改变原有宽度");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_min_bounds_pads_tiny_jpeg_and_keeps_large_one() {
+        let tiny = RgbImage::from_pixel(8, 8, Rgb([255, 255, 255]));
+        let mut tiny_jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut tiny_jpeg, 90)
+            .encode_image(&tiny)
+            .unwrap();
+        let padded = ensure_min_bounds(&tiny_jpeg).unwrap();
+        let img = image::load_from_memory(&padded).unwrap();
+        assert!(img.width() >= MIN_VLM_SIDE && img.height() >= MIN_VLM_SIDE);
+
+        let large = RgbImage::from_pixel(64, 64, Rgb([0, 0, 0]));
+        let mut large_jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut large_jpeg, 90)
+            .encode_image(&large)
+            .unwrap();
+        assert_eq!(ensure_min_bounds(&large_jpeg).unwrap(), large_jpeg);
     }
 
     #[test]
