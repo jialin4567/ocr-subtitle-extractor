@@ -392,4 +392,75 @@ describe("App 区域设置栏与预估成本", () => {
     // 开始提取按钮仍在成本药丸右侧，二者同处顶部工具栏。
     expect(screen.getByRole("button", { name: /开始提取/ })).toBeInTheDocument();
   });
+
+  it("无队列任务但已手动导入字幕时仍显示字幕对照与字号控件，并叠加当前字幕", () => {
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 1_200 },
+      timeMs: 1_200,
+    });
+    useProof.setState({
+      docGen: 1,
+      filePath: "/subs/manual.srt",
+      videoPath: "/videos/ep1.mkv",
+      cues: [{ index: 1, start_ms: 1_000, end_ms: 2_000, text: "手动导入第一句" }],
+      comparisonEnabled: false,
+    });
+
+    render(<App />);
+
+    // 队列为空时也必须提供「字幕对照」开关与字号调节。
+    const toggle = screen.getByRole("switch", { name: "字幕对照" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByText("20px")).toBeInTheDocument();
+    expect(screen.queryByRole("note", { name: "字幕对照" })).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    const overlay = screen.getByRole("note", { name: "字幕对照" });
+    expect(overlay).toHaveTextContent("手动导入第一句");
+
+    // 调整字号立即作用于画面叠加层。
+    fireEvent.click(screen.getByRole("button", { name: "增大预览字幕字号" }));
+    expect(screen.getByText("22px")).toBeInTheDocument();
+    expect(screen.getByRole("note", { name: "字幕对照" })).toHaveStyle({
+      fontSize: "22px",
+    });
+  });
+
+  it("手动导入字幕绑定到当前视频；切换到其他视频后不再叠加", () => {
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 1_200 },
+      timeMs: 1_200,
+    });
+    useProof.setState({
+      docGen: 1,
+      filePath: "/subs/manual.srt",
+      videoPath: "/videos/ep1.mkv",
+      cues: [{ index: 1, start_ms: 1_000, end_ms: 2_000, text: "手动导入第一句" }],
+      comparisonEnabled: true,
+    });
+
+    render(<App />);
+    expect(screen.getByRole("switch", { name: "字幕对照" })).toBeInTheDocument();
+    expect(screen.getByRole("note", { name: "字幕对照" })).toHaveTextContent(
+      "手动导入第一句",
+    );
+
+    // 绑定视频被切走：隐藏开关与叠加，避免把 ep1 的字幕盖到 ep2 画面上。
+    act(() => {
+      useProject.setState({
+        videos: [
+          video,
+          {
+            ...video,
+            path: "/videos/ep2.mkv",
+          },
+        ],
+        video: { ...video, path: "/videos/ep2.mkv" },
+      });
+    });
+
+    expect(screen.queryByRole("switch", { name: "字幕对照" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("note", { name: "字幕对照" })).not.toBeInTheDocument();
+  });
 });

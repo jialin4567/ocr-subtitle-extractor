@@ -124,6 +124,7 @@ export default function App() {
   const [rightTab, setRightTab] = useState<QueuePanelTab>("queue");
   const openProofFile = useProof((s) => s.openFile);
   const proofFilePath = useProof((s) => s.filePath);
+  const proofVideoPath = useProof((s) => s.videoPath);
   const proofCues = useProof((s) => s.cues);
   const proofViewerIndex = useProof((s) => s.viewerIndex);
   const comparisonEnabled = useProof((s) => s.comparisonEnabled);
@@ -144,7 +145,10 @@ export default function App() {
         toast.error("该任务还没有导出的字幕");
         return false;
       }
-      const ok = await openProofFile(task.srt_path, openOptions);
+      const ok = await openProofFile(task.srt_path, {
+        ...openOptions,
+        videoPath: task.path,
+      });
       if (!ok) {
         const latest = useProof.getState();
         const guard = openOptions?.onlyIfUnchanged;
@@ -429,19 +433,22 @@ export default function App() {
       (cue) => timeMs >= cue.start_ms && timeMs <= cue.end_ms,
     );
   }, [proofCues, proofViewerIndex, timeMs]);
-  // 只有当前预览视频对应任务的字幕已载入时才叠加，避免把别的视频字幕盖到画面上。
-  const comparisonAvailable = useMemo(
-    () =>
-      proofCues.length > 0 &&
-      Boolean(
-        video &&
-          proofFilePath &&
-          queueTasks.some(
-            (task) => task.path === video.path && task.srt_path === proofFilePath,
-          ),
-      ),
-    [proofCues.length, video, proofFilePath, queueTasks],
-  );
+  // 画面字幕对照：只要当前预览视频已有对应字幕即可叠加。
+  // 优先使用字幕文档记录的绑定视频；旧文档/先导入字幕后导入视频时，
+  // 再按任务关系推断：能匹配当前视频的任务即可用，完全不属于任何任务的
+  // 手动导入字幕也视为属于当前视频。
+  const comparisonAvailable = useMemo(() => {
+    if (proofCues.length === 0 || !video) return false;
+    if (proofVideoPath !== undefined) return proofVideoPath === video.path;
+    const matchingTask = queueTasks.some(
+      (task) => task.path === video.path && task.srt_path === proofFilePath,
+    );
+    if (matchingTask) return true;
+    const belongsToOtherTask = queueTasks.some(
+      (task) => task.srt_path === proofFilePath && task.path !== video.path,
+    );
+    return !belongsToOtherTask;
+  }, [proofCues.length, proofVideoPath, video, proofFilePath, queueTasks]);
   const comparisonText =
     comparisonAvailable && comparisonCue ? stripAssTags(comparisonCue.text) : "";
 

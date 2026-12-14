@@ -83,6 +83,20 @@ describe("useProof 打开与编辑", () => {
     expect(state.opening).toBe(false);
   });
 
+  it("记录字幕文档绑定的预览视频路径，关闭文档后清空", async () => {
+    vi.mocked(ipc.loadSubtitleFile).mockResolvedValue({
+      path: "/subs/a.srt",
+      cues: CUES,
+    });
+    await useProof
+      .getState()
+      .openFile("/subs/a.srt", { videoPath: "/videos/ep1.mkv" });
+    expect(useProof.getState().videoPath).toBe("/videos/ep1.mkv");
+
+    useProof.getState().closeFile();
+    expect(useProof.getState().videoPath).toBeUndefined();
+  });
+
   it("有识别结果时默认开启画面字幕对照，关闭文档后重置", async () => {
     await openAbc();
     expect(useProof.getState().comparisonEnabled).toBe(true);

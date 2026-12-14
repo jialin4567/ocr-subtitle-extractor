@@ -109,6 +109,8 @@ export interface OpenFileOptions {
     docGen: number;
     revision: number;
   };
+  /** 该字幕对应的预览视频路径；手动导入或任务自动载入时用于限定画面叠加范围。 */
+  videoPath?: string;
 }
 
 export interface StartReviewOptions {
@@ -135,6 +137,12 @@ export interface InsertCueOptions {
 interface ProofState {
   /** 当前打开的字幕文件；未打开时为 undefined。 */
   filePath?: string;
+  /**
+   * 当前字幕文档绑定的预览视频路径。
+   * 任务自动载入时取任务视频；手动导入字幕时取导入瞬间的预览视频。
+   * 未记录绑定（如先导入字幕后导入视频）时由 `App` 按任务/当前视频推断。
+   */
+  videoPath?: string;
   cues: SubtitleCueDto[];
   dirty: boolean;
   opening: boolean;
@@ -234,6 +242,7 @@ interface ProofState {
 function initialDocState() {
   return {
     filePath: undefined,
+    videoPath: undefined,
     cues: [] as SubtitleCueDto[],
     dirty: false,
     inlineEditing: false,
@@ -465,6 +474,7 @@ export const useProof = create<ProofState>((set, get) => {
           spellReqGen: current.spellReqGen + 1,
           reviewReqGen: current.reviewReqGen + 1,
           filePath: result.path,
+          videoPath: options?.videoPath,
           cues: result.cues,
           opening: false,
           saving: false,

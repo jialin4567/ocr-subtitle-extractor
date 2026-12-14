@@ -164,7 +164,9 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
     async (path: string) => {
       // 替换文档前先关闭草稿，避免旧草稿的 index 命中新文件的同号字幕条。
       cueTableRef.current?.closeDrafts();
-      const ok = await openFile(path);
+      const ok = await openFile(path, {
+        videoPath: useProject.getState().video?.path,
+      });
       if (ok) toast.success("已加载字幕文件", baseFileName(path));
       else toast.error("打开字幕失败", errorOf());
       return ok;
