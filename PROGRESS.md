@@ -1,6 +1,46 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-13
+> 更新时间：2026-12-14 12:50（当前最新状态；工作区未提交）
+
+## 2026-12-14 工作日志（当前状态）
+
+### 1. 工作区状态
+- 基线提交：`3875d87 fix(dedup): 修复短字幕与末尾字幕漏检，新增 Windows 绿色便携版并发布 v1.0.1`
+- 当前相对基线共 **53 个已修改文件 + 7 个新增未跟踪文件**，`git diff --stat` 合计 **4669 insertions / 199 deletions**（未含新增文件）。
+- 分支 `main`；今日改动已按层次拆分提交，版本号已升版至 `1.0.2`，准备发布 `v1.0.2`。
+- 重启原因记录：虚拟机内存因多项目并发 Rust 编译耗尽，残留 `cargo` / `rustc` / `clippy` 进程已优雅终止；工作区修改完整保留。
+
+### 2. 今日已完成事项（均在工作区，尚未 `git commit`）
+当前工作区相对 `3875d87 (v1.0.1)` 共 **53 个修改文件 + 7 个新增文件**（`git diff --stat` 为 `+4669 / -199`，未含新增文件）：
+1. **修复 PGS 字幕 OCR 时间轴错位与串行 Bug**（已完成代码与单测）
+   - 涉及：`crates/ocr-core/src/{pgs.rs, stitch.rs, vlm.rs, prompt.rs, pipeline.rs, srt.rs}`
+2. **预览画面字幕对照字号调节与持久化**（已完成代码与单测）
+   - 涉及：`apps/desktop/src-tauri/src/{config_store.rs, dto.rs, commands.rs}`、`apps/desktop/src/components/preview/{PreviewCanvas, PreviewOcrBar}.*`、`apps/desktop/src/{lib/settings.ts, store/useSettings.ts, ipc/types.ts, App.tsx}`
+3. **完善字幕编辑：新增、删除、时间轴修改与自定义右键菜单**（已完成代码与前端单测）
+   - 涉及：新增 `apps/desktop/src/components/ui/ContextMenu.{tsx,module.css}`，更新 `CueTable.*`、`ResultsPanel.*`、`ProofWorkbench.*`、`QueuePanel.tsx`、`lib/proof.*`、`store/useProof.*`
+
+4. **框选区字幕首尾包装 `SubtitleWrap` 全链路完成（Part A + Part B + Part C）**
+   - **Part A（core + CLI）已完成**：`crates/ocr-core/src/{types.rs, config.rs, lib.rs, srt.rs, pipeline.rs}`、`crates/ocr-core/tests/pipeline_e2e.rs`、`crates/ocr-cli/src/{cli.rs, main.rs}`；新增 `--primary-prefix/--primary-suffix/--secondary-prefix/--secondary-suffix`，包装在 `{\anN}` 注入前执行，双框区分别取各自包装。
+   - **Part B（`apps/desktop/src-tauri`）已完成**：`dto.rs` 增加 `primary_wrap` / `secondary_wrap`（`#[serde(default)]` 向后兼容，试识别请求兼容 `wrap` 别名）、`runner.rs::cfg_from_task` 透传、`commands.rs` 在任务入队与 `preview_ocr_frame` 中同步应用包装、`state.rs` 同步。
+   - **Part C（桌面端前端 UI、IPC/Store 接线与单测）已完成**：新增 `components/preview/SubtitleWrapPicker.{tsx,module.css,test.tsx}` 与 `lib/subtitleWrap.ts`；`RegionSettingsBar` 为「框1/框2」接入预设（无 / () / （） / [] / 【】 / 「」）与自定义前后缀，按钮回显当前预设；`ipc/types.ts`、`store/useProject.ts`、`store/useQueue.ts`、`App.tsx` 打通状态与透传；配套 `useProject.test.ts`、`useQueue.test.ts`、`RegionSettingsBar.test.tsx` 等用例。
+
+### 3. 今日 clippy 修复项
+- `crates/ocr-core/src/pgs.rs`：修复 2 处 clippy 告警。
+- `crates/ocr-cli/src/cli.rs`：`Command::Run(RunArgs)` 改为 `Command::Run(Box<RunArgs>)`，规避 `clippy::large_enum_variant`。
+- `apps/desktop/src-tauri/src/config_store.rs`：测试构造改用 struct update 语法（`..Settings::default()`）。
+- 整仓 `cargo clippy --workspace --all-targets -- -D warnings` 已全绿。
+
+### 4. 最新测试与构建基线（2026-12-14 实测）
+- **Rust**：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` **252 passed / 0 failed**（含审查修复新增的单帧试识别双语包装单测）。
+- **前端**：`npm test` **37 个测试文件 / 305 passed**；`npm run build`（`tsc --noEmit && vite build`）通过。
+
+### 5. 待办收尾项
+1. **手工验收**：真实视频跑一遍主/副框首尾包装、PGS 淡入淡出过滤与 50ms 同文合并、结果/校对表格行内编辑与右键菜单、预览字号 +/-。
+2. **按主题拆分 git commit**（建议顺序：核心 OCR 健壮性 → SubtitleWrap 全链路 → 前端行内编辑与右键菜单 → 预览字号设置 → 工作日志/进度）。
+3. **已升版并准备发布 `v1.0.2`**（`Cargo.toml` / `Cargo.lock` / `package.json` / `package-lock.json` / `tauri.conf.json` 统一为 `1.0.2`，随后提交发版并推送 tag）。
+4. 提交前再跑一次全量 `fmt` / `clippy` / `test` / `npm run build`，确认基线不回退。
+
+---
 
 ## v1.0.1 更新记录（2026-12-13）
 
@@ -71,13 +111,13 @@
 
 ---
 
-## 当前全量测试基线（2026-12-13 实测）
+## 当前全量测试基线（2026-12-14 实测）
 
-- **Rust 工作区（`cargo test --workspace`）**：**221** 项测试全部通过（0 failed / 0 ignored）
+- **Rust 工作区（`cargo test --workspace`）**：**252** 项测试全部通过（0 failed / 0 ignored）
   - `ocr-cli` 集成测试（`cli_e2e`）：2 通过
-  - `ocr-core` 单元测试：129 通过
+  - `ocr-core` 单元测试：157 通过
   - `ocr-core` 集成测试（`ffmpeg_media`）：4 通过
   - `ocr-core` 集成测试（`pipeline_e2e`）：5 通过
-  - `ocr-desktop` 单元测试：81 通过
-- **前端工作区（`npm --prefix apps/desktop test`）**：**36** 个测试文件 / **253** 项测试全部通过（`tsc --noEmit && vite build` 构建通过）
+  - `ocr-desktop` 单元测试：84 通过
+- **前端工作区（`npm --prefix apps/desktop test`）**：**37** 个测试文件 / **305** 项测试全部通过（`tsc --noEmit && vite build` 构建通过）
 - **代码格式与静态检查**：`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 全部通过
