@@ -1,8 +1,18 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-14 12:50（当前最新状态；工作区未提交）
+> 更新时间：2026-12-14（v1.0.3 热修已发版；自动框选方案已定稿）
 
-## 2026-12-14 工作日志（当前状态）
+## 版本状态（最新）
+
+- **`v1.0.3` 热修**：
+  - **VLM 高频误拆批**：移除「相邻重复文本 / 多行 / 中英混排」触发二分拆批的误判，仅非法 JSON、ID 缺失/重复/越界、缺 `content` 等结构性错误才拆批；`BatchOutcome` / `PipelineReport` 新增 `splits` / `retries`，批次日志区分「拆批 N 次」与「重试 N 次」。
+  - **导入视频 + 手动加载已有 SRT 无法显示字幕对照与字号调节**：字幕文档新增绑定的 `videoPath`，任务自动载入与手动导入均记录，画面叠加按绑定视频判定，兼容旧文档的任务关系推断。
+  - **最新基线**：Rust `cargo test --workspace` **253 passed**；前端 `npm test` **37 个测试文件 / 308 passed**（`npm run build` 通过）。
+- **`v1.0.2` 已提交并推送发版**：发布提交 `0749f65 chore(release): v1.0.2`，标签 `v1.0.2`。
+- `v1.0.2` 包含：核心 OCR 健壮性增强（拼图/VLM 拆批/PGS 过滤）、SubtitleWrap 全链路（core/CLI/桌面端）、校对与结果行内编辑 + 右键菜单、预览「字幕对照」字号持久化。
+- 后续规划见文末「后续规划 / 待办」；下方 2026-12-14 章节记录的是发版前的开发过程与当时基线。
+
+## 2026-12-14 工作日志（发版前过程记录）
 
 ### 1. 工作区状态
 - 基线提交：`3875d87 fix(dedup): 修复短字幕与末尾字幕漏检，新增 Windows 绿色便携版并发布 v1.0.1`
@@ -35,10 +45,13 @@
 - **前端**：`npm test` **37 个测试文件 / 305 passed**；`npm run build`（`tsc --noEmit && vite build`）通过。
 
 ### 5. 待办收尾项
+
+> 状态（发版后回填）：第 2、3 项已完成——改动已按主题拆分提交，`v1.0.2` 已发布（`0749f65` / tag `v1.0.2`）。第 1 项手工验收与第 4 项回归仍建议在实际使用中持续确认。
+
 1. **手工验收**：真实视频跑一遍主/副框首尾包装、PGS 淡入淡出过滤与 50ms 同文合并、结果/校对表格行内编辑与右键菜单、预览字号 +/-。
-2. **按主题拆分 git commit**（建议顺序：核心 OCR 健壮性 → SubtitleWrap 全链路 → 前端行内编辑与右键菜单 → 预览字号设置 → 工作日志/进度）。
-3. **已升版并准备发布 `v1.0.2`**（`Cargo.toml` / `Cargo.lock` / `package.json` / `package-lock.json` / `tauri.conf.json` 统一为 `1.0.2`，随后提交发版并推送 tag）。
-4. 提交前再跑一次全量 `fmt` / `clippy` / `test` / `npm run build`，确认基线不回退。
+2. ~~**按主题拆分 git commit**~~（已完成：核心 OCR 健壮性 → SubtitleWrap 全链路 → 前端行内编辑与右键菜单 → 预览字号设置 → 工作日志/进度）。
+3. ~~**升版并发布 `v1.0.2`**~~（已完成：`Cargo.toml` / `Cargo.lock` / `package.json` / `package-lock.json` / `tauri.conf.json` 统一为 `1.0.2`，提交 `0749f65`，tag `v1.0.2` 已推送）。
+4. 后续若再改源码，提交前重跑全量 `fmt` / `clippy` / `test` / `npm run build`，确认基线不回退。
 
 ---
 
@@ -121,3 +134,18 @@
   - `ocr-desktop` 单元测试：84 通过
 - **前端工作区（`npm --prefix apps/desktop test`）**：**37** 个测试文件 / **305** 项测试全部通过（`tsc --noEmit && vite build` 构建通过）
 - **代码格式与静态检查**：`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 全部通过
+
+---
+
+## 后续规划 / 待办
+
+### 1. 自动框选（Auto-ROI）
+
+- **状态**：**方案已定稿，待 Spike 0 验证**
+- **设计文档**：[docs/plans/auto-roi-design.md](docs/plans/auto-roi-design.md)
+- **一句话目标**：本地全帧文本检测 + `(cx, cy, h)` 字幕行空间聚类，一键自动填入主/副 ROI，并在预览区叠加可解释的检测框（命中高亮、杂字白框），保留 8 点手动微调。
+- **关键约束**：
+  - `ocr-core` 定义平台无关 `TextDetector`；macOS 走 Apple Vision（0 MB），Windows/Linux 用 PaddleOCR `det` ONNX（约 2.3–4.5 MB，仅检测）。
+  - Windows/Linux 推理引擎先实测 `tract-onnx` 与 `ort` 的算子兼容性与数值对齐，任一不达标即定案 `ort`。
+  - 7 项前置校验：多语言 det 模型横评、推理数值对齐、macOS Vision API 对照、跨平台框尺寸容差、静止台标 MAD 过滤、自适应两阶段抽样、双字幕带合并/拆分规则。
+- **下一步**：执行阶段 0（Spike 0），产出引擎/模型/macOS 接口结论后再进入阶段 1 正式实现。
