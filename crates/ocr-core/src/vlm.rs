@@ -196,104 +196,6 @@ pub fn parse_ocr_response(raw: &str, expected_n: usize) -> Result<OcrResponse> {
     Ok(resp)
 }
 
-fn normalize_for_dup_check(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-#[inline]
-fn is_cjk_ideograph(c: char) -> bool {
-    matches!(
-        c,
-        '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
-    )
-}
-
-#[inline]
-fn is_kana(c: char) -> bool {
-    matches!(c, '\u{3040}'..='\u{30FF}')
-}
-
-#[inline]
-fn is_hangul(c: char) -> bool {
-    matches!(c, '\u{AC00}'..='\u{D7AF}')
-}
-
-fn has_mixed_script_in_zh(zh: &str) -> bool {
-    let lines: Vec<&str> = zh
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.len() < 2 {
-        return false;
-    }
-    let has_cjk = zh.chars().any(is_cjk_ideograph);
-    if !has_cjk {
-        return false;
-    }
-    if zh.chars().any(is_hangul) {
-        return true;
-    }
-    let has_cjk_only_line = lines
-        .iter()
-        .any(|l| l.chars().any(is_cjk_ideograph) && !l.chars().any(is_kana));
-    let has_kana_line = lines.iter().any(|l| l.chars().any(is_kana));
-    if has_cjk_only_line && has_kana_line {
-        return true;
-    }
-    let has_cjk_line = lines.iter().any(|l| l.chars().any(is_cjk_ideograph));
-    let has_pure_latin_line = lines.iter().any(|l| {
-        l.chars().any(|c| c.is_ascii_alphabetic())
-            && !l.chars().any(is_cjk_ideograph)
-            && !l.chars().any(is_kana)
-            && !l.chars().any(is_hangul)
-    });
-    has_cjk_line && has_pure_latin_line
-}
-
-/// 语义级防串行/错位检测（输入须已按 `id` 升序排列且条目数 `> 1`）。
-///
-/// 命中任一可疑特征即返回原因，供外层触发二分拆批重识；拆至单帧时跳过此检测以避免死循环。
-pub fn detect_suspicious_batch(items: &[SubtitleItem], mode: OcrMode) -> Option<String> {
-    if items.len() <= 1 {
-        return None;
-    }
-    for window in items.windows(2) {
-        let zh_a = normalize_for_dup_check(&window[0].zh);
-        let en_a = normalize_for_dup_check(&window[0].en);
-        let zh_b = normalize_for_dup_check(&window[1].zh);
-        let en_b = normalize_for_dup_check(&window[1].en);
-        if (!zh_a.is_empty() || !en_a.is_empty()) && zh_a == zh_b && en_a == en_b {
-            return Some(format!(
-                "相邻条目 #{} 与 #{} 文本完全重复，疑似串行错位",
-                window[0].id, window[1].id
-            ));
-        }
-    }
-    if matches!(mode, OcrMode::Auto | OcrMode::Bilingual) {
-        for item in items {
-            let zh_lines = item.zh.lines().filter(|l| !l.trim().is_empty()).count();
-            let en_lines = item.en.lines().filter(|l| !l.trim().is_empty()).count();
-            if zh_lines >= 3 || en_lines >= 3 {
-                return Some(format!(
-                    "条目 #{} 出现异常多行吸收（zh={} 行, en={} 行）",
-                    item.id, zh_lines, en_lines
-                ));
-            }
-            if item.en.trim().is_empty()
-                && item.zh.contains('\n')
-                && has_mixed_script_in_zh(&item.zh)
-            {
-                return Some(format!(
-                    "条目 #{} 疑似语种混槽污染（en 为空但 zh 含多语种换行）",
-                    item.id
-                ));
-            }
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // 重试配置
 // ---------------------------------------------------------------------------
@@ -492,7 +394,12 @@ pub struct BatchOutcome {
     pub segments: Vec<RecognizedSegment>,
     pub failures: Vec<FailedRow>,
     pub usage: Usage,
+    /// 本批实际发出的 HTTP 请求总数（含重试与二分拆批后的子请求）。
     pub requests: u32,
+    /// 因解析 / ID 集合等结构性错误触发的二分拆批次数。
+    pub splits: u32,
+    /// 网络错误 / 429 / 5xx 触发的重试次数（不含拆批与协议降级重试）。
+    pub retries: u32,
     pub latency: Duration,
     /// 本批出现模型返回格式错误（解析失败，触发拆图或单帧失败）的次数。
     pub parse_failures: u32,
@@ -570,7 +477,12 @@ pub struct RecognizeReport {
     pub segments: Vec<RecognizedSegment>,
     pub failures: Vec<FailedRow>,
     pub usage: Usage,
+    /// 全部批次累计 HTTP 请求数。
     pub requests: u32,
+    /// 全部批次累计二分拆批次数。
+    pub splits: u32,
+    /// 全部批次累计网络 / 429 / 5xx 重试次数。
+    pub retries: u32,
     pub latency: Duration,
     pub batches_total: usize,
     /// 整批失败（429/网络耗尽）的批次与原因，不阻塞其余批次。
@@ -694,6 +606,8 @@ impl VlmClient {
                     report.failures.extend(outcome.failures);
                     report.usage.merge(outcome.usage);
                     report.requests += outcome.requests;
+                    report.splits += outcome.splits;
+                    report.retries += outcome.retries;
                     report.latency += outcome.latency;
                 }
                 Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
@@ -750,7 +664,9 @@ impl VlmClient {
                     // 记录模型返回格式错误/整批解析失败，供识别总计日志统计真实失败批数。
                     outcome.parse_failures += 1;
                     if chunk.len() > 1 {
-                        // 有界二分：对半拆分，局部编号各自从 1 重新开始。
+                        // 有界二分：仅结构性硬错误（非法 JSON / ID 缺失重复越界 / 缺 content）
+                        // 才拆批；普通字幕文本（相邻重复、多行、混语种）绝不进入此分支。
+                        outcome.splits += 1;
                         let mid = chunk.len() / 2;
                         let (left, right) = chunk.split_at(mid);
                         queue.push_front(right.to_vec());
@@ -822,22 +738,18 @@ impl VlmClient {
 
         if let Some(sprite) = prepared.sprite {
             let active_n = prepared.active_indices.len();
-            let (content, usage, requests) = self
-                .send_chat(&sprite.jpeg, active_n, mode, is_cancelled)
+            let (content, usage) = self
+                .send_chat(&sprite.jpeg, active_n, mode, is_cancelled, outcome)
                 .await?;
             outcome.usage.merge(usage);
-            outcome.requests += requests;
 
             let mut parsed = parse_ocr_response(&content, active_n)
                 .map_err(|e| ChunkError::Parse(e.to_string()))?;
 
-            // 模型可能乱序返回；先按 item.id（1-based 局部序号）排序，再做防串行/混槽校验。
+            // 模型可能乱序返回；先按 item.id（1-based 局部序号）排序。
+            // 注意：相邻帧相同文本、合法三行/中英混排都是正常数据形态，
+            // 不得据此判定为解析错误，否则会误触发重发与二分拆批。
             parsed.items.sort_by_key(|item| item.id);
-            if chunk.len() > 1 && active_n > 1 {
-                if let Some(reason) = detect_suspicious_batch(&parsed.items, mode) {
-                    return Err(ChunkError::Parse(reason));
-                }
-            }
 
             for item in parsed.items {
                 let Some(pos) = (item.id as usize).checked_sub(1) else {
@@ -887,14 +799,18 @@ impl VlmClient {
         )
     }
 
-    /// 发送一次（含重试）请求，返回 (模型原文, usage, 实际请求数)。
+    /// 发送一次（含重试）请求，返回 (模型原文, usage)。
+    ///
+    /// 实际请求数与网络重试次数直接累计到 `outcome`，确保响应缺 content 等
+    /// 发送阶段错误也能计入本批总请求数。
     async fn send_chat<F: Fn() -> bool + Send + Sync>(
         &self,
         jpeg: &[u8],
         n: usize,
         mode: OcrMode,
         is_cancelled: &F,
-    ) -> std::result::Result<(String, Usage, u32), ChunkError> {
+        outcome: &mut BatchOutcome,
+    ) -> std::result::Result<(String, Usage), ChunkError> {
         use std::sync::atomic::Ordering;
         let mut use_json = self.api.json_object && self.json_object.load(Ordering::SeqCst);
         let mut suppress_thinking = self.suppress_thinking.load(Ordering::SeqCst);
@@ -902,7 +818,6 @@ impl VlmClient {
         let url = self.endpoint();
         let mut rate_attempt = 0u32;
         let mut net_attempt = 0u32;
-        let mut requests = 0u32;
 
         loop {
             // 每次实际发包（含重试）前先申请 RPM 令牌，取消时立即退出、不发包。
@@ -910,7 +825,7 @@ impl VlmClient {
                 .acquire_or_cancel(is_cancelled)
                 .await
                 .map_err(|_| ChunkError::Cancelled)?;
-            requests += 1;
+            outcome.requests += 1;
             let response = run_or_cancel(
                 self.http
                     .post(&url)
@@ -947,6 +862,7 @@ impl VlmClient {
                         tracing::warn!(?delay, "收到 429，按 Retry-After/指数退避");
                         sleep_or_cancel(delay, is_cancelled).await?;
                         rate_attempt += 1;
+                        outcome.retries += 1;
                         continue;
                     }
 
@@ -990,6 +906,7 @@ impl VlmClient {
                         tracing::warn!(?delay, %status, "5xx，退避重试");
                         sleep_or_cancel(delay, is_cancelled).await?;
                         net_attempt += 1;
+                        outcome.retries += 1;
                         continue;
                     }
 
@@ -1013,7 +930,7 @@ impl VlmClient {
                                     ))
                                 })?;
                             let usage = usage_from(&value["usage"]);
-                            return Ok((content, usage, requests));
+                            return Ok((content, usage));
                         }
                         Err(e) => {
                             if net_attempt >= self.retry.network_max_retries {
@@ -1028,6 +945,7 @@ impl VlmClient {
                             tracing::warn!(?delay, error = %e, "读取响应失败，退避重试");
                             sleep_or_cancel(delay, is_cancelled).await?;
                             net_attempt += 1;
+                            outcome.retries += 1;
                         }
                     }
                 }
@@ -1044,6 +962,7 @@ impl VlmClient {
                     tracing::warn!(?delay, error = %e, "网络错误，退避重试");
                     sleep_or_cancel(delay, is_cancelled).await?;
                     net_attempt += 1;
+                    outcome.retries += 1;
                 }
             }
         }
@@ -1464,6 +1383,8 @@ mod tests {
         assert_eq!(outcome.failures.len(), 0);
         assert_eq!(outcome.usage.total_tokens, 107);
         assert_eq!(outcome.requests, 1);
+        assert_eq!(outcome.splits, 0);
+        assert_eq!(outcome.retries, 0);
         assert_eq!(server.hits.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1498,6 +1419,8 @@ mod tests {
         assert_eq!(outcome.segments.len(), 2);
         // 若被拆图，请求数会明显多于 3
         assert_eq!(outcome.requests, 3, "429 后不得拆图");
+        assert_eq!(outcome.splits, 0, "429 不得触发拆批");
+        assert_eq!(outcome.retries, 2, "两次 429 应计为重试");
         assert_eq!(server.hits.load(Ordering::SeqCst), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1540,9 +1463,51 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.segments.len(), 2);
         assert_eq!(outcome.requests, 3, "1 次整批 + 2 次半批");
+        assert_eq!(outcome.splits, 1, "非法 JSON 应触发一次二分拆批");
+        assert_eq!(outcome.retries, 0, "解析错误不应计为网络重试");
         assert_eq!(outcome.failures.len(), 0);
         assert_eq!(outcome.segments[0].start_ms, 0);
         assert_eq!(outcome.segments[1].start_ms, 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn missing_content_splits_and_counts_all_requests() {
+        let server = start_mock(|index, _body| {
+            if index == 1 {
+                // 缺少 choices[0].message.content：结构性硬错误，应拆批而非当成正常文本。
+                let missing = serde_json::json!({
+                    "choices": [{"message": {"role": "assistant"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
+                });
+                (200, vec![], missing.to_string())
+            } else {
+                let one = r#"[{"id":1,"zh":"单","en":""}]"#;
+                (200, vec![], chat_response(one, 5))
+            }
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(2, &dir);
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
+        assert_eq!(outcome.requests, 3, "缺 content 的那次请求也必须计入");
+        assert_eq!(outcome.splits, 1, "缺 content 应触发一次二分拆批");
+        assert_eq!(outcome.retries, 0);
+        assert_eq!(outcome.segments.len(), 2);
+        assert!(outcome.failures.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1575,7 +1540,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome.requests, 3);
+        assert_eq!(outcome.splits, 1, "ID 越界/缺失应触发一次二分拆批");
+        assert_eq!(outcome.retries, 0);
         assert_eq!(outcome.segments.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_ids_trigger_split_and_recover() {
+        let server = start_mock(|index, _body| {
+            if index == 1 {
+                let bad = r#"[{"id":1,"zh":"甲","en":""},{"id":1,"zh":"乙","en":""}]"#;
+                (200, vec![], chat_response(bad, 5))
+            } else {
+                let one = r#"[{"id":1,"zh":"单","en":""}]"#;
+                (200, vec![], chat_response(one, 5))
+            }
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(2, &dir);
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
+        assert_eq!(outcome.requests, 3, "1 次整批 + 2 次半批");
+        assert_eq!(outcome.splits, 1, "重复 ID 应触发一次二分拆批");
+        assert_eq!(outcome.retries, 0);
+        assert_eq!(outcome.segments.len(), 2);
+        assert!(outcome.failures.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1602,6 +1605,8 @@ mod tests {
         assert_eq!(outcome.failures[0].marker, OCR_FAILED_MARKER);
         assert_eq!(outcome.failures[0].global_id, 10);
         assert_eq!(outcome.requests, 1, "单帧不再拆图");
+        assert_eq!(outcome.splits, 0);
+        assert_eq!(outcome.retries, 0);
         let segs = failed_rows_to_segments(&outcome.failures);
         assert_eq!(segs[0].zh, OCR_FAILED_MARKER);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1775,12 +1780,16 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.segments.len(), 1);
         assert_eq!(outcome.requests, 2);
+        assert_eq!(outcome.splits, 0);
+        assert_eq!(outcome.retries, 0, "协议降级不计为网络重试");
         // 同一客户端的后续批次也应保持降级。
         let outcome2 = client
             .recognize_batch(&rows, OcrMode::Bilingual)
             .await
             .unwrap();
         assert_eq!(outcome2.requests, 1);
+        assert_eq!(outcome2.splits, 0);
+        assert_eq!(outcome2.retries, 0);
         assert_eq!(server.hits.load(Ordering::SeqCst), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1814,6 +1823,8 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.segments[0].zh, "重试成功");
         assert_eq!(outcome.requests, 2);
+        assert_eq!(outcome.splits, 0);
+        assert_eq!(outcome.retries, 1, "响应体中断应计为一次网络重试");
         assert_eq!(server.hits.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2211,6 +2222,8 @@ mod tests {
 
         let outcome = client.recognize_batch(&mixed, OcrMode::Auto).await.unwrap();
         assert_eq!(outcome.requests, 1);
+        assert_eq!(outcome.splits, 0);
+        assert_eq!(outcome.retries, 0);
         assert_eq!(outcome.segments.len(), 3);
         assert_eq!(outcome.segments[0].global_id, 10);
         assert_eq!(outcome.segments[0].zh, "首行");
@@ -2236,6 +2249,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blank_outcome.requests, 0);
+        assert_eq!(blank_outcome.splits, 0);
+        assert_eq!(blank_outcome.retries, 0);
         assert_eq!(server.hits.load(Ordering::SeqCst), hits_before);
         assert_eq!(blank_outcome.segments.len(), 2);
         assert!(blank_outcome
@@ -2245,137 +2260,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn detect_suspicious_batch_catches_duplicates_multiline_and_mixed_script() {
-        // 单帧放行。
-        let single = vec![SubtitleItem {
-            id: 1,
-            zh: "一\n二\n三".into(),
-            en: String::new(),
-        }];
-        assert!(detect_suspicious_batch(&single, OcrMode::Auto).is_none());
-
-        // 连续空行不误判。
-        let blanks = vec![
-            SubtitleItem {
-                id: 1,
-                zh: String::new(),
-                en: String::new(),
-            },
-            SubtitleItem {
-                id: 2,
-                zh: String::new(),
-                en: String::new(),
-            },
-        ];
-        assert!(detect_suspicious_batch(&blanks, OcrMode::Auto).is_none());
-
-        // 相邻同文重复（含空白规范化）。
-        let dup = vec![
-            SubtitleItem {
-                id: 1,
-                zh: "你好 世界".into(),
-                en: String::new(),
-            },
-            SubtitleItem {
-                id: 2,
-                zh: "  你好   世界 ".into(),
-                en: String::new(),
-            },
-        ];
-        assert!(detect_suspicious_batch(&dup, OcrMode::Auto).is_some());
-
-        // 异常 3+ 行吸收（Auto/Bilingual 触发，Zh 单语不触发）。
-        let multiline = vec![
-            SubtitleItem {
-                id: 1,
-                zh: "一\n二\n三".into(),
-                en: String::new(),
-            },
-            SubtitleItem {
-                id: 2,
-                zh: "正常".into(),
-                en: String::new(),
-            },
-        ];
-        assert!(detect_suspicious_batch(&multiline, OcrMode::Auto).is_some());
-        assert!(detect_suspicious_batch(&multiline, OcrMode::Bilingual).is_some());
-        assert!(detect_suspicious_batch(&multiline, OcrMode::Zh).is_none());
-
-        // 语种混槽：中文 + 日文假名 / 韩文谚文 / 纯拉丁英文。
-        for mixed in ["你好\nこんにちは", "你好\n안녕하세요", "你好\nHello world"] {
-            let items = vec![
-                SubtitleItem {
-                    id: 1,
-                    zh: mixed.into(),
-                    en: String::new(),
-                },
-                SubtitleItem {
-                    id: 2,
-                    zh: "另一句".into(),
-                    en: String::new(),
-                },
-            ];
-            assert!(
-                detect_suspicious_batch(&items, OcrMode::Auto).is_some(),
-                "应检出混槽：{mixed:?}"
-            );
-        }
-
-        // 纯日文两行 & 行内夹杂英文词汇不应误判。
-        for valid in ["今日は\nいい天気", "我去 Apple\n买手机"] {
-            let items = vec![
-                SubtitleItem {
-                    id: 1,
-                    zh: valid.into(),
-                    en: String::new(),
-                },
-                SubtitleItem {
-                    id: 2,
-                    zh: "正常下一句".into(),
-                    en: String::new(),
-                },
-            ];
-            assert!(
-                detect_suspicious_batch(&items, OcrMode::Auto).is_none(),
-                "不应误判：{valid:?}"
-            );
-        }
-    }
-
     #[tokio::test]
-    async fn batch_12_misaligned_copy_and_4_line_absorption_recovers_via_binary_split() {
-        let server = start_mock(|seq, body| {
+    async fn adjacent_duplicate_subtitles_never_split_across_modes() {
+        // 相邻帧出现完全相同的字幕是正常数据形态（pipeline 会正常合并），
+        // 绝不因此判定解析错误或触发二分拆批。
+        let server = start_mock(|_seq, body| {
             let n = body
                 .split("本批共 ")
                 .nth(1)
                 .and_then(|rest| rest.split_whitespace().next())
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(1);
-            let items: Vec<serde_json::Value> = if n == 12 {
-                (1..=12)
-                    .map(|i| {
-                        if i == 3 || i == 4 {
-                            serde_json::json!({"id": i, "zh": "错位复制台词", "en": ""})
-                        } else if i == 12 {
-                            serde_json::json!({"id": i, "zh": "中文1\n中文2\nLine 1\nLine 2", "en": ""})
-                        } else {
-                            serde_json::json!({"id": i, "zh": format!("粗识别-{i}"), "en": ""})
-                        }
-                    })
-                    .collect()
-            } else {
-                (1..=n)
-                    .map(|i| {
-                        serde_json::json!({
-                            "id": i,
-                            "zh": format!("精确句-{seq}-{i}"),
-                            "en": format!("Exact-{seq}-{i}")
-                        })
-                    })
-                    .collect()
-            };
-            (200, vec![], chat_response(&serde_json::Value::Array(items).to_string(), 20))
+            let items: Vec<serde_json::Value> = (1..=n)
+                .map(|i| serde_json::json!({"id": i, "zh": "重复台词", "en": ""}))
+                .collect();
+            (
+                200,
+                vec![],
+                chat_response(&serde_json::Value::Array(items).to_string(), 20),
+            )
         })
         .await;
 
@@ -2392,42 +2295,46 @@ mod tests {
         )
         .unwrap();
         let rows = rows(12, &dir);
-        let outcome = client.recognize_batch(&rows, OcrMode::Auto).await.unwrap();
 
-        assert_eq!(outcome.segments.len(), 12);
-        assert!(outcome.failures.is_empty());
-        assert!(outcome.parse_failures >= 1, "应触发至少一次二分拆批");
-        assert!(outcome.requests >= 3, "1 次整批 + 2 次半批");
-        assert!(outcome
-            .segments
-            .iter()
-            .all(|s| s.zh.starts_with("精确句-") && !s.zh.contains("错位复制台词")));
+        for mode in [OcrMode::Zh, OcrMode::Auto, OcrMode::Bilingual] {
+            let outcome = client.recognize_batch(&rows, mode).await.unwrap();
+            assert_eq!(outcome.requests, 1, "{mode:?} 只应发 1 次请求");
+            assert_eq!(outcome.splits, 0, "{mode:?} 不得拆批");
+            assert_eq!(outcome.retries, 0, "{mode:?} 不得重试");
+            assert!(outcome.failures.is_empty(), "{mode:?}");
+            assert_eq!(outcome.segments.len(), 12, "{mode:?}");
+            assert!(outcome.segments.iter().all(|s| s.zh == "重复台词"));
+        }
+        assert_eq!(server.hits.load(Ordering::SeqCst), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn mixed_script_triggers_split_and_single_frame_passes_without_loop() {
-        let server = start_mock(|seq, body| {
+    async fn legal_multiline_and_mixed_brand_content_never_split() {
+        // 合法 3 行字幕 + 中文行内英文品牌名：均为正常形态，不得触发拆批。
+        let server = start_mock(|_seq, body| {
             let n = body
                 .split("本批共 ")
                 .nth(1)
                 .and_then(|rest| rest.split_whitespace().next())
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(1);
-            let items = if n == 2 {
-                r#"[{"id":1,"zh":"你好\nこんにちは","en":""},{"id":2,"zh":"再见","en":"Bye"}]"#
-                    .to_string()
-            } else if seq <= 3 {
-                if seq == 2 {
-                    r#"[{"id":1,"zh":"你好","en":"こんにちは"}]"#.to_string()
-                } else {
-                    r#"[{"id":1,"zh":"再见","en":"Bye"}]"#.to_string()
-                }
+            let items: Vec<serde_json::Value> = if n == 3 {
+                vec![
+                    serde_json::json!({"id": 1, "zh": "第一行\n第二行\n第三行", "en": ""}),
+                    serde_json::json!({"id": 2, "zh": "我去 Apple\n买手机", "en": ""}),
+                    serde_json::json!({"id": 3, "zh": "正常下一句", "en": ""}),
+                ]
             } else {
-                // 第二组测试：即便单帧自身有 3 行，拆至单帧后也必须直接放行不死循环。
-                r#"[{"id":1,"zh":"单帧第一行\n单帧第二行\n单帧第三行","en":""}]"#.to_string()
+                (1..=n)
+                    .map(|i| serde_json::json!({"id": i, "zh": format!("拆分后-{i}"), "en": ""}))
+                    .collect()
             };
-            (200, vec![], chat_response(&items, 10))
+            (
+                200,
+                vec![],
+                chat_response(&serde_json::Value::Array(items).to_string(), 10),
+            )
         })
         .await;
 
@@ -2438,27 +2345,25 @@ mod tests {
             StitchConfig {
                 width: 480,
                 label_width: 60,
-                batch_size: 2,
+                batch_size: 3,
                 ..Default::default()
             },
         )
         .unwrap();
-        let rows = rows(2, &dir);
-        let outcome = client.recognize_batch(&rows, OcrMode::Auto).await.unwrap();
-        assert_eq!(outcome.requests, 3);
-        assert!(outcome.failures.is_empty());
-        assert_eq!(outcome.segments[0].zh, "你好");
-        assert_eq!(outcome.segments[0].en, "こんにちは");
-        assert_eq!(outcome.segments[1].zh, "再见");
+        let rows = rows(3, &dir);
 
-        // 单帧 3 行放行：拆批到 len==1 时不再触发检测。
-        let outcome2 = client.recognize_batch(&rows, OcrMode::Auto).await.unwrap();
-        assert_eq!(outcome2.requests, 3);
-        assert!(outcome2.failures.is_empty());
-        assert_eq!(
-            outcome2.segments[0].zh,
-            "单帧第一行\n单帧第二行\n单帧第三行"
-        );
+        for mode in [OcrMode::Auto, OcrMode::Bilingual] {
+            let outcome = client.recognize_batch(&rows, mode).await.unwrap();
+            assert_eq!(outcome.requests, 1, "{mode:?} 只应发 1 次请求");
+            assert_eq!(outcome.splits, 0, "{mode:?} 不得拆批");
+            assert_eq!(outcome.retries, 0, "{mode:?} 不得重试");
+            assert!(outcome.failures.is_empty());
+            assert_eq!(outcome.segments.len(), 3);
+            assert_eq!(outcome.segments[0].zh, "第一行\n第二行\n第三行");
+            assert_eq!(outcome.segments[1].zh, "我去 Apple\n买手机");
+            assert_eq!(outcome.segments[2].zh, "正常下一句");
+        }
+        assert_eq!(server.hits.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

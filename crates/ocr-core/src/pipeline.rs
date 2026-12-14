@@ -71,6 +71,12 @@ pub struct ProgressEvent {
     /// 单批事件：批号（0-based）与耗时/token/请求数，供实时日志使用。
     pub batch_index: Option<u32>,
     pub batch_requests: Option<u32>,
+    /// 单批事件：因解析 / ID 集合等结构性错误触发的二分拆批次数。
+    #[serde(default)]
+    pub batch_splits: Option<u32>,
+    /// 单批事件：网络错误 / 429 / 5xx 重试次数。
+    #[serde(default)]
+    pub batch_retries: Option<u32>,
     pub batch_tokens: Option<u64>,
     pub batch_elapsed_ms: Option<u64>,
     pub batch_failed: bool,
@@ -143,6 +149,10 @@ pub struct PipelineReport {
     pub batches_skipped: usize,
     pub batches_run: usize,
     pub requests: u32,
+    /// 全片累计二分拆批次数（解析 / ID 集合等结构性错误）。
+    pub splits: u32,
+    /// 全片累计网络错误 / 429 / 5xx 重试次数。
+    pub retries: u32,
     pub usage: Usage,
     pub failed_rows: usize,
     /// 成功解析（非 `[OCR_FAILED]`）的字幕条数。
@@ -179,6 +189,8 @@ struct RecognitionState {
     done: usize,
     usage: Usage,
     requests: u32,
+    splits: u32,
+    retries: u32,
     batch_errors: usize,
     failed_batch_indices: Vec<usize>,
     /// 本批次曾出现解析失败（拆图或单帧失败）的批次数。
@@ -749,6 +761,8 @@ async fn run_single(
             done: completed.len(),
             usage: Usage::default(),
             requests: 0,
+            splits: 0,
+            retries: 0,
             batch_errors: 0,
             failed_batch_indices: Vec::new(),
             parse_failed_batches: initial_parse_failed,
@@ -860,6 +874,8 @@ async fn run_single(
                         state.usage.completion_tokens += outcome.usage.completion_tokens;
                         state.usage.total_tokens += outcome.usage.total_tokens;
                         state.requests += outcome.requests;
+                        state.splits += outcome.splits;
+                        state.retries += outcome.retries;
                         if batch_parse_failed {
                             state.parse_failed_batches += 1;
                         }
@@ -891,6 +907,8 @@ async fn run_single(
                             )),
                             batch_index: Some(batch_index),
                             batch_requests: Some(outcome.requests),
+                            batch_splits: Some(outcome.splits),
+                            batch_retries: Some(outcome.retries),
                             batch_tokens: Some(outcome.usage.total_tokens),
                             batch_elapsed_ms: Some(batch_started.elapsed().as_millis() as u64),
                             batch_failed: false,
@@ -943,6 +961,8 @@ async fn run_single(
                             message: Some(format!("批次 #{} 失败：{err}", batch_index + 1)),
                             batch_index: Some(batch_index),
                             batch_requests: None,
+                            batch_splits: None,
+                            batch_retries: None,
                             batch_tokens: None,
                             batch_elapsed_ms: Some(batch_started.elapsed().as_millis() as u64),
                             batch_failed: true,
@@ -974,6 +994,8 @@ async fn run_single(
 
         let state = accumulated.lock().await;
         report.requests = state.requests;
+        report.splits = state.splits;
+        report.retries = state.retries;
         report.usage = state.usage;
         report.batch_errors = state.batch_errors;
         report.failed_batch_indices = state.failed_batch_indices.clone();

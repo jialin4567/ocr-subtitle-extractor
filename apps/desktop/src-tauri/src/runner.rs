@@ -483,22 +483,32 @@ async fn run_task_inner(
                     Some(stage),
                     message,
                 );
-                if !ev.batch_failed
-                    && ev.batch_requests.unwrap_or(1) > 1
-                    && ev.batch_index.is_some()
-                {
-                    log(
-                        &progress_app,
-                        &progress_state,
-                        "warn",
-                        Some(&progress_task),
-                        Some(stage),
-                        &format!(
-                            "批次 #{} 经 {} 次请求（含重试）成功",
-                            ev.batch_index.unwrap_or(0) + 1,
-                            ev.batch_requests.unwrap_or(1)
-                        ),
-                    );
+                if let Some(index) = ev.batch_index.filter(|_| !ev.batch_failed) {
+                    let requests = ev.batch_requests.unwrap_or(1);
+                    let splits = ev.batch_splits.unwrap_or(0);
+                    let retries = ev.batch_retries.unwrap_or(0);
+                    if splits > 0 || retries > 0 || requests > 1 {
+                        let mut reasons = Vec::new();
+                        if splits > 0 {
+                            reasons.push(format!("拆批 {splits} 次"));
+                        }
+                        if retries > 0 {
+                            reasons.push(format!("重试 {retries} 次"));
+                        }
+                        let detail = if reasons.is_empty() {
+                            format!("{requests} 次请求")
+                        } else {
+                            format!("{requests} 次请求（{}）", reasons.join("，"))
+                        };
+                        log(
+                            &progress_app,
+                            &progress_state,
+                            "warn",
+                            Some(&progress_task),
+                            Some(stage),
+                            &format!("recognize 批次 #{} 经 {detail} 成功", index + 1),
+                        );
+                    }
                 }
             }
             let emit = throttle
