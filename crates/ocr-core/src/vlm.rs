@@ -196,6 +196,104 @@ pub fn parse_ocr_response(raw: &str, expected_n: usize) -> Result<OcrResponse> {
     Ok(resp)
 }
 
+fn normalize_for_dup_check(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[inline]
+fn is_cjk_ideograph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+#[inline]
+fn is_kana(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}')
+}
+
+#[inline]
+fn is_hangul(c: char) -> bool {
+    matches!(c, '\u{AC00}'..='\u{D7AF}')
+}
+
+fn has_mixed_script_in_zh(zh: &str) -> bool {
+    let lines: Vec<&str> = zh
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 2 {
+        return false;
+    }
+    let has_cjk = zh.chars().any(is_cjk_ideograph);
+    if !has_cjk {
+        return false;
+    }
+    if zh.chars().any(is_hangul) {
+        return true;
+    }
+    let has_cjk_only_line = lines
+        .iter()
+        .any(|l| l.chars().any(is_cjk_ideograph) && !l.chars().any(is_kana));
+    let has_kana_line = lines.iter().any(|l| l.chars().any(is_kana));
+    if has_cjk_only_line && has_kana_line {
+        return true;
+    }
+    let has_cjk_line = lines.iter().any(|l| l.chars().any(is_cjk_ideograph));
+    let has_pure_latin_line = lines.iter().any(|l| {
+        l.chars().any(|c| c.is_ascii_alphabetic())
+            && !l.chars().any(is_cjk_ideograph)
+            && !l.chars().any(is_kana)
+            && !l.chars().any(is_hangul)
+    });
+    has_cjk_line && has_pure_latin_line
+}
+
+/// 语义级防串行/错位检测（输入须已按 `id` 升序排列且条目数 `> 1`）。
+///
+/// 命中任一可疑特征即返回原因，供外层触发二分拆批重识；拆至单帧时跳过此检测以避免死循环。
+pub fn detect_suspicious_batch(items: &[SubtitleItem], mode: OcrMode) -> Option<String> {
+    if items.len() <= 1 {
+        return None;
+    }
+    for window in items.windows(2) {
+        let zh_a = normalize_for_dup_check(&window[0].zh);
+        let en_a = normalize_for_dup_check(&window[0].en);
+        let zh_b = normalize_for_dup_check(&window[1].zh);
+        let en_b = normalize_for_dup_check(&window[1].en);
+        if (!zh_a.is_empty() || !en_a.is_empty()) && zh_a == zh_b && en_a == en_b {
+            return Some(format!(
+                "相邻条目 #{} 与 #{} 文本完全重复，疑似串行错位",
+                window[0].id, window[1].id
+            ));
+        }
+    }
+    if matches!(mode, OcrMode::Auto | OcrMode::Bilingual) {
+        for item in items {
+            let zh_lines = item.zh.lines().filter(|l| !l.trim().is_empty()).count();
+            let en_lines = item.en.lines().filter(|l| !l.trim().is_empty()).count();
+            if zh_lines >= 3 || en_lines >= 3 {
+                return Some(format!(
+                    "条目 #{} 出现异常多行吸收（zh={} 行, en={} 行）",
+                    item.id, zh_lines, en_lines
+                ));
+            }
+            if item.en.trim().is_empty()
+                && item.zh.contains('\n')
+                && has_mixed_script_in_zh(&item.zh)
+            {
+                return Some(format!(
+                    "条目 #{} 疑似语种混槽污染（en 为空但 zh 含多语种换行）",
+                    item.id
+                ));
+            }
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // 重试配置
 // ---------------------------------------------------------------------------
@@ -697,39 +795,75 @@ impl VlmClient {
         if is_cancelled() {
             return Err(ChunkError::Cancelled);
         }
-        // 拼图是 CPU 密集操作，移出异步执行线程。
+        // 拼图与空白帧前置拦截是 CPU/IO 密集操作，移出异步执行线程。
         let rows = chunk.to_vec();
         let stitch_cfg = self.stitch_cfg;
-        let sprite = tokio::task::spawn_blocking(move || stitch::render_sprite(&rows, &stitch_cfg))
-            .await
-            .map_err(|e| ChunkError::Http(format!("拼图任务异常：{e}")))?
-            .map_err(|e| ChunkError::Http(format!("拼图渲染失败：{e}")))?;
-        let n = chunk.len();
-        let (content, usage, requests) =
-            self.send_chat(&sprite.jpeg, n, mode, is_cancelled).await?;
-        outcome.usage.merge(usage);
-        outcome.requests += requests;
+        let prepared =
+            tokio::task::spawn_blocking(move || stitch::prepare_sprite_chunk(&rows, &stitch_cfg))
+                .await
+                .map_err(|e| ChunkError::Http(format!("拼图任务异常：{e}")))?
+                .map_err(|e| ChunkError::Http(format!("拼图渲染失败：{e}")))?;
 
-        let mut parsed =
-            parse_ocr_response(&content, n).map_err(|e| ChunkError::Parse(e.to_string()))?;
+        let mut ordered: Vec<(usize, RecognizedSegment)> = Vec::with_capacity(chunk.len());
+        for idx in prepared.blank_indices {
+            if let Some(row) = chunk.get(idx) {
+                ordered.push((
+                    idx,
+                    RecognizedSegment {
+                        global_id: row.global_id,
+                        start_ms: row.start_ms,
+                        end_ms: row.end_ms,
+                        zh: String::new(),
+                        en: String::new(),
+                    },
+                ));
+            }
+        }
 
-        // 模型可能乱序返回；按 item.id（1-based 局部序号）还原，绝不按下标 zip。
-        parsed.items.sort_by_key(|item| item.id);
-        Ok(parsed
-            .items
-            .into_iter()
-            .filter_map(|item| {
-                let pos = (item.id as usize).checked_sub(1)?;
-                let row = chunk.get(pos)?;
-                Some(RecognizedSegment {
-                    global_id: row.global_id,
-                    start_ms: row.start_ms,
-                    end_ms: row.end_ms,
-                    zh: item.zh,
-                    en: item.en,
-                })
-            })
-            .collect())
+        if let Some(sprite) = prepared.sprite {
+            let active_n = prepared.active_indices.len();
+            let (content, usage, requests) = self
+                .send_chat(&sprite.jpeg, active_n, mode, is_cancelled)
+                .await?;
+            outcome.usage.merge(usage);
+            outcome.requests += requests;
+
+            let mut parsed = parse_ocr_response(&content, active_n)
+                .map_err(|e| ChunkError::Parse(e.to_string()))?;
+
+            // 模型可能乱序返回；先按 item.id（1-based 局部序号）排序，再做防串行/混槽校验。
+            parsed.items.sort_by_key(|item| item.id);
+            if chunk.len() > 1 && active_n > 1 {
+                if let Some(reason) = detect_suspicious_batch(&parsed.items, mode) {
+                    return Err(ChunkError::Parse(reason));
+                }
+            }
+
+            for item in parsed.items {
+                let Some(pos) = (item.id as usize).checked_sub(1) else {
+                    continue;
+                };
+                let Some(&orig_idx) = prepared.active_indices.get(pos) else {
+                    continue;
+                };
+                let Some(row) = chunk.get(orig_idx) else {
+                    continue;
+                };
+                ordered.push((
+                    orig_idx,
+                    RecognizedSegment {
+                        global_id: row.global_id,
+                        start_ms: row.start_ms,
+                        end_ms: row.end_ms,
+                        zh: item.zh,
+                        en: item.en,
+                    },
+                ));
+            }
+        }
+
+        ordered.sort_by_key(|(idx, _)| *idx);
+        Ok(ordered.into_iter().map(|(_, seg)| seg).collect())
     }
 
     /// 构造请求体；`json_object` / `suppress_thinking` 覆盖运行时降级开关。
@@ -2032,6 +2166,299 @@ mod tests {
             "取消后不得继续排队发包"
         );
         assert!(cancel_started.elapsed() < Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_near_black_row(dir: &std::path::Path, name: &str, global_id: u32) -> SpriteRow {
+        let path = dir.join(name);
+        let img = image::RgbImage::from_pixel(160, 40, image::Rgb([10, 10, 10]));
+        img.save(&path).unwrap();
+        SpriteRow {
+            global_id,
+            image: path,
+            start_ms: global_id as u64 * 1000,
+            end_ms: global_id as u64 * 1000 + 500,
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_frames_are_intercepted_before_vlm_and_restored_by_id() {
+        let server = start_mock(|_, body| {
+            assert!(
+                body.contains("本批共 2 行"),
+                "空白帧应已被拦截，只发送 2 行：{body}"
+            );
+            let items = r#"[{"id":1,"zh":"首行","en":""},{"id":2,"zh":"尾行","en":""}]"#;
+            (200, vec![], chat_response(items, 10))
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                batch_size: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut list = rows(2, &dir);
+        let blank = write_near_black_row(&dir, "blank.png", 99);
+        let mixed = vec![list.remove(0), blank, list.remove(0)];
+
+        let outcome = client.recognize_batch(&mixed, OcrMode::Auto).await.unwrap();
+        assert_eq!(outcome.requests, 1);
+        assert_eq!(outcome.segments.len(), 3);
+        assert_eq!(outcome.segments[0].global_id, 10);
+        assert_eq!(outcome.segments[0].zh, "首行");
+        assert_eq!(outcome.segments[1].global_id, 99);
+        assert_eq!(
+            (
+                outcome.segments[1].zh.as_str(),
+                outcome.segments[1].en.as_str()
+            ),
+            ("", "")
+        );
+        assert_eq!(outcome.segments[2].global_id, 11);
+        assert_eq!(outcome.segments[2].zh, "尾行");
+
+        // 全空白批次直接短路，不发任何 HTTP 请求。
+        let hits_before = server.hits.load(Ordering::SeqCst);
+        let only_blanks = vec![
+            write_near_black_row(&dir, "b1.png", 101),
+            write_near_black_row(&dir, "b2.png", 102),
+        ];
+        let blank_outcome = client
+            .recognize_batch(&only_blanks, OcrMode::Auto)
+            .await
+            .unwrap();
+        assert_eq!(blank_outcome.requests, 0);
+        assert_eq!(server.hits.load(Ordering::SeqCst), hits_before);
+        assert_eq!(blank_outcome.segments.len(), 2);
+        assert!(blank_outcome
+            .segments
+            .iter()
+            .all(|s| s.zh.is_empty() && s.en.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_suspicious_batch_catches_duplicates_multiline_and_mixed_script() {
+        // 单帧放行。
+        let single = vec![SubtitleItem {
+            id: 1,
+            zh: "一\n二\n三".into(),
+            en: String::new(),
+        }];
+        assert!(detect_suspicious_batch(&single, OcrMode::Auto).is_none());
+
+        // 连续空行不误判。
+        let blanks = vec![
+            SubtitleItem {
+                id: 1,
+                zh: String::new(),
+                en: String::new(),
+            },
+            SubtitleItem {
+                id: 2,
+                zh: String::new(),
+                en: String::new(),
+            },
+        ];
+        assert!(detect_suspicious_batch(&blanks, OcrMode::Auto).is_none());
+
+        // 相邻同文重复（含空白规范化）。
+        let dup = vec![
+            SubtitleItem {
+                id: 1,
+                zh: "你好 世界".into(),
+                en: String::new(),
+            },
+            SubtitleItem {
+                id: 2,
+                zh: "  你好   世界 ".into(),
+                en: String::new(),
+            },
+        ];
+        assert!(detect_suspicious_batch(&dup, OcrMode::Auto).is_some());
+
+        // 异常 3+ 行吸收（Auto/Bilingual 触发，Zh 单语不触发）。
+        let multiline = vec![
+            SubtitleItem {
+                id: 1,
+                zh: "一\n二\n三".into(),
+                en: String::new(),
+            },
+            SubtitleItem {
+                id: 2,
+                zh: "正常".into(),
+                en: String::new(),
+            },
+        ];
+        assert!(detect_suspicious_batch(&multiline, OcrMode::Auto).is_some());
+        assert!(detect_suspicious_batch(&multiline, OcrMode::Bilingual).is_some());
+        assert!(detect_suspicious_batch(&multiline, OcrMode::Zh).is_none());
+
+        // 语种混槽：中文 + 日文假名 / 韩文谚文 / 纯拉丁英文。
+        for mixed in ["你好\nこんにちは", "你好\n안녕하세요", "你好\nHello world"] {
+            let items = vec![
+                SubtitleItem {
+                    id: 1,
+                    zh: mixed.into(),
+                    en: String::new(),
+                },
+                SubtitleItem {
+                    id: 2,
+                    zh: "另一句".into(),
+                    en: String::new(),
+                },
+            ];
+            assert!(
+                detect_suspicious_batch(&items, OcrMode::Auto).is_some(),
+                "应检出混槽：{mixed:?}"
+            );
+        }
+
+        // 纯日文两行 & 行内夹杂英文词汇不应误判。
+        for valid in ["今日は\nいい天気", "我去 Apple\n买手机"] {
+            let items = vec![
+                SubtitleItem {
+                    id: 1,
+                    zh: valid.into(),
+                    en: String::new(),
+                },
+                SubtitleItem {
+                    id: 2,
+                    zh: "正常下一句".into(),
+                    en: String::new(),
+                },
+            ];
+            assert!(
+                detect_suspicious_batch(&items, OcrMode::Auto).is_none(),
+                "不应误判：{valid:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_12_misaligned_copy_and_4_line_absorption_recovers_via_binary_split() {
+        let server = start_mock(|seq, body| {
+            let n = body
+                .split("本批共 ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1);
+            let items: Vec<serde_json::Value> = if n == 12 {
+                (1..=12)
+                    .map(|i| {
+                        if i == 3 || i == 4 {
+                            serde_json::json!({"id": i, "zh": "错位复制台词", "en": ""})
+                        } else if i == 12 {
+                            serde_json::json!({"id": i, "zh": "中文1\n中文2\nLine 1\nLine 2", "en": ""})
+                        } else {
+                            serde_json::json!({"id": i, "zh": format!("粗识别-{i}"), "en": ""})
+                        }
+                    })
+                    .collect()
+            } else {
+                (1..=n)
+                    .map(|i| {
+                        serde_json::json!({
+                            "id": i,
+                            "zh": format!("精确句-{seq}-{i}"),
+                            "en": format!("Exact-{seq}-{i}")
+                        })
+                    })
+                    .collect()
+            };
+            (200, vec![], chat_response(&serde_json::Value::Array(items).to_string(), 20))
+        })
+        .await;
+
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                batch_size: 12,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(12, &dir);
+        let outcome = client.recognize_batch(&rows, OcrMode::Auto).await.unwrap();
+
+        assert_eq!(outcome.segments.len(), 12);
+        assert!(outcome.failures.is_empty());
+        assert!(outcome.parse_failures >= 1, "应触发至少一次二分拆批");
+        assert!(outcome.requests >= 3, "1 次整批 + 2 次半批");
+        assert!(outcome
+            .segments
+            .iter()
+            .all(|s| s.zh.starts_with("精确句-") && !s.zh.contains("错位复制台词")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mixed_script_triggers_split_and_single_frame_passes_without_loop() {
+        let server = start_mock(|seq, body| {
+            let n = body
+                .split("本批共 ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1);
+            let items = if n == 2 {
+                r#"[{"id":1,"zh":"你好\nこんにちは","en":""},{"id":2,"zh":"再见","en":"Bye"}]"#
+                    .to_string()
+            } else if seq <= 3 {
+                if seq == 2 {
+                    r#"[{"id":1,"zh":"你好","en":"こんにちは"}]"#.to_string()
+                } else {
+                    r#"[{"id":1,"zh":"再见","en":"Bye"}]"#.to_string()
+                }
+            } else {
+                // 第二组测试：即便单帧自身有 3 行，拆至单帧后也必须直接放行不死循环。
+                r#"[{"id":1,"zh":"单帧第一行\n单帧第二行\n单帧第三行","en":""}]"#.to_string()
+            };
+            (200, vec![], chat_response(&items, 10))
+        })
+        .await;
+
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                batch_size: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(2, &dir);
+        let outcome = client.recognize_batch(&rows, OcrMode::Auto).await.unwrap();
+        assert_eq!(outcome.requests, 3);
+        assert!(outcome.failures.is_empty());
+        assert_eq!(outcome.segments[0].zh, "你好");
+        assert_eq!(outcome.segments[0].en, "こんにちは");
+        assert_eq!(outcome.segments[1].zh, "再见");
+
+        // 单帧 3 行放行：拆批到 len==1 时不再触发检测。
+        let outcome2 = client.recognize_batch(&rows, OcrMode::Auto).await.unwrap();
+        assert_eq!(outcome2.requests, 3);
+        assert!(outcome2.failures.is_empty());
+        assert_eq!(
+            outcome2.segments[0].zh,
+            "单帧第一行\n单帧第二行\n单帧第三行"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

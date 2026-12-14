@@ -367,6 +367,62 @@ impl FromStr for SubtitleAlignment {
     }
 }
 
+/// 字幕正文的成对包装（首尾括号 / 前后缀）。
+///
+/// 按行应用：空行与 `[OCR_FAILED]` 占位原样保留；已经同时带有指定前后缀的行
+/// 不会重复包装。包装必须在 `{\anN}` 位置标签注入之前完成。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleWrap {
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
+}
+
+impl SubtitleWrap {
+    pub fn new(prefix: impl Into<String>, suffix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            suffix: suffix.into(),
+        }
+    }
+
+    /// 前后缀均为空时不产生任何包装。
+    pub fn is_empty(&self) -> bool {
+        self.prefix.is_empty() && self.suffix.is_empty()
+    }
+
+    /// 按行包装正文；保留原有换行与空行。
+    pub fn apply(&self, text: &str) -> String {
+        if self.is_empty() {
+            return text.to_string();
+        }
+        text.split('\n')
+            .map(|line| self.apply_line(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn apply_line(&self, line: &str) -> String {
+        // 保留 CRLF：行尾 `\r` 不参与判断，但原样回写。
+        let (content, cr) = match line.strip_suffix('\r') {
+            Some(content) => (content, "\r"),
+            None => (line, ""),
+        };
+        let trimmed = content.trim();
+        if trimmed.is_empty() || trimmed == OCR_FAILED_MARKER {
+            return line.to_string();
+        }
+        let starts = self.prefix.is_empty() || trimmed.starts_with(self.prefix.as_str());
+        let ends = self.suffix.is_empty() || trimmed.ends_with(self.suffix.as_str());
+        // 已同时带有前后缀（如原字幕自带 `(...)`）时不再套一层。
+        if starts && ends {
+            return line.to_string();
+        }
+        format!("{}{}{}{}", self.prefix, content, self.suffix, cr)
+    }
+}
+
 /// SRT 文件编码。
 ///
 /// 序列化固定为 `utf8` / `utf8bom`，反序列化额外兼容 `utf8_bom` / `utf-8-bom`。
@@ -444,6 +500,12 @@ pub struct Manifest {
     /// 副框区字幕位置标签（默认 `An8`）；旧清单缺省按 `An8` 处理。
     #[serde(default = "default_secondary_alignment")]
     pub secondary_alignment: SubtitleAlignment,
+    /// 主框区字幕首尾包装；旧清单缺省为空包装。
+    #[serde(default)]
+    pub primary_wrap: SubtitleWrap,
+    /// 副框区字幕首尾包装；旧清单缺省为空包装。
+    #[serde(default)]
+    pub secondary_wrap: SubtitleWrap,
     pub mode: OcrMode,
     /// 仅 `en` 单语模式生效的目标语言；旧清单缺省为 `None`（仅外文自动）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -484,6 +546,8 @@ impl Manifest {
             primary_alignment: SubtitleAlignment::An2,
             secondary_roi: None,
             secondary_alignment: SubtitleAlignment::An8,
+            primary_wrap: SubtitleWrap::default(),
+            secondary_wrap: SubtitleWrap::default(),
             mode,
             target_language: None,
             fps,
@@ -519,6 +583,13 @@ impl Manifest {
         self.primary_alignment = primary_alignment;
         self.secondary_roi = secondary_roi;
         self.secondary_alignment = secondary_alignment;
+        self
+    }
+
+    /// 写入主/副框区字幕首尾包装（构建器链式调用）。
+    pub fn with_wrap(mut self, primary_wrap: SubtitleWrap, secondary_wrap: SubtitleWrap) -> Self {
+        self.primary_wrap = primary_wrap;
+        self.secondary_wrap = secondary_wrap;
         self
     }
 }
@@ -751,6 +822,42 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_wrap_applies_per_line_and_skips_failures() {
+        let wrap = SubtitleWrap::new("(", ")");
+        assert_eq!(wrap.apply("普通单行"), "(普通单行)");
+        assert_eq!(wrap.apply("第一行\n第二行"), "(第一行)\n(第二行)");
+        // 空行与失败占位原样保留。
+        assert_eq!(
+            wrap.apply("第一行\n\n[OCR_FAILED]"),
+            "(第一行)\n\n[OCR_FAILED]"
+        );
+        // 已同时带前后缀不重复套壳。
+        assert_eq!(wrap.apply("(已有括号)"), "(已有括号)");
+        assert_eq!(wrap.apply("(已有括号)\n新行"), "(已有括号)\n(新行)");
+        // CRLF 行尾保持不变。
+        assert_eq!(wrap.apply("第一行\r\n第二行"), "(第一行)\r\n(第二行)");
+
+        for (prefix, suffix) in [("(", ")"), ("（", "）"), ("【", "】")] {
+            let w = SubtitleWrap::new(prefix, suffix);
+            assert_eq!(w.apply("文本"), format!("{prefix}文本{suffix}"));
+        }
+        // 空包装完全不动正文。
+        let empty = SubtitleWrap::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.apply("原样\n保留"), "原样\n保留");
+    }
+
+    #[test]
+    fn subtitle_wrap_serde_defaults_and_roundtrip() {
+        let legacy: SubtitleWrap = serde_json::from_str("{}").unwrap();
+        assert!(legacy.is_empty());
+        let wrap = SubtitleWrap::new("（", "）");
+        let roundtrip: SubtitleWrap =
+            serde_json::from_str(&serde_json::to_string(&wrap).unwrap()).unwrap();
+        assert_eq!(roundtrip, wrap);
+    }
+
+    #[test]
     fn manifest_dual_roi_defaults_are_backward_compatible() {
         let legacy_json = r#"{
             "schema_version": 1,
@@ -775,6 +882,8 @@ mod tests {
         assert!(legacy.secondary_roi.is_none());
         assert_eq!(legacy.secondary_alignment, SubtitleAlignment::An8);
         assert!(legacy.target_language.is_none());
+        assert!(legacy.primary_wrap.is_empty());
+        assert!(legacy.secondary_wrap.is_empty());
 
         let dual = legacy
             .with_dual_roi(
@@ -782,12 +891,15 @@ mod tests {
                 Some(Roi::new(0.1, 0.05, 0.8, 0.1)),
                 SubtitleAlignment::An9,
             )
+            .with_wrap(SubtitleWrap::new("【", "】"), SubtitleWrap::new("(", ")"))
             .with_target_language(Some(" 韩语 ".into()));
         let roundtrip: Manifest =
             serde_json::from_str(&serde_json::to_string(&dual).unwrap()).unwrap();
         assert_eq!(roundtrip.primary_alignment, SubtitleAlignment::An1);
         assert_eq!(roundtrip.secondary_roi, Some(Roi::new(0.1, 0.05, 0.8, 0.1)));
         assert_eq!(roundtrip.secondary_alignment, SubtitleAlignment::An9);
+        assert_eq!(roundtrip.primary_wrap, SubtitleWrap::new("【", "】"));
+        assert_eq!(roundtrip.secondary_wrap, SubtitleWrap::new("(", ")"));
         assert_eq!(roundtrip.target_language.as_deref(), Some("韩语"));
     }
 }

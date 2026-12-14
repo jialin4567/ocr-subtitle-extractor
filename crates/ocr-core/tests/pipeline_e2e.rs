@@ -133,6 +133,8 @@ fn run_cfg(api: ApiConfig, video: Option<PathBuf>, task_dir: PathBuf) -> RunConf
         primary_alignment: ocr_core::types::SubtitleAlignment::An2,
         secondary_roi: None,
         secondary_alignment: ocr_core::types::SubtitleAlignment::An8,
+        primary_wrap: ocr_core::types::SubtitleWrap::default(),
+        secondary_wrap: ocr_core::types::SubtitleWrap::default(),
         mode: OcrMode::Bilingual,
         target_language: None,
         fps: SAMPLE_FPS,
@@ -559,6 +561,8 @@ async fn dual_roi_cancel_before_secondary_then_resume_extracts_secondary() {
     cfg.primary_alignment = SubtitleAlignment::An1;
     cfg.secondary_roi = Some(sec_roi);
     cfg.secondary_alignment = SubtitleAlignment::An9;
+    cfg.primary_wrap = ocr_core::types::SubtitleWrap::new("(", ")");
+    cfg.secondary_wrap = ocr_core::types::SubtitleWrap::new("【", "】");
 
     // 主框首批完成后即取消：此时主框 manifest 已写盘，副框尚未开始抽帧（无 secondary/manifest.json）。
     let cancel = Arc::new(AtomicBool::new(false));
@@ -578,6 +582,14 @@ async fn dual_roi_cancel_before_secondary_then_resume_extracts_secondary() {
     assert_eq!(primary_manifest.primary_alignment, SubtitleAlignment::An1);
     assert_eq!(primary_manifest.secondary_roi, Some(sec_roi));
     assert_eq!(primary_manifest.secondary_alignment, SubtitleAlignment::An9);
+    assert_eq!(
+        primary_manifest.primary_wrap,
+        ocr_core::types::SubtitleWrap::new("(", ")")
+    );
+    assert_eq!(
+        primary_manifest.secondary_wrap,
+        ocr_core::types::SubtitleWrap::new("【", "】")
+    );
 
     // 仅传 resume_dir 续跑，不传 input/roi/secondary_roi/alignment。
     let mut resumed = run_cfg(api_for(&mock.base), None, task_dir.clone());
@@ -594,6 +606,10 @@ async fn dual_roi_cancel_before_secondary_then_resume_extracts_secondary() {
     let srt = read_srt(report.output.as_ref().unwrap());
     assert!(srt.contains("{\\an1}"), "应包含主框对齐标签：{srt}");
     assert!(srt.contains("{\\an9}"), "应包含副框对齐标签：{srt}");
+    // 位置标签必须在包装之外，且续跑时包装配置从 manifest 恢复。
+    assert!(srt.contains("{\\an1}("), "主框包装顺序错误：{srt}");
+    assert!(srt.contains("{\\an9}【"), "副框包装顺序错误：{srt}");
+    assert!(!srt.contains("({\\an"), "位置标签被包装吞入：{srt}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

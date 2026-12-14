@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{OcrError, Result};
-use crate::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment};
+use crate::types::{
+    DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleWrap,
+};
 
 /// OpenAI 兼容接口配置。
 ///
@@ -165,6 +167,12 @@ pub struct RunConfig {
     /// 副框区字幕位置标签（默认 `An8`，位于画面上方）。
     #[serde(default = "default_secondary_alignment")]
     pub secondary_alignment: SubtitleAlignment,
+    /// 主框区字幕首尾包装（在 `{\anN}` 注入之前按行套壳）。
+    #[serde(default)]
+    pub primary_wrap: SubtitleWrap,
+    /// 副框区字幕首尾包装。
+    #[serde(default)]
+    pub secondary_wrap: SubtitleWrap,
     pub mode: OcrMode,
     /// 仅 `en` 单语模式生效的目标语言（如 `"韩语"` / `"日语"` / `"英语"`）。
     /// `None` 或空串表示“仅外文（自动）”。
@@ -205,6 +213,8 @@ impl Default for RunConfig {
             primary_alignment: SubtitleAlignment::An2,
             secondary_roi: None,
             secondary_alignment: SubtitleAlignment::An8,
+            primary_wrap: SubtitleWrap::default(),
+            secondary_wrap: SubtitleWrap::default(),
             mode: OcrMode::Bilingual,
             target_language: None,
             fps: 2.0,
@@ -349,6 +359,18 @@ impl RunConfig {
             s.push_str(&format!(
                 "副 ROI      : {roi2}（位置 {}，独立子目录 secondary）\n",
                 self.secondary_alignment
+            ));
+        }
+        if !self.primary_wrap.is_empty() {
+            s.push_str(&format!(
+                "主框包装    : {:?} … {:?}\n",
+                self.primary_wrap.prefix, self.primary_wrap.suffix
+            ));
+        }
+        if !self.secondary_wrap.is_empty() {
+            s.push_str(&format!(
+                "副框包装    : {:?} … {:?}\n",
+                self.secondary_wrap.prefix, self.secondary_wrap.suffix
             ));
         }
         s.push_str(&format!(
@@ -512,5 +534,21 @@ mod tests {
         let roundtrip: RunConfig =
             serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(roundtrip.target_language.as_deref(), Some("韩语"));
+    }
+
+    #[test]
+    fn wrap_defaults_for_legacy_config_json() {
+        let cfg = RunConfig::default();
+        assert!(cfg.primary_wrap.is_empty());
+        assert!(cfg.secondary_wrap.is_empty());
+
+        // 模拟升级前写下的 RunConfig：没有 primary_wrap / secondary_wrap。
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("primary_wrap");
+        object.remove("secondary_wrap");
+        let restored: RunConfig = serde_json::from_value(value).unwrap();
+        assert!(restored.primary_wrap.is_empty());
+        assert!(restored.secondary_wrap.is_empty());
     }
 }

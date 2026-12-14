@@ -11,6 +11,18 @@ use crate::types::FrameEntry;
 /// 避免单点 PGS、极窄/极矮 ROI 或测试连接图触发 `invalid_parameter_error`。
 pub const MIN_VLM_SIDE: u32 = 32;
 
+/// 拼图单行最小内容高度（不足时上下补黑居中），保证 `[NN]` 编号清晰且不压分隔线。
+pub const MIN_ROW_HEIGHT: u32 = 28;
+
+/// 极窄源图的最大横向放大倍数（超出后水平居中于内容区，避免单字被拉成巨高条带）。
+pub const MAX_ROW_UPSCALE: f64 = 2.0;
+
+const LABEL_BG_COLOR: Rgb<u8> = Rgb([28, 28, 28]);
+const LABEL_DIVIDER_COLOR: Rgb<u8> = Rgb([120, 120, 120]);
+const LABEL_DIVIDER_PX: u32 = 2;
+const NEAR_BLACK_LUMA_THRESHOLD: u8 = 16;
+const MIN_VISIBLE_PIXELS: usize = 4;
+
 /// 拼图参数：每批 4~30 行（默认 18），总宽默认 1280，左侧编号 + 4px 分隔线。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StitchConfig {
@@ -248,24 +260,114 @@ fn draw_text(
 // 渲染
 // ---------------------------------------------------------------------------
 
-/// 等比缩放到目标宽度（高度按原比例取整，不拉伸）。
-fn scale_row(path: &Path, target_w: u32) -> Result<RgbImage> {
+/// 拼图预处理结果：将全近黑空白切片前置拦截，只把非空行写入拼图。
+#[derive(Debug, Clone)]
+pub struct PreparedSpriteChunk {
+    pub sprite: Option<SpriteInfo>,
+    /// 写入拼图的原始行下标（1-based 拼图行号对应此列表下标 + 1）。
+    pub active_indices: Vec<usize>,
+    /// 被拦截为全近黑空白的原始行下标。
+    pub blank_indices: Vec<usize>,
+}
+
+/// 快速检查图像是否全近黑（满足 `max(r, g, b) >= 16` 的像素少于 4 个）。
+pub fn is_near_black_image(img: &RgbImage) -> bool {
+    let mut visible = 0usize;
+    for px in img.pixels() {
+        if px.0[0].max(px.0[1]).max(px.0[2]) >= NEAR_BLACK_LUMA_THRESHOLD {
+            visible += 1;
+            if visible >= MIN_VISIBLE_PIXELS {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 按上限放大倍数等比缩放并嵌入 `(content_w, max(scaled_h, MIN_ROW_HEIGHT))` 黑底居中画布。
+fn resize_for_row(img: &RgbImage, content_w: u32) -> RgbImage {
+    let src_w = img.width().max(1);
+    let src_h = img.height().max(1);
+    let max_w = ((src_w as f64) * MAX_ROW_UPSCALE).round().max(1.0) as u32;
+    let scaled_w = content_w.min(max_w).max(1);
+    let scaled_h = ((src_h as f64 * scaled_w as f64) / src_w as f64)
+        .round()
+        .max(2.0) as u32;
+
+    let resized = if scaled_w == src_w && scaled_h == src_h {
+        img.clone()
+    } else {
+        image::imageops::resize(
+            img,
+            scaled_w,
+            scaled_h,
+            image::imageops::FilterType::Triangle,
+        )
+    };
+
+    let row_h = scaled_h.max(MIN_ROW_HEIGHT);
+    if scaled_w == content_w && scaled_h == row_h {
+        return resized;
+    }
+    let mut row_canvas = RgbImage::from_pixel(content_w, row_h, Rgb([0, 0, 0]));
+    let offset_x = (content_w - scaled_w) / 2;
+    let offset_y = (row_h - scaled_h) / 2;
+    image::imageops::replace(&mut row_canvas, &resized, offset_x as i64, offset_y as i64);
+    row_canvas
+}
+
+fn open_rgb_image(path: &Path, label: &str) -> Result<RgbImage> {
     let img = image::open(path)
-        .map_err(|e| OcrError::Media(format!("读取关键帧失败 {}：{e}", path.display())))?
+        .map_err(|e| OcrError::Media(format!("读取{label}失败 {}：{e}", path.display())))?
         .to_rgb8();
     if img.width() == 0 || img.height() == 0 {
         return Err(OcrError::Media(format!(
-            "关键帧尺寸非法：{}",
+            "{label}尺寸非法：{}",
             path.display()
         )));
     }
-    let new_h = ((img.height() as f64 * target_w as f64) / img.width() as f64).round() as u32;
-    Ok(image::imageops::resize(
-        &img,
-        target_w,
-        new_h.max(2),
-        image::imageops::FilterType::Triangle,
-    ))
+    Ok(img)
+}
+
+/// 缩放单行图像到内容区（用于拼图与测试）。
+fn scale_row(path: &Path, target_w: u32) -> Result<RgbImage> {
+    let img = open_rgb_image(path, "关键帧")?;
+    Ok(resize_for_row(&img, target_w))
+}
+
+/// 预处理一批拼图行：前置拦截全近黑空图，仅将非空帧等比缩放并拼成一张拼图。
+pub fn prepare_sprite_chunk(rows: &[SpriteRow], cfg: &StitchConfig) -> Result<PreparedSpriteChunk> {
+    cfg.validate()?;
+    if rows.is_empty() {
+        return Err(OcrError::Config("拼图行数为 0".into()));
+    }
+
+    let content_w = cfg.content_width();
+    let mut scaled = Vec::with_capacity(rows.len());
+    let mut active_indices = Vec::with_capacity(rows.len());
+    let mut blank_indices = Vec::new();
+
+    for (idx, row) in rows.iter().enumerate() {
+        let img = open_rgb_image(&row.image, "关键帧")?;
+        if is_near_black_image(&img) {
+            blank_indices.push(idx);
+        } else {
+            scaled.push(resize_for_row(&img, content_w));
+            active_indices.push(idx);
+        }
+    }
+
+    let sprite = if scaled.is_empty() {
+        None
+    } else {
+        Some(render_scaled(&scaled, cfg)?)
+    };
+
+    Ok(PreparedSpriteChunk {
+        sprite,
+        active_indices,
+        blank_indices,
+    })
 }
 
 /// 纵向拼图：每行等比缩放 + 左侧 `[NN]` 编号 + 行间 4px 亮色分隔线。
@@ -294,14 +396,7 @@ pub fn render_single_jpeg(jpeg: &[u8], cfg: &StitchConfig) -> Result<SpriteInfo>
     if img.width() == 0 || img.height() == 0 {
         return Err(OcrError::Media("预览帧尺寸非法".into()));
     }
-    let content_w = cfg.content_width();
-    let new_h = ((img.height() as f64 * content_w as f64) / img.width() as f64).round() as u32;
-    let scaled = image::imageops::resize(
-        &img,
-        content_w,
-        new_h.max(2),
-        image::imageops::FilterType::Triangle,
-    );
+    let scaled = resize_for_row(&img, cfg.content_width());
     render_scaled(&[scaled], cfg)
 }
 
@@ -339,9 +434,20 @@ fn render_scaled(scaled: &[RgbImage], cfg: &StitchConfig) -> Result<SpriteInfo> 
     let mut canvas = RgbImage::from_pixel(out_w, out_h, Rgb([0, 0, 0]));
 
     let sep_color = Rgb([255, 215, 0]);
+    let divider_w = LABEL_DIVIDER_PX.min(cfg.label_width);
+    let label_bg_w = cfg.label_width.saturating_sub(divider_w);
     let mut y = 0u32;
     for (index, img) in scaled.iter().enumerate() {
         let row_h = img.height();
+        // 左侧编号柱：深灰底色 + 右边缘 2px 亮灰竖线，与纯黑字幕内容区清晰隔开。
+        for row_y in y..(y + row_h).min(canvas.height()) {
+            for x in 0..label_bg_w.min(canvas.width()) {
+                canvas.put_pixel(x, row_y, LABEL_BG_COLOR);
+            }
+            for x in label_bg_w..cfg.label_width.min(canvas.width()) {
+                canvas.put_pixel(x, row_y, LABEL_DIVIDER_COLOR);
+            }
+        }
         // 内容区
         for (row_y, row) in img.rows().enumerate() {
             for (col_x, px) in row.enumerate() {
@@ -351,12 +457,12 @@ fn render_scaled(scaled: &[RgbImage], cfg: &StitchConfig) -> Result<SpriteInfo> 
                 }
             }
         }
-        // 左侧编号（黑底白字）
+        // 左侧编号（深灰底白字）
         draw_text(
             &mut canvas,
             0,
             y,
-            cfg.label_width,
+            label_bg_w.max(1),
             row_h,
             &label_for(index + 1, scaled.len()),
             Rgb([255, 255, 255]),
@@ -496,10 +602,13 @@ mod tests {
             sep[0] > 200 && sep[1] > 180 && sep[2] < 90,
             "分隔线颜色异常：{sep:?}"
         );
-        // 编号区有白色点阵
-        let white = (0..72)
+        // 编号区有白色点阵（JPEG 压缩后允许轻微色偏）
+        let white = (0..70)
             .flat_map(|x| (0..row_h).map(move |y| (x, y)))
-            .filter(|(x, y)| img.get_pixel(*x, *y).0 == [255, 255, 255])
+            .filter(|(x, y)| {
+                let px = img.get_pixel(*x, *y).0;
+                px[0] > 220 && px[1] > 220 && px[2] > 220
+            })
             .count();
         assert!(white > 10, "编号点阵像素过少：{white}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -584,5 +693,131 @@ mod tests {
             "",
             Rgb([255, 255, 255])
         ));
+    }
+
+    #[test]
+    fn min_row_height_and_label_column_anchors_are_rendered() {
+        let dir = temp_dir("anchors");
+        // 800x6 极矮图缩放到 content_w=568 后仅 4px 高，必须补黑居中到 MIN_ROW_HEIGHT(28)。
+        let rows = vec![
+            write_row_image(&dir, "a.png", 800, 6, 100),
+            write_row_image(&dir, "b.png", 800, 6, 200),
+        ];
+        let cfg = StitchConfig {
+            width: 640,
+            label_width: 72,
+            separator_px: 4,
+            batch_size: 2,
+            jpeg_quality: 98,
+        };
+        let info = render_sprite(&rows, &cfg).unwrap();
+        assert_eq!(info.height, MIN_ROW_HEIGHT * 2 + 4);
+
+        let img = image::load_from_memory(&info.jpeg).unwrap().to_rgb8();
+        // 编号柱边缘背景接近深灰 [28, 28, 28]。
+        let bg = img.get_pixel(3, 3).0;
+        assert!(
+            (15..=45).contains(&bg[0]) && (15..=45).contains(&bg[1]) && (15..=45).contains(&bg[2]),
+            "编号区深灰底色异常：{bg:?}"
+        );
+        // x=70..72 为 2px 亮灰竖线 [120, 120, 120]。
+        let div = img.get_pixel(70, 3).0;
+        assert!(
+            (95..=145).contains(&div[0])
+                && (95..=145).contains(&div[1])
+                && (95..=145).contains(&div[2]),
+            "编号柱右边缘竖线异常：{div:?}"
+        );
+        // 内容区上下黑边保持接近纯黑。
+        let pad = img.get_pixel(90, 2).0;
+        assert!(pad[0] < 16 && pad[1] < 16 && pad[2] < 16, "{pad:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn narrow_source_respects_max_row_upscale_and_centers_horizontally() {
+        let dir = temp_dir("upscale-cap");
+        let mut narrow = RgbImage::from_pixel(60, 30, Rgb([0, 0, 0]));
+        for y in 10..20 {
+            for x in 20..40 {
+                narrow.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        let path = dir.join("narrow.png");
+        narrow.save(&path).unwrap();
+        let rows = vec![SpriteRow {
+            global_id: 1,
+            image: path,
+            start_ms: 0,
+            end_ms: 500,
+        }];
+        let cfg = StitchConfig {
+            width: 1280,
+            label_width: 72,
+            separator_px: 4,
+            batch_size: 1,
+            jpeg_quality: 95,
+        };
+        let info = render_sprite(&rows, &cfg).unwrap();
+        // 60x30 按 MAX_ROW_UPSCALE=2.0 放大到 120x60（若不限制会拉成 604px 巨高条带）。
+        assert_eq!(info.height, 60);
+
+        let img = image::load_from_memory(&info.jpeg).unwrap().to_rgb8();
+        let center_x = 72 + cfg.content_width() / 2;
+        let center = img.get_pixel(center_x, 30).0;
+        assert!(
+            center[0] > 200 && center[1] > 200 && center[2] > 200,
+            "内容应水平居中：{center:?}"
+        );
+        let left_margin = img.get_pixel(100, 30).0;
+        let right_margin = img.get_pixel(1200, 30).0;
+        assert!(left_margin[0] < 16 && right_margin[0] < 16);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn near_black_frames_are_intercepted_before_stitching() {
+        let mut three_visible = RgbImage::from_pixel(40, 20, Rgb([0, 0, 0]));
+        for x in 0..3 {
+            three_visible.put_pixel(x, 0, Rgb([20, 20, 20]));
+        }
+        assert!(is_near_black_image(&three_visible));
+
+        let dim_noise = RgbImage::from_pixel(40, 20, Rgb([15, 15, 15]));
+        assert!(is_near_black_image(&dim_noise));
+
+        let mut four_visible = three_visible;
+        four_visible.put_pixel(3, 0, Rgb([16, 0, 0]));
+        assert!(!is_near_black_image(&four_visible));
+
+        let dir = temp_dir("blank-intercept");
+        let r0 = write_row_image(&dir, "0.png", 160, 40, 10);
+        let blank_path = dir.join("1.png");
+        dim_noise.save(&blank_path).unwrap();
+        let r1 = SpriteRow {
+            global_id: 2,
+            image: blank_path,
+            start_ms: 500,
+            end_ms: 900,
+        };
+        let r2 = write_row_image(&dir, "2.png", 160, 40, 20);
+
+        let cfg = StitchConfig {
+            width: 320,
+            label_width: 72,
+            separator_px: 4,
+            batch_size: 4,
+            jpeg_quality: 85,
+        };
+        let prepared = prepare_sprite_chunk(&[r0, r1.clone(), r2], &cfg).unwrap();
+        assert_eq!(prepared.active_indices, vec![0, 2]);
+        assert_eq!(prepared.blank_indices, vec![1]);
+        assert_eq!(prepared.sprite.unwrap().rows, 2);
+
+        let all_blank = prepare_sprite_chunk(&[r1.clone(), r1], &cfg).unwrap();
+        assert!(all_blank.sprite.is_none());
+        assert!(all_blank.active_indices.is_empty());
+        assert_eq!(all_blank.blank_indices, vec![0, 1]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

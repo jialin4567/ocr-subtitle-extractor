@@ -233,6 +233,23 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             .map(|m| m.secondary_alignment)
             .unwrap_or(cfg.secondary_alignment)
     };
+    // 包装与位置标签一样：显式配置优先，否则沿用旧 manifest 里持久化的包装。
+    let primary_wrap = if !cfg.primary_wrap.is_empty() {
+        cfg.primary_wrap.clone()
+    } else {
+        primary_manifest
+            .as_ref()
+            .map(|m| m.primary_wrap.clone())
+            .unwrap_or_default()
+    };
+    let secondary_wrap = if !cfg.secondary_wrap.is_empty() {
+        cfg.secondary_wrap.clone()
+    } else {
+        primary_manifest
+            .as_ref()
+            .map(|m| m.secondary_wrap.clone())
+            .unwrap_or_default()
+    };
     let secondary_roi = cfg
         .secondary_roi
         .or_else(|| primary_manifest.as_ref().and_then(|m| m.secondary_roi));
@@ -240,7 +257,10 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     let dual = !pgs_mode && (secondary_roi.is_some() || (resuming && has_secondary_manifest));
 
     if !dual {
-        let (report, _) = run_single(cfg, hooks, primary_alignment, true).await?;
+        let mut single_cfg = cfg.clone();
+        single_cfg.primary_wrap = primary_wrap;
+        single_cfg.secondary_wrap = secondary_wrap;
+        let (report, _) = run_single(&single_cfg, hooks, primary_alignment, true).await?;
         return Ok(report);
     }
 
@@ -250,6 +270,8 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     primary_cfg.primary_alignment = primary_alignment;
     primary_cfg.secondary_roi = secondary_roi;
     primary_cfg.secondary_alignment = secondary_alignment;
+    primary_cfg.primary_wrap = primary_wrap;
+    primary_cfg.secondary_wrap = secondary_wrap.clone();
     primary_cfg.output = None;
     primary_cfg.task_dir = Some(task_dir.clone());
     let (mut report, primary_entries) =
@@ -264,6 +286,9 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     secondary_cfg.secondary_roi = None;
     secondary_cfg.primary_alignment = secondary_alignment;
     secondary_cfg.secondary_alignment = secondary_alignment;
+    // 副框子目录的 manifest 以 primary_wrap 记录本次实际生效的包装，续跑可直接沿用。
+    secondary_cfg.primary_wrap = secondary_wrap.clone();
+    secondary_cfg.secondary_wrap = secondary_wrap;
     secondary_cfg.roi = secondary_roi.or(cfg.roi);
     secondary_cfg.output = None;
     if resuming && has_secondary_manifest {
@@ -581,6 +606,7 @@ async fn run_single(
             },
             cfg.secondary_alignment,
         )
+        .with_wrap(cfg.primary_wrap.clone(), cfg.secondary_wrap.clone())
         .with_target_language(cfg.target_language.clone());
         store.save_manifest(&manifest)?;
         report.frames_extracted = extraction.frames_extracted;
@@ -1014,11 +1040,15 @@ async fn run_single(
     let raw_segments = build_segments(&frames, &records, &mut report);
     // 先按导出模式投影/过滤空条目，再做 <300ms 合并，条数按实际导出计算。
     let mut segments = srt::project_for_export(&raw_segments, cfg.export);
-    // PGS 每条画面自带精准起止时间，禁用相邻合并，避免错误吞并不同时间的字幕。
-    if !pgs_mode {
+    // PGS 仅合并 <= 50ms 且文本完全相同的相邻帧，保留真实间隔重复台词。
+    if pgs_mode {
+        srt::merge_adjacent_pgs(&mut segments);
+    } else {
         srt::merge_adjacent(&mut segments);
     }
     let merged_count = segments.len();
+    // 先按行套壳，再注入 `{\anN}`，保证最终形如 `{\an8}(文本)`。
+    let segments = srt::apply_wrap(segments, &cfg.primary_wrap);
     let entries = srt::with_alignment(segments, alignment);
     let body = srt::render_srt_aligned(&entries, cfg.export);
     report.segments_exported = body.matches(" --> ").count();
@@ -2054,6 +2084,107 @@ mod tests {
         // 4) 空 PGS 必须给出清晰可读错误。
         let err = pgs_rendered_to_entries(&[]).unwrap_err();
         assert!(err.to_string().contains("未解析到有效字幕画面"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pgs_export_merges_50ms_gap_only_and_keeps_1460ms_repeat() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-pgs-merge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let task_dir = dir.join("task");
+        let frames_dir = task_dir.join("frames");
+        std::fs::create_dir_all(&frames_dir).unwrap();
+
+        let entries = vec![
+            FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: "frames/000001.jpg".into(),
+            },
+            FrameEntry {
+                id: 2,
+                start_ms: 2040,
+                end_ms: 3000,
+                image: "frames/000002.jpg".into(),
+            },
+            FrameEntry {
+                id: 3,
+                start_ms: 4460,
+                end_ms: 5200,
+                image: "frames/000003.jpg".into(),
+            },
+        ];
+        for entry in &entries {
+            std::fs::write(task_dir.join(&entry.image), b"stub").unwrap();
+        }
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mkv"),
+                width: 100,
+                height: 100,
+                duration_ms: 6000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.0, 0.0, 1.0, 1.0),
+            OcrMode::Auto,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            entries,
+        )
+        .with_pgs_subtitle_index(Some(0));
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 3,
+                mode: OcrMode::Auto,
+                attempts: 1,
+                items: vec![
+                    SubtitleItem {
+                        id: 1,
+                        zh: "重复台词".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 2,
+                        zh: "重复台词".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 3,
+                        zh: "重复台词".into(),
+                        en: String::new(),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(dir.join("out.srt")),
+            ..Default::default()
+        };
+        let report = run(&cfg).await.expect("PGS 导出兜底合并");
+        assert_eq!(report.segments_exported, 2, "40ms 应合并，1460ms 应保留");
+        let text = std::fs::read_to_string(dir.join("out.srt")).unwrap();
+        assert!(text.contains("00:00:01,000 --> 00:00:03,000"), "{text}");
+        assert!(text.contains("00:00:04,460 --> 00:00:05,200"), "{text}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

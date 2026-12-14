@@ -25,6 +25,8 @@ pub mod store;
 pub mod types;
 pub mod vlm;
 
+pub use types::SubtitleWrap;
+
 pub const APP_NAME: &str = "ocr-hardsub";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

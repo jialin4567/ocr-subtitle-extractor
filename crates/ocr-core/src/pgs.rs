@@ -18,6 +18,16 @@ const SEGMENT_END: u8 = 0x80;
 
 /// 紧致裁剪后上下左右补的黑边（像素）。
 const PADDING_PX: i32 = 12;
+/// 最短有效 PGS 显示事件时长（毫秒），用于过滤淡入/淡出闪帧。
+pub const MIN_PGS_EVENT_MS: u64 = 250;
+/// 连续同图刷新（如 `0x40` Acquisition Point）合并的最大间隔（毫秒）。
+const MAX_PGS_DUPLICATE_GAP_MS: u64 = 50;
+/// 混合到黑底后，可见像素的最小 alpha 阈值。
+const MIN_VISIBLE_ALPHA: u8 = 16;
+/// 混合到黑底后，可见像素的最小 RGB 亮度上限阈值。
+const MIN_VISIBLE_LUMA: u8 = 16;
+/// 单条事件至少包含的可见像素数（低于此值视为全黑/残影空帧）。
+const MIN_VISIBLE_PIXELS: usize = 4;
 /// 末尾没有清屏包时的兜底时长。
 const FALLBACK_DURATION_MS: u64 = 3000;
 /// PCS Epoch Start 状态标识。
@@ -150,6 +160,69 @@ pub fn parse_pgs_sup(data: &[u8]) -> Result<Vec<PgsEvent>> {
     Ok(events)
 }
 
+/// 事件发射过滤/合并缓冲：仅在确认无需与下一条合并后才真正落盘/回调。
+struct PgsEventEmitter<'a, C, F> {
+    last_kept: Option<PgsEvent>,
+    is_cancelled: &'a mut C,
+    on_event: &'a mut F,
+}
+
+impl<'a, C, F> PgsEventEmitter<'a, C, F>
+where
+    C: FnMut() -> bool,
+    F: FnMut(PgsEvent) -> Result<()>,
+{
+    fn new(is_cancelled: &'a mut C, on_event: &'a mut F) -> Self {
+        Self {
+            last_kept: None,
+            is_cancelled,
+            on_event,
+        }
+    }
+
+    fn emit_kept(&mut self, event: PgsEvent) -> Result<bool> {
+        if (self.is_cancelled)() {
+            return Ok(true);
+        }
+        (self.on_event)(event)?;
+        Ok(false)
+    }
+
+    /// 推入一条已确定起止时间的事件；返回 `Ok(true)` 表示触发了取消。
+    fn push(&mut self, event: PgsEvent) -> Result<bool> {
+        let duration = event.end_ms.saturating_sub(event.start_ms);
+        if duration < MIN_PGS_EVENT_MS {
+            if let Some(prev) = &mut self.last_kept {
+                let gap = event.start_ms.saturating_sub(prev.end_ms);
+                if gap <= MAX_PGS_DUPLICATE_GAP_MS && events_visually_similar(prev, &event) {
+                    prev.end_ms = prev.end_ms.max(event.end_ms);
+                }
+            }
+            return Ok(false);
+        }
+
+        if let Some(prev) = &mut self.last_kept {
+            let gap = event.start_ms.saturating_sub(prev.end_ms);
+            if gap <= MAX_PGS_DUPLICATE_GAP_MS && events_visually_similar(prev, &event) {
+                prev.end_ms = prev.end_ms.max(event.end_ms);
+                return Ok(false);
+            }
+            let to_emit = std::mem::replace(prev, event);
+            return self.emit_kept(to_emit);
+        }
+
+        self.last_kept = Some(event);
+        Ok(false)
+    }
+
+    fn finish(&mut self) -> Result<bool> {
+        if let Some(last) = self.last_kept.take() {
+            return self.emit_kept(last);
+        }
+        Ok(false)
+    }
+}
+
 /// 流式解析 `.sup` 并在下一条事件/清屏/EOF 时立刻结算并回调上一条事件。
 ///
 /// 返回 `Ok(true)` 表示在落盘前被 `is_cancelled` 中止。
@@ -162,10 +235,11 @@ where
     F: FnMut(PgsEvent) -> Result<()>,
 {
     let mut state = ParserState::default();
+    let mut emitter = PgsEventEmitter::new(&mut is_cancelled, &mut on_event);
     let mut pos = 0usize;
 
     while pos + 13 <= data.len() {
-        if is_cancelled() {
+        if (emitter.is_cancelled)() {
             return Ok(true);
         }
         if &data[pos..pos + 2] != b"PG" {
@@ -202,7 +276,7 @@ where
             SEGMENT_ODS => handle_object_segment(&mut state.objects, payload)?,
             SEGMENT_WDS => {}
             SEGMENT_END => {
-                let cancelled = state.settle_display_set(&mut is_cancelled, &mut on_event)?;
+                let cancelled = state.settle_display_set(&mut emitter)?;
                 if cancelled {
                     return Ok(true);
                 }
@@ -215,23 +289,18 @@ where
     }
 
     if let Some(last) = state.pending_event.take() {
-        if is_cancelled() {
+        if emitter.push(last)? {
             return Ok(true);
         }
-        on_event(last)?;
     }
-
-    Ok(false)
+    emitter.finish()
 }
 
 impl ParserState {
-    /// END 段触发一个完整 Display Set 结算；若前一条待收尾事件已确定结束时间，立刻回调释放内存。
-    fn settle_display_set<F>(
-        &mut self,
-        is_cancelled: &mut impl FnMut() -> bool,
-        on_event: &mut F,
-    ) -> Result<bool>
+    /// END 段触发一个完整 Display Set 结算；若前一条待收尾事件已确定结束时间，送入发射层过滤/合并。
+    fn settle_display_set<C, F>(&mut self, emitter: &mut PgsEventEmitter<'_, C, F>) -> Result<bool>
     where
+        C: FnMut() -> bool,
         F: FnMut(PgsEvent) -> Result<()>,
     {
         let Some(presentation) = self.presentation.take() else {
@@ -241,10 +310,9 @@ impl ParserState {
 
         if let Some(mut prev) = self.pending_event.take() {
             prev.end_ms = pts_ms.max(prev.start_ms);
-            if is_cancelled() {
+            if emitter.push(prev)? {
                 return Ok(true);
             }
-            on_event(prev)?;
         }
 
         if presentation.objects.is_empty() {
@@ -493,6 +561,55 @@ fn handle_object_segment(objects: &mut HashMap<u16, PgsObject>, payload: &[u8]) 
     Ok(())
 }
 
+#[inline]
+fn blend_over_black(color: [u8; 4]) -> [u8; 3] {
+    let alpha = color[3] as u32;
+    [
+        (color[0] as u32 * alpha / 255) as u8,
+        (color[1] as u32 * alpha / 255) as u8,
+        (color[2] as u32 * alpha / 255) as u8,
+    ]
+}
+
+#[inline]
+fn is_visible_pixel(color: [u8; 4]) -> bool {
+    if color[3] < MIN_VISIBLE_ALPHA {
+        return false;
+    }
+    let blended = blend_over_black(color);
+    blended[0].max(blended[1]).max(blended[2]) >= MIN_VISIBLE_LUMA
+}
+
+/// 比较两帧尺寸一致的 PGS 渲染图是否视觉相似（基于活跃像素差异）。
+fn events_visually_similar(a: &PgsEvent, b: &PgsEvent) -> bool {
+    if a.width != b.width || a.height != b.height || a.rgb.len() != b.rgb.len() {
+        return false;
+    }
+    let mut active_pixels = 0usize;
+    let mut differing_pixels = 0usize;
+    let mut total_diff = 0u64;
+    for (pa, pb) in a.rgb.chunks_exact(3).zip(b.rgb.chunks_exact(3)) {
+        let ma = pa[0].max(pa[1]).max(pa[2]);
+        let mb = pb[0].max(pb[1]).max(pb[2]);
+        if ma < MIN_VISIBLE_LUMA && mb < MIN_VISIBLE_LUMA {
+            continue;
+        }
+        active_pixels += 1;
+        let max_diff = pa[0]
+            .abs_diff(pb[0])
+            .max(pa[1].abs_diff(pb[1]))
+            .max(pa[2].abs_diff(pb[2]));
+        total_diff += max_diff as u64;
+        if max_diff > 24 {
+            differing_pixels += 1;
+        }
+    }
+    if active_pixels == 0 {
+        return true;
+    }
+    differing_pixels * 20 <= active_pixels && total_diff <= active_pixels as u64 * 12
+}
+
 /// 将 Display Set 合成、紧致裁剪并补黑边，输出 RGB24。
 fn compose_event(
     presentation: &Presentation,
@@ -601,11 +718,11 @@ fn compose_event(
 
     let (mut tight_x0, mut tight_y0, mut tight_x1, mut tight_y1) =
         (canvas_width, canvas_height, 0usize, 0usize);
-    let mut found = false;
+    let mut visible_count = 0usize;
     for (y, row) in canvas.chunks_exact(canvas_width).enumerate() {
         for (x, pixel) in row.iter().enumerate() {
-            if pixel[3] > 0 {
-                found = true;
+            if is_visible_pixel(*pixel) {
+                visible_count += 1;
                 tight_x0 = tight_x0.min(x);
                 tight_y0 = tight_y0.min(y);
                 tight_x1 = tight_x1.max(x + 1);
@@ -613,7 +730,7 @@ fn compose_event(
             }
         }
     }
-    if !found {
+    if visible_count < MIN_VISIBLE_PIXELS {
         return Ok(None);
     }
 
@@ -627,25 +744,57 @@ fn compose_event(
         .min(canvas_height as i32) as usize;
 
     let out_width = crop_x1.saturating_sub(crop_x0);
-    let out_height = crop_y1.saturating_sub(crop_y0);
-    if out_width == 0 || out_height == 0 {
+    let raw_height = crop_y1.saturating_sub(crop_y0);
+    if out_width == 0 || raw_height == 0 {
         return Ok(None);
     }
 
-    let rgb_len = out_width
-        .checked_mul(out_height)
+    // 折叠连续超长（> 2 * PADDING_PX）纯黑横带为 PADDING_PX，避免双层/标语+对白把单帧拉高。
+    let pad_rows = PADDING_PX as usize;
+    let collapse_threshold = pad_rows * 2;
+    let max_rgb_len = out_width
+        .checked_mul(raw_height)
         .and_then(|p| p.checked_mul(3))
         .ok_or_else(|| invalid("输出 RGB 缓冲区大小溢出"))?;
-    let mut rgb = Vec::with_capacity(rgb_len);
-    for y in crop_y0..crop_y1 {
-        for x in crop_x0..crop_x1 {
-            let color = canvas[y * canvas_width + x];
-            // 透明区域落在纯黑底上；半透明边缘按 alpha 与黑色混合。
-            let alpha = color[3] as u32;
-            rgb.push((color[0] as u32 * alpha / 255) as u8);
-            rgb.push((color[1] as u32 * alpha / 255) as u8);
-            rgb.push((color[2] as u32 * alpha / 255) as u8);
+    let mut rgb = Vec::with_capacity(max_rgb_len);
+    let mut out_height = 0usize;
+    let mut y = crop_y0;
+    while y < crop_y1 {
+        let row_slice = &canvas[y * canvas_width + crop_x0..y * canvas_width + crop_x1];
+        let row_has_visible = row_slice.iter().any(|px| is_visible_pixel(*px));
+        if row_has_visible {
+            for &color in row_slice {
+                rgb.extend_from_slice(&blend_over_black(color));
+            }
+            out_height += 1;
+            y += 1;
+            continue;
         }
+        let run_start = y;
+        while y < crop_y1 {
+            let s = &canvas[y * canvas_width + crop_x0..y * canvas_width + crop_x1];
+            if s.iter().any(|px| is_visible_pixel(*px)) {
+                break;
+            }
+            y += 1;
+        }
+        let run_len = y - run_start;
+        if run_len > collapse_threshold {
+            rgb.resize(rgb.len() + pad_rows * out_width * 3, 0);
+            out_height += pad_rows;
+        } else {
+            for row_y in run_start..y {
+                let s = &canvas[row_y * canvas_width + crop_x0..row_y * canvas_width + crop_x1];
+                for &color in s {
+                    rgb.extend_from_slice(&blend_over_black(color));
+                }
+            }
+            out_height += run_len;
+        }
+    }
+
+    if out_height == 0 {
+        return Ok(None);
     }
 
     Ok(Some((out_width as u32, out_height as u32, rgb)))
@@ -1137,7 +1286,7 @@ mod tests {
     #[test]
     fn pds_incremental_update_preserves_entries_and_reuses_objects() {
         let mut sup = Vec::new();
-        // DS1 (Epoch Start 0x80): 定义 palette 0 的 entry 1 (白色) 与 object #1 (2x1, index 1)。
+        // DS1 (Epoch Start 0x80): 定义 palette 0 的 entry 1 (白色) 与 object #1 (2x2, index 1)。
         sup.extend(packet(
             90_000,
             SEGMENT_PCS,
@@ -1148,13 +1297,21 @@ mod tests {
             SEGMENT_PDS,
             &pds_payload(0, &[(0, 16, 128, 128, 0), (1, 235, 128, 128, 255)]),
         ));
-        let rle = [0x01, 0x01, 0x00, 0x00];
+        let rle = [0x01, 0x01, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00];
         sup.extend(packet(
             90_000,
             SEGMENT_ODS,
-            &ods_first_payload(1, 0xc0, (4 + rle.len()) as u32, 2, 1, &rle),
+            &ods_first_payload(1, 0xc0, (4 + rle.len()) as u32, 2, 2, &rle),
         ));
         sup.extend(packet(90_000, SEGMENT_END, &[]));
+
+        // 1900ms 清屏（gap=100ms > 50ms，避免与 DS2 触发同图刷新合并）。
+        sup.extend(packet(
+            171_000,
+            SEGMENT_PCS,
+            &pcs_payload(100, 100, 0x00, 0, &[]),
+        ));
+        sup.extend(packet(171_000, SEGMENT_END, &[]));
 
         // DS2 (Acquisition Point 0x40): 增量更新 entry 2 为红色（未提及 entry 1），并复用 object #1（无 ODS）。
         sup.extend(packet(
@@ -1192,7 +1349,7 @@ mod tests {
 
         let events = parse_pgs_sup(&sup).unwrap();
         assert_eq!(events.len(), 3);
-        assert_eq!((events[0].start_ms, events[0].end_ms), (1000, 2000));
+        assert_eq!((events[0].start_ms, events[0].end_ms), (1000, 1900));
         assert_eq!((events[1].start_ms, events[1].end_ms), (2000, 3000));
         assert_eq!((events[2].start_ms, events[2].end_ms), (3000, 4000));
 
@@ -1267,7 +1424,7 @@ mod tests {
     fn pts_32bit_wraparound_stays_monotonic() {
         let mut sup = Vec::new();
         let pre_wrap = u32::MAX - 90_000 + 1; // 距离 2^32 还差 90_000 ticks (1s)
-        let rle = [0x01, 0x00, 0x00];
+        let rle = [0x01, 0x01, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00];
 
         // 字幕 1：在回绕前 1s 出现，回绕后 1s（raw = 90_000）清屏，持续应为 2000ms。
         sup.extend(packet(
@@ -1283,7 +1440,7 @@ mod tests {
         sup.extend(packet(
             pre_wrap,
             SEGMENT_ODS,
-            &ods_first_payload(1, 0xc0, (4 + rle.len()) as u32, 1, 1, &rle),
+            &ods_first_payload(1, 0xc0, (4 + rle.len()) as u32, 2, 2, &rle),
         ));
         sup.extend(packet(pre_wrap, SEGMENT_END, &[]));
 
@@ -1349,5 +1506,208 @@ mod tests {
         assert!(!frames_dir.join("000002.jpg").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_display_event(
+        sup: &mut Vec<u8>,
+        start_ms: u64,
+        state: u8,
+        object_id: u16,
+        palette_entries: &[(u8, u8, u8, u8, u8)],
+        width: u16,
+        height: u16,
+        rle: &[u8],
+        pos: (u16, u16),
+    ) {
+        let pts = (start_ms * 90) as u32;
+        sup.extend(packet(
+            pts,
+            SEGMENT_PCS,
+            &pcs_payload(300, 300, state, 0, &[(object_id, pos.0, pos.1)]),
+        ));
+        sup.extend(packet(pts, SEGMENT_PDS, &pds_payload(0, palette_entries)));
+        sup.extend(packet(
+            pts,
+            SEGMENT_ODS,
+            &ods_first_payload(object_id, 0xc0, (4 + rle.len()) as u32, width, height, rle),
+        ));
+        sup.extend(packet(pts, SEGMENT_END, &[]));
+    }
+
+    fn push_clear_event(sup: &mut Vec<u8>, ms: u64) {
+        let pts = (ms * 90) as u32;
+        sup.extend(packet(
+            pts,
+            SEGMENT_PCS,
+            &pcs_payload(300, 300, 0x00, 0, &[]),
+        ));
+        sup.extend(packet(pts, SEGMENT_END, &[]));
+    }
+
+    #[test]
+    fn filters_faded_and_sparse_ghost_frames_and_closes_previous_end_ms() {
+        let mut sup = Vec::new();
+        let white_4x2 = [0x00, 0x84, 0x01, 0x00, 0x00, 0x00, 0x84, 0x01, 0x00, 0x00];
+        let sparse_3x1 = [0x01, 0x01, 0x01, 0x00, 0x00];
+
+        // 1000..2000ms 正常字幕（8 个可见像素）。
+        push_display_event(
+            &mut sup,
+            1000,
+            0x80,
+            1,
+            &[(0, 16, 128, 128, 0), (1, 235, 128, 128, 255)],
+            4,
+            2,
+            &white_4x2,
+            (20, 20),
+        );
+        // 2000ms 淡出尾帧：alpha = 10 (< 16) -> 必须收尾前一条 end_ms=2000 且不生成空帧。
+        push_display_event(
+            &mut sup,
+            2000,
+            0x00,
+            2,
+            &[(0, 16, 128, 128, 0), (1, 235, 128, 128, 10)],
+            4,
+            2,
+            &white_4x2,
+            (20, 20),
+        );
+        // 2500ms 纯黑像素帧（alpha=255 但 RGB=0 < 16）-> 过滤。
+        push_display_event(
+            &mut sup,
+            2500,
+            0x00,
+            3,
+            &[(0, 16, 128, 128, 0), (1, 16, 128, 128, 255)],
+            4,
+            2,
+            &white_4x2,
+            (20, 20),
+        );
+        // 3000ms 仅有 3 个可见像素（< 4）的残影 -> 过滤。
+        push_display_event(
+            &mut sup,
+            3000,
+            0x00,
+            4,
+            &[(0, 16, 128, 128, 0), (1, 235, 128, 128, 255)],
+            3,
+            1,
+            &sparse_3x1,
+            (20, 20),
+        );
+        push_clear_event(&mut sup, 3500);
+
+        let events = parse_pgs_sup(&sup).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].start_ms, events[0].end_ms), (1000, 2000));
+    }
+
+    #[test]
+    fn filters_short_flash_events_keeps_500ms_and_extends_similar_tail() {
+        let mut sup = Vec::new();
+        let white_4x2 = [0x00, 0x84, 0x01, 0x00, 0x00, 0x00, 0x84, 0x01, 0x00, 0x00];
+        let red_4x2 = [0x00, 0x84, 0x02, 0x00, 0x00, 0x00, 0x84, 0x02, 0x00, 0x00];
+        let pal = [
+            (0, 16, 128, 128, 0),
+            (1, 235, 128, 128, 255),
+            (2, 81, 240, 90, 255),
+        ];
+
+        // 1) 1000..2000ms 正常字幕（白）。
+        push_display_event(&mut sup, 1000, 0x80, 1, &pal, 4, 2, &white_4x2, (20, 20));
+        // 2) 2000..2042ms 42ms 异色过渡闪帧（红）-> 丢弃。
+        push_display_event(&mut sup, 2000, 0x00, 2, &pal, 4, 2, &red_4x2, (20, 20));
+        push_clear_event(&mut sup, 2042);
+
+        // 3) 2100..2225ms 125ms 异色过渡闪帧（红）-> 丢弃。
+        push_display_event(&mut sup, 2100, 0x00, 2, &pal, 4, 2, &red_4x2, (20, 20));
+        push_clear_event(&mut sup, 2225);
+
+        // 4) 3000..3500ms 500ms 正常短字幕（红，>= 250ms）-> 保留。
+        push_display_event(&mut sup, 3000, 0x00, 2, &pal, 4, 2, &red_4x2, (20, 20));
+        push_clear_event(&mut sup, 3500);
+
+        // 5) 4000..5000ms 正常字幕（白），紧跟 5000..5120ms 同图短尾帧（< 250ms, gap=0ms）-> 延展至 5120ms。
+        push_display_event(&mut sup, 4000, 0x00, 1, &pal, 4, 2, &white_4x2, (20, 20));
+        push_display_event(&mut sup, 5000, 0x40, 1, &pal, 4, 2, &white_4x2, (20, 20));
+        push_clear_event(&mut sup, 5120);
+
+        // 6) 5600..5700ms 远距同图闪帧（< 250ms, gap=480ms > 50ms）-> 丢弃，不得把上一条拉长跨越空白。
+        push_display_event(&mut sup, 5600, 0x00, 1, &pal, 4, 2, &white_4x2, (20, 20));
+        push_clear_event(&mut sup, 5700);
+
+        let events = parse_pgs_sup(&sup).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!((events[0].start_ms, events[0].end_ms), (1000, 2000));
+        assert_eq!((events[1].start_ms, events[1].end_ms), (3000, 3500));
+        assert_eq!((events[2].start_ms, events[2].end_ms), (4000, 5120));
+    }
+
+    #[test]
+    fn merges_adjacent_duplicate_refresh_within_50ms_only() {
+        let mut sup = Vec::new();
+        let white_4x2 = [0x00, 0x84, 0x01, 0x00, 0x00, 0x00, 0x84, 0x01, 0x00, 0x00];
+        let pal = [(0, 16, 128, 128, 0), (1, 235, 128, 128, 255)];
+
+        // 1000..2000ms 首次显示。
+        push_display_event(&mut sup, 1000, 0x80, 1, &pal, 4, 2, &white_4x2, (20, 20));
+        push_clear_event(&mut sup, 2000);
+        // 2040..3000ms（gap=40ms <= 50ms，0x40 Acquisition Point 同图刷新）-> 合并延展到 3000ms。
+        push_display_event(&mut sup, 2040, 0x40, 1, &pal, 4, 2, &white_4x2, (20, 20));
+        push_clear_event(&mut sup, 3000);
+        // 3100..4000ms（gap=100ms > 50ms）-> 不合并，保留为独立字幕。
+        push_display_event(&mut sup, 3100, 0x40, 1, &pal, 4, 2, &white_4x2, (20, 20));
+        push_clear_event(&mut sup, 4000);
+
+        let events = parse_pgs_sup(&sup).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!((events[0].start_ms, events[0].end_ms), (1000, 3000));
+        assert_eq!((events[1].start_ms, events[1].end_ms), (3100, 4000));
+    }
+
+    #[test]
+    fn collapses_tall_blank_band_between_distant_objects() {
+        let mut sup = Vec::new();
+        let white_4x2 = [0x00, 0x84, 0x01, 0x00, 0x00, 0x00, 0x84, 0x01, 0x00, 0x00];
+        let pal = [(0, 16, 128, 128, 0), (1, 235, 128, 128, 255)];
+
+        // 顶部标语 object #1 (y=10..12) 与底部对白 object #2 (y=210..212)，中间相隔 198px 纯黑空带。
+        sup.extend(packet(
+            90_000,
+            SEGMENT_PCS,
+            &pcs_payload(300, 300, 0x80, 0, &[(1, 20, 10), (2, 20, 210)]),
+        ));
+        sup.extend(packet(90_000, SEGMENT_PDS, &pds_payload(0, &pal)));
+        sup.extend(packet(
+            90_000,
+            SEGMENT_ODS,
+            &ods_first_payload(1, 0xc0, (4 + white_4x2.len()) as u32, 4, 2, &white_4x2),
+        ));
+        sup.extend(packet(
+            90_000,
+            SEGMENT_ODS,
+            &ods_first_payload(2, 0xc0, (4 + white_4x2.len()) as u32, 4, 2, &white_4x2),
+        ));
+        sup.extend(packet(90_000, SEGMENT_END, &[]));
+        push_clear_event(&mut sup, 2000);
+
+        let events = parse_pgs_sup(&sup).unwrap();
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        // 原生 10 + 2 + 198 + 2 + 12 = 224；折叠 198px 空带为 PADDING_PX(12) 后：
+        // 顶垫 10px（画布从 y=0 开始） + 2px + 折叠空带 12px + 2px + 底垫 12px = 38px。
+        assert_eq!(ev.width, 28);
+        assert_eq!(ev.height, 38);
+        let w = ev.width as usize;
+        let top_px = (10 * w + 12) * 3;
+        let mid_black = (15 * w + 12) * 3;
+        let bottom_px = (24 * w + 12) * 3;
+        assert!(ev.rgb[top_px] > 250);
+        assert_eq!(&ev.rgb[mid_black..mid_black + 3], &[0, 0, 0]);
+        assert!(ev.rgb[bottom_px] > 250);
     }
 }

@@ -28,7 +28,7 @@ fn dispatch(cli: Cli) -> Result<()> {
     let ffmpeg_path = cli.ffmpeg.clone();
     let ffprobe_path = cli.ffprobe.clone();
     match cli.command {
-        Command::Run(args) => cmd_run(args, ffmpeg_path, ffprobe_path),
+        Command::Run(args) => cmd_run(*args, ffmpeg_path, ffprobe_path),
         Command::Probe(args) => {
             let tools = ffmpeg::FfmpegTools::detect_with(ffmpeg_path, ffprobe_path)?;
             cmd_probe(args, tools)
@@ -91,6 +91,11 @@ fn cmd_run(
         primary_alignment: args.primary_alignment,
         secondary_roi: args.secondary_roi,
         secondary_alignment: args.secondary_alignment,
+        primary_wrap: ocr_core::types::SubtitleWrap::new(args.primary_prefix, args.primary_suffix),
+        secondary_wrap: ocr_core::types::SubtitleWrap::new(
+            args.secondary_prefix,
+            args.secondary_suffix,
+        ),
         mode: args.mode,
         target_language: args.target_language,
         fps: args.fps,
@@ -123,6 +128,13 @@ fn cmd_run(
             cfg.dedup_mode = manifest.dedup_mode;
             cfg.stitch_width = manifest.stitch_width;
             cfg.batch_size = manifest.batch_size;
+            // 包装：CLI 未显式指定时沿用 manifest 持久化的配置。
+            if cfg.primary_wrap.is_empty() {
+                cfg.primary_wrap = manifest.primary_wrap.clone();
+            }
+            if cfg.secondary_wrap.is_empty() {
+                cfg.secondary_wrap = manifest.secondary_wrap.clone();
+            }
             // PGS 任务续跑：以 manifest 记录的轨道为准，避免丢失直出模式。
             cfg.pgs_subtitle_index = manifest.pgs_subtitle_index.or(cfg.pgs_subtitle_index);
         }

@@ -25,7 +25,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// 完整流水线：抽帧 → 去重 → 拼图 → 识别 → SRT 导出
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// 检测外部 FFmpeg/FFprobe 与视频元数据
     Probe(ProbeArgs),
     /// Prompt / 请求体冒烟测试（阶段 1 步骤②，不发起网络请求）
@@ -112,6 +112,18 @@ pub struct RunArgs {
     /// 副框区字幕位置标签（an1~an9，默认 an8 位于画面上方）
     #[arg(long, default_value = "an8", value_name = "AN")]
     pub secondary_alignment: SubtitleAlignment,
+    /// 主框区字幕前缀（如 `(` / `（` / `【`；默认空）
+    #[arg(long, default_value = "", value_name = "TEXT")]
+    pub primary_prefix: String,
+    /// 主框区字幕后缀（如 `)` / `）` / `】`；默认空）
+    #[arg(long, default_value = "", value_name = "TEXT")]
+    pub primary_suffix: String,
+    /// 副框区字幕前缀；默认空
+    #[arg(long, default_value = "", value_name = "TEXT")]
+    pub secondary_prefix: String,
+    /// 副框区字幕后缀；默认空
+    #[arg(long, default_value = "", value_name = "TEXT")]
+    pub secondary_suffix: String,
     /// 识别模式
     #[arg(long, default_value = "bilingual", value_name = "MODE")]
     pub mode: OcrMode,

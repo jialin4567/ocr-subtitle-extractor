@@ -1,8 +1,12 @@
 use crate::error::{OcrError, Result};
-use crate::types::{Encoding, ExportMode, Segment, SubtitleAlignment, OCR_FAILED_MARKER};
+use crate::types::{
+    Encoding, ExportMode, Segment, SubtitleAlignment, SubtitleWrap, OCR_FAILED_MARKER,
+};
 
 /// 导出前合并阈值：相邻文本一致且间隔 < 300ms。
 pub const MERGE_GAP_MS: u64 = 300;
+/// PGS 模式导出兜底合并阈值：仅合并间隔 <= 50ms 且文本完全相同的相邻字幕。
+pub const PGS_MERGE_GAP_MS: u64 = 50;
 
 /// SRT 时间戳：`HH:MM:SS,mmm`。
 pub fn format_timestamp(ms: u64) -> String {
@@ -93,8 +97,16 @@ fn same_text(a: &Segment, b: &Segment) -> bool {
     zh_a == zh_b && en_a == en_b && has_text
 }
 
-/// 相邻同文本且间隔 < 300ms 的合并（时间轴后处理统一收口）。
-pub fn merge_adjacent(segments: &mut Vec<Segment>) {
+fn exact_same_text(a: &Segment, b: &Segment) -> bool {
+    let zh_a = clean(&a.zh);
+    let zh_b = clean(&b.zh);
+    let en_a = clean(&a.en);
+    let en_b = clean(&b.en);
+    let has_text = !(zh_a.is_empty() && en_a.is_empty());
+    zh_a == zh_b && en_a == en_b && has_text
+}
+
+fn merge_adjacent_inner(segments: &mut Vec<Segment>, max_gap_inclusive: u64, exact_only: bool) {
     if segments.len() < 2 {
         return;
     }
@@ -102,12 +114,13 @@ pub fn merge_adjacent(segments: &mut Vec<Segment>) {
     for seg in segments.drain(..) {
         if let Some(last) = merged.last_mut() {
             let gap = seg.start_ms.saturating_sub(last.end_ms);
+            let is_same = if exact_only {
+                exact_same_text(last, &seg)
+            } else {
+                same_text(last, &seg)
+            };
             // 失败占位不参与任何合并，避免不同失败段被错误合并。
-            if !last.is_failure()
-                && !seg.is_failure()
-                && same_text(last, &seg)
-                && gap < MERGE_GAP_MS
-            {
+            if !last.is_failure() && !seg.is_failure() && is_same && gap <= max_gap_inclusive {
                 last.end_ms = last.end_ms.max(seg.end_ms);
                 continue;
             }
@@ -115,6 +128,16 @@ pub fn merge_adjacent(segments: &mut Vec<Segment>) {
         merged.push(seg);
     }
     *segments = merged;
+}
+
+/// 相邻同文本且间隔 < 300ms 的合并（时间轴后处理统一收口）。
+pub fn merge_adjacent(segments: &mut Vec<Segment>) {
+    merge_adjacent_inner(segments, MERGE_GAP_MS.saturating_sub(1), false);
+}
+
+/// PGS 模式兜底合并：仅合并间隔 <= 50ms 且文本完全相同的相邻字幕，保留真实间隔重复台词。
+pub fn merge_adjacent_pgs(segments: &mut Vec<Segment>) {
+    merge_adjacent_inner(segments, PGS_MERGE_GAP_MS, true);
 }
 
 /// 依据导出模式组装单条字幕正文（双语：中文在上、英文在下；空侧不留空行）。
@@ -164,6 +187,22 @@ pub fn with_alignment(segments: Vec<Segment>, alignment: SubtitleAlignment) -> V
     segments
         .into_iter()
         .map(|segment| AlignedSegment::new(segment, alignment))
+        .collect()
+}
+
+/// 按行给字幕正文套首尾包装；必须在 [`with_alignment`] 之前调用，
+/// 保证最终输出形如 `{\an8}(文本)` 而不是 `({\an8}...)`。
+pub fn apply_wrap(segments: Vec<Segment>, wrap: &SubtitleWrap) -> Vec<Segment> {
+    if wrap.is_empty() {
+        return segments;
+    }
+    segments
+        .into_iter()
+        .map(|mut segment| {
+            segment.zh = wrap.apply(&segment.zh);
+            segment.en = wrap.apply(&segment.en);
+            segment
+        })
         .collect()
 }
 
@@ -496,6 +535,83 @@ mod tests {
     }
 
     #[test]
+    fn wrap_is_applied_before_alignment_tag() {
+        let segs = vec![Segment {
+            start_ms: 0,
+            end_ms: 500,
+            zh: "20代女性，被发现死在方背洞自宅".into(),
+            en: String::new(),
+        }];
+        let wrapped = apply_wrap(segs, &SubtitleWrap::new("(", ")"));
+        let entries = with_alignment(wrapped, SubtitleAlignment::An8);
+        let text = render_srt_aligned(&entries, ExportMode::Zh);
+        // 铁律：位置标签在最前，包装紧随其后。
+        assert!(
+            text.contains("\n{\\an8}(20代女性，被发现死在方背洞自宅)\n"),
+            "{text}"
+        );
+        assert!(!text.contains("({\\an8}"), "{text}");
+    }
+
+    #[test]
+    fn wrap_handles_bilingual_multiline_without_double_wrapping() {
+        let segs = vec![
+            Segment {
+                start_ms: 0,
+                end_ms: 500,
+                zh: "第一行\n第二行".into(),
+                en: "Line one".into(),
+            },
+            Segment {
+                start_ms: 600,
+                end_ms: 900,
+                zh: "(已有括号)".into(),
+                en: String::new(),
+            },
+            Segment {
+                start_ms: 1000,
+                end_ms: 1200,
+                zh: OCR_FAILED_MARKER.into(),
+                en: String::new(),
+            },
+        ];
+        let wrapped = apply_wrap(segs, &SubtitleWrap::new("(", ")"));
+        let text = render_srt_aligned(
+            &with_alignment(wrapped, SubtitleAlignment::An2),
+            ExportMode::Bilingual,
+        );
+        assert!(text.contains("(第一行)\n(第二行)\n(Line one)"), "{text}");
+        assert!(text.contains("\n(已有括号)\n"), "{text}");
+        assert!(!text.contains("((已有括号))"), "{text}");
+        assert!(text.contains(OCR_FAILED_MARKER), "{text}");
+        assert!(!text.contains("([OCR_FAILED])"), "{text}");
+    }
+
+    #[test]
+    fn wrapping_does_not_change_merge_decisions() {
+        let segs = vec![
+            Segment {
+                start_ms: 0,
+                end_ms: 1000,
+                zh: "你好".into(),
+                en: String::new(),
+            },
+            Segment {
+                start_ms: 1100,
+                end_ms: 1500,
+                zh: "你好".into(),
+                en: String::new(),
+            },
+        ];
+        let mut projected = project_for_export(&segs, ExportMode::Zh);
+        merge_adjacent(&mut projected);
+        assert_eq!(projected.len(), 1);
+        let wrapped = apply_wrap(projected, &SubtitleWrap::new("【", "】"));
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0].zh, "【你好】");
+    }
+
+    #[test]
     fn alignment_tag_is_applied_only_when_non_default() {
         let body = AlignedSegment::new(
             Segment {
@@ -601,5 +717,66 @@ mod tests {
             &encode_text("x", Encoding::Utf8Bom)[..3],
             &[0xEF, 0xBB, 0xBF]
         );
+    }
+
+    #[test]
+    fn pgs_merge_only_closes_small_gaps_with_exact_text() {
+        let mut segs = vec![
+            // gap = 50ms 且文本完全相同 -> 合并。
+            Segment {
+                start_ms: 0,
+                end_ms: 1000,
+                zh: "同一句".into(),
+                en: "Same line".into(),
+            },
+            Segment {
+                start_ms: 1050,
+                end_ms: 2000,
+                zh: "同一句".into(),
+                en: "Same line".into(),
+            },
+            // gap = 51ms -> 超过 PGS_MERGE_GAP_MS(50)，保留。
+            Segment {
+                start_ms: 2051,
+                end_ms: 3000,
+                zh: "同一句".into(),
+                en: "Same line".into(),
+            },
+            // gap = 1460ms -> 真实间隔重复台词，保留。
+            Segment {
+                start_ms: 4460,
+                end_ms: 5200,
+                zh: "同一句".into(),
+                en: "Same line".into(),
+            },
+            // gap = 10ms 但仅差标点 -> 严格要求文本完全相同，不合并。
+            Segment {
+                start_ms: 5210,
+                end_ms: 6000,
+                zh: "同一句！".into(),
+                en: "Same line".into(),
+            },
+            // 失败占位即使 gap=0ms 也不合并。
+            Segment {
+                start_ms: 6000,
+                end_ms: 6500,
+                zh: OCR_FAILED_MARKER.into(),
+                en: String::new(),
+            },
+            Segment {
+                start_ms: 6500,
+                end_ms: 7000,
+                zh: OCR_FAILED_MARKER.into(),
+                en: String::new(),
+            },
+        ];
+        merge_adjacent_pgs(&mut segs);
+        assert_eq!(segs.len(), 6);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (0, 2000));
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (2051, 3000));
+        assert_eq!((segs[2].start_ms, segs[2].end_ms), (4460, 5200));
+        assert_eq!((segs[3].start_ms, segs[3].end_ms), (5210, 6000));
+        assert_eq!((segs[4].start_ms, segs[4].end_ms), (6000, 6500));
+        assert_eq!((segs[5].start_ms, segs[5].end_ms), (6500, 7000));
     }
 }
