@@ -38,10 +38,51 @@ describe("useQueue.start 双框区/对齐透传", () => {
       roi: ROI,
       primary_alignment: "an7",
       secondary_alignment: "an9",
+      primary_wrap: { prefix: "", suffix: "" },
+      secondary_wrap: { prefix: "", suffix: "" },
       secondary_roi: SECONDARY,
       run: DEFAULT_SETTINGS.run,
       export: DEFAULT_SETTINGS.export,
     });
+  });
+
+  it("透传主语/副语首尾包装，未配置时归一化为空包装", async () => {
+    vi.mocked(ipc.startTask).mockResolvedValue([]);
+    await useQueue.getState().start(
+      ["/videos/c.mkv"],
+      ROI,
+      DEFAULT_SETTINGS.run,
+      DEFAULT_SETTINGS.export,
+      {
+        primaryAlignment: "an2",
+        secondaryAlignment: "an8",
+        secondaryRoi: SECONDARY,
+        primaryWrap: { prefix: "(", suffix: ")" },
+        secondaryWrap: { prefix: "「", suffix: "」" },
+      },
+    );
+
+    expect(ipc.startTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        primary_wrap: { prefix: "(", suffix: ")" },
+        secondary_wrap: { prefix: "「", suffix: "」" },
+      }),
+    );
+
+    vi.mocked(ipc.startTask).mockClear();
+    await useQueue.getState().start(
+      ["/videos/d.mkv"],
+      ROI,
+      DEFAULT_SETTINGS.run,
+      DEFAULT_SETTINGS.export,
+      { primaryAlignment: "an2", secondaryAlignment: "an8" },
+    );
+    expect(ipc.startTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        primary_wrap: { prefix: "", suffix: "" },
+        secondary_wrap: { prefix: "", suffix: "" },
+      }),
+    );
   });
 
   it("PGS 直出不传副框区，但仍透传对齐标签", async () => {

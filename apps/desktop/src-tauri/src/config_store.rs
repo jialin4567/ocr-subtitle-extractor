@@ -57,6 +57,7 @@ pub fn load_from(config_dir: &Path) -> IpcResult<Settings> {
         .map_err(|e| IpcError::new("config", format!("settings.json 解析失败：{e}")))?;
     // 活跃 OCR 档命中时同步旧 `api` 字段，保证升级后的运行时与旧前端一致。
     settings.sync_active_ocr_profile();
+    settings.clamp_preview_comparison_font_size();
     settings.validate()?;
     Ok(settings)
 }
@@ -66,6 +67,7 @@ pub fn save_to(config_dir: &Path, settings: &Settings) -> IpcResult<()> {
     // 落盘前也做一次同步，避免直接调用本函数的调用方写入不一致的 api/档位。
     let mut snapshot = settings.clone();
     snapshot.sync_active_ocr_profile();
+    snapshot.clamp_preview_comparison_font_size();
     snapshot.validate()?;
     fs::create_dir_all(config_dir).map_err(|e| {
         IpcError::new(
@@ -212,6 +214,28 @@ mod tests {
         assert!(settings.active_ocr_profile_id.is_none());
         assert_eq!(settings.currency, "CNY");
         assert!(settings.api.rpm.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_comparison_font_size_is_clamped_on_save_and_load() {
+        let dir = temp_dir("preview-font-size");
+        let settings = Settings {
+            preview_comparison_font_size: 99,
+            ..Settings::default()
+        };
+        save_to(&dir, &settings).unwrap();
+        // 保存时钳制到上限 40 后再落盘。
+        let loaded = load_from(&dir).unwrap();
+        assert_eq!(loaded.preview_comparison_font_size, 40);
+
+        // 手改成越界小值后读取也必须钳制到下限 12。
+        let path = settings_path(&dir);
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        raw["preview_comparison_font_size"] = serde_json::json!(3);
+        fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let loaded = load_from(&dir).unwrap();
+        assert_eq!(loaded.preview_comparison_font_size, 12);
         let _ = fs::remove_dir_all(&dir);
     }
 

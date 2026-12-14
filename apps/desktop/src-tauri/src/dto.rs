@@ -8,7 +8,7 @@ use ocr_core::config::ApiConfig;
 use ocr_core::error::OcrError;
 use ocr_core::ffmpeg::SubtitleStreamInfo;
 use ocr_core::types::{
-    DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, VideoMeta,
+    DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleWrap, VideoMeta,
 };
 use serde::{Deserialize, Serialize};
 
@@ -527,6 +527,9 @@ pub struct Settings {
     /// AI 审阅默认每批条数；旧 settings.json 缺省为 20。
     #[serde(default = "default_review_batch_size")]
     pub review_batch_size: usize,
+    /// 预览画面「字幕对照」叠加字号（px）；旧 settings.json 缺省为 20。
+    #[serde(default = "default_preview_comparison_font_size")]
+    pub preview_comparison_font_size: u32,
 }
 
 /// AI 审阅默认并发请求数。
@@ -536,6 +539,16 @@ pub fn default_review_concurrency() -> usize {
 
 /// AI 审阅默认每批条数。
 pub fn default_review_batch_size() -> usize {
+    20
+}
+
+/// 预览字幕对照字号下限（px）。
+pub const PREVIEW_COMPARISON_FONT_SIZE_MIN: u32 = 12;
+/// 预览字幕对照字号上限（px）。
+pub const PREVIEW_COMPARISON_FONT_SIZE_MAX: u32 = 40;
+
+/// 预览字幕对照默认字号（px）。
+pub fn default_preview_comparison_font_size() -> u32 {
     20
 }
 
@@ -560,6 +573,7 @@ impl Default for Settings {
             currency: default_currency(),
             review_concurrency: default_review_concurrency(),
             review_batch_size: default_review_batch_size(),
+            preview_comparison_font_size: default_preview_comparison_font_size(),
         }
     }
 }
@@ -592,6 +606,14 @@ impl Settings {
             profile.validate()?;
         }
         Ok(())
+    }
+
+    /// 将预览字幕对照字号钳制到可读范围（12~40），兼容手改或旧版越界配置。
+    pub fn clamp_preview_comparison_font_size(&mut self) {
+        self.preview_comparison_font_size = self.preview_comparison_font_size.clamp(
+            PREVIEW_COMPARISON_FONT_SIZE_MIN,
+            PREVIEW_COMPARISON_FONT_SIZE_MAX,
+        );
     }
 
     /// 当前活跃 OCR 配置档；未命中时返回 `None`（继续使用旧 `api` 字段）。
@@ -712,6 +734,12 @@ pub struct TaskDto {
     /// 副框区字幕位置标签（默认 `an8`）。
     #[serde(default = "default_secondary_alignment")]
     pub secondary_alignment: SubtitleAlignment,
+    /// 主框区字幕首尾包装；旧 JSON 缺省为空包装。
+    #[serde(default)]
+    pub primary_wrap: SubtitleWrap,
+    /// 副框区字幕首尾包装。
+    #[serde(default)]
+    pub secondary_wrap: SubtitleWrap,
     /// 内封 PGS 字幕轨序号（0-based）；`Some` 表示直出 OCR、不抽帧。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgs_subtitle_index: Option<usize>,
@@ -861,6 +889,12 @@ pub struct ResumableTaskDto {
     /// 副框区字幕位置标签（默认 `an8`）。
     #[serde(default = "default_secondary_alignment")]
     pub secondary_alignment: SubtitleAlignment,
+    /// 主框区字幕首尾包装；旧清单缺省为空包装。
+    #[serde(default)]
+    pub primary_wrap: SubtitleWrap,
+    /// 副框区字幕首尾包装。
+    #[serde(default)]
+    pub secondary_wrap: SubtitleWrap,
     /// 若来自内封 PGS 直出任务，续跑时恢复到 `TaskDto`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgs_subtitle_index: Option<usize>,
@@ -943,6 +977,9 @@ pub struct PreviewOcrFrameRequest {
     /// 覆盖拼图宽度；缺省读取当前设置。
     #[serde(default)]
     pub stitch_width: Option<u32>,
+    /// 试识别正文的首尾包装；兼容前端直接传 `wrap`。
+    #[serde(default, alias = "wrap")]
+    pub primary_wrap: SubtitleWrap,
     #[serde(default)]
     pub ffmpeg_path: Option<PathBuf>,
     #[serde(default)]
@@ -1005,6 +1042,12 @@ pub struct EnqueueTasksRequest {
     /// 副框区字幕位置标签（默认 `an8`）。
     #[serde(default = "default_secondary_alignment")]
     pub secondary_alignment: SubtitleAlignment,
+    /// 主框区字幕首尾包装；旧前端缺省为空包装。
+    #[serde(default)]
+    pub primary_wrap: SubtitleWrap,
+    /// 副框区字幕首尾包装。
+    #[serde(default)]
+    pub secondary_wrap: SubtitleWrap,
     /// 传入后对该批视频使用内封 PGS 字幕轨直出 OCR（0-based）。
     #[serde(default)]
     pub pgs_subtitle_index: Option<usize>,
@@ -1426,6 +1469,8 @@ mod tests {
         // AI 审阅并发/批量设置在旧配置下回退新默认值。
         assert_eq!(settings.review_concurrency, 6);
         assert_eq!(settings.review_batch_size, 20);
+        // 预览字幕对照字号在旧配置下回退默认 20。
+        assert_eq!(settings.preview_comparison_font_size, 20);
 
         // 旧版进度事件缺少新字段时也必须能反序列化。
         let payload: ProgressPayload = serde_json::from_value(serde_json::json!({
@@ -1469,6 +1514,32 @@ mod tests {
         for value in [4, 201] {
             settings.review_batch_size = value;
             assert!(settings.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn preview_comparison_font_size_defaults_and_clamps() {
+        assert_eq!(
+            Settings::default().preview_comparison_font_size,
+            default_preview_comparison_font_size()
+        );
+        assert_eq!(default_preview_comparison_font_size(), 20);
+
+        let mut settings = Settings::default();
+        for value in [0, 1, 11] {
+            settings.preview_comparison_font_size = value;
+            settings.clamp_preview_comparison_font_size();
+            assert_eq!(settings.preview_comparison_font_size, 12);
+        }
+        for value in [41, 99, u32::MAX] {
+            settings.preview_comparison_font_size = value;
+            settings.clamp_preview_comparison_font_size();
+            assert_eq!(settings.preview_comparison_font_size, 40);
+        }
+        for value in [12, 20, 28, 40] {
+            settings.preview_comparison_font_size = value;
+            settings.clamp_preview_comparison_font_size();
+            assert_eq!(settings.preview_comparison_font_size, value);
         }
     }
 
@@ -1628,6 +1699,8 @@ mod tests {
         assert_eq!(task.primary_alignment, SubtitleAlignment::An2);
         assert!(task.secondary_roi.is_none());
         assert_eq!(task.secondary_alignment, SubtitleAlignment::An8);
+        assert!(task.primary_wrap.is_empty());
+        assert!(task.secondary_wrap.is_empty());
         assert_eq!(task.progress.prompt_tokens, 0);
         assert_eq!(task.progress.completion_tokens, 0);
     }

@@ -17,6 +17,11 @@ export type SubtitleAlignment =
   | "an7"
   | "an8"
   | "an9";
+/** 字幕首尾包装：按行套用 `prefix + 正文 + suffix`；前后缀均为空表示不包装。 */
+export interface SubtitleWrap {
+  prefix: string;
+  suffix: string;
+}
 /** 计价币种。 */
 export type Currency = "CNY" | "USD";
 
@@ -157,6 +162,8 @@ export interface Settings {
   review_concurrency: number;
   /** AI 审阅默认每批条数（5~200，默认 20）。 */
   review_batch_size: number;
+  /** 预览画面「字幕对照」叠加字号（px，12~40，默认 20）。 */
+  preview_comparison_font_size: number;
 }
 
 export type TaskStatus =
@@ -203,6 +210,10 @@ export interface TaskDto {
   secondary_roi?: RoiDto;
   /** 副框区字幕位置标签（默认 `an8`）。 */
   secondary_alignment: SubtitleAlignment;
+  /** 主框区字幕首尾包装；旧任务缺省为空包装。 */
+  primary_wrap: SubtitleWrap;
+  /** 副框区字幕首尾包装。 */
+  secondary_wrap: SubtitleWrap;
   /** 内封 PGS 字幕轨序号（0-based）；存在时任务走 PGS 直出 OCR。 */
   pgs_subtitle_index?: number;
   run: RunSettings;
@@ -305,6 +316,10 @@ export interface ResumableTaskDto {
   secondary_roi?: RoiDto;
   /** 副框区字幕位置标签（默认 `an8`）。 */
   secondary_alignment: SubtitleAlignment;
+  /** 主框区字幕首尾包装；旧清单缺省为空包装。 */
+  primary_wrap: SubtitleWrap;
+  /** 副框区字幕首尾包装。 */
+  secondary_wrap: SubtitleWrap;
   /** 来自内封 PGS 直出任务时的字幕轨序号。 */
   pgs_subtitle_index?: number;
   batches_done: number;
@@ -340,6 +355,8 @@ export interface PreviewOcrFrameRequest {
   api?: ApiSettings;
   /** 覆盖拼图宽度；缺省读取当前设置。 */
   stitch_width?: number;
+  /** 试识别正文的首尾包装；后端同时兼容旧字段名 `wrap`。 */
+  primary_wrap?: SubtitleWrap;
   ffmpeg_path?: string;
   ffprobe_path?: string;
 }
@@ -393,6 +410,10 @@ export interface EnqueueTasksRequest {
   secondary_roi?: RoiDto;
   /** 副框区字幕位置标签（默认 `an8`）。 */
   secondary_alignment: SubtitleAlignment;
+  /** 主框区字幕首尾包装；旧前端缺省为空包装。 */
+  primary_wrap: SubtitleWrap;
+  /** 副框区字幕首尾包装。 */
+  secondary_wrap: SubtitleWrap;
   /** 该批视频统一使用内封 PGS 字幕轨直出 OCR（0-based）；缺省按硬字幕 ROI 提取。 */
   pgs_subtitle_index?: number;
   run: RunSettings;

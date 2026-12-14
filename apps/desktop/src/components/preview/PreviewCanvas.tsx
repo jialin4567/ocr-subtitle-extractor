@@ -4,6 +4,10 @@ import { ImageOff } from "lucide-react";
 import { useReducedMotion } from "../../hooks/useReducedMotion";
 import type { PreviewFrameDto, RoiDto, VideoMetaDto } from "../../ipc/types";
 import { formatDuration } from "../../lib/format";
+import {
+  clampPreviewComparisonFontSize,
+  PREVIEW_COMPARISON_FONT_SIZE_DEFAULT,
+} from "../../lib/settings";
 import { Button } from "../ui/Button";
 import { RoiLayer } from "./RoiLayer";
 import styles from "./PreviewCanvas.module.css";
@@ -25,6 +29,8 @@ export interface PreviewCanvasProps {
   comparisonText?: string;
   /** 是否显示字幕对照叠加层。 */
   comparisonVisible?: boolean;
+  /** 字幕对照叠加字号（px，12~40），默认 20。 */
+  comparisonFontSize?: number;
   onRetry: () => void;
 }
 
@@ -63,6 +69,7 @@ export function PreviewCanvas({
   onSecondaryRoiChange,
   comparisonText,
   comparisonVisible = false,
+  comparisonFontSize = PREVIEW_COMPARISON_FONT_SIZE_DEFAULT,
   onRetry,
 }: PreviewCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -91,9 +98,13 @@ export function PreviewCanvas({
   const box = fitBox(size.width, size.height, ratio);
   // 对照层贴在 ROI 上方/下方：避免完全盖住原字幕，方便逐字肉眼核对。
   const overlayAbove = roi.y + roi.h / 2 > 0.55;
-  const overlayStyle = overlayAbove
-    ? { bottom: `calc(${Math.max(0, 1 - roi.y) * 100}% + 6px)` }
-    : { top: `calc(${Math.min(1, roi.y + roi.h) * 100}% + 6px)` };
+  const fontSize = clampPreviewComparisonFontSize(comparisonFontSize);
+  const overlayStyle = {
+    ...(overlayAbove
+      ? { bottom: `calc(${Math.max(0, 1 - roi.y) * 100}% + 6px)` }
+      : { top: `calc(${Math.min(1, roi.y + roi.h) * 100}% + 6px)` }),
+    fontSize: `${fontSize}px`,
+  };
 
   return (
     <div className={styles.canvas} ref={containerRef}>

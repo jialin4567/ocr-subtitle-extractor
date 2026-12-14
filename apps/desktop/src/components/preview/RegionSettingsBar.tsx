@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { SlidersHorizontal } from "lucide-react";
 
-import type { RoiDto, SubtitleAlignment, VideoMetaDto } from "../../ipc/types";
+import type { RoiDto, SubtitleAlignment, SubtitleWrap, VideoMetaDto } from "../../ipc/types";
 import { roiFromPixels, roiToPixels } from "../../lib/roi";
 import { Switch } from "../ui/Switch";
 import { AlignmentPicker } from "./AlignmentPicker";
 import { RoiPresets } from "./RoiPresets";
+import { SubtitleWrapPicker } from "./SubtitleWrapPicker";
 import styles from "./RegionSettingsBar.module.css";
 
 const FIELDS = [
@@ -140,6 +141,12 @@ export interface RegionSettingsBarProps {
   secondaryAlignment: SubtitleAlignment;
   onPrimaryAlignmentChange: (value: SubtitleAlignment) => void;
   onSecondaryAlignmentChange: (value: SubtitleAlignment) => void;
+  /** 主框区字幕首尾包装；单个框区也会显示入口。 */
+  primaryWrap: SubtitleWrap;
+  /** 副框区字幕首尾包装；仅双框区开启时显示入口。 */
+  secondaryWrap: SubtitleWrap;
+  onPrimaryWrapChange: (value: SubtitleWrap) => void;
+  onSecondaryWrapChange: (value: SubtitleWrap) => void;
 }
 
 /**
@@ -156,6 +163,10 @@ export function RegionSettingsBar({
   secondaryAlignment,
   onPrimaryAlignmentChange,
   onSecondaryAlignmentChange,
+  primaryWrap,
+  secondaryWrap,
+  onPrimaryWrapChange,
+  onSecondaryWrapChange,
 }: RegionSettingsBarProps) {
   return (
     <section className={styles.bar} aria-label="区域设置">
@@ -193,6 +204,20 @@ export function RegionSettingsBar({
           />
         </div>
       )}
+      <div className={styles.wraps}>
+        <SubtitleWrapPicker
+          label="主语"
+          value={primaryWrap}
+          onChange={onPrimaryWrapChange}
+        />
+        {dualRoi && (
+          <SubtitleWrapPicker
+            label="副语"
+            value={secondaryWrap}
+            onChange={onSecondaryWrapChange}
+          />
+        )}
+      </div>
     </section>
   );
 }

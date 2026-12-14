@@ -8,6 +8,10 @@ export const REVIEW_CONCURRENCY_DEFAULT = 6;
 export const REVIEW_BATCH_SIZE_MIN = 5;
 export const REVIEW_BATCH_SIZE_MAX = 200;
 export const REVIEW_BATCH_SIZE_DEFAULT = 20;
+/** 预览字幕对照字号范围与默认值（与 Rust `Settings` 对齐）。 */
+export const PREVIEW_COMPARISON_FONT_SIZE_MIN = 12;
+export const PREVIEW_COMPARISON_FONT_SIZE_MAX = 40;
+export const PREVIEW_COMPARISON_FONT_SIZE_DEFAULT = 20;
 
 export type ReviewSettingsErrors = Partial<
   Record<"review_concurrency" | "review_batch_size", string>
@@ -33,6 +37,16 @@ export function clampReviewBatchSize(value?: number): number {
     REVIEW_BATCH_SIZE_MIN,
     REVIEW_BATCH_SIZE_MAX,
     REVIEW_BATCH_SIZE_DEFAULT,
+  );
+}
+
+/** 预览字幕对照字号钳制到 12~40px；非法值回退默认 20。 */
+export function clampPreviewComparisonFontSize(value?: number): number {
+  return clampInteger(
+    value,
+    PREVIEW_COMPARISON_FONT_SIZE_MIN,
+    PREVIEW_COMPARISON_FONT_SIZE_MAX,
+    PREVIEW_COMPARISON_FONT_SIZE_DEFAULT,
   );
 }
 

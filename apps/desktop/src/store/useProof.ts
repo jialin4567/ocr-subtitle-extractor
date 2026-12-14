@@ -10,10 +10,12 @@ import type {
   SubtitleFormat,
 } from "../ipc/types";
 import {
+  DEFAULT_NEW_CUE_DURATION_MS,
   applyIssueReplacement,
   applyReviewSuggestion as applySuggestionToCues,
   applyReviewSuggestions as applySuggestionsToCues,
   formatFromPath,
+  isValidCueRange,
   isReviewSuggestionStale,
 } from "../lib/proof";
 import { clampReviewBatchSize, clampReviewConcurrency } from "../lib/settings";
@@ -119,6 +121,17 @@ export interface StartReviewOptions {
   batchIndices?: number[];
 }
 
+/** 新增字幕插入位置与时间推算参数。 */
+export interface InsertCueOptions {
+  mode: "before" | "after" | "atTime";
+  /** `before` / `after` 的锚点 cue 序号（1-based）。 */
+  anchorIndex?: number;
+  /** `atTime` 模式的起始毫秒；缺省为 0。 */
+  currentMs?: number;
+  /** 新字幕文本；缺省为空串。 */
+  text?: string;
+}
+
 interface ProofState {
   /** 当前打开的字幕文件；未打开时为 undefined。 */
   filePath?: string;
@@ -149,11 +162,14 @@ interface ProofState {
 
   /** 右侧「识别结果」当前选中的字幕序号（1-based）；用于跳帧高亮与画面叠加。 */
   viewerIndex?: number;
+  /** 字幕校对表格当前选中的字幕序号（1-based）；与 `viewerIndex` 独立。 */
+  selectedIndex?: number;
   /** 画面「字幕对照」叠加开关；有识别结果时默认开启。 */
   comparisonEnabled: boolean;
   /** 右侧「识别结果」是否存在尚未提交的行内编辑草稿。 */
   inlineEditing: boolean;
   setViewerIndex: (index?: number) => void;
+  setSelectedIndex: (index?: number) => void;
   setComparisonEnabled: (enabled: boolean) => void;
   setInlineEditing: (editing: boolean) => void;
 
@@ -177,6 +193,12 @@ interface ProofState {
   openFile: (path: string, options?: OpenFileOptions) => Promise<boolean>;
   closeFile: () => void;
   setCueText: (cueIndex: number, text: string) => void;
+  /** 更新目标 cue 起止时间；格式或区间非法时返回 false。 */
+  updateCueTime: (cueIndex: number, startMs: number, endMs: number) => boolean;
+  /** 新增一条字幕并重新连续编号；返回新 cue 的 index（失败为 null）。 */
+  insertCue: (options: InsertCueOptions) => number | null;
+  /** 删除目标 cue 并重新连续编号；成功返回 true。 */
+  deleteCue: (cueIndex: number) => boolean;
   undoEdit: () => void;
   save: (options?: SaveSubtitleOptions) => Promise<boolean>;
   saveAs: (
@@ -222,6 +244,7 @@ function initialDocState() {
     onlyModified: false,
     onlyIssues: false,
     viewerIndex: undefined,
+    selectedIndex: undefined,
     comparisonEnabled: false,
     spellIssues: [] as SpellcheckIssueDto[],
     spellChecked: false,
@@ -307,6 +330,74 @@ function matchesOpenGuard(
     !state.inlineEditing
   );
 }
+
+/** 依次重新编号为 1..N，并返回「旧序号 → 新序号」重映射表（跳过新插入的 cue）。 */
+function renumberCues(
+  cues: readonly SubtitleCueDto[],
+  inserted?: SubtitleCueDto,
+): { cues: SubtitleCueDto[]; map: Map<number, number> } {
+  const map = new Map<number, number>();
+  const next = cues.map((cue, position) => {
+    const index = position + 1;
+    if (cue !== inserted) map.set(cue.index, index);
+    return cue.index === index ? cue : { ...cue, index };
+  });
+  return { cues: next, map };
+}
+
+/** 按旧→新序号映射一组 cue 序号，丢弃已删除的条目并保持升序去重。 */
+function remapCueIndices(
+  indices: readonly number[],
+  map: Map<number, number>,
+): number[] {
+  const next: number[] = [];
+  for (const index of indices) {
+    const mapped = map.get(index);
+    if (mapped !== undefined) next.push(mapped);
+  }
+  return uniqueSorted(next);
+}
+
+/** 按旧→新序号映射拼写问题；被删除 cue 的问题直接丢弃。 */
+function remapIssues(
+  issues: readonly SpellcheckIssueDto[],
+  map: Map<number, number>,
+): SpellcheckIssueDto[] {
+  const next: SpellcheckIssueDto[] = [];
+  for (const issue of issues) {
+    const mapped = map.get(issue.cue_index);
+    if (mapped !== undefined) next.push({ ...issue, cue_index: mapped });
+  }
+  return next;
+}
+
+/** 按旧→新序号映射 AI 审阅建议；被删除 cue 的建议直接丢弃。 */
+function remapSuggestions(
+  suggestions: readonly ReviewSuggestionDto[],
+  map: Map<number, number>,
+): ReviewSuggestionDto[] {
+  const next: ReviewSuggestionDto[] = [];
+  for (const item of suggestions) {
+    const mapped = map.get(item.cue_index);
+    if (mapped !== undefined) next.push({ ...item, cue_index: mapped });
+  }
+  return next;
+}
+
+/** 按旧→新序号映射审阅基线文本（键为 cue 序号）。 */
+function remapBaseline(
+  baseline: Record<number, string> | undefined,
+  map: Map<number, number>,
+): Record<number, string> | undefined {
+  if (!baseline) return undefined;
+  const next: Record<number, string> = {};
+  for (const [key, text] of Object.entries(baseline)) {
+    const mapped = map.get(Number(key));
+    if (mapped !== undefined) next[mapped] = text;
+  }
+  return next;
+}
+
 
 export const useProof = create<ProofState>((set, get) => {
   const pushUndo = (
@@ -433,16 +524,156 @@ export const useProof = create<ProofState>((set, get) => {
       });
     },
 
+    updateCueTime: (cueIndex, startMs, endMs) => {
+      const state = get();
+      if (!isValidCueRange(startMs, endMs)) return false;
+      const start = Math.round(startMs);
+      const end = Math.round(endMs);
+      if (!isValidCueRange(start, end)) return false;
+      const target = state.cues.find((cue) => cue.index === cueIndex);
+      if (!target) return false;
+      const nextCues = state.cues.map((cue) =>
+        cue.index === cueIndex ? { ...cue, start_ms: start, end_ms: end } : cue,
+      );
+      set({
+        cues: nextCues,
+        undo: pushUndo(state.cues),
+        dirty: true,
+        revision: state.revision + 1,
+        modified: markModified(cueIndex),
+      });
+      return true;
+    },
+
+    insertCue: (options) => {
+      const state = get();
+      const { cues, revision, modified, spellIssues, review } = state;
+      const mode = cues.length === 0 ? "atTime" : options.mode;
+      let insertAt = cues.length;
+      let startMs = 0;
+      let endMs = DEFAULT_NEW_CUE_DURATION_MS;
+
+      if (mode === "after" || mode === "before") {
+        const anchorPos = cues.findIndex((cue) => cue.index === options.anchorIndex);
+        if (anchorPos < 0) return null;
+        const anchor = cues[anchorPos];
+        if (mode === "after") {
+          startMs = anchor.end_ms;
+          const next = cues[anchorPos + 1];
+          endMs =
+            next && next.start_ms > startMs
+              ? Math.min(next.start_ms, startMs + DEFAULT_NEW_CUE_DURATION_MS)
+              : startMs + 1_500;
+          insertAt = anchorPos + 1;
+        } else {
+          endMs = anchor.start_ms;
+          const prev = cues[anchorPos - 1];
+          startMs =
+            prev && prev.end_ms < endMs
+              ? Math.max(prev.end_ms, endMs - DEFAULT_NEW_CUE_DURATION_MS)
+              : Math.max(0, endMs - DEFAULT_NEW_CUE_DURATION_MS);
+          // 首条从 0 开始等边界情况下兜底成合法区间。
+          if (endMs <= startMs) {
+            startMs = 0;
+            endMs = Math.max(1_500, endMs);
+          }
+          insertAt = anchorPos;
+        }
+      } else {
+        startMs = Math.max(0, Math.round(options.currentMs ?? 0));
+        endMs = startMs + DEFAULT_NEW_CUE_DURATION_MS;
+        const sortedPos = cues.findIndex((cue) => cue.start_ms > startMs);
+        insertAt = sortedPos < 0 ? cues.length : sortedPos;
+      }
+
+      const newCue: SubtitleCueDto = {
+        index: insertAt + 1,
+        start_ms: startMs,
+        end_ms: endMs,
+        text: options.text ?? "",
+      };
+      const arranged = [
+        ...cues.slice(0, insertAt),
+        newCue,
+        ...cues.slice(insertAt),
+      ];
+      const renumbered = renumberCues(arranged, newCue);
+      const newIndex = insertAt + 1;
+
+      set({
+        cues: renumbered.cues,
+        undo: pushUndo(cues, review.suggestions),
+        dirty: true,
+        revision: revision + 1,
+        modified: remapCueIndices(modified, renumbered.map),
+        spellIssues: remapIssues(spellIssues, renumbered.map),
+        selectedIndex: newIndex,
+        viewerIndex: newIndex,
+        review: {
+          ...review,
+          suggestions: remapSuggestions(review.suggestions, renumbered.map),
+          ...(review.baselineTexts !== undefined
+            ? { baselineTexts: remapBaseline(review.baselineTexts, renumbered.map) }
+            : {}),
+        },
+      });
+      return newIndex;
+    },
+
+    deleteCue: (cueIndex) => {
+      const state = get();
+      const { cues, revision, modified, spellIssues, review, selectedIndex, viewerIndex } =
+        state;
+      const position = cues.findIndex((cue) => cue.index === cueIndex);
+      if (position < 0) return false;
+      const remaining = cues.filter((_, i) => i !== position);
+      const renumbered = renumberCues(remaining);
+
+      const neighborIndex =
+        remaining.length === 0
+          ? undefined
+          : Math.min(position, remaining.length - 1) + 1;
+      const remapSelection = (previous: number | undefined): number | undefined => {
+        if (previous === undefined) return undefined;
+        if (previous === cueIndex) return neighborIndex;
+        return renumbered.map.get(previous);
+      };
+
+      set({
+        cues: renumbered.cues,
+        undo: pushUndo(cues, review.suggestions),
+        dirty: true,
+        revision: revision + 1,
+        modified: remapCueIndices(modified, renumbered.map),
+        spellIssues: remapIssues(spellIssues, renumbered.map),
+        selectedIndex: remapSelection(selectedIndex),
+        viewerIndex: remapSelection(viewerIndex),
+        review: {
+          ...review,
+          suggestions: remapSuggestions(review.suggestions, renumbered.map),
+          ...(review.baselineTexts !== undefined
+            ? { baselineTexts: remapBaseline(review.baselineTexts, renumbered.map) }
+            : {}),
+        },
+      });
+      return true;
+    },
+
     undoEdit: () => {
-      const { undo, revision } = get();
+      const { undo, revision, viewerIndex, selectedIndex } = get();
       if (undo.length === 0) return;
       const previous = undo[undo.length - 1];
+      const hasIndex = (index: number | undefined) =>
+        index !== undefined && previous.cues.some((cue) => cue.index === index);
       set((s) => ({
         cues: previous.cues,
         modified: previous.modified,
         dirty: previous.dirty,
         revision: revision + 1,
         spellIssues: previous.spellIssues,
+        // 撤销可能移除新增行：指向不存在序号的选择态回退为空。
+        viewerIndex: hasIndex(viewerIndex) ? viewerIndex : undefined,
+        selectedIndex: hasIndex(selectedIndex) ? selectedIndex : undefined,
         undo: undo.slice(0, -1),
         ...(previous.reviewSuggestions !== undefined
           ? {
@@ -511,6 +742,7 @@ export const useProof = create<ProofState>((set, get) => {
     setOnlyModified: (onlyModified) => set({ onlyModified }),
     setOnlyIssues: (onlyIssues) => set({ onlyIssues }),
     setViewerIndex: (viewerIndex) => set({ viewerIndex }),
+    setSelectedIndex: (selectedIndex) => set({ selectedIndex }),
     setComparisonEnabled: (comparisonEnabled) => set({ comparisonEnabled }),
     setInlineEditing: (inlineEditing) => set({ inlineEditing }),
 

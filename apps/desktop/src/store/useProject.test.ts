@@ -8,7 +8,7 @@ vi.mock("../ipc/commands", () => ({
 }));
 
 import * as ipc from "../ipc/commands";
-import type { PreviewFrameDto, VideoMetaDto } from "../ipc/types";
+import type { PreviewFrameDto, SubtitleWrap, VideoMetaDto } from "../ipc/types";
 import { useProject } from "./useProject";
 
 const video: VideoMetaDto = {
@@ -58,20 +58,38 @@ describe("useProject 预览调度", () => {
     expect(initial.secondaryRoi).toEqual({ x: 0.05, y: 0.04, w: 0.9, h: 0.1 });
     expect(initial.primaryAlignment).toBe("an2");
     expect(initial.secondaryAlignment).toBe("an8");
+    expect(initial.primaryWrap).toEqual({ prefix: "", suffix: "" });
+    expect(initial.secondaryWrap).toEqual({ prefix: "", suffix: "" });
 
     initial.setDualRoi(true);
     initial.setSecondaryRoi({ x: 0.1, y: 0.05, w: 0.8, h: 0.1 });
     initial.setPrimaryAlignment("an7");
     initial.setSecondaryAlignment("an9");
+    initial.setPrimaryWrap({ prefix: "(", suffix: ")" });
+    initial.setSecondaryWrap({ prefix: "【", suffix: "】" });
     const next = useProject.getState();
     expect(next.dualRoi).toBe(true);
     expect(next.secondaryRoi).toEqual({ x: 0.1, y: 0.05, w: 0.8, h: 0.1 });
     expect(next.primaryAlignment).toBe("an7");
     expect(next.secondaryAlignment).toBe("an9");
+    expect(next.primaryWrap).toEqual({ prefix: "(", suffix: ")" });
+    expect(next.secondaryWrap).toEqual({ prefix: "【", suffix: "】" });
 
     next.setDualRoi(false);
     next.setPrimaryAlignment("an2");
     next.setSecondaryAlignment("an8");
+    next.setPrimaryWrap({ prefix: "", suffix: "" });
+    next.setSecondaryWrap({ prefix: "", suffix: "" });
+  });
+
+  it("包装 setter 归一化缺省前后缀，避免 undefined 透传", () => {
+    useProject
+      .getState()
+      .setPrimaryWrap({ prefix: undefined, suffix: "》" } as unknown as SubtitleWrap);
+    useProject.getState().setSecondaryWrap({} as SubtitleWrap);
+
+    expect(useProject.getState().primaryWrap).toEqual({ prefix: "", suffix: "》" });
+    expect(useProject.getState().secondaryWrap).toEqual({ prefix: "", suffix: "" });
   });
 
   it("快速拖动只发一次请求，取最后一次时间", async () => {

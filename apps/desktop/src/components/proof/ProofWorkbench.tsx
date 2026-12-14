@@ -4,6 +4,7 @@ import {
   BookOpen,
   FileText,
   FolderOpen,
+  Plus,
   Save,
   Search,
   SpellCheck,
@@ -25,6 +26,7 @@ import {
   saveProofWithGuard,
 } from "../../lib/proofSave";
 import { useProof } from "../../store/useProof";
+import { useProject } from "../../store/useProject";
 import { useQueue } from "../../store/useQueue";
 import { toast } from "../../store/useToast";
 import { Button } from "../ui/Button";
@@ -67,7 +69,10 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
   const setOnlyIssues = useProof((s) => s.setOnlyIssues);
   const openFile = useProof((s) => s.openFile);
   const setCueText = useProof((s) => s.setCueText);
+  const updateCueTime = useProof((s) => s.updateCueTime);
   const undoEdit = useProof((s) => s.undoEdit);
+  const selectedIndex = useProof((s) => s.selectedIndex);
+  const setSelectedIndex = useProof((s) => s.setSelectedIndex);
 
   const dictionaries = useProof((s) => s.dictionaries);
   const langCode = useProof((s) => s.langCode);
@@ -82,11 +87,63 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
 
   const [dictionaryOpen, setDictionaryOpen] = useState(false);
   const [pendingOpenPath, setPendingOpenPath] = useState<string | null>(null);
+  const [pendingEditIndex, setPendingEditIndex] = useState<number | null>(null);
   const cueTableRef = useRef<CueTableHandle>(null);
 
-  const flushEditor = useCallback(() => {
-    cueTableRef.current?.flush();
+  /** 结构变化前提交并关闭行内草稿，避免重新编号后草稿落到别的字幕条。 */
+  const closeEditorDrafts = useCallback(
+    () => cueTableRef.current?.closeDrafts() ?? true,
+    [],
+  );
+
+  /** 新增后清除过滤条件并请求该条自动进入文本编辑态。 */
+  const revealNewCue = useCallback((cueIndex: number | null | void) => {
+    if (typeof cueIndex !== "number") return;
+    const state = useProof.getState();
+    if (state.search || state.onlyModified || state.onlyIssues) {
+      state.setSearch("");
+      state.setOnlyModified(false);
+      state.setOnlyIssues(false);
+    }
+    setPendingEditIndex(cueIndex);
   }, []);
+
+  const addCue = useCallback(() => {
+    if (!closeEditorDrafts()) return;
+    const state = useProof.getState();
+    const anchor =
+      state.selectedIndex !== undefined &&
+      state.cues.some((cue) => cue.index === state.selectedIndex)
+        ? state.selectedIndex
+        : undefined;
+    const newIndex =
+      anchor !== undefined
+        ? state.insertCue({ mode: "after", anchorIndex: anchor })
+        : state.insertCue({
+            mode: "atTime",
+            currentMs: useProject.getState().timeMs,
+          });
+    revealNewCue(newIndex);
+  }, [closeEditorDrafts, revealNewCue]);
+
+  const insertCue = useCallback(
+    (mode: "before" | "after", anchorIndex: number) => {
+      if (!closeEditorDrafts()) return null;
+      const newIndex = useProof.getState().insertCue({ mode, anchorIndex });
+      revealNewCue(newIndex);
+      return newIndex;
+    },
+    [closeEditorDrafts, revealNewCue],
+  );
+
+  const deleteCue = useCallback(
+    (cueIndex: number) => {
+      if (!closeEditorDrafts()) return;
+      if (pendingEditIndex === cueIndex) setPendingEditIndex(null);
+      useProof.getState().deleteCue(cueIndex);
+    },
+    [closeEditorDrafts, pendingEditIndex],
+  );
 
   // AI 审阅进度事件：3B-2b 启动审阅后自动汇入 store。
   useEffect(() => {
@@ -105,6 +162,8 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
 
   const performOpen = useCallback(
     async (path: string) => {
+      // 替换文档前先关闭草稿，避免旧草稿的 index 命中新文件的同号字幕条。
+      cueTableRef.current?.closeDrafts();
       const ok = await openFile(path);
       if (ok) toast.success("已加载字幕文件", baseFileName(path));
       else toast.error("打开字幕失败", errorOf());
@@ -115,14 +174,14 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
 
   const openFromPath = useCallback(
     async (path: string) => {
-      flushEditor();
+      if (!closeEditorDrafts()) return false;
       if (useProof.getState().dirty) {
         setPendingOpenPath(path);
         return false;
       }
       return await performOpen(path);
     },
-    [flushEditor, performOpen],
+    [closeEditorDrafts, performOpen],
   );
 
   const openLocal = useCallback(async () => {
@@ -144,8 +203,10 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
   }, [openFromPath]);
 
   const saveCurrent = useCallback(async () => {
-    return await saveProofWithGuard(flushEditor);
-  }, [flushEditor]);
+    // 时间轴草稿非法时中止保存，避免把半成品写入文件后丢失输入。
+    if (!closeEditorDrafts()) return false;
+    return await saveProofWithGuard();
+  }, [closeEditorDrafts]);
 
   // 校对视图可见时全局接管 Ctrl/⌘ + S：焦点在表格空白或编辑框内都能先提交草稿再保存。
   useEffect(() => {
@@ -162,9 +223,10 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
 
   const saveAsFormat = useCallback(
     async (format: SubtitleFormat) => {
-      await saveProofAsWithDialog(format, flushEditor);
+      if (!closeEditorDrafts()) return;
+      await saveProofAsWithDialog(format);
     },
-    [flushEditor],
+    [closeEditorDrafts],
   );
 
   const confirmSaveAndSwitch = useCallback(async () => {
@@ -186,7 +248,7 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
   }, [pendingOpenPath, performOpen]);
 
   const runSpell = useCallback(async () => {
-    flushEditor();
+    if (!closeEditorDrafts()) return;
     // 先刷新词典状态，确保语言下拉与安装情况是最新的。
     await loadDictionaries();
     const dictionary = useProof
@@ -198,7 +260,7 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
       return;
     }
     await runSpellcheck();
-  }, [flushEditor, loadDictionaries, runSpellcheck]);
+  }, [closeEditorDrafts, loadDictionaries, runSpellcheck]);
 
   const filtered = useMemo(
     () =>
@@ -304,6 +366,15 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
         <span className={styles.spacer} />
         <Button
           size="sm"
+          variant="secondary"
+          icon={<Plus size={13} aria-hidden="true" />}
+          onClick={addCue}
+          title="新增一条字幕（跟随选中行或当前预览时间）"
+        >
+          新增字幕
+        </Button>
+        <Button
+          size="sm"
           variant="primary"
           loading={saving}
           icon={<Save size={13} aria-hidden="true" />}
@@ -397,6 +468,13 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
         modified={modified}
         issuesByCue={issuesByCue}
         onCommitText={setCueText}
+        onCommitTime={updateCueTime}
+        onInsertCue={insertCue}
+        onDeleteCue={deleteCue}
+        selectedIndex={selectedIndex}
+        onSelectCue={setSelectedIndex}
+        autoEditIndex={pendingEditIndex}
+        onAutoEditConsumed={() => setPendingEditIndex(null)}
         totalCues={cues.length}
       />
 

@@ -54,6 +54,8 @@ function doneTask(patch: Partial<TaskDto> = {}): TaskDto {
     task_dir: "/tasks/t-done",
     primary_alignment: "an2",
     secondary_alignment: "an8",
+    primary_wrap: { prefix: "", suffix: "" },
+    secondary_wrap: { prefix: "", suffix: "" },
     run: DEFAULT_SETTINGS.run,
     export: DEFAULT_SETTINGS.export,
     progress: {

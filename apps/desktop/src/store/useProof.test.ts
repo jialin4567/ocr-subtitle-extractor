@@ -152,6 +152,166 @@ describe("useProof 打开与编辑", () => {
   });
 });
 
+describe("useProof 新增、删除与时间轴编辑", () => {
+  it("updateCueTime 校验合法区间、进入撤销栈并可回滚", async () => {
+    await openAbc();
+    const before = useProof.getState();
+
+    expect(useProof.getState().updateCueTime(2, 2_000, 1_000)).toBe(false);
+    expect(useProof.getState().updateCueTime(9, 0, 1_000)).toBe(false);
+    expect(useProof.getState().undo).toHaveLength(0);
+
+    expect(useProof.getState().updateCueTime(1, 250, 1_250)).toBe(true);
+    let state = useProof.getState();
+    expect(state.cues[0]).toEqual({
+      index: 1,
+      start_ms: 250,
+      end_ms: 1_250,
+      text: "teh cat",
+    });
+    expect(state.dirty).toBe(true);
+    expect(state.modified).toEqual([1]);
+    expect(state.revision).toBe(before.revision + 1);
+    expect(state.undo).toHaveLength(1);
+
+    useProof.getState().undoEdit();
+    state = useProof.getState();
+    expect(state.cues).toEqual(CUES);
+    expect(state.modified).toEqual([]);
+    expect(state.dirty).toBe(false);
+  });
+
+  it("after 插入按上下条空档推算时间，并同步重映射编号与问题/建议", async () => {
+    await openAbc();
+    useProof.setState({
+      modified: [1, 2],
+      spellIssues: [issue(), issue({ cue_index: 2, word: "wrld" })],
+      review: {
+        ...useProof.getState().review,
+        suggestions: [
+          {
+            id: "sug-1",
+            cue_index: 1,
+            category: "other",
+            before: "teh",
+            after: "the",
+          },
+          {
+            id: "sug-2",
+            cue_index: 2,
+            category: "other",
+            before: "Hello",
+            after: "Hi",
+          },
+        ],
+      },
+      selectedIndex: 1,
+      viewerIndex: 1,
+    });
+
+    const newIndex = useProof.getState().insertCue({ mode: "after", anchorIndex: 1 });
+    const state = useProof.getState();
+
+    expect(newIndex).toBe(2);
+    expect(state.cues.map((cue) => cue.index)).toEqual([1, 2, 3]);
+    expect(state.cues[1]).toMatchObject({
+      index: 2,
+      start_ms: 1_000,
+      end_ms: 2_500,
+      text: "",
+    });
+    expect(state.modified).toEqual([1, 3]);
+    expect(state.spellIssues.map((item) => item.cue_index)).toEqual([1, 3]);
+    expect(state.review.suggestions.map((item) => item.cue_index)).toEqual([1, 3]);
+    expect(state.selectedIndex).toBe(2);
+    expect(state.viewerIndex).toBe(2);
+    expect(state.dirty).toBe(true);
+    expect(state.undo).toHaveLength(1);
+
+    useProof.getState().undoEdit();
+    expect(useProof.getState().cues).toEqual(CUES);
+    expect(useProof.getState().modified).toEqual([1, 2]);
+  });
+
+  it("before 首条从 0 开始时兜底为合法区间", async () => {
+    await openAbc();
+    const newIndex = useProof.getState().insertCue({ mode: "before", anchorIndex: 1 });
+    const state = useProof.getState();
+
+    expect(newIndex).toBe(1);
+    expect(state.cues.map((cue) => cue.index)).toEqual([1, 2, 3]);
+    expect(state.cues[0]).toMatchObject({ start_ms: 0, end_ms: 1_500 });
+  });
+
+  it("atTime 按开始时间升序插入并选中新条", async () => {
+    await openAbc();
+    const newIndex = useProof.getState().insertCue({ mode: "atTime", currentMs: 500 });
+    const state = useProof.getState();
+
+    expect(newIndex).toBe(2);
+    expect(state.cues.map((cue) => cue.index)).toEqual([1, 2, 3]);
+    expect(state.cues[1]).toMatchObject({ start_ms: 500, end_ms: 2_500 });
+    expect(state.selectedIndex).toBe(2);
+    expect(state.viewerIndex).toBe(2);
+  });
+
+  it("deleteCue 删除后连续重编号，选择态移到邻近条并可撤销", async () => {
+    await openAbc();
+    useProof.setState({
+      modified: [1, 2],
+      spellIssues: [issue(), issue({ cue_index: 2, word: "wrld" })],
+      review: {
+        ...useProof.getState().review,
+        suggestions: [
+          {
+            id: "sug-1",
+            cue_index: 1,
+            category: "other",
+            before: "teh",
+            after: "the",
+          },
+          {
+            id: "sug-2",
+            cue_index: 2,
+            category: "other",
+            before: "Hello",
+            after: "Hi",
+          },
+        ],
+      },
+      selectedIndex: 1,
+      viewerIndex: 1,
+    });
+
+    expect(useProof.getState().deleteCue(9)).toBe(false);
+    expect(useProof.getState().deleteCue(1)).toBe(true);
+    let state = useProof.getState();
+    expect(state.cues).toEqual([
+      { index: 1, start_ms: 1_000, end_ms: 2_000, text: "Hello world" },
+    ]);
+    expect(state.modified).toEqual([1]);
+    expect(state.spellIssues.map((item) => item.cue_index)).toEqual([1]);
+    expect(state.review.suggestions.map((item) => item.cue_index)).toEqual([1]);
+    expect(state.selectedIndex).toBe(1);
+    expect(state.viewerIndex).toBe(1);
+    expect(state.dirty).toBe(true);
+    expect(state.undo).toHaveLength(1);
+
+    useProof.getState().undoEdit();
+    state = useProof.getState();
+    expect(state.cues).toEqual(CUES);
+    expect(state.modified).toEqual([1, 2]);
+
+    // 全部删空后选择态回落为 undefined。
+    useProof.getState().deleteCue(1);
+    useProof.getState().deleteCue(1);
+    state = useProof.getState();
+    expect(state.cues).toEqual([]);
+    expect(state.selectedIndex).toBeUndefined();
+    expect(state.viewerIndex).toBeUndefined();
+  });
+});
+
 describe("useProof 保存与导出", () => {
   it("保存写回原路径并按扩展名选择格式，成功后清空修改态", async () => {
     await openAbc();
@@ -635,6 +795,204 @@ describe("useProof AI 审阅状态（3B-2b 预留）", () => {
       "s-2",
       "s-3",
     ]);
+  });
+});
+
+describe("useProof 字幕增删与时间轴编辑", () => {
+  const THREE: SubtitleCueDto[] = [
+    { index: 1, start_ms: 0, end_ms: 1_000, text: "one" },
+    { index: 2, start_ms: 2_000, end_ms: 3_000, text: "two" },
+    { index: 3, start_ms: 4_000, end_ms: 5_000, text: "three" },
+  ];
+
+  async function openThree(cues: SubtitleCueDto[] = THREE) {
+    vi.mocked(ipc.loadSubtitleFile).mockResolvedValue({
+      path: "/subs/a.srt",
+      cues,
+    });
+    expect(await useProof.getState().openFile("/subs/a.srt")).toBe(true);
+  }
+
+  function suggestion(cueIndex: number, id: string): ReviewSuggestionDto {
+    return { id, cue_index: cueIndex, category: "other", before: "x", after: "y" };
+  }
+
+  it("在 #1 之后插入：按下一条起点推算区间并同步重映射所有序号", async () => {
+    await openThree();
+    useProof.setState({
+      modified: [1, 2],
+      selectedIndex: 1,
+      viewerIndex: 2,
+      spellIssues: [issue({ cue_index: 2 })],
+      review: {
+        ...useProof.getState().review,
+        suggestions: [suggestion(1, "s-1"), suggestion(2, "s-2")],
+      },
+    });
+    const revision = useProof.getState().revision;
+
+    const newIndex = useProof.getState().insertCue({ mode: "after", anchorIndex: 1 });
+
+    expect(newIndex).toBe(2);
+    const state = useProof.getState();
+    expect(state.cues.map((cue) => cue.index)).toEqual([1, 2, 3, 4]);
+    expect(state.cues[1]).toMatchObject({ start_ms: 1_000, end_ms: 2_000, text: "" });
+    expect(state.modified).toEqual([1, 3]);
+    expect(state.spellIssues.map((item) => item.cue_index)).toEqual([3]);
+    expect(state.review.suggestions.map((item) => [item.id, item.cue_index])).toEqual([
+      ["s-1", 1],
+      ["s-2", 3],
+    ]);
+    expect(state.selectedIndex).toBe(2);
+    expect(state.viewerIndex).toBe(2);
+    expect(state.dirty).toBe(true);
+    expect(state.revision).toBe(revision + 1);
+    expect(state.undo).toHaveLength(1);
+
+    useProof.getState().undoEdit();
+    const restored = useProof.getState();
+    expect(restored.cues.map((cue) => [cue.index, cue.text])).toEqual([
+      [1, "one"],
+      [2, "two"],
+      [3, "three"],
+    ]);
+    expect(restored.modified).toEqual([1, 2]);
+    expect(restored.spellIssues.map((item) => item.cue_index)).toEqual([2]);
+  });
+
+  it("相邻字幕首尾相接时在 after 位置兜底 1500ms 时长", async () => {
+    await openThree([
+      { index: 1, start_ms: 0, end_ms: 2_000, text: "one" },
+      { index: 2, start_ms: 2_000, end_ms: 3_000, text: "two" },
+    ]);
+    const newIndex = useProof.getState().insertCue({ mode: "after", anchorIndex: 1 });
+    expect(newIndex).toBe(2);
+    expect(useProof.getState().cues[1]).toMatchObject({
+      start_ms: 2_000,
+      end_ms: 3_500,
+    });
+  });
+
+  it("在首条之前插入时若区间非法则兜底为 0 → 1500ms", async () => {
+    await openThree();
+    const newIndex = useProof.getState().insertCue({ mode: "before", anchorIndex: 1 });
+    expect(newIndex).toBe(1);
+    const state = useProof.getState();
+    expect(state.cues.map((cue) => cue.index)).toEqual([1, 2, 3, 4]);
+    expect(state.cues[0]).toMatchObject({ start_ms: 0, end_ms: 1_500 });
+    // 原 #1 顺延为 #2。
+    expect(state.cues[1]).toMatchObject({ index: 2, text: "one" });
+  });
+
+  it("在中间条之前插入时参考上一条结束时间", async () => {
+    await openThree();
+    const newIndex = useProof.getState().insertCue({ mode: "before", anchorIndex: 2 });
+    expect(newIndex).toBe(2);
+    expect(useProof.getState().cues[1]).toMatchObject({
+      start_ms: 1_000,
+      end_ms: 2_000,
+    });
+  });
+
+  it("atTime 按起点升序插入，空列表时直接生成首条", async () => {
+    await openThree([
+      { index: 1, start_ms: 0, end_ms: 1_000, text: "one" },
+      { index: 2, start_ms: 5_000, end_ms: 6_000, text: "two" },
+    ]);
+    const newIndex = useProof.getState().insertCue({ mode: "atTime", currentMs: 2_500.4 });
+    expect(newIndex).toBe(2);
+    expect(useProof.getState().cues[1]).toMatchObject({
+      start_ms: 2_500,
+      end_ms: 4_500,
+    });
+
+    useProof.setState({ cues: [], modified: [] });
+    expect(useProof.getState().insertCue({ mode: "atTime", currentMs: 1_234 })).toBe(1);
+    expect(useProof.getState().cues[0]).toMatchObject({
+      index: 1,
+      start_ms: 1_234,
+      end_ms: 3_234,
+    });
+  });
+
+  it("锚点缺失时不插入并返回 null", async () => {
+    await openThree();
+    expect(
+      useProof.getState().insertCue({ mode: "after", anchorIndex: 99 }),
+    ).toBeNull();
+    expect(useProof.getState().cues).toHaveLength(3);
+    expect(useProof.getState().undo).toEqual([]);
+  });
+
+  it("updateCueTime 校验合法区间并标记修改、进入撤销栈", async () => {
+    await openThree();
+    const revision = useProof.getState().revision;
+
+    expect(useProof.getState().updateCueTime(2, 2_100, 3_200)).toBe(true);
+    let state = useProof.getState();
+    expect(state.cues[1]).toMatchObject({ start_ms: 2_100, end_ms: 3_200 });
+    expect(state.dirty).toBe(true);
+    expect(state.modified).toEqual([2]);
+    expect(state.revision).toBe(revision + 1);
+    expect(state.undo).toHaveLength(1);
+
+    expect(useProof.getState().updateCueTime(2, 3_000, 3_000)).toBe(false);
+    expect(useProof.getState().updateCueTime(2, 3_000, 2_000)).toBe(false);
+    expect(useProof.getState().updateCueTime(2, -1, 1_000)).toBe(false);
+    expect(useProof.getState().updateCueTime(2, 0, Number.POSITIVE_INFINITY)).toBe(false);
+    expect(useProof.getState().updateCueTime(99, 0, 1_000)).toBe(false);
+    state = useProof.getState();
+    expect(state.cues[1]).toMatchObject({ start_ms: 2_100, end_ms: 3_200 });
+    expect(state.undo).toHaveLength(1);
+  });
+
+  it("deleteCue 重排编号、同步问题/建议并把选中项移到邻近有效条", async () => {
+    await openThree();
+    useProof.setState({
+      modified: [1, 2, 3],
+      selectedIndex: 2,
+      viewerIndex: 3,
+      spellIssues: [issue({ cue_index: 2 }), issue({ cue_index: 3 })],
+      review: {
+        ...useProof.getState().review,
+        suggestions: [suggestion(1, "s-1"), suggestion(3, "s-3")],
+      },
+    });
+
+    expect(useProof.getState().deleteCue(2)).toBe(true);
+    const state = useProof.getState();
+    expect(state.cues.map((cue) => [cue.index, cue.text])).toEqual([
+      [1, "one"],
+      [2, "three"],
+    ]);
+    expect(state.modified).toEqual([1, 2]);
+    expect(state.spellIssues.map((item) => item.cue_index)).toEqual([2]);
+    expect(state.review.suggestions.map((item) => [item.id, item.cue_index])).toEqual([
+      ["s-1", 1],
+      ["s-3", 2],
+    ]);
+    // 删除当前选中条时选中项落到邻近有效条。
+    expect(state.selectedIndex).toBe(2);
+    expect(state.viewerIndex).toBe(2);
+    expect(state.dirty).toBe(true);
+    expect(state.undo).toHaveLength(1);
+
+    useProof.getState().undoEdit();
+    expect(useProof.getState().cues.map((cue) => cue.text)).toEqual(["one", "two", "three"]);
+    expect(useProof.getState().modified).toEqual([1, 2, 3]);
+    expect(useProof.getState().spellIssues.map((item) => item.cue_index)).toEqual([2, 3]);
+  });
+
+  it("删除唯一字幕清空选中态，未知序号返回 false", async () => {
+    await openThree([{ index: 1, start_ms: 0, end_ms: 1_000, text: "only" }]);
+    useProof.setState({ selectedIndex: 1, viewerIndex: 1 });
+
+    expect(useProof.getState().deleteCue(9)).toBe(false);
+    expect(useProof.getState().deleteCue(1)).toBe(true);
+    const state = useProof.getState();
+    expect(state.cues).toEqual([]);
+    expect(state.selectedIndex).toBeUndefined();
+    expect(state.viewerIndex).toBeUndefined();
   });
 });
 

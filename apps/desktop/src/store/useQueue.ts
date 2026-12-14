@@ -8,10 +8,12 @@ import type {
   RoiDto,
   RunSettings,
   SubtitleAlignment,
+  SubtitleWrap,
   TaskDto,
   TaskProgress,
   TaskStatus,
 } from "../ipc/types";
+import { normalizeSubtitleWrap } from "../lib/subtitleWrap";
 import { useSettings } from "./useSettings";
 
 function errorText(err: unknown): string {
@@ -28,6 +30,10 @@ export interface StartTaskOptions {
   secondaryRoi?: RoiDto;
   /** 副框区字幕位置标签；缺省 an8。 */
   secondaryAlignment?: SubtitleAlignment;
+  /** 主框区字幕首尾包装；缺省无包装。 */
+  primaryWrap?: SubtitleWrap;
+  /** 副框区字幕首尾包装；缺省无包装。 */
+  secondaryWrap?: SubtitleWrap;
 }
 
 interface QueueState {
@@ -105,6 +111,8 @@ export const useQueue = create<QueueState>((set, get) => ({
         roi,
         primary_alignment: options?.primaryAlignment ?? "an2",
         secondary_alignment: options?.secondaryAlignment ?? "an8",
+        primary_wrap: normalizeSubtitleWrap(options?.primaryWrap),
+        secondary_wrap: normalizeSubtitleWrap(options?.secondaryWrap),
         run,
         export: exp,
         // PGS 直出不做 ROI 裁切，副框区一律不传。

@@ -31,6 +31,48 @@
   white-space: nowrap;
 }
 
+/* 紧凑字号调节：A- / 20px / A+，关闭对照时整组置灰但不隐藏。 */
+.fontSize {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.sizeBtn {
+  min-width: 24px;
+  height: 22px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-small);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.sizeBtn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.sizeBtn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.sizeValue {
+  min-width: 38px;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+
 .card {
   display: flex;
   flex-direction: column;

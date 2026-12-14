@@ -163,4 +163,56 @@ describe("PreviewCanvas 双框区", () => {
     );
     expect(screen.queryByRole("note", { name: "字幕对照" })).not.toBeInTheDocument();
   });
+
+  it("字幕对照叠加层默认 20px，并可按传入字号放大且钳制越界值", () => {
+    const { rerender } = render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        comparisonText="核对用识别字幕"
+        comparisonVisible
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.getByRole("note", { name: "字幕对照" })).toHaveStyle({
+      fontSize: "20px",
+    });
+
+    rerender(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        comparisonText="核对用识别字幕"
+        comparisonVisible
+        comparisonFontSize={28}
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.getByRole("note", { name: "字幕对照" })).toHaveStyle({
+      fontSize: "28px",
+    });
+
+    rerender(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        comparisonText="核对用识别字幕"
+        comparisonVisible
+        comparisonFontSize={99}
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.getByRole("note", { name: "字幕对照" })).toHaveStyle({
+      fontSize: "40px",
+    });
+  });
 });

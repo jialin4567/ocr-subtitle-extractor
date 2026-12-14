@@ -7,8 +7,16 @@ import type {
   OcrMode,
   PreviewOcrResultDto,
   RoiDto,
+  SubtitleWrap,
 } from "../../ipc/types";
 import { formatDuration } from "../../lib/format";
+import {
+  clampPreviewComparisonFontSize,
+  PREVIEW_COMPARISON_FONT_SIZE_DEFAULT,
+  PREVIEW_COMPARISON_FONT_SIZE_MAX,
+  PREVIEW_COMPARISON_FONT_SIZE_MIN,
+} from "../../lib/settings";
+import { subtitleWrapIsEmpty } from "../../lib/subtitleWrap";
 import { Button } from "../ui/Button";
 import { Switch } from "../ui/Switch";
 import styles from "./PreviewOcrBar.module.css";
@@ -32,6 +40,8 @@ export interface PreviewOcrBarProps {
   ffmpegPath?: string;
   /** 当前内存中的 ffprobe 路径快照。 */
   ffprobePath?: string;
+  /** 主框区字幕首尾包装；空包装时不下发。 */
+  primaryWrap?: SubtitleWrap;
   /** 试识别前先清空设置防抖队列并等待落盘。 */
   onFlushSettings?: () => Promise<void>;
   /** 是否已有识别结果可做「字幕对照」叠加。 */
@@ -39,7 +49,13 @@ export interface PreviewOcrBarProps {
   /** 画面字幕对照叠加开关。 */
   comparisonEnabled?: boolean;
   onComparisonChange?: (enabled: boolean) => void;
+  /** 画面字幕对照字号（px，12~40），默认 20。 */
+  comparisonFontSize?: number;
+  onComparisonFontSizeChange?: (size: number) => void;
 }
+
+/** 字号调节步长（px）。 */
+const FONT_SIZE_STEP = 2;
 
 function errorText(err: unknown): string {
   const e = err as { message?: string; hint?: string; code?: string };
@@ -63,10 +79,13 @@ export function PreviewOcrBar({
   stitchWidth,
   ffmpegPath,
   ffprobePath,
+  primaryWrap,
   onFlushSettings,
   comparisonAvailable = false,
   comparisonEnabled = false,
   onComparisonChange,
+  comparisonFontSize = PREVIEW_COMPARISON_FONT_SIZE_DEFAULT,
+  onComparisonFontSizeChange,
 }: PreviewOcrBarProps) {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<PreviewOcrResultDto | undefined>();
@@ -102,6 +121,9 @@ export function PreviewOcrBar({
         ...(targetLanguage ? { target_language: targetLanguage } : {}),
         ...(api ? { api } : {}),
         ...(stitchWidth !== undefined ? { stitch_width: stitchWidth } : {}),
+        ...(primaryWrap && !subtitleWrapIsEmpty(primaryWrap)
+          ? { primary_wrap: primaryWrap }
+          : {}),
         ...(ffmpegPath ? { ffmpeg_path: ffmpegPath } : {}),
         ...(ffprobePath ? { ffprobe_path: ffprobePath } : {}),
       });
@@ -128,6 +150,17 @@ export function PreviewOcrBar({
     setTestedTimeMs(undefined);
   };
 
+  const fontSize = clampPreviewComparisonFontSize(comparisonFontSize);
+  const fontSizeAdjustable = comparisonEnabled && !!onComparisonFontSizeChange;
+  const canDecrease = fontSizeAdjustable && fontSize > PREVIEW_COMPARISON_FONT_SIZE_MIN;
+  const canIncrease = fontSizeAdjustable && fontSize < PREVIEW_COMPARISON_FONT_SIZE_MAX;
+  const adjustFontSize = (delta: number) => {
+    if (!fontSizeAdjustable) return;
+    onComparisonFontSizeChange?.(
+      clampPreviewComparisonFontSize(fontSize + delta),
+    );
+  };
+
   return (
     <div className={styles.wrap}>
       <div className={styles.bar}>
@@ -152,6 +185,31 @@ export function PreviewOcrBar({
               checked={comparisonEnabled}
               onChange={(enabled) => onComparisonChange?.(enabled)}
             />
+            <div className={styles.fontSize} role="group" aria-label="预览字幕字号">
+              <button
+                type="button"
+                className={styles.sizeBtn}
+                aria-label="减小预览字幕字号"
+                title="减小预览字幕字号"
+                disabled={!canDecrease}
+                onClick={() => adjustFontSize(-FONT_SIZE_STEP)}
+              >
+                A-
+              </button>
+              <span className={styles.sizeValue} title="当前预览字幕字号">
+                {fontSize}px
+              </span>
+              <button
+                type="button"
+                className={styles.sizeBtn}
+                aria-label="增大预览字幕字号"
+                title="增大预览字幕字号"
+                disabled={!canIncrease}
+                onClick={() => adjustFontSize(FONT_SIZE_STEP)}
+              >
+                A+
+              </button>
+            </div>
           </>
         )}
       </div>

@@ -77,6 +77,8 @@ pub fn build_run_config(
     primary_alignment: ocr_core::types::SubtitleAlignment,
     secondary_roi: Option<ocr_core::types::Roi>,
     secondary_alignment: ocr_core::types::SubtitleAlignment,
+    primary_wrap: ocr_core::types::SubtitleWrap,
+    secondary_wrap: ocr_core::types::SubtitleWrap,
     run: &crate::dto::RunSettings,
     export: &crate::dto::ExportSettings,
     api: &crate::dto::ApiSettings,
@@ -93,6 +95,8 @@ pub fn build_run_config(
         primary_alignment,
         secondary_roi,
         secondary_alignment,
+        primary_wrap,
+        secondary_wrap,
         mode: run.mode,
         target_language: run.target_language.clone(),
         fps: run.fps,
@@ -317,6 +321,8 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
             primary_alignment: manifest.primary_alignment,
             secondary_roi,
             secondary_alignment: manifest.secondary_alignment,
+            primary_wrap: manifest.primary_wrap.clone(),
+            secondary_wrap: manifest.secondary_wrap.clone(),
             pgs_subtitle_index: manifest.pgs_subtitle_index,
             batches_done: summary.batches_done,
             batches_total: summary.batches_total,
@@ -813,6 +819,8 @@ pub fn cfg_from_task(task: &TaskDto, settings: &Settings, resume: bool) -> RunCo
             task.primary_alignment,
             secondary_roi,
             task.secondary_alignment,
+            task.primary_wrap.clone(),
+            task.secondary_wrap.clone(),
             &task.run,
             &task.export,
             &api,
@@ -830,6 +838,8 @@ pub fn cfg_from_task(task: &TaskDto, settings: &Settings, resume: bool) -> RunCo
             task.primary_alignment,
             secondary_roi,
             task.secondary_alignment,
+            task.primary_wrap.clone(),
+            task.secondary_wrap.clone(),
             &task.run,
             &task.export,
             &api,
@@ -935,6 +945,8 @@ mod tests {
             primary_alignment: ocr_core::types::SubtitleAlignment::An2,
             secondary_roi: None,
             secondary_alignment: ocr_core::types::SubtitleAlignment::An8,
+            primary_wrap: ocr_core::types::SubtitleWrap::default(),
+            secondary_wrap: ocr_core::types::SubtitleWrap::default(),
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),
@@ -1093,7 +1105,7 @@ mod tests {
 
     #[test]
     fn cfg_from_task_passes_dual_roi_alignment_and_active_profile_rpm() {
-        use ocr_core::types::SubtitleAlignment;
+        use ocr_core::types::{SubtitleAlignment, SubtitleWrap};
 
         let root = temp_dir("dual-roi");
         let mut task = task_for(
@@ -1113,12 +1125,16 @@ mod tests {
             h: 0.1,
         });
         task.secondary_alignment = SubtitleAlignment::An8;
+        task.primary_wrap = SubtitleWrap::new("(", ")");
+        task.secondary_wrap = SubtitleWrap::new("【", "】");
 
         let mut settings = Settings::default();
         settings.api.rpm = Some(30);
         let cfg = cfg_from_task(&task, &settings, false);
         assert_eq!(cfg.primary_alignment, SubtitleAlignment::An1);
         assert_eq!(cfg.secondary_alignment, SubtitleAlignment::An8);
+        assert_eq!(cfg.primary_wrap, SubtitleWrap::new("(", ")"));
+        assert_eq!(cfg.secondary_wrap, SubtitleWrap::new("【", "】"));
         let secondary = cfg.secondary_roi.expect("副框区应透传");
         assert!((secondary.y - 0.05).abs() < f32::EPSILON);
         assert_eq!(cfg.api.rpm, Some(30));

@@ -33,6 +33,10 @@ export interface QueuePanelProps {
   onSeekCue?: (cue: SubtitleCueDto) => void;
   /** 切到全宽字幕校对视图继续深度校对。 */
   onDeepProofread?: () => void;
+  /** 当前预览播放时间（毫秒），用于识别结果面板新增字幕与「设为当前帧」。 */
+  currentMs?: number;
+  /** 提取工作区是否可见；识别结果面板不在前台时不抢占 Delete 快捷键。 */
+  active?: boolean;
 }
 
 function baseName(path: string): string {
@@ -51,6 +55,8 @@ export function QueuePanel({
   onTabChange,
   onSeekCue,
   onDeepProofread,
+  currentMs,
+  active = true,
 }: QueuePanelProps) {
   const tasks = useQueue((s) => s.tasks);
   const selectedId = useQueue((s) => s.selectedId);
@@ -195,7 +201,12 @@ export function QueuePanel({
 
       <div className={styles.body}>
         {tab === "results" ? (
-          <ResultsPanel onSeekCue={onSeekCue} onDeepProofread={onDeepProofread} />
+          <ResultsPanel
+            onSeekCue={onSeekCue}
+            onDeepProofread={onDeepProofread}
+            currentMs={currentMs}
+            active={active}
+          />
         ) : (
           <>
             {failedAspect.length > 0 && (

@@ -86,6 +86,8 @@ function task(patch: Partial<TaskDto> = {}): TaskDto {
     task_dir: "/tasks/movie-1",
     primary_alignment: "an2",
     secondary_alignment: "an8",
+    primary_wrap: { prefix: "", suffix: "" },
+    secondary_wrap: { prefix: "", suffix: "" },
     run: DEFAULT_SETTINGS.run,
     export: DEFAULT_SETTINGS.export,
     progress: {
@@ -272,6 +274,39 @@ describe("ProofWorkbench", () => {
       expect.objectContaining({ path: "/videos/movie.edited.ass", format: "ass" }),
     );
     expect(useProof.getState().filePath).toBe("/videos/movie.edited.ass");
+  });
+
+  it("工具栏「新增字幕」在选中行后插入并自动进入文本编辑", () => {
+    resetProof({ filePath: "/videos/movie.srt", cues, selectedIndex: 1 });
+    render(<ProofWorkbench />);
+
+    fireEvent.click(screen.getByRole("button", { name: "新增字幕" }));
+
+    const state = useProof.getState();
+    expect(state.cues.map((cue) => cue.index)).toEqual([1, 2, 3]);
+    expect(state.cues[1]).toMatchObject({ start_ms: 1_000, end_ms: 2_500 });
+    expect(state.selectedIndex).toBe(2);
+    expect(state.dirty).toBe(true);
+    expect(screen.getByLabelText("编辑第 2 条字幕")).toHaveValue("");
+  });
+
+  it("工具栏「新增字幕」先提交并关闭行内草稿，避免重新编号后草稿错位", () => {
+    resetProof({ filePath: "/videos/movie.srt", cues, selectedIndex: 2 });
+    render(<ProofWorkbench />);
+
+    fireEvent.click(screen.getByText("Hello world"));
+    fireEvent.change(screen.getByRole("textbox", { name: "编辑第 1 条字幕" }), {
+      target: { value: "Hello committed draft" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "新增字幕" }));
+
+    expect(useProof.getState().cues[0].text).toBe("Hello committed draft");
+    expect(
+      screen.queryByRole("textbox", { name: "编辑第 1 条字幕" }),
+    ).not.toBeInTheDocument();
+    expect(useProof.getState().cues.map((cue) => cue.index)).toEqual([1, 2, 3]);
+    expect(screen.getByLabelText("编辑第 2 条字幕")).toHaveValue("");
   });
 
   it("有未保存修改时打开新字幕弹窗确认，保存失败中止切换", async () => {

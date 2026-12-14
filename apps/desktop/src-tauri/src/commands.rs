@@ -263,6 +263,7 @@ pub async fn save_settings(
     // 活跃 OCR 档命中时先同步旧 `api` 与顶层单价，避免前端保存后读回不一致。
     let mut settings = settings;
     settings.sync_active_ocr_profile();
+    settings.clamp_preview_comparison_font_size();
     settings.validate()?;
     // 写盘与内存更新必须在同一把锁内完成，避免并发保存乱序/半截状态。
     let _guard = state.settings_save_lock.lock().await;
@@ -345,6 +346,8 @@ pub async fn list_resumable_tasks(
             primary_alignment: item.primary_alignment,
             secondary_roi: item.secondary_roi.clone(),
             secondary_alignment: item.secondary_alignment,
+            primary_wrap: item.primary_wrap.clone(),
+            secondary_wrap: item.secondary_wrap.clone(),
             pgs_subtitle_index: item.pgs_subtitle_index,
             run,
             export: ExportSettings::default(),
@@ -412,6 +415,8 @@ pub async fn start_task(
             primary_alignment: req.primary_alignment,
             secondary_roi: req.secondary_roi.clone(),
             secondary_alignment: req.secondary_alignment,
+            primary_wrap: req.primary_wrap.clone(),
+            secondary_wrap: req.secondary_wrap.clone(),
             pgs_subtitle_index: req.pgs_subtitle_index,
             run: req.run.clone(),
             export: req.export.clone(),
@@ -846,6 +851,16 @@ pub fn map_preview_texts(mode: ocr_core::types::OcrMode, zh: &str, en: &str) -> 
     }
 }
 
+/// 单帧试识别只裁剪主框区，因此同一框区内的主语与副语必须统一应用主框区包装，
+/// 与批量导出（主框区内的两条语言行都套 `primary_wrap`）保持一致的包装维度。
+fn apply_preview_wrap(
+    wrap: &ocr_core::types::SubtitleWrap,
+    text: String,
+    secondary_text: String,
+) -> (String, String) {
+    (wrap.apply(&text), wrap.apply(&secondary_text))
+}
+
 /// 单帧试识别：抽帧 + ROI 裁剪 + 1 行拼图请求，不写任务目录。
 #[tauri::command]
 pub async fn preview_ocr_frame(
@@ -873,6 +888,7 @@ pub async fn preview_ocr_frame(
     let ffmpeg_path = req.ffmpeg_path.or_else(|| settings.ffmpeg_pathbuf());
     let ffprobe_path = req.ffprobe_path.or_else(|| settings.ffprobe_pathbuf());
     let path = req.path;
+    let primary_wrap = req.primary_wrap;
     let time_ms = (req.timestamp_sec * 1000.0).round() as u64;
 
     let sprite = tauri::async_runtime::spawn_blocking(move || {
@@ -903,6 +919,9 @@ pub async fn preview_ocr_frame(
         .and_then(|parsed| parsed.items.first())
         .map(|item| map_preview_texts(mode, &item.zh, &item.en))
         .unwrap_or_default();
+    // 试识别只裁剪主框区，主语与副语都按主框区包装统一套壳，与批量导出按框区
+    // 包装的语义保持一致；`[OCR_FAILED]` 与空行由 `apply` 自动跳过。
+    let (text, secondary_text) = apply_preview_wrap(&primary_wrap, text, secondary_text);
     Ok(PreviewOcrResultDto {
         text,
         secondary_text,
@@ -990,6 +1009,27 @@ mod tests {
     }
 
     #[test]
+    fn preview_wrap_applies_primary_wrap_to_both_languages() {
+        // 单帧试识别只裁剪主框区：框区内主语与副语统一应用主框区包装。
+        let wrap = ocr_core::types::SubtitleWrap::new("(", ")");
+        assert_eq!(
+            apply_preview_wrap(&wrap, "你好".into(), "Hello".into()),
+            ("(你好)".into(), "(Hello)".into())
+        );
+        // 空包装不改变正文。
+        let empty = ocr_core::types::SubtitleWrap::default();
+        assert_eq!(
+            apply_preview_wrap(&empty, "你好".into(), "Hello".into()),
+            ("你好".into(), "Hello".into())
+        );
+        // 空行不产生 `()` 幽灵行。
+        assert_eq!(
+            apply_preview_wrap(&wrap, String::new(), String::new()),
+            (String::new(), String::new())
+        );
+    }
+
+    #[test]
     fn log_export_rejects_bad_extension_and_config_dir() {
         let root = temp_dir("logs");
         let config = root.join("config");
@@ -1025,6 +1065,8 @@ mod tests {
             primary_alignment: ocr_core::types::SubtitleAlignment::An2,
             secondary_roi: None,
             secondary_alignment: ocr_core::types::SubtitleAlignment::An8,
+            primary_wrap: ocr_core::types::SubtitleWrap::default(),
+            secondary_wrap: ocr_core::types::SubtitleWrap::default(),
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),

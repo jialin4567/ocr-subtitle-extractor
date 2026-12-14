@@ -40,8 +40,24 @@
 }
 
 .timeCell {
-  width: 210px;
+  width: 232px;
   padding: var(--sp-1) var(--sp-2);
+}
+
+.timeButton {
+  display: inline-flex;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  cursor: pointer;
+}
+
+.timeButton:hover .timecode,
+.timeButton:focus-visible .timecode {
+  color: var(--accent);
+  text-decoration: underline dotted;
 }
 
 .timecode {
@@ -50,6 +66,38 @@
   font-size: var(--fs-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.timeEditor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+}
+
+.timeInput {
+  width: 84px;
+  height: 24px;
+  padding: 0 var(--sp-1);
+  border: 1px solid var(--accent);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.timeArrow {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.timeError {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--danger);
+  font-size: 11px;
 }
 
 .textCell {
@@ -110,6 +158,61 @@
   color: var(--text-1);
 }
 
+.row[data-selected] .indexCell {
+  border-left-color: var(--accent);
+  background: var(--accent-weak);
+}
+
+.actionsCell {
+  width: 64px;
+  padding: var(--sp-1);
+  text-align: right;
+}
+
+.rowActions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--ease);
+}
+
+.row:hover .rowActions,
+.row:focus-within .rowActions {
+  opacity: 1;
+}
+
+.rowAction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-2);
+}
+
+.rowAction:hover {
+  border-color: var(--border);
+  background: var(--bg-hover);
+  color: var(--text-1);
+}
+
+.rowAction[data-danger="true"]:hover {
+  border-color: var(--danger);
+  background: var(--danger-weak);
+  color: var(--danger);
+}
+
+.rowAction:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 /* 已修改行：左侧 --accent 竖条。 */
 .row[data-modified] .indexCell {
   border-left-color: var(--accent);
@@ -147,5 +250,9 @@ tbody tr:not(:last-child) td {
 
   .indexCell {
     width: 44px;
+  }
+
+  .actionsCell {
+    width: 52px;
   }
 }

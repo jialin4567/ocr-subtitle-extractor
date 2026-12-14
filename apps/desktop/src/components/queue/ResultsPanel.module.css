@@ -138,23 +138,13 @@
 
 .row {
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   grid-template-areas:
-    "index time"
-    "text text";
+    "index time actions"
+    "text text text";
   gap: 1px var(--sp-2);
   width: 100%;
-  height: auto;
   padding: var(--sp-1) var(--sp-2);
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-1);
-  text-align: left;
-}
-
-.row:hover {
-  background: var(--bg-hover);
 }
 
 .index {
@@ -174,17 +164,51 @@
   grid-area: time;
   min-width: 0;
   overflow: hidden;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
   color: var(--text-1);
   font-family: var(--font-mono);
   font-size: var(--fs-mono);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.time:hover,
+.time:focus-visible {
+  color: var(--accent);
+  text-decoration: underline dotted;
+}
+
+.timeStatic {
+  grid-area: time;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.text {
+.textButton {
+  display: block;
   grid-area: text;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-1);
+  text-align: left;
+}
+
+.text {
   display: -webkit-box;
   overflow: hidden;
   color: var(--text-1);
@@ -194,6 +218,112 @@
   white-space: pre-wrap;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
+}
+
+.rowActions {
+  display: inline-flex;
+  grid-area: actions;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--ease);
+}
+
+.item:hover .rowActions,
+.item:focus-within .rowActions {
+  opacity: 1;
+}
+
+.rowAction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-2);
+}
+
+.rowAction:hover {
+  border-color: var(--border);
+  background: var(--bg-hover);
+  color: var(--text-1);
+}
+
+.rowAction[data-danger="true"]:hover {
+  border-color: var(--danger);
+  background: var(--danger-weak);
+  color: var(--danger);
+}
+
+.rowAction:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.timeEditor {
+  display: flex;
+  grid-area: time;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.timeField {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.timeLabel {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.timeInput {
+  width: 102px;
+  height: 24px;
+  padding: 0 var(--sp-1);
+  border: 1px solid var(--accent);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.timeActions {
+  display: inline-flex;
+  gap: var(--sp-1);
+}
+
+.timeChip {
+  height: 22px;
+  padding: 0 var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.timeChip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.timeError {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--danger);
+  font-size: 11px;
 }
 
 .editRow {

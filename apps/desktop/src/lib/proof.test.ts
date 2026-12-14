@@ -16,10 +16,13 @@ import {
   filterCues,
   formatCueRange,
   formatFromPath,
+  formatMsToTimecode,
   formatTimecode,
   groupIssuesByCue,
   hasSubtitleOutput,
   isReviewSuggestionStale,
+  isValidCueRange,
+  parseTimecodeToMs,
   replaceExtension,
   stripAssTags,
 } from "./proof";
@@ -49,6 +52,8 @@ function task(patch: Partial<TaskDto> = {}): TaskDto {
     task_dir: "/tasks/t-1",
     primary_alignment: "an2",
     secondary_alignment: "an8",
+    primary_wrap: { prefix: "", suffix: "" },
+    secondary_wrap: { prefix: "", suffix: "" },
     run: DEFAULT_SETTINGS.run,
     export: DEFAULT_SETTINGS.export,
     progress: {
@@ -87,6 +92,81 @@ describe("时间码与格式工具", () => {
     expect(formatFromPath("/a/b")).toBe("srt");
     expect(replaceExtension("/a/b.srt", "vtt")).toBe("/a/b.vtt");
     expect(replaceExtension("C:\\a\\b.ass", "srt")).toBe("C:\\a\\b.srt");
+  });
+});
+
+describe("时间轴解析、格式化与区间校验", () => {
+  it("解析 HH:MM:SS,mmm 与 HH:MM:SS.mmm", () => {
+    expect(parseTimecodeToMs("01:02:03,045")).toBe(3_723_045);
+    expect(parseTimecodeToMs("01:02:03.045")).toBe(3_723_045);
+    expect(parseTimecodeToMs("00:00:00,000")).toBe(0);
+    expect(parseTimecodeToMs("  00:00:01,500  ")).toBe(1_500);
+  });
+
+  it("解析 MM:SS,mmm 与 MM:SS.mmm 简写", () => {
+    expect(parseTimecodeToMs("02:03,500")).toBe(123_500);
+    expect(parseTimecodeToMs("02:03.5")).toBe(123_500);
+    expect(parseTimecodeToMs("0:01,250")).toBe(1_250);
+  });
+
+  it("拒绝非法格式、越界分秒与负数", () => {
+    expect(parseTimecodeToMs("")).toBeNull();
+    expect(parseTimecodeToMs("abc")).toBeNull();
+    expect(parseTimecodeToMs("00:60:00,000")).toBeNull();
+    expect(parseTimecodeToMs("00:00:60,000")).toBeNull();
+    expect(parseTimecodeToMs("00:00:00,1000")).toBeNull();
+    expect(parseTimecodeToMs("-00:00:01,000")).toBeNull();
+    expect(parseTimecodeToMs("00:00,1,000")).toBeNull();
+  });
+
+  it("毫秒格式化为标准 HH:MM:SS,mmm 并可往返解析", () => {
+    expect(formatMsToTimecode(3_723_045)).toBe("01:02:03,045");
+    expect(formatMsToTimecode(0)).toBe("00:00:00,000");
+    expect(parseTimecodeToMs(formatMsToTimecode(987_654))).toBe(987_654);
+  });
+
+  it("校验时间区间要求起点非负且终点严格晚于起点", () => {
+    expect(isValidCueRange(0, 1_000)).toBe(true);
+    expect(isValidCueRange(1_000, 1_000)).toBe(false);
+    expect(isValidCueRange(1_000, 900)).toBe(false);
+    expect(isValidCueRange(-1, 1_000)).toBe(false);
+    expect(isValidCueRange(Number.NaN, 1_000)).toBe(false);
+  });
+});
+
+describe("行内时间轴解析与格式化", () => {
+  it("解析 HH/MM/SS 与逗号/句点毫秒分隔", () => {
+    expect(parseTimecodeToMs("01:02:03,045")).toBe(3_723_045);
+    expect(parseTimecodeToMs("01:02:03.045")).toBe(3_723_045);
+    expect(parseTimecodeToMs("02:03,500")).toBe(123_500);
+    expect(parseTimecodeToMs("02:03.500")).toBe(123_500);
+    expect(parseTimecodeToMs("00:00:00,001")).toBe(1);
+    expect(parseTimecodeToMs(" 01:02:03,045 ")).toBe(3_723_045);
+  });
+
+  it("拒绝格式错误或分秒/毫秒越界的时间码", () => {
+    expect(parseTimecodeToMs("")).toBeNull();
+    expect(parseTimecodeToMs("abc")).toBeNull();
+    expect(parseTimecodeToMs("00:60:00,000")).toBeNull();
+    expect(parseTimecodeToMs("00:00:60,000")).toBeNull();
+    expect(parseTimecodeToMs("00:00:00,1000")).toBeNull();
+    expect(parseTimecodeToMs("1:2")).toBeNull();
+    expect(parseTimecodeToMs("00:00:00")).toBeNull();
+  });
+
+  it("格式化回标准 HH:MM:SS,mmm 并与解析互逆", () => {
+    expect(formatMsToTimecode(3_723_045)).toBe("01:02:03,045");
+    expect(formatMsToTimecode(0)).toBe("00:00:00,000");
+    expect(parseTimecodeToMs(formatMsToTimecode(98_765))).toBe(98_765);
+  });
+
+  it("时间区间要求起点非负且终点严格晚于起点", () => {
+    expect(isValidCueRange(0, 1)).toBe(true);
+    expect(isValidCueRange(1_000, 2_000)).toBe(true);
+    expect(isValidCueRange(-1, 1_000)).toBe(false);
+    expect(isValidCueRange(1_000, 1_000)).toBe(false);
+    expect(isValidCueRange(2_000, 1_000)).toBe(false);
+    expect(isValidCueRange(Number.NaN, 1_000)).toBe(false);
   });
 });
 

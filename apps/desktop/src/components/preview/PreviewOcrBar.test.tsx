@@ -123,6 +123,37 @@ describe("PreviewOcrBar 单帧试识别", () => {
     });
   });
 
+  it("仅透传主框区首尾包装，空包装不下发", async () => {
+    vi.mocked(previewOcrFrame).mockResolvedValue(result());
+    renderBar({
+      primaryWrap: { prefix: "(", suffix: ")" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "试识别当前帧" }));
+    expect(await screen.findByText("你好世界")).toBeInTheDocument();
+    expect(previewOcrFrame).toHaveBeenLastCalledWith({
+      path: "/videos/movie.mkv",
+      timestamp_sec: 12.345,
+      roi: ROI,
+      mode: "bilingual",
+      primary_wrap: { prefix: "(", suffix: ")" },
+    });
+
+    cleanup();
+    vi.mocked(previewOcrFrame).mockClear();
+    renderBar({
+      primaryWrap: { prefix: "", suffix: "" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "试识别当前帧" }));
+    expect(await screen.findByText("你好世界")).toBeInTheDocument();
+    expect(previewOcrFrame).toHaveBeenLastCalledWith({
+      path: "/videos/movie.mkv",
+      timestamp_sec: 12.345,
+      roi: ROI,
+      mode: "bilingual",
+    });
+  });
+
   it("忽略过期响应，并在切换视频路径时清空旧结果与作废在途请求", async () => {
     let resolveFirst!: (val: PreviewOcrResultDto) => void;
     let resolveSecond!: (val: PreviewOcrResultDto) => void;
@@ -257,5 +288,77 @@ describe("PreviewOcrBar 单帧试识别", () => {
   it("没有识别结果时不显示「字幕对照」开关", () => {
     renderBar();
     expect(screen.queryByRole("switch", { name: "字幕对照" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "预览字幕字号" })).not.toBeInTheDocument();
+  });
+
+  it("有识别结果时显示字号调节，按 2px 步长增减并上报", () => {
+    const onComparisonFontSizeChange = vi.fn();
+    renderBar({
+      comparisonAvailable: true,
+      comparisonEnabled: true,
+      comparisonFontSize: 20,
+      onComparisonFontSizeChange,
+    });
+
+    expect(screen.getByText("20px")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "增大预览字幕字号" }));
+    expect(onComparisonFontSizeChange).toHaveBeenLastCalledWith(22);
+    fireEvent.click(screen.getByRole("button", { name: "减小预览字幕字号" }));
+    expect(onComparisonFontSizeChange).toHaveBeenLastCalledWith(18);
+  });
+
+  it("关闭字幕对照时字号按钮置灰但保留，到达上下限时禁用对应按钮", () => {
+    const { rerender } = render(
+      <PreviewOcrBar
+        path="/videos/movie.mkv"
+        timeMs={12_345}
+        roi={ROI}
+        mode="bilingual"
+        hasRoi
+        comparisonAvailable
+        comparisonEnabled={false}
+        comparisonFontSize={20}
+        onComparisonFontSizeChange={() => {}}
+      />,
+    );
+
+    // 不隐藏控件，避免工具栏跳动；仅置灰。
+    expect(screen.getByText("20px")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "减小预览字幕字号" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "增大预览字幕字号" })).toBeDisabled();
+
+    rerender(
+      <PreviewOcrBar
+        path="/videos/movie.mkv"
+        timeMs={12_345}
+        roi={ROI}
+        mode="bilingual"
+        hasRoi
+        comparisonAvailable
+        comparisonEnabled
+        comparisonFontSize={12}
+        onComparisonFontSizeChange={() => {}}
+      />,
+    );
+    expect(screen.getByText("12px")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "减小预览字幕字号" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "增大预览字幕字号" })).toBeEnabled();
+
+    rerender(
+      <PreviewOcrBar
+        path="/videos/movie.mkv"
+        timeMs={12_345}
+        roi={ROI}
+        mode="bilingual"
+        hasRoi
+        comparisonAvailable
+        comparisonEnabled
+        comparisonFontSize={40}
+        onComparisonFontSizeChange={() => {}}
+      />,
+    );
+    expect(screen.getByText("40px")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "减小预览字幕字号" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "增大预览字幕字号" })).toBeDisabled();
   });
 });

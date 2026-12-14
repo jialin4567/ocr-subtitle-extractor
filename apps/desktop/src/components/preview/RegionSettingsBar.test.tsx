@@ -29,6 +29,10 @@ function renderBar(
       secondaryAlignment="an8"
       onPrimaryAlignmentChange={vi.fn()}
       onSecondaryAlignmentChange={vi.fn()}
+      primaryWrap={{ prefix: "", suffix: "" }}
+      secondaryWrap={{ prefix: "", suffix: "" }}
+      onPrimaryWrapChange={vi.fn()}
+      onSecondaryWrapChange={vi.fn()}
       {...overrides}
     />,
   );
@@ -137,6 +141,10 @@ describe("区域设置栏", () => {
         secondaryAlignment="an8"
         onPrimaryAlignmentChange={vi.fn()}
         onSecondaryAlignmentChange={vi.fn()}
+        primaryWrap={{ prefix: "", suffix: "" }}
+        secondaryWrap={{ prefix: "", suffix: "" }}
+        onPrimaryWrapChange={vi.fn()}
+        onSecondaryWrapChange={vi.fn()}
       />,
     );
 
@@ -168,6 +176,10 @@ describe("区域设置栏", () => {
         secondaryAlignment="an8"
         onPrimaryAlignmentChange={onPrimaryAlignmentChange}
         onSecondaryAlignmentChange={vi.fn()}
+        primaryWrap={{ prefix: "", suffix: "" }}
+        secondaryWrap={{ prefix: "", suffix: "" }}
+        onPrimaryWrapChange={vi.fn()}
+        onSecondaryWrapChange={vi.fn()}
       />,
     );
 
@@ -176,5 +188,48 @@ describe("区域设置栏", () => {
     expect(onPrimaryAlignmentChange).toHaveBeenCalledWith("an8");
 
     expect(screen.getByRole("button", { name: "框2：上中" })).toBeInTheDocument();
+  });
+
+  it("主语包装入口始终显示并在触发按钮回显预设，副语入口仅双框区开启时显示", () => {
+    const onPrimaryWrapChange = vi.fn();
+    const { rerender } = renderBar({ onPrimaryWrapChange });
+
+    const primaryTrigger = screen.getByRole("button", { name: "主语首尾包装：无" });
+    expect(primaryTrigger).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^副语首尾包装/ })).not.toBeInTheDocument();
+
+    fireEvent.click(primaryTrigger);
+    fireEvent.click(screen.getByRole("button", { name: "主语预设：()" }));
+    expect(onPrimaryWrapChange).toHaveBeenCalledWith({ prefix: "(", suffix: ")" });
+    expect(
+      screen.queryByRole("group", { name: "主语首尾包装预设" }),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <RegionSettingsBar
+        video={video}
+        roi={ROI}
+        onRoiChange={vi.fn()}
+        dualRoi
+        onDualRoiChange={vi.fn()}
+        primaryAlignment="an2"
+        secondaryAlignment="an8"
+        onPrimaryAlignmentChange={vi.fn()}
+        onSecondaryAlignmentChange={vi.fn()}
+        primaryWrap={{ prefix: "(", suffix: ")" }}
+        secondaryWrap={{ prefix: "【", suffix: "】" }}
+        onPrimaryWrapChange={vi.fn()}
+        onSecondaryWrapChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "主语首尾包装：()" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "副语首尾包装：【】" })).toBeInTheDocument();
+  });
+
+  it("自定义前后缀在触发按钮以「前缀…后缀」回显", () => {
+    renderBar({ primaryWrap: { prefix: "<", suffix: ">" } });
+    expect(
+      screen.getByRole("button", { name: "主语首尾包装：<…>" }),
+    ).toBeInTheDocument();
   });
 });

@@ -74,6 +74,12 @@ export default function App() {
   const loadSettings = useSettings((s) => s.load);
   const flushSave = useSettings((s) => s.flushSave);
   const setAppearance = useSettings((s) => s.setAppearance);
+  const previewComparisonFontSize = useSettings(
+    (s) => s.settings.preview_comparison_font_size,
+  );
+  const setPreviewComparisonFontSize = useSettings(
+    (s) => s.setPreviewComparisonFontSize,
+  );
 
   const detect = useProject((s) => s.detect);
   const ffmpeg = useProject((s) => s.ffmpeg);
@@ -89,12 +95,16 @@ export default function App() {
   const secondaryRoi = useProject((s) => s.secondaryRoi);
   const primaryAlignment = useProject((s) => s.primaryAlignment);
   const secondaryAlignment = useProject((s) => s.secondaryAlignment);
+  const primaryWrap = useProject((s) => s.primaryWrap);
+  const secondaryWrap = useProject((s) => s.secondaryWrap);
   const timeMs = useProject((s) => s.timeMs);
   const setRoi = useProject((s) => s.setRoi);
   const setDualRoi = useProject((s) => s.setDualRoi);
   const setSecondaryRoi = useProject((s) => s.setSecondaryRoi);
   const setPrimaryAlignment = useProject((s) => s.setPrimaryAlignment);
   const setSecondaryAlignment = useProject((s) => s.setSecondaryAlignment);
+  const setPrimaryWrap = useProject((s) => s.setPrimaryWrap);
+  const setSecondaryWrap = useProject((s) => s.setSecondaryWrap);
   const addVideos = useProject((s) => s.addVideos);
   const selectVideo = useProject((s) => s.selectVideo);
   const seek = useProject((s) => s.seek);
@@ -475,6 +485,8 @@ export default function App() {
           pgsSubtitleIndex: pgsIndex,
           primaryAlignment,
           secondaryAlignment,
+          primaryWrap,
+          secondaryWrap: dualRoi ? secondaryWrap : undefined,
           secondaryRoi: dualRoi ? secondaryRoi : undefined,
         },
       );
@@ -492,11 +504,13 @@ export default function App() {
     flushSave,
     pgsTracks,
     primaryAlignment,
+    primaryWrap,
     roi,
     roiNeeded,
     roiReady,
     secondaryAlignment,
     secondaryRoi,
+    secondaryWrap,
     settings.api,
     settings.export,
     settings.run,
@@ -709,6 +723,10 @@ export default function App() {
                       secondaryAlignment={secondaryAlignment}
                       onPrimaryAlignmentChange={setPrimaryAlignment}
                       onSecondaryAlignmentChange={setSecondaryAlignment}
+                      primaryWrap={primaryWrap}
+                      secondaryWrap={secondaryWrap}
+                      onPrimaryWrapChange={setPrimaryWrap}
+                      onSecondaryWrapChange={setSecondaryWrap}
                     />
                   )}
                   <PreviewCanvas
@@ -724,6 +742,7 @@ export default function App() {
                     onSecondaryRoiChange={setSecondaryRoi}
                     comparisonText={comparisonText}
                     comparisonVisible={comparisonAvailable && comparisonEnabled}
+                    comparisonFontSize={previewComparisonFontSize}
                     onRetry={() => void retryPreview()}
                   />
                   <div className={styles.controls}>
@@ -747,10 +766,13 @@ export default function App() {
                       stitchWidth={settings.run.stitch_width}
                       ffmpegPath={settings.ffmpeg_path}
                       ffprobePath={settings.ffprobe_path}
+                      primaryWrap={primaryWrap}
                       onFlushSettings={flushSave}
                       comparisonAvailable={comparisonAvailable}
                       comparisonEnabled={comparisonEnabled}
                       onComparisonChange={setComparisonEnabled}
+                      comparisonFontSize={previewComparisonFontSize}
+                      onComparisonFontSizeChange={setPreviewComparisonFontSize}
                     />
                   </div>
                 </>
@@ -776,6 +798,8 @@ export default function App() {
               onTabChange={setRightTab}
               onSeekCue={(cue) => void seekToCue(cue)}
               onDeepProofread={() => setView("proof")}
+              currentMs={timeMs}
+              active={view === "extract"}
             />
           </div>
         </div>

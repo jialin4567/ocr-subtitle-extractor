@@ -1,6 +1,18 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("../../ipc/commands", () => ({
+  isTauriRuntime: () => false,
+  loadSubtitleFile: vi.fn(),
+  saveSubtitleFile: vi.fn(),
+  listDictionaries: vi.fn(),
+  downloadDictionary: vi.fn(),
+  spellcheckCues: vi.fn(),
+  addIgnoredWord: vi.fn(),
+  startAiReview: vi.fn(),
+  cancelAiReview: vi.fn(),
+}));
+
 import type { SubtitleCueDto } from "../../ipc/types";
 import { useProof } from "../../store/useProof";
 import { ResultsPanel } from "./ResultsPanel";
@@ -141,5 +153,106 @@ describe("ResultsPanel 识别结果对照", () => {
 
     unmount();
     expect(useProof.getState().inlineEditing).toBe(false);
+  });
+
+  it("新增字幕后自动进入文本编辑并选中该条", () => {
+    render(<ResultsPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: "新增" }));
+
+    const state = useProof.getState();
+    expect(state.cues).toHaveLength(3);
+    expect(state.cues[0].index).toBe(1);
+    expect(state.viewerIndex).toBe(1);
+    expect(state.dirty).toBe(true);
+
+    const editor = screen.getByLabelText("编辑第 1 条字幕");
+    fireEvent.change(editor, { target: { value: "补录字幕" } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(useProof.getState().cues[0].text).toBe("补录字幕");
+  });
+
+  it("撤销按钮恢复新增前的字幕并退出行内编辑", () => {
+    render(<ResultsPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "新增" }));
+    expect(useProof.getState().cues).toHaveLength(3);
+
+    fireEvent.click(screen.getByRole("button", { name: /^撤销/ }));
+
+    expect(useProof.getState().cues).toEqual(CUES);
+    expect(screen.queryByLabelText("编辑第 1 条字幕")).not.toBeInTheDocument();
+  });
+
+  it("右键菜单支持上方插入、编辑时间轴与删除字幕", () => {
+    render(<ResultsPanel />);
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "第 1 条字幕" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /在上方插入/ }));
+    expect(useProof.getState().cues).toHaveLength(3);
+    expect(useProof.getState().cues[0]).toMatchObject({ start_ms: 0, end_ms: 1_000 });
+    expect(screen.getByLabelText("编辑第 1 条字幕")).toBeInTheDocument();
+
+    fireEvent.keyDown(screen.getByLabelText("编辑第 1 条字幕"), { key: "Escape" });
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "第 2 条字幕" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /编辑时间轴/ }));
+    expect(screen.getByLabelText("编辑第 2 条开始时间")).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByLabelText("编辑第 2 条开始时间"), { key: "Escape" });
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "第 1 条字幕" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /删除字幕/ }));
+    expect(useProof.getState().cues).toHaveLength(2);
+    expect(useProof.getState().cues[0].index).toBe(1);
+  });
+
+  it("行内时间轴编辑校验格式与区间，合法后写回文档", () => {
+    render(<ResultsPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: "第 2 条时间轴" }));
+    const start = screen.getByLabelText("编辑第 2 条开始时间");
+    const end = screen.getByLabelText("编辑第 2 条结束时间");
+
+    fireEvent.change(start, { target: { value: "bad" } });
+    fireEvent.keyDown(start, { key: "Enter" });
+    expect(screen.getByRole("alert")).toHaveTextContent("时间格式不正确");
+    expect(useProof.getState().cues[1].start_ms).toBe(4_000);
+
+    fireEvent.change(start, { target: { value: "00:00:03,500" } });
+    fireEvent.change(end, { target: { value: "00:00:04,000" } });
+    fireEvent.keyDown(end, { key: "Enter" });
+
+    expect(useProof.getState().cues[1]).toMatchObject({
+      start_ms: 3_500,
+      end_ms: 4_000,
+    });
+    expect(useProof.getState().dirty).toBe(true);
+    expect(useProof.getState().modified).toEqual([2]);
+  });
+
+  it("时间轴编辑器可将起止时间设为当前预览帧", () => {
+    render(<ResultsPanel currentMs={2_500} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "第 1 条时间轴" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "将第 1 条开始时间设为当前帧" }),
+    );
+    expect(screen.getByLabelText("编辑第 1 条开始时间")).toHaveValue("00:00:02,500");
+
+    fireEvent.keyDown(screen.getByLabelText("编辑第 1 条结束时间"), { key: "Enter" });
+    expect(useProof.getState().cues[0]).toMatchObject({
+      start_ms: 2_500,
+      end_ms: 3_000,
+    });
+  });
+
+  it("非输入态按 Delete 删除当前选中的字幕条", () => {
+    render(<ResultsPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "第 2 条字幕" }));
+    expect(useProof.getState().viewerIndex).toBe(2);
+
+    fireEvent.keyDown(window, { key: "Delete" });
+
+    expect(useProof.getState().cues).toEqual([CUES[0]]);
+    expect(useProof.getState().dirty).toBe(true);
   });
 });

@@ -22,6 +22,53 @@ export function formatTimecode(ms: number, separator: "," | "." = ","): string {
   return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}${separator}${pad(millis, 3)}`;
 }
 
+/** 毫秒 → 标准 `HH:MM:SS,mmm`（SRT 风格），供行内时间轴编辑回填。 */
+export function formatMsToTimecode(ms: number): string {
+  return formatTimecode(ms, ",");
+}
+
+const TIMECODE_PATTERN = /^(?:(\d+):)?(\d{1,2}):(\d{1,2})[,.](\d{1,3})$/;
+
+/**
+ * 解析字幕时间码，支持 `HH:MM:SS,mmm` / `HH:MM:SS.mmm` / `MM:SS,mmm` / `MM:SS.mmm`。
+ * 分、秒必须为 `0..59`，毫秒为 `0..999`；格式不符或越界返回 `null`。
+ */
+export function parseTimecodeToMs(input: string): number | null {
+  const text = input.trim();
+  if (!text) return null;
+  const match = TIMECODE_PATTERN.exec(text);
+  if (!match) return null;
+  const hours = match[1] === undefined ? 0 : Number(match[1]);
+  const minutes = Number(match[2]);
+  const seconds = Number(match[3]);
+  const millis = Number(match[4].padEnd(3, "0"));
+  if (
+    !Number.isFinite(hours) ||
+    minutes < 0 ||
+    minutes > 59 ||
+    seconds < 0 ||
+    seconds > 59 ||
+    millis < 0 ||
+    millis > 999
+  ) {
+    return null;
+  }
+  return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
+}
+
+/** 时间区间合法性：起点非负且终点严格晚于起点。 */
+export function isValidCueRange(startMs: number, endMs: number): boolean {
+  return (
+    Number.isFinite(startMs) &&
+    Number.isFinite(endMs) &&
+    startMs >= 0 &&
+    endMs > startMs
+  );
+}
+
+/** 新增字幕的默认时长（毫秒）。 */
+export const DEFAULT_NEW_CUE_DURATION_MS = 2_000;
+
 /** 表格里展示的 `start --> end` 时间轴。 */
 export function formatCueRange(cue: SubtitleCueDto): string {
   return `${formatTimecode(cue.start_ms)} --> ${formatTimecode(cue.end_ms)}`;

@@ -2,6 +2,7 @@ import { create } from "zustand";
 
 import * as ipc from "../ipc/commands";
 import {
+  clampPreviewComparisonFontSize,
   clampReviewBatchSize,
   clampReviewConcurrency,
   validateRun,
@@ -46,6 +47,7 @@ export const DEFAULT_SETTINGS: Settings = {
   currency: "CNY",
   review_concurrency: 6,
   review_batch_size: 20,
+  preview_comparison_font_size: 20,
 };
 
 interface SettingsState {
@@ -85,6 +87,8 @@ interface SettingsState {
   setReviewConcurrency: (value: number) => void;
   /** AI 审阅默认每批条数（5~200）。 */
   setReviewBatchSize: (value: number) => void;
+  /** 预览画面「字幕对照」字号（12~40px）。 */
+  setPreviewComparisonFontSize: (size: number) => void;
   resetRun: () => void;
 }
 
@@ -228,6 +232,9 @@ export const useSettings = create<SettingsState>((set, get) => {
           currency: normalizeCurrency(base.currency),
           review_concurrency: clampReviewConcurrency(base.review_concurrency),
           review_batch_size: clampReviewBatchSize(base.review_batch_size),
+          preview_comparison_font_size: clampPreviewComparisonFontSize(
+            base.preview_comparison_font_size,
+          ),
           profiles: normalizeProfiles(base.profiles),
           active_ocr_profile_id: active || undefined,
           active_review_profile_id: review || undefined,
@@ -432,6 +439,15 @@ export const useSettings = create<SettingsState>((set, get) => {
         settings: {
           ...s.settings,
           review_batch_size: clampReviewBatchSize(value),
+        },
+      }));
+      scheduleSave();
+    },
+    setPreviewComparisonFontSize: (size) => {
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          preview_comparison_font_size: clampPreviewComparisonFontSize(size),
         },
       }));
       scheduleSave();

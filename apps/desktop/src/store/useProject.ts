@@ -8,13 +8,18 @@ import type {
   PreviewFrameDto,
   RoiDto,
   SubtitleAlignment,
+  SubtitleWrap,
   VideoMetaDto,
 } from "../ipc/types";
+import { EMPTY_SUBTITLE_WRAP, normalizeSubtitleWrap } from "../lib/subtitleWrap";
 
 /** 副框区默认位置：画面上方一行（双层字幕常见布局）。 */
 export const DEFAULT_SECONDARY_ROI: RoiDto = { x: 0.05, y: 0.04, w: 0.9, h: 0.1 };
 export const DEFAULT_PRIMARY_ALIGNMENT: SubtitleAlignment = "an2";
 export const DEFAULT_SECONDARY_ALIGNMENT: SubtitleAlignment = "an8";
+/** 默认不对识别正文做首尾包装。 */
+export const DEFAULT_PRIMARY_WRAP: SubtitleWrap = { ...EMPTY_SUBTITLE_WRAP };
+export const DEFAULT_SECONDARY_WRAP: SubtitleWrap = { ...EMPTY_SUBTITLE_WRAP };
 
 export interface ImportFailure {
   path: string;
@@ -41,6 +46,10 @@ interface ProjectState {
   secondaryRoi: RoiDto;
   primaryAlignment: SubtitleAlignment;
   secondaryAlignment: SubtitleAlignment;
+  /** 主框区字幕首尾包装；默认「无」。 */
+  primaryWrap: SubtitleWrap;
+  /** 副框区字幕首尾包装；仅双框区入队/试识别时生效。 */
+  secondaryWrap: SubtitleWrap;
   timeMs: number;
   ffmpeg?: DetectFfmpegResult;
   detecting: boolean;
@@ -59,6 +68,9 @@ interface ProjectState {
   setSecondaryRoi: (roi: RoiDto) => void;
   setPrimaryAlignment: (alignment: SubtitleAlignment) => void;
   setSecondaryAlignment: (alignment: SubtitleAlignment) => void;
+  /** 归一化缺省/空值后写入；前后缀都为空即「无」。 */
+  setPrimaryWrap: (wrap: SubtitleWrap) => void;
+  setSecondaryWrap: (wrap: SubtitleWrap) => void;
   clear: () => void;
 }
 
@@ -110,6 +122,8 @@ export const useProject = create<ProjectState>((set, get) => {
     secondaryRoi: { ...DEFAULT_SECONDARY_ROI },
     primaryAlignment: DEFAULT_PRIMARY_ALIGNMENT,
     secondaryAlignment: DEFAULT_SECONDARY_ALIGNMENT,
+    primaryWrap: { ...DEFAULT_PRIMARY_WRAP },
+    secondaryWrap: { ...DEFAULT_SECONDARY_WRAP },
     timeMs: 0,
     detecting: false,
     requestId: 0,
@@ -239,6 +253,9 @@ export const useProject = create<ProjectState>((set, get) => {
     setSecondaryRoi: (secondaryRoi) => set({ secondaryRoi }),
     setPrimaryAlignment: (primaryAlignment) => set({ primaryAlignment }),
     setSecondaryAlignment: (secondaryAlignment) => set({ secondaryAlignment }),
+    setPrimaryWrap: (primaryWrap) => set({ primaryWrap: normalizeSubtitleWrap(primaryWrap) }),
+    setSecondaryWrap: (secondaryWrap) =>
+      set({ secondaryWrap: normalizeSubtitleWrap(secondaryWrap) }),
     clear: () => {
       if (pending !== undefined) {
         window.clearTimeout(pending);

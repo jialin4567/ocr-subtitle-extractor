@@ -705,6 +705,8 @@ mod tests {
             primary_alignment: ocr_core::types::SubtitleAlignment::An2,
             secondary_roi: None,
             secondary_alignment: ocr_core::types::SubtitleAlignment::An8,
+            primary_wrap: ocr_core::types::SubtitleWrap::default(),
+            secondary_wrap: ocr_core::types::SubtitleWrap::default(),
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),

@@ -166,6 +166,7 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     expect(DEFAULT_SETTINGS.run.target_language).toBeUndefined();
     expect(DEFAULT_SETTINGS.review_concurrency).toBe(6);
     expect(DEFAULT_SETTINGS.review_batch_size).toBe(20);
+    expect(DEFAULT_SETTINGS.preview_comparison_font_size).toBe(20);
   });
 
   it("旧 settings.json 缺少 AI 审阅并发/每批条数时回退 6 / 20", async () => {
@@ -180,6 +181,31 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     const loaded = useSettings.getState().settings;
     expect(loaded.review_concurrency).toBe(6);
     expect(loaded.review_batch_size).toBe(20);
+  });
+
+  it("旧 settings.json 缺少预览字幕字号时回退 20，越界值钳制到 12~40", async () => {
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      preview_comparison_font_size: undefined,
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    expect(useSettings.getState().settings.preview_comparison_font_size).toBe(20);
+
+    vi.mocked(ipc.loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      preview_comparison_font_size: 99,
+    });
+    await useSettings.getState().load();
+    expect(useSettings.getState().settings.preview_comparison_font_size).toBe(40);
+
+    useSettings.getState().setPreviewComparisonFontSize(3);
+    expect(useSettings.getState().settings.preview_comparison_font_size).toBe(12);
+    useSettings.getState().setPreviewComparisonFontSize(99);
+    expect(useSettings.getState().settings.preview_comparison_font_size).toBe(40);
+    useSettings.getState().setPreviewComparisonFontSize(28);
+    expect(useSettings.getState().settings.preview_comparison_font_size).toBe(28);
   });
 
   it("AI 审阅并发与每批条数越界时钳制到合法范围", () => {

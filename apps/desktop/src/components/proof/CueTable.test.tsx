@@ -1,5 +1,5 @@
 import { createRef } from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SpellcheckIssueDto, SubtitleCueDto } from "../../ipc/types";
@@ -123,5 +123,182 @@ describe("CueTable 时间轴编辑", () => {
     expect(onCommitText).not.toHaveBeenCalled();
     ref.current?.flush();
     expect(onCommitText).toHaveBeenCalledWith(1, "Hello live draft");
+  });
+
+  it("ref.closeDrafts 提交并关闭行内草稿，避免结构变化后草稿错位", () => {
+    const onCommitText = vi.fn();
+    const ref = createRef<CueTableHandle>();
+    render(
+      <CueTable
+        ref={ref}
+        cues={CUES}
+        modified={[]}
+        issuesByCue={new Map()}
+        onCommitText={onCommitText}
+        totalCues={CUES.length}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("Hello world"));
+    fireEvent.change(screen.getByRole("textbox", { name: "编辑第 1 条字幕" }), {
+      target: { value: "Hello closed draft" },
+    });
+
+    act(() => ref.current?.closeDrafts());
+
+    expect(onCommitText).toHaveBeenCalledWith(1, "Hello closed draft");
+    expect(
+      screen.queryByRole("textbox", { name: "编辑第 1 条字幕" }),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("CueTable 新增、删除与时间轴编辑", () => {
+  it("点击时间轴行内编辑，Enter 提交合法起止时间", () => {
+    const onCommitTime = vi.fn().mockReturnValue(true);
+    render(
+      <CueTable
+        cues={CUES}
+        modified={[]}
+        issuesByCue={new Map()}
+        onCommitText={vi.fn()}
+        onCommitTime={onCommitTime}
+        totalCues={CUES.length}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "第 1 条时间轴" }));
+    const start = screen.getByLabelText("第 1 条开始时间");
+    const end = screen.getByLabelText("第 1 条结束时间");
+    fireEvent.change(start, { target: { value: "00:00:00,500" } });
+    fireEvent.change(end, { target: { value: "00:00:02,500" } });
+    fireEvent.keyDown(end, { key: "Enter" });
+
+    expect(onCommitTime).toHaveBeenCalledWith(1, 500, 2_500);
+    expect(screen.queryByLabelText("第 1 条开始时间")).not.toBeInTheDocument();
+  });
+
+  it("时间轴格式或区间非法时提示且不提交，Esc 取消", () => {
+    const onCommitTime = vi.fn().mockReturnValue(true);
+    render(
+      <CueTable
+        cues={CUES}
+        modified={[]}
+        issuesByCue={new Map()}
+        onCommitText={vi.fn()}
+        onCommitTime={onCommitTime}
+        totalCues={CUES.length}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "第 2 条时间轴" }));
+    const start = screen.getByLabelText("第 2 条开始时间");
+    const end = screen.getByLabelText("第 2 条结束时间");
+
+    fireEvent.change(start, { target: { value: "not-a-time" } });
+    fireEvent.keyDown(start, { key: "Enter" });
+    expect(screen.getByRole("alert")).toHaveTextContent("时间格式不正确");
+    expect(onCommitTime).not.toHaveBeenCalled();
+
+    fireEvent.change(start, { target: { value: "00:00:03,000" } });
+    fireEvent.change(end, { target: { value: "00:00:02,000" } });
+    fireEvent.keyDown(end, { key: "Enter" });
+    expect(screen.getByRole("alert")).toHaveTextContent("结束时间必须晚于开始时间");
+    expect(onCommitTime).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(end, { key: "Escape" });
+    expect(screen.queryByLabelText("第 2 条开始时间")).not.toBeInTheDocument();
+    expect(onCommitTime).not.toHaveBeenCalled();
+  });
+
+  it("flush ref 同时提交时间轴草稿", () => {
+    const onCommitTime = vi.fn().mockReturnValue(true);
+    const ref = createRef<CueTableHandle>();
+    render(
+      <CueTable
+        ref={ref}
+        cues={CUES}
+        modified={[]}
+        issuesByCue={new Map()}
+        onCommitText={vi.fn()}
+        onCommitTime={onCommitTime}
+        totalCues={CUES.length}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "第 1 条时间轴" }));
+    fireEvent.change(screen.getByLabelText("第 1 条结束时间"), {
+      target: { value: "00:00:01,800" },
+    });
+    ref.current?.flush();
+
+    expect(onCommitTime).toHaveBeenCalledWith(1, 0, 1_800);
+  });
+
+  it("右键菜单支持上下插入与删除，插入后自动进入新条编辑", () => {
+    const onInsertCue = vi.fn().mockReturnValue(2);
+    const onDeleteCue = vi.fn();
+    render(
+      <CueTable
+        cues={CUES}
+        modified={[]}
+        issuesByCue={new Map()}
+        onCommitText={vi.fn()}
+        onInsertCue={onInsertCue}
+        onDeleteCue={onDeleteCue}
+        totalCues={CUES.length}
+      />,
+    );
+
+    fireEvent.contextMenu(screen.getByText("Hello world"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /在下方插入/ }));
+
+    expect(onInsertCue).toHaveBeenCalledWith("after", 1);
+    expect(screen.getByLabelText("编辑第 2 条字幕")).toBeInTheDocument();
+
+    fireEvent.keyDown(screen.getByLabelText("编辑第 2 条字幕"), { key: "Escape" });
+    fireEvent.contextMenu(screen.getByText("Second line"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /删除字幕/ }));
+    expect(onDeleteCue).toHaveBeenCalledWith(2);
+  });
+
+  it("悬停行内操作按钮可插入与删除", () => {
+    const onInsertCue = vi.fn();
+    const onDeleteCue = vi.fn();
+    render(
+      <CueTable
+        cues={CUES}
+        modified={[]}
+        issuesByCue={new Map()}
+        onCommitText={vi.fn()}
+        onInsertCue={onInsertCue}
+        onDeleteCue={onDeleteCue}
+        totalCues={CUES.length}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "在第 1 条下方插入" }));
+    expect(onInsertCue).toHaveBeenCalledWith("after", 1);
+
+    fireEvent.click(screen.getByRole("button", { name: "删除第 2 条字幕" }));
+    expect(onDeleteCue).toHaveBeenCalledWith(2);
+  });
+
+  it("autoEditIndex 让指定新条自动进入文本编辑态", () => {
+    render(
+      <CueTable
+        cues={CUES}
+        modified={[]}
+        issuesByCue={new Map()}
+        onCommitText={vi.fn()}
+        autoEditIndex={2}
+        onAutoEditConsumed={vi.fn()}
+        totalCues={CUES.length}
+      />,
+    );
+
+    expect(screen.getByRole("textbox", { name: "编辑第 2 条字幕" })).toHaveValue(
+      "Second line",
+    );
   });
 });
