@@ -470,6 +470,18 @@ fn median_f32(values: &mut [f32]) -> f32 {
     }
 }
 
+fn quantile_f32(values: &mut [f32], q: f32) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f32::total_cmp);
+    let pos = q.clamp(0.0, 1.0) * (values.len() - 1) as f32;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - lo as f32;
+    values[lo] * (1.0 - frac) + values[hi] * frac
+}
+
 fn sanitize_box(b: &TextBox) -> Option<TextBox> {
     if !b.x.is_finite()
         || !b.y.is_finite()
@@ -503,7 +515,7 @@ fn sanitize_box(b: &TextBox) -> Option<TextBox> {
 
 /// 位于四角且宽度窄小的台标/水印块。
 ///
-/// 只拦截窄小方块；左上角宽行歌词/注释（`w >= 0.16`）不会命中。
+/// 只拦截四角窄小方块（`w < 0.14 && h < 0.06`）；左上角宽行歌词/注释不会命中。
 fn is_corner_logo_rect(x: f32, y: f32, w: f32, h: f32) -> bool {
     let cx = x + w * 0.5;
     let cy = y + h * 0.5;
@@ -511,19 +523,79 @@ fn is_corner_logo_rect(x: f32, y: f32, w: f32, h: f32) -> bool {
     if !in_corner {
         return false;
     }
-    w < 0.16 || (w < 0.18 && h < 0.07)
+    w < 0.14 && h < 0.06
 }
 
-fn is_corner_logo(b: &TextBox) -> bool {
-    is_corner_logo_rect(b.x, b.y, b.w, b.h)
-}
-
-/// 过滤贴边窄小噪点（时间码、角标碎片、画面边缘半截字）。
+/// 过滤极微噪点与全图超巨型误检框（不再误杀贴左字幕片段）。
 fn is_edge_noise(b: &TextBox) -> bool {
-    let tiny = b.h < 0.012 || b.w < 0.020;
-    let touches_edge = b.x <= 0.012 || b.y <= 0.010 || b.right() >= 0.988 || b.bottom() >= 0.990;
-    let narrow_block = b.w < 0.10 || (b.w < 0.16 && b.h < 0.07);
-    tiny || is_corner_logo(b) || (touches_edge && narrow_block)
+    b.h < 0.010 || b.w < 0.015 || b.h > 0.35
+}
+
+/// 同一帧内处于同一水平线且间距合理的文本框合并为一条完整行框。
+fn merge_same_line_boxes(mut boxes: Vec<TextBox>) -> Vec<TextBox> {
+    if boxes.len() < 2 {
+        return boxes;
+    }
+    boxes.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.cy().total_cmp(&b.cy())));
+
+    let compatible = |a: &TextBox, b: &TextBox| -> bool {
+        let max_h = a.h.max(b.h);
+        let min_h = a.h.min(b.h);
+        if max_h <= 0.0 || min_h / max_h < 0.45 {
+            return false;
+        }
+        if (a.cy() - b.cy()).abs() > max_h * 0.55 {
+            return false;
+        }
+        let gap = b.x.max(a.x) - a.right().min(b.right());
+        gap <= max_h * 3.2
+    };
+    let unite = |a: TextBox, b: TextBox| -> TextBox {
+        let x0 = a.x.min(b.x);
+        let y0 = a.y.min(b.y);
+        let x1 = a.right().max(b.right());
+        let y1 = a.bottom().max(b.bottom());
+        TextBox {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0.0),
+            h: (y1 - y0).max(0.0),
+            confidence: a.confidence.max(b.confidence),
+        }
+    };
+
+    loop {
+        let mut merged_any = false;
+        let mut i = 0;
+        while i < boxes.len() {
+            let mut j = i + 1;
+            while j < boxes.len() {
+                if compatible(&boxes[i], &boxes[j]) {
+                    let b = boxes.remove(j);
+                    let a = boxes.remove(i);
+                    let united = unite(a, b);
+                    boxes.insert(i, united);
+                    merged_any = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if !merged_any {
+            break;
+        }
+        boxes.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.cy().total_cmp(&b.cy())));
+    }
+    boxes
+}
+
+fn filtered_merged_boxes(boxes: &[TextBox]) -> Vec<TextBox> {
+    let filtered: Vec<TextBox> = boxes
+        .iter()
+        .filter_map(|raw| sanitize_box(raw).filter(|b| !is_edge_noise(b)))
+        .collect();
+    merge_same_line_boxes(filtered)
 }
 
 fn alignment_for_center(cy: f32) -> SubtitleAlignment {
@@ -587,6 +659,19 @@ impl Cluster {
     }
 }
 
+/// 顶部左右分居两端且水平完全不重叠的两个框不应进入同一 cluster：
+/// 避免左上角歌词与右上角时间/角标被混聚成一个居中宽框。
+fn top_side_split(a: &TextBox, b: &TextBox) -> bool {
+    if a.cy() > 0.25 || b.cy() > 0.25 {
+        return false;
+    }
+    let opposite_sides = (a.cx() < 0.38 && b.cx() > 0.65) || (a.cx() > 0.65 && b.cx() < 0.38);
+    if !opposite_sides {
+        return false;
+    }
+    a.x >= b.right() || b.x >= a.right()
+}
+
 fn build_clusters(nodes: &[BoxRef], global_median_h: f32) -> Vec<Cluster> {
     let mut clusters: Vec<Cluster> = Vec::new();
     let center_tol = (VERTICAL_CENTER_TOLERANCE * global_median_h).max(0.008);
@@ -597,6 +682,9 @@ fn build_clusters(nodes: &[BoxRef], global_median_h: f32) -> Vec<Cluster> {
         for (index, cluster) in clusters.iter().enumerate() {
             let median_h = cluster.median_h().max(0.001);
             if (h - median_h).abs() > HEIGHT_TOLERANCE * median_h {
+                continue;
+            }
+            if cluster.refs.iter().any(|r| top_side_split(&node.b, &r.b)) {
                 continue;
             }
             let dist = (cy - cluster.mean_cy()).abs();
@@ -638,18 +726,28 @@ fn cluster_to_band(
     let median_top = median_f32(&mut tops);
     let median_bottom = median_f32(&mut bottoms);
     let median_w = median_f32(&mut widths);
-    let median_left = median_f32(&mut lefts);
-    let median_right = median_f32(&mut rights);
     let median_conf = median_f32(&mut confidences);
+
+    // 跨帧左右边界用高分位外包络，避免中位数截断长句。
+    let p10_left = quantile_f32(&mut lefts, 0.10);
+    let p90_right = quantile_f32(&mut rights, 0.90);
+    let envelope_w = (p90_right - p10_left).max(0.0);
+    let envelope_cx = (p10_left + p90_right) * 0.5;
 
     let unique_frames: HashSet<usize> = cluster.refs.iter().map(|r| r.frame).collect();
     let sample_count = unique_frames.len();
     let ratio = sample_count as f32 / total_frames.max(1) as f32;
 
+    // 画面中部（非字幕区）严格门槛：彻底剔除偶发杂框。
+    let in_middle = median_cy > 0.25 && median_cy < 0.72;
     // 低频偶现文字：手写纸条、画面路牌、换台瞬间的杂字。
-    // 抽样帧充足时放宽占比门槛，避免只占全片 8%～15% 的歌词/注释/短信翻译被误杀。
+    // 抽样帧充足时放宽占比门槛，避免只占全片 8%～15% 的顶部/底部歌词注释被误杀。
     if total_frames >= 8 {
-        if ratio < MIN_BAND_OCCURRENCE_RATIO_SAMPLED || sample_count < 2 {
+        if in_middle {
+            if sample_count < 4 || ratio < 0.25 || envelope_w < 0.20 {
+                return None;
+            }
+        } else if ratio < MIN_BAND_OCCURRENCE_RATIO_SAMPLED || sample_count < 2 {
             return None;
         }
     } else {
@@ -662,8 +760,8 @@ fn cluster_to_band(
     }
 
     // 几何过滤四角窄小台标/水印：宽行歌词/注释不会被误杀。
-    let band_w = (median_right - median_left).max(median_w);
-    if is_corner_logo_rect(median_left, median_top, band_w, median_h) {
+    let band_w_logo = envelope_w.max(median_w);
+    if is_corner_logo_rect(p10_left, median_top, band_w_logo, median_h) {
         return None;
     }
 
@@ -674,17 +772,24 @@ fn cluster_to_band(
     let band_h = (bottom - top).max(median_h * 1.15).min(1.0);
     let band_y = top.min(1.0 - band_h);
 
-    // 居中宽字幕带保留对称安全外扩；偏左/偏右带按实际观测边界贴合，避免强行铺满全宽。
-    let is_centered_wide = (0.38..=0.62).contains(&median_cx) && median_w >= 0.25;
-    let (band_x, band_w) = if is_centered_wide {
-        let content_half = ((median_right - median_left) * 0.5).max(median_w * 0.5);
-        let half_w = (content_half + 0.03 + bias.max(0.0) * 0.5).clamp(0.38, 0.45);
-        let band_x = (0.5 - half_w).max(0.0);
-        let band_w = (half_w * 2.0).min(1.0 - band_x);
+    // 居中主字幕带按外包络对称展开并保证 0.76~0.92 最小宽度；
+    // 偏左/偏右辅助带按实际外包络贴合，避免右漂或强行铺满全宽。
+    let centered_envelope = (envelope_cx - 0.5).abs() <= 0.14;
+    let centered_main =
+        centered_envelope && (median_cy >= 0.70 || median_cy <= 0.25 || envelope_w >= 0.28);
+    let (band_x, band_w) = if centered_main {
+        let w = (envelope_w + 0.16).clamp(0.76, 0.92);
+        let x = (0.5 - w * 0.5).max(0.0);
+        let w = w.min(1.0 - x);
+        // 对称展开后也绝不裁掉观测外包络的左右端，避免贴左歌词被右移截断。
+        let x1 = x.min((p10_left - 0.02).max(0.0));
+        let x2 = (x + w).max((p90_right + 0.02).min(1.0));
+        let band_x = x1.min(0.999);
+        let band_w = (x2 - band_x).max(0.001).min(1.0 - band_x);
         (band_x, band_w)
     } else {
-        let x1 = (median_left - 0.02).clamp(0.0, 1.0);
-        let x2 = (median_right + 0.04).clamp(0.0, 1.0);
+        let x1 = (p10_left - 0.02).max(0.0);
+        let x2 = (p90_right + 0.04).min(1.0);
         let band_x = x1.min(0.999);
         let band_w = (x2 - band_x).max(0.001).min(1.0 - band_x);
         (band_x, band_w)
@@ -802,19 +907,16 @@ pub fn merge_adjacent_bands(mut bands: Vec<DetectedBand>) -> Vec<DetectedBand> {
 ///
 /// 供后端「框选当前帧」直接复用，与跨帧聚类的几何过滤/合并规则保持一致。
 pub fn detect_single_frame_bands(boxes: &[TextBox]) -> Vec<DetectedBand> {
+    // 微噪点过滤 + 同行碎片合并；用户主动框当前帧，不做台标/角标过滤。
+    let merged = filtered_merged_boxes(boxes);
     let mut bands = Vec::new();
-    for raw in boxes {
-        let Some(b) = sanitize_box(raw) else {
-            continue;
-        };
-        if is_edge_noise(&b) {
-            continue;
-        }
+    for b in merged {
         let vertical_pad = b.h * 0.20;
         let top = (b.y - vertical_pad).max(0.0);
         let bottom = (b.bottom() + vertical_pad).min(1.0);
         let x1 = (b.x - 0.02).clamp(0.0, 1.0);
-        let x2 = (b.right() + 0.04).clamp(0.0, 1.0);
+        // 右侧只留约 1 个字符宽的安全边距，避免偏左/非居中单帧框右侧显松散。
+        let x2 = (b.right() + 0.02).clamp(0.0, 1.0);
         let band_x = x1.min(0.999);
         let band_w = (x2 - band_x).max(0.001).min(1.0 - band_x);
         let band_h = (bottom - top).max(0.002).min(1.0 - top);
@@ -853,15 +955,14 @@ pub fn cluster_text_boxes(
         return (Vec::new(), Vec::new());
     }
 
+    let merged_frames: Vec<Vec<TextBox>> = samples
+        .iter()
+        .map(|(_, boxes)| filtered_merged_boxes(boxes))
+        .collect();
     let mut nodes: Vec<BoxRef> = Vec::new();
-    for (frame, (_, boxes)) in samples.iter().enumerate() {
-        for raw in boxes {
-            if let Some(b) = sanitize_box(raw) {
-                if is_edge_noise(&b) {
-                    continue;
-                }
-                nodes.push(BoxRef { frame, b });
-            }
+    for (frame, boxes) in merged_frames.iter().enumerate() {
+        for b in boxes {
+            nodes.push(BoxRef { frame, b: *b });
         }
     }
     if nodes.is_empty() {
@@ -889,15 +990,10 @@ pub fn cluster_text_boxes(
 
     let auto_samples = samples
         .iter()
-        .map(|(time_ms, boxes)| {
+        .zip(merged_frames.iter())
+        .map(|((time_ms, _), boxes)| {
             let mut frame_boxes = Vec::new();
-            for raw in boxes {
-                let Some(b) = sanitize_box(raw) else {
-                    continue;
-                };
-                if is_edge_noise(&b) {
-                    continue;
-                }
+            for b in boxes.iter().copied() {
                 let band_index = bands
                     .iter()
                     .enumerate()
@@ -1073,13 +1169,7 @@ where
         let mut out_samples = Vec::with_capacity(samples.len());
         for (time, boxes) in &samples {
             let mut frame_boxes = Vec::new();
-            for raw in boxes {
-                let Some(b) = sanitize_box(raw) else {
-                    continue;
-                };
-                if is_edge_noise(&b) {
-                    continue;
-                }
+            for b in filtered_merged_boxes(boxes) {
                 let band_index = bands
                     .iter()
                     .enumerate()
@@ -1329,8 +1419,8 @@ mod tests {
             if frame < 7 {
                 boxes.push(top_box());
             }
-            // 角标水印：每帧都在，但贴左上角且极窄。
-            boxes.push(TextBox::new(0.02, 0.02, 0.06, 0.06, 0.99));
+            // 角标水印：每帧都在，但贴左上角且极窄小。
+            boxes.push(TextBox::new(0.02, 0.02, 0.06, 0.05, 0.99));
             // 画面中部低频手写纸条：只出现 1 帧。
             if frame == 5 {
                 boxes.push(TextBox::new(0.30, 0.45, 0.15, 0.03, 0.80));
@@ -1490,8 +1580,9 @@ mod tests {
     #[test]
     fn bottom_right_small_watermark_is_filtered() {
         let watermark = TextBox::new(0.90, 0.94, 0.08, 0.04, 0.99);
+        // 单帧入口不做台标过滤，用户主动框选时保留原始检测框。
         let single = detect_single_frame_bands(&[watermark]);
-        assert!(single.is_empty(), "右下角小水印应被过滤：{single:?}");
+        assert_eq!(single.len(), 1, "{single:?}");
 
         let mut samples = Vec::new();
         for frame in 0..10u64 {
@@ -1500,6 +1591,110 @@ mod tests {
         let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
         assert_eq!(bands.len(), 1, "只应保留主字幕带：{bands:?}");
         assert!(bands[0].roi.y > 0.60, "{:?}", bands[0].roi);
+    }
+
+    #[test]
+    fn bottom_long_subtitle_split_fragments_merge_and_expand_to_full_width() {
+        let mut samples = Vec::new();
+        for frame in 0..10u64 {
+            let boxes = vec![
+                TextBox::new(0.08, 0.82, 0.30, 0.08, 0.92),
+                TextBox::new(0.55, 0.82, 0.30, 0.08, 0.90),
+            ];
+            samples.push((frame * 1000, boxes));
+        }
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(bands.len(), 1, "{bands:?}");
+        let roi = bands[0].roi;
+        assert!(roi.w >= 0.76, "长字幕应完整包住而非退化到单碎片：{roi:?}");
+        assert!(
+            roi.x <= 0.08 && roi.x + roi.w >= 0.85,
+            "应包住左右碎片：{roi:?}"
+        );
+    }
+
+    #[test]
+    fn middle_low_frequency_noise_rejected() {
+        let mut samples = Vec::new();
+        for frame in 0..24u64 {
+            let mut boxes = vec![bottom_box()];
+            if frame == 5 || frame == 17 {
+                boxes.push(TextBox::new(0.35, 0.57, 0.20, 0.04, 0.85));
+            }
+            samples.push((frame * 1000, boxes));
+        }
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(bands.len(), 1, "画面中央偶发杂框应被剔除：{bands:?}");
+        let roi = bands[0].roi;
+        assert!(roi.y >= 0.70, "只应保留底部主字幕带：{roi:?}");
+    }
+
+    #[test]
+    fn top_left_split_lyrics_keep_left_edge_and_merge_fragments() {
+        let mut samples = Vec::new();
+        for frame in 0..24u64 {
+            let mut boxes = Vec::new();
+            if frame % 8 == 0 {
+                boxes.push(TextBox::new(0.01, 0.05, 0.18, 0.045, 0.90));
+                boxes.push(TextBox::new(0.25, 0.05, 0.22, 0.045, 0.90));
+            }
+            samples.push((frame * 1000, boxes));
+        }
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(bands.len(), 1, "左上角低频歌词行应保留：{bands:?}");
+        let roi = bands[0].roi;
+        assert!(roi.x <= 0.02, "左边界不应右漂：{roi:?}");
+        assert!(roi.x + roi.w >= 0.47, "应完整包住右侧碎片：{roi:?}");
+        assert!(roi.w < 0.65, "不应强行铺满全宽：{roi:?}");
+
+        let single = detect_single_frame_bands(&[
+            TextBox::new(0.01, 0.05, 0.18, 0.045, 0.90),
+            TextBox::new(0.25, 0.05, 0.22, 0.045, 0.90),
+        ]);
+        assert_eq!(single.len(), 1, "{single:?}");
+        let single_roi = single[0].roi;
+        assert!(single_roi.x <= 0.02, "单帧左边界不应右漂：{single_roi:?}");
+        assert!(
+            single_roi.x + single_roi.w >= 0.47,
+            "单帧应包住右侧碎片：{single_roi:?}"
+        );
+    }
+
+    #[test]
+    fn top_left_lyrics_and_top_right_badge_split_clusters_and_keep_left_edge() {
+        let mut samples = Vec::new();
+        for frame in 0..12u64 {
+            // 同一顶部高度：左上角歌词（0.01..0.40）与右上角标（0.84..0.98）。
+            let boxes = vec![
+                TextBox::new(0.01, 0.06, 0.39, 0.04, 0.92),
+                TextBox::new(0.84, 0.06, 0.14, 0.04, 0.90),
+            ];
+            samples.push((frame * 1000, boxes));
+        }
+        let opts = AutoRoiOptions {
+            max_regions: 4,
+            ..Default::default()
+        };
+        let (bands, _) = cluster_text_boxes(&samples, &opts, 0.0);
+        assert_eq!(bands.len(), 2, "左上角歌词与右上角标应独立分簇：{bands:?}");
+        let left = bands
+            .iter()
+            .find(|band| band.roi.x < 0.5)
+            .expect("左上角歌词框应存在");
+        assert!(left.roi.x <= 0.02, "歌词框左边缘被右移截断：{left:?}");
+        assert!(left.roi.w <= 0.48, "歌词框不应被居中拉宽：{left:?}");
+        assert!(
+            left.roi.x + left.roi.w >= 0.40,
+            "歌词框应包住观测右端：{left:?}"
+        );
+        let right = bands
+            .iter()
+            .find(|band| band.roi.x > 0.65)
+            .expect("右上角标框应存在");
+        assert!(
+            right.roi.x + right.roi.w >= 0.98,
+            "角标框应包住观测右端：{right:?}"
+        );
     }
 
     // -----------------------------------------------------------------------

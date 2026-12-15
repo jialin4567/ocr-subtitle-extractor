@@ -27,6 +27,9 @@ const DEFAULT_MODEL_BYTES_LEN: usize = 1_780_590;
 const FULL_FRAME_CANVAS_W: usize = 640;
 const FULL_FRAME_CANVAS_H: usize = 384;
 
+const HIGH_RES_CANVAS_W: usize = 960;
+const HIGH_RES_CANVAS_H: usize = 544;
+
 const ROI_MAX_WIDTH: usize = 640;
 const ROI_MAX_HEIGHT: usize = 384;
 const ROI_MIN_HEIGHT: usize = 64;
@@ -170,6 +173,86 @@ impl TractTextDetector {
         Ok(RoiTextDetection { boxes, max_prob })
     }
 
+    /// 高清单帧文本检测（960×544 letterbox + 召回优先阈值）。
+    ///
+    /// 供「框选当前帧」识别细手写体/小字；坐标精确映射回原始整帧 `[0.0, 1.0]`。
+    pub fn detect_high_res(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextBox>> {
+        let params = DbPostProcessParams {
+            thresh: 0.20,
+            box_thresh: 0.35,
+            unclip_ratio: 1.6,
+            min_area: 6.0,
+            min_side: 2.0,
+        };
+        self.detect_frame_with_canvas(
+            rgb,
+            width,
+            height,
+            HIGH_RES_CANVAS_W,
+            HIGH_RES_CANVAS_H,
+            &params,
+        )
+    }
+
+    fn detect_frame_with_canvas(
+        &self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        canvas_w: usize,
+        canvas_h: usize,
+        params: &DbPostProcessParams,
+    ) -> Result<Vec<TextBox>> {
+        if width == 0 || height == 0 {
+            return Ok(Vec::new());
+        }
+        validate_rgb(rgb, width, height)?;
+
+        let src_w = width as usize;
+        let src_h = height as usize;
+        let scale = (canvas_w as f32 / src_w as f32).min(canvas_h as f32 / src_h as f32);
+        let nw =
+            (((src_w as f32 * scale / 32.0).round_ties_even() as usize) * 32).clamp(32, canvas_w);
+        let nh =
+            (((src_h as f32 * scale / 32.0).round_ties_even() as usize) * 32).clamp(32, canvas_h);
+
+        let input = resize_to_chw(rgb, src_w, src_h, nw, nh, canvas_w, canvas_h);
+        let (prob, map_w, map_h) = self.run_plan(canvas_h, canvas_w, input)?;
+        // 先按完整画布归一化，再按补零比例精确回映射到原始帧归一化坐标。
+        let raw_boxes = dbnet_postprocess(
+            &prob,
+            map_w,
+            map_h,
+            map_w,
+            map_h,
+            canvas_w as u32,
+            canvas_h as u32,
+            params,
+        );
+        let scale_x = canvas_w as f32 / nw as f32;
+        let scale_y = canvas_h as f32 / nh as f32;
+        let mut boxes = Vec::with_capacity(raw_boxes.len());
+        for b in raw_boxes {
+            let x0 = (b.x * scale_x).clamp(0.0, 1.0);
+            let y0 = (b.y * scale_y).clamp(0.0, 1.0);
+            let x1 = ((b.x + b.w) * scale_x).clamp(0.0, 1.0);
+            let y1 = ((b.y + b.h) * scale_y).clamp(0.0, 1.0);
+            let bw = x1 - x0;
+            let bh = y1 - y0;
+            if bw <= 0.0 || bh <= 0.0 {
+                continue;
+            }
+            boxes.push(TextBox {
+                x: x0,
+                y: y0,
+                w: bw,
+                h: bh,
+                confidence: b.confidence.clamp(0.0, 1.0),
+            });
+        }
+        Ok(boxes)
+    }
+
     fn plan_for(&self, canvas_h: usize, canvas_w: usize) -> Result<Arc<CachedPlan>> {
         {
             let guard = self
@@ -255,31 +338,6 @@ impl TextDetector for TractTextDetector {
     }
 
     fn detect(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextBox>> {
-        if width == 0 || height == 0 {
-            return Ok(Vec::new());
-        }
-        validate_rgb(rgb, width, height)?;
-
-        let src_w = width as usize;
-        let src_h = height as usize;
-        let scale = (FULL_FRAME_CANVAS_W as f32 / src_w as f32)
-            .min(FULL_FRAME_CANVAS_H as f32 / src_h as f32);
-        let nw = (((src_w as f32 * scale / 32.0).round_ties_even() as usize) * 32)
-            .clamp(32, FULL_FRAME_CANVAS_W);
-        let nh = (((src_h as f32 * scale / 32.0).round_ties_even() as usize) * 32)
-            .clamp(32, FULL_FRAME_CANVAS_H);
-
-        let input = resize_to_chw(
-            rgb,
-            src_w,
-            src_h,
-            nw,
-            nh,
-            FULL_FRAME_CANVAS_W,
-            FULL_FRAME_CANVAS_H,
-        );
-        let (prob, map_w, map_h) =
-            self.run_plan(FULL_FRAME_CANVAS_H, FULL_FRAME_CANVAS_W, input)?;
         let params = DbPostProcessParams {
             thresh: 0.3,
             box_thresh: 0.5,
@@ -287,17 +345,14 @@ impl TextDetector for TractTextDetector {
             min_area: DB_MIN_AREA,
             min_side: DB_MIN_SIDE,
         };
-        let boxes = dbnet_postprocess(
-            &prob,
-            map_w,
-            map_h,
-            nw.min(map_w),
-            nh.min(map_h),
+        self.detect_frame_with_canvas(
+            rgb,
             width,
             height,
+            FULL_FRAME_CANVAS_W,
+            FULL_FRAME_CANVAS_H,
             &params,
-        );
-        Ok(boxes)
+        )
     }
 }
 

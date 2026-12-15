@@ -1084,7 +1084,7 @@ pub async fn detect_frame_rois(
             .map_err(IpcError::from)?;
         let detector = ocr_core::text_detector::TractTextDetector::global();
         let boxes = detector
-            .detect(&rgb, meta.width, meta.height)
+            .detect_high_res(&rgb, meta.width, meta.height)
             .map_err(IpcError::from)?;
         let bands = ocr_core::auto_roi::detect_single_frame_bands(&boxes);
         let sample_boxes = boxes
