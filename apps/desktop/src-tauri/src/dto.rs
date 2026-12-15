@@ -270,7 +270,7 @@ pub struct DetectFfmpegResult {
 // 设置
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize)]
 pub struct ApiSettings {
     pub base_url: String,
     pub api_key: String,
@@ -279,17 +279,63 @@ pub struct ApiSettings {
     pub timeout_secs: u64,
     pub json_object: bool,
     /// 关闭模型思考/推理输出；旧 settings.json 缺省为 true。
-    #[serde(default = "default_true")]
     pub disable_thinking: bool,
     /// 合并到请求体顶层的额外字段。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     /// 每分钟最大请求数；缺省/`Some(0)` 表示不限速。
-    #[serde(default)]
     pub rpm: Option<u32>,
     /// 可选 HTTP/HTTPS/SOCKS5 代理地址；空串表示直连（旧 settings.json 兼容）。
-    #[serde(default)]
     pub proxy_url: String,
+    /// 代理开关；关闭时忽略已填写的 `proxy_url` 直连。
+    /// 旧 settings.json 缺失该字段时由自定义反序列化按 `proxy_url` 是否非空迁移。
+    pub proxy_enabled: bool,
+}
+
+/// 反序列化中转结构：把缺省的 `proxy_enabled` 保留为 `Option` 以便按旧配置迁移。
+#[derive(Deserialize)]
+struct ApiSettingsRaw {
+    base_url: String,
+    api_key: String,
+    model: String,
+    concurrency: u8,
+    timeout_secs: u64,
+    json_object: bool,
+    #[serde(default = "default_true")]
+    disable_thinking: bool,
+    #[serde(default)]
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    rpm: Option<u32>,
+    #[serde(default)]
+    proxy_url: String,
+    #[serde(default)]
+    proxy_enabled: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for ApiSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = ApiSettingsRaw::deserialize(deserializer)?;
+        let proxy_enabled = raw
+            .proxy_enabled
+            .unwrap_or_else(|| !raw.proxy_url.trim().is_empty());
+        Ok(Self {
+            base_url: raw.base_url,
+            api_key: raw.api_key,
+            model: raw.model,
+            concurrency: raw.concurrency,
+            timeout_secs: raw.timeout_secs,
+            json_object: raw.json_object,
+            disable_thinking: raw.disable_thinking,
+            extra_body: raw.extra_body,
+            rpm: raw.rpm,
+            proxy_url: raw.proxy_url,
+            proxy_enabled,
+        })
+    }
 }
 
 fn default_true() -> bool {
@@ -317,6 +363,7 @@ impl std::fmt::Debug for ApiSettings {
             .field("json_object", &self.json_object)
             .field("disable_thinking", &self.disable_thinking)
             .field("rpm", &self.rpm)
+            .field("proxy_enabled", &self.proxy_enabled)
             .field(
                 "proxy_url",
                 &ocr_core::vlm::redact_proxy_url(&self.proxy_url),
@@ -346,13 +393,17 @@ impl Default for ApiSettings {
             extra_body: None,
             rpm: None,
             proxy_url: String::new(),
+            proxy_enabled: false,
         }
     }
 }
 
 impl ApiSettings {
-    /// 规整后的代理地址；空串/纯空白返回 `None` 表示直连。
+    /// 规整后的代理地址；开关关闭或空串/纯空白返回 `None` 表示直连。
     pub fn proxy_url_opt(&self) -> Option<String> {
+        if !self.proxy_enabled {
+            return None;
+        }
         let trimmed = self.proxy_url.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
@@ -385,6 +436,7 @@ impl ApiSettings {
         if self.model.trim().is_empty() {
             return Err(IpcError::new("config", "缺少模型名"));
         }
+        // 代理开关关闭时跳过代理 URL 校验，保留已填地址不报错。
         if let Some(proxy) = self.proxy_url_opt() {
             ocr_core::vlm::build_http_client(self.timeout_secs, Some(&proxy))
                 .map_err(IpcError::from)?;
@@ -1072,10 +1124,25 @@ pub struct PreviewOcrFrameRequest {
     /// 试识别正文的首尾包装；兼容前端直接传 `wrap`。
     #[serde(default, alias = "wrap")]
     pub primary_wrap: SubtitleWrap,
+    /// 多字幕框配置；非空时逐框裁剪识别并返回 `region_results`，为空时兼容旧单 `roi`。
+    #[serde(default)]
+    pub regions: Vec<SubtitleRegionDto>,
     #[serde(default)]
     pub ffmpeg_path: Option<PathBuf>,
     #[serde(default)]
     pub ffprobe_path: Option<PathBuf>,
+}
+
+/// 单帧试识别中单个字幕框的结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewOcrRegionResult {
+    pub id: String,
+    pub slot: u8,
+    pub text: String,
+    pub secondary_text: String,
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1087,7 +1154,13 @@ pub struct PreviewOcrResultDto {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parse_error: Option<String>,
+    /// 多框试识别各框结果（按 `slot` 排序）；旧单框调用为空。
+    #[serde(default)]
+    pub region_results: Vec<PreviewOcrRegionResult>,
 }
+
+/// 兼容旧/外部命名：单帧试识别响应即 `PreviewOcrResultDto`。
+pub type PreviewOcrFrameResponse = PreviewOcrResultDto;
 
 /// 自动框选请求：视频路径与可选探测参数。
 #[derive(Debug, Clone, Deserialize)]
@@ -1113,6 +1186,17 @@ pub struct AutoDetectRoiRequest {
     /// 覆盖全局设置中的 ffprobe 路径。
     #[serde(default)]
     pub ffprobe_path: Option<PathBuf>,
+}
+
+/// 单帧快速框选请求：抽取指定时间点的单帧并检测字幕带。
+#[derive(Debug, Clone, Deserialize)]
+pub struct DetectFrameRoisRequest {
+    pub path: String,
+    pub time_ms: u64,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
+    #[serde(default)]
+    pub ffprobe_path: Option<String>,
 }
 
 /// 自动框选检测框（归一化坐标 `0..1`，左上原点）。
@@ -1213,6 +1297,9 @@ pub struct SmokeRequest {
     /// 测试连接覆盖的代理地址；显式空串表示直连，缺省时使用 `api.proxy_url`。
     #[serde(default)]
     pub proxy_url: Option<String>,
+    /// 测试连接代理开关覆盖；显式 `false` 时强制直连。
+    #[serde(default)]
+    pub proxy_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1721,6 +1808,7 @@ mod tests {
                 api_key: "k".into(),
                 model: "m".into(),
                 proxy_url: proxy.into(),
+                proxy_enabled: true,
                 ..Default::default()
             };
             let dbg = format!("{api:?}");
@@ -1741,6 +1829,7 @@ mod tests {
             api_key: "k".into(),
             model: "m".into(),
             proxy_url: "socks4://alice:supersecret@127.0.0.1:1080".into(),
+            proxy_enabled: true,
             ..Default::default()
         };
         let err = bad.validate().unwrap_err().to_string();
@@ -1781,6 +1870,68 @@ mod tests {
             explicit.to_api_config().proxy_url.as_deref(),
             Some("http://127.0.0.1:7890")
         );
+    }
+
+    #[test]
+    fn api_settings_proxy_enabled_migrates_from_legacy_json_and_gates_proxy() {
+        // 旧 JSON 有 proxy_url 但缺 proxy_enabled：自动视为开启。
+        let with_url: ApiSettings = serde_json::from_value(serde_json::json!({
+            "base_url": "https://example.com/v1",
+            "api_key": "sk-legacy-123456",
+            "model": "m",
+            "concurrency": 4,
+            "timeout_secs": 120,
+            "json_object": true,
+            "proxy_url": "  http://127.0.0.1:7890  "
+        }))
+        .unwrap();
+        assert!(with_url.proxy_enabled);
+        assert_eq!(
+            with_url.proxy_url_opt().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            with_url.to_api_config().proxy_url.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        // 旧 JSON 空/缺失 proxy_url：视为关闭。
+        let empty_url: ApiSettings = serde_json::from_value(serde_json::json!({
+            "base_url": "https://example.com/v1",
+            "api_key": "sk-legacy-123456",
+            "model": "m",
+            "concurrency": 4,
+            "timeout_secs": 120,
+            "json_object": true
+        }))
+        .unwrap();
+        assert!(!empty_url.proxy_enabled);
+        assert!(empty_url.proxy_url_opt().is_none());
+
+        // 新建设置默认关闭代理。
+        assert!(!ApiSettings::default().proxy_enabled);
+        assert!(ApiSettings::default().proxy_url_opt().is_none());
+
+        // 显式 proxy_enabled=false：保留地址但不生效、不校验非法协议。
+        let explicit_off: ApiSettings = serde_json::from_value(serde_json::json!({
+            "base_url": "https://example.com/v1",
+            "api_key": "sk-legacy-123456",
+            "model": "m",
+            "concurrency": 4,
+            "timeout_secs": 120,
+            "json_object": true,
+            "proxy_url": "socks4://alice:supersecret@127.0.0.1:1080",
+            "proxy_enabled": false
+        }))
+        .unwrap();
+        assert!(!explicit_off.proxy_enabled);
+        assert_eq!(
+            explicit_off.proxy_url,
+            "socks4://alice:supersecret@127.0.0.1:1080"
+        );
+        assert!(explicit_off.proxy_url_opt().is_none());
+        assert!(explicit_off.to_api_config().proxy_url.is_none());
+        assert!(explicit_off.validate().is_ok());
     }
 
     #[test]

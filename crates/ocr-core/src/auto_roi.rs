@@ -41,8 +41,10 @@ pub const STATIC_SCORE_FACTOR: f32 = 0.20;
 /// 降权后低于该分数的候选带直接剔除。
 pub const STATIC_DROP_SCORE: f32 = 0.30;
 
-/// 低频字幕带的最小出现帧占比。
+/// 低频字幕带在抽样帧较少时的最小出现帧占比。
 pub const MIN_BAND_OCCURRENCE_RATIO: f32 = 0.20;
+/// 抽样帧充足（`>= 8`）时低频字幕带的最小出现帧占比。
+pub const MIN_BAND_OCCURRENCE_RATIO_SAMPLED: f32 = 0.08;
 /// 聚类时垂直中心容差相对行高的比例。
 pub const VERTICAL_CENTER_TOLERANCE: f32 = 0.5;
 /// 同一字幕带允许的行高偏差。
@@ -154,11 +156,11 @@ impl AutoRoiResult {
 pub struct AutoRoiOptions {
     /// 最多保留的字幕带数量，默认 4，硬上限 6。
     pub max_regions: usize,
-    /// 第一阶段抽样帧数，默认 16。
+    /// 第一阶段抽样帧数，默认 24。
     pub initial_samples: usize,
     /// 两阶段抽样总上限，默认 36。
     pub max_samples: usize,
-    /// 避开片头片尾的比例，默认 0.08。
+    /// 避开片头片尾的比例，默认 0.02。
     pub trim_edge_ratio: f32,
 }
 
@@ -166,9 +168,9 @@ impl Default for AutoRoiOptions {
     fn default() -> Self {
         Self {
             max_regions: 4,
-            initial_samples: 16,
+            initial_samples: 24,
             max_samples: 36,
-            trim_edge_ratio: 0.08,
+            trim_edge_ratio: 0.02,
         }
     }
 }
@@ -499,12 +501,29 @@ fn sanitize_box(b: &TextBox) -> Option<TextBox> {
     })
 }
 
+/// 位于四角且宽度窄小的台标/水印块。
+///
+/// 只拦截窄小方块；左上角宽行歌词/注释（`w >= 0.16`）不会命中。
+fn is_corner_logo_rect(x: f32, y: f32, w: f32, h: f32) -> bool {
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let in_corner = (cx < 0.30 || cx > 0.70) && (cy < 0.22 || cy > 0.78);
+    if !in_corner {
+        return false;
+    }
+    w < 0.16 || (w < 0.18 && h < 0.07)
+}
+
+fn is_corner_logo(b: &TextBox) -> bool {
+    is_corner_logo_rect(b.x, b.y, b.w, b.h)
+}
+
 /// 过滤贴边窄小噪点（时间码、角标碎片、画面边缘半截字）。
 fn is_edge_noise(b: &TextBox) -> bool {
     let tiny = b.h < 0.012 || b.w < 0.020;
     let touches_edge = b.x <= 0.012 || b.y <= 0.010 || b.right() >= 0.988 || b.bottom() >= 0.990;
-    let narrow = b.w < 0.10 || b.h < 0.035;
-    tiny || (touches_edge && narrow)
+    let narrow_block = b.w < 0.10 || (b.w < 0.16 && b.h < 0.07);
+    tiny || is_corner_logo(b) || (touches_edge && narrow_block)
 }
 
 fn alignment_for_center(cy: f32) -> SubtitleAlignment {
@@ -628,17 +647,23 @@ fn cluster_to_band(
     let ratio = sample_count as f32 / total_frames.max(1) as f32;
 
     // 低频偶现文字：手写纸条、画面路牌、换台瞬间的杂字。
-    if ratio < MIN_BAND_OCCURRENCE_RATIO {
-        return None;
-    }
-    if sample_count < 2 && total_frames > 3 {
-        return None;
+    // 抽样帧充足时放宽占比门槛，避免只占全片 8%～15% 的歌词/注释/短信翻译被误杀。
+    if total_frames >= 8 {
+        if ratio < MIN_BAND_OCCURRENCE_RATIO_SAMPLED || sample_count < 2 {
+            return None;
+        }
+    } else {
+        if ratio < MIN_BAND_OCCURRENCE_RATIO {
+            return None;
+        }
+        if sample_count < 2 && total_frames > 3 {
+            return None;
+        }
     }
 
-    // 几何过滤靠边角水印：横向明显偏离中心且宽度极窄。
-    let corner_watermark = (median_cx < 0.22 || median_cx > 0.78) && median_w < 0.32;
-    let top_logo = median_cy < 0.16 && median_w < 0.40 && (median_cx < 0.30 || median_cx > 0.70);
-    if corner_watermark || top_logo {
+    // 几何过滤四角窄小台标/水印：宽行歌词/注释不会被误杀。
+    let band_w = (median_right - median_left).max(median_w);
+    if is_corner_logo_rect(median_left, median_top, band_w, median_h) {
         return None;
     }
 
@@ -649,11 +674,21 @@ fn cluster_to_band(
     let band_h = (bottom - top).max(median_h * 1.15).min(1.0);
     let band_y = top.min(1.0 - band_h);
 
-    // 水平方向给足居中安全宽容度：至少 0.76，最多 0.90 宽。
-    let content_half = ((median_right - median_left) * 0.5).max(median_w * 0.5);
-    let half_w = (content_half + 0.03 + bias.max(0.0) * 0.5).clamp(0.38, 0.45);
-    let band_x = (0.5 - half_w).max(0.0);
-    let band_w = (half_w * 2.0).min(1.0 - band_x);
+    // 居中宽字幕带保留对称安全外扩；偏左/偏右带按实际观测边界贴合，避免强行铺满全宽。
+    let is_centered_wide = (0.38..=0.62).contains(&median_cx) && median_w >= 0.25;
+    let (band_x, band_w) = if is_centered_wide {
+        let content_half = ((median_right - median_left) * 0.5).max(median_w * 0.5);
+        let half_w = (content_half + 0.03 + bias.max(0.0) * 0.5).clamp(0.38, 0.45);
+        let band_x = (0.5 - half_w).max(0.0);
+        let band_w = (half_w * 2.0).min(1.0 - band_x);
+        (band_x, band_w)
+    } else {
+        let x1 = (median_left - 0.02).clamp(0.0, 1.0);
+        let x2 = (median_right + 0.04).clamp(0.0, 1.0);
+        let band_x = x1.min(0.999);
+        let band_w = (x2 - band_x).max(0.001).min(1.0 - band_x);
+        (band_x, band_w)
+    };
 
     let centered = 1.0 - (2.0 * (median_cx - 0.5).abs()).min(1.0);
     let height_var = {
@@ -681,6 +716,117 @@ fn cluster_to_band(
         detected_language: None,
         sample_count,
     })
+}
+
+fn roi_centered(roi: &Roi) -> bool {
+    let cx = roi.x + roi.w * 0.5;
+    (0.38..=0.62).contains(&cx)
+}
+
+fn bands_should_merge(a: &DetectedBand, b: &DetectedBand) -> bool {
+    let a_bottom = a.roi.y + a.roi.h;
+    let b_bottom = b.roi.y + b.roi.h;
+    // 1. 竖直紧贴或相交。
+    let gap = b.roi.y - a_bottom;
+    if gap > a.roi.h.max(b.roi.h) * 0.85 {
+        return false;
+    }
+    // 2. 合并后总高度不超过 0.28（可容纳底部双语 2 行或顶部 3 行注释）。
+    let y1 = a.roi.y.min(b.roi.y);
+    let y2 = a_bottom.max(b_bottom).clamp(0.0, 1.0);
+    if y2 - y1 > 0.28 {
+        return false;
+    }
+    // 3. 同水平区域：显著重叠、左对齐或同为居中。
+    let a_right = a.roi.x + a.roi.w;
+    let b_right = b.roi.x + b.roi.w;
+    let overlap = (a_right.min(b_right) - a.roi.x.max(b.roi.x)).max(0.0);
+    let narrower = a.roi.w.min(b.roi.w).max(1e-6);
+    let overlap_ratio = overlap / narrower;
+    let both_left_aligned = (a.roi.x - b.roi.x).abs() <= 0.08;
+    let both_centered = roi_centered(&a.roi) && roi_centered(&b.roi);
+    overlap_ratio >= 0.35 || both_left_aligned || both_centered
+}
+
+/// 合并竖直紧贴的同区域相邻字幕带（如底部双语两行、左上角多行注释）。
+///
+/// 遍历所有已合并候选而非仅比对最后一个，并反复扫描至不再发生合并，
+/// 以处理左右交错的相邻行（如左侧第 1 行 A、右侧 B、左侧第 2 行 C）。
+pub fn merge_adjacent_bands(mut bands: Vec<DetectedBand>) -> Vec<DetectedBand> {
+    if bands.len() < 2 {
+        return bands;
+    }
+    bands.sort_by(|a, b| a.roi.y.total_cmp(&b.roi.y));
+    let mut merged = bands;
+    loop {
+        let mut changed = false;
+        let mut i = 0;
+        while i < merged.len() {
+            let mut j = i + 1;
+            while j < merged.len() {
+                if !bands_should_merge(&merged[i], &merged[j]) {
+                    j += 1;
+                    continue;
+                }
+                let band = merged.remove(j);
+                let target = &mut merged[i];
+                let x1 = target.roi.x.min(band.roi.x).clamp(0.0, 1.0);
+                let y1 = target.roi.y.min(band.roi.y).clamp(0.0, 1.0);
+                let x2 = (target.roi.x + target.roi.w)
+                    .max(band.roi.x + band.roi.w)
+                    .clamp(0.0, 1.0);
+                let y2 = (target.roi.y + target.roi.h)
+                    .max(band.roi.y + band.roi.h)
+                    .clamp(0.0, 1.0);
+                let w = (x2 - x1).max(0.001).min(1.0 - x1);
+                let h = (y2 - y1).max(0.001).min(1.0 - y1);
+                target.roi = Roi::new(x1, y1, w, h);
+                target.sample_count = target.sample_count.max(band.sample_count);
+                target.score = target.score.max(band.score);
+                target.alignment_hint = alignment_for_center(y1 + h * 0.5);
+                if target.detected_language.is_none() {
+                    target.detected_language = band.detected_language;
+                }
+                changed = true;
+            }
+            i += 1;
+        }
+        if !changed {
+            break;
+        }
+    }
+    merged
+}
+
+/// 单帧文本框 → 噪声过滤后贴合边界的候选带（相邻行自动合并）。
+///
+/// 供后端「框选当前帧」直接复用，与跨帧聚类的几何过滤/合并规则保持一致。
+pub fn detect_single_frame_bands(boxes: &[TextBox]) -> Vec<DetectedBand> {
+    let mut bands = Vec::new();
+    for raw in boxes {
+        let Some(b) = sanitize_box(raw) else {
+            continue;
+        };
+        if is_edge_noise(&b) {
+            continue;
+        }
+        let vertical_pad = b.h * 0.20;
+        let top = (b.y - vertical_pad).max(0.0);
+        let bottom = (b.bottom() + vertical_pad).min(1.0);
+        let x1 = (b.x - 0.02).clamp(0.0, 1.0);
+        let x2 = (b.right() + 0.04).clamp(0.0, 1.0);
+        let band_x = x1.min(0.999);
+        let band_w = (x2 - band_x).max(0.001).min(1.0 - band_x);
+        let band_h = (bottom - top).max(0.002).min(1.0 - top);
+        bands.push(DetectedBand {
+            roi: Roi::new(band_x, top, band_w, band_h),
+            score: b.confidence.clamp(0.0, 1.0),
+            alignment_hint: alignment_for_center(b.cy()),
+            detected_language: None,
+            sample_count: 1,
+        });
+    }
+    merge_adjacent_bands(bands)
 }
 
 fn select_bands(mut bands: Vec<DetectedBand>, max_regions: usize) -> Vec<DetectedBand> {
@@ -738,6 +884,7 @@ pub fn cluster_text_boxes(
         .iter()
         .filter_map(|c| cluster_to_band(c, total_frames, padding_bias))
         .collect();
+    let candidates = merge_adjacent_bands(candidates);
     let bands = select_bands(candidates, opts.region_limit());
 
     let auto_samples = samples
@@ -1254,6 +1401,105 @@ mod tests {
         };
         let (bands, _) = cluster_text_boxes(&samples, &opts, 0.0);
         assert_eq!(bands.len(), 4);
+    }
+
+    #[test]
+    fn adjacent_bilingual_bottom_lines_merge_into_single_band() {
+        let mut samples = Vec::new();
+        for frame in 0..12u64 {
+            // 底部紧邻中韩双语两行：应合并为 1 个干净整框。
+            let boxes = vec![
+                TextBox::new(0.22, 0.80, 0.56, 0.055, 0.95),
+                TextBox::new(0.22, 0.86, 0.56, 0.055, 0.93),
+            ];
+            samples.push((frame * 1000, boxes));
+        }
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(bands.len(), 1, "双语两行应合并为一条带：{bands:?}");
+        let roi = bands[0].roi;
+        assert!(roi.y <= 0.81 && roi.y + roi.h >= 0.90, "{roi:?}");
+        assert!(roi.x >= 0.0 && roi.x + roi.w <= 1.0);
+        assert_eq!(bands[0].sample_count, 12);
+    }
+
+    #[test]
+    fn low_frequency_top_left_multiline_lyrics_kept_and_merged_tight_to_left() {
+        let mut samples = Vec::new();
+        for frame in 0..24u64 {
+            let mut boxes = Vec::new();
+            // 左上角低频 3 行注释/短信翻译：24 帧中只出现 3 帧（12.5%）。
+            if frame % 8 == 0 {
+                boxes.push(TextBox::new(0.01, 0.05, 0.44, 0.045, 0.90));
+                boxes.push(TextBox::new(0.01, 0.10, 0.42, 0.045, 0.90));
+                boxes.push(TextBox::new(0.01, 0.15, 0.45, 0.045, 0.90));
+            }
+            samples.push((frame * 1000, boxes));
+        }
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(bands.len(), 1, "左上角低频多行应保留并合并：{bands:?}");
+        let roi = bands[0].roi;
+        assert_eq!(bands[0].sample_count, 3);
+        assert!(roi.x <= 0.02, "应贴合左边界：{roi:?}");
+        assert!(roi.w < 0.65, "不应强行铺满全宽：{roi:?}");
+        assert!(roi.y <= 0.06 && roi.y + roi.h >= 0.19, "{roi:?}");
+
+        // 单帧入口复用同一套过滤与合并规则。
+        let single = detect_single_frame_bands(&[
+            TextBox::new(0.01, 0.05, 0.44, 0.045, 0.90),
+            TextBox::new(0.01, 0.10, 0.42, 0.045, 0.90),
+            TextBox::new(0.01, 0.15, 0.45, 0.045, 0.90),
+        ]);
+        assert_eq!(single.len(), 1, "{single:?}");
+        assert!(single[0].roi.w < 0.65, "{:?}", single[0].roi);
+    }
+
+    #[test]
+    fn merge_adjacent_bands_handles_interleaved_left_right_left_boxes() {
+        let make = |x: f32, y: f32, w: f32, h: f32, score: f32| DetectedBand {
+            roi: Roi::new(x, y, w, h),
+            score,
+            alignment_hint: alignment_for_center(y + h * 0.5),
+            detected_language: None,
+            sample_count: 1,
+        };
+        // 左侧第 1 行 A、稍低的右侧文字 B、左侧第 2 行 C。
+        let a = make(0.05, 0.60, 0.35, 0.05, 0.80);
+        let b = make(0.55, 0.63, 0.35, 0.05, 0.70);
+        let c = make(0.05, 0.66, 0.35, 0.05, 0.90);
+        let merged = merge_adjacent_bands(vec![c, b, a]);
+        assert_eq!(merged.len(), 2, "A 与 C 应合并、B 保持独立：{merged:?}");
+        let left = merged
+            .iter()
+            .find(|band| band.roi.x < 0.5)
+            .expect("左侧合并框应存在");
+        assert!((left.roi.x - 0.05).abs() < 1e-6, "{left:?}");
+        assert!((left.roi.y - 0.60).abs() < 1e-6, "{left:?}");
+        assert!((left.roi.w - 0.35).abs() < 1e-6, "{left:?}");
+        assert!((left.roi.h - 0.11).abs() < 1e-6, "{left:?}");
+        assert_eq!(left.sample_count, 1);
+        assert!((left.score - 0.90).abs() < 1e-6, "{left:?}");
+        let right = merged
+            .iter()
+            .find(|band| band.roi.x > 0.5)
+            .expect("右侧独立框应存在");
+        assert!((right.roi.x - 0.55).abs() < 1e-6, "{right:?}");
+        assert!((right.roi.y - 0.63).abs() < 1e-6, "{right:?}");
+        assert!((right.roi.h - 0.05).abs() < 1e-6, "{right:?}");
+    }
+
+    #[test]
+    fn bottom_right_small_watermark_is_filtered() {
+        let watermark = TextBox::new(0.90, 0.94, 0.08, 0.04, 0.99);
+        let single = detect_single_frame_bands(&[watermark]);
+        assert!(single.is_empty(), "右下角小水印应被过滤：{single:?}");
+
+        let mut samples = Vec::new();
+        for frame in 0..10u64 {
+            samples.push((frame * 1000, vec![bottom_box(), watermark]));
+        }
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(bands.len(), 1, "只应保留主字幕带：{bands:?}");
+        assert!(bands[0].roi.y > 0.60, "{:?}", bands[0].roi);
     }
 
     // -----------------------------------------------------------------------

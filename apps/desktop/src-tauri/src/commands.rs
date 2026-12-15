@@ -276,9 +276,17 @@ pub async fn save_settings(
     Ok(settings)
 }
 
-/// 解析测试连接实际使用的代理：显式 `proxy_url`（含空串表示直连）优先，
+/// 解析测试连接实际使用的代理：代理开关关闭时强制直连；
+/// 开启时显式 `proxy_url`（含空串表示直连）优先，
 /// 缺省时仅使用请求内 `api.proxy_url`，绝不回退到已保存设置。
-fn resolve_smoke_proxy(req_proxy: Option<&str>, api_proxy: &str) -> Option<String> {
+fn resolve_smoke_proxy(
+    req_proxy: Option<&str>,
+    api_proxy: &str,
+    proxy_enabled: bool,
+) -> Option<String> {
+    if !proxy_enabled {
+        return None;
+    }
     match req_proxy {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -297,7 +305,13 @@ pub async fn test_connection(
     req: SmokeRequest,
 ) -> IpcResult<SmokeResultDto> {
     let mut api_settings = req.api;
-    let proxy_url = resolve_smoke_proxy(req.proxy_url.as_deref(), &api_settings.proxy_url);
+    let proxy_enabled = req.proxy_enabled.unwrap_or(api_settings.proxy_enabled);
+    let proxy_url = resolve_smoke_proxy(
+        req.proxy_url.as_deref(),
+        &api_settings.proxy_url,
+        proxy_enabled,
+    );
+    api_settings.proxy_enabled = proxy_url.is_some();
     api_settings.proxy_url = proxy_url.unwrap_or_default();
     api_settings.validate()?;
     let api_key = api_settings.api_key.clone();
@@ -1031,7 +1045,111 @@ pub async fn auto_detect_roi(
     .map_err(|e| IpcError::new("io", format!("自动框选任务异常：{e}")))?
 }
 
+/// 单帧快速框选：抽取指定时间点整帧并检测字幕带，供「框选当前帧」使用。
+#[tauri::command]
+pub async fn detect_frame_rois(
+    state: State<'_, Arc<AppState>>,
+    req: DetectFrameRoisRequest,
+) -> IpcResult<AutoDetectRoiResult> {
+    let started = std::time::Instant::now();
+    let path = PathBuf::from(req.path.trim());
+    if path.as_os_str().is_empty() || !path.is_file() {
+        return Err(IpcError::new(
+            "config",
+            format!("视频不存在或不是文件：{}", path.display()),
+        ));
+    }
+    let settings = state.settings_snapshot();
+    let ffmpeg_path = req
+        .ffmpeg_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| settings.ffmpeg_pathbuf());
+    let ffprobe_path = req
+        .ffprobe_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| settings.ffprobe_pathbuf());
+    let time_ms = req.time_ms;
+
+    tauri::async_runtime::spawn_blocking(move || -> IpcResult<AutoDetectRoiResult> {
+        use ocr_core::auto_roi::TextDetector as _;
+        let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+        let meta = ffmpeg::probe_video(&tools, &path).map_err(IpcError::from)?;
+        let rgb = ffmpeg::extract_frame_rgb24(&tools, &path, time_ms, meta.width, meta.height)
+            .map_err(IpcError::from)?;
+        let detector = ocr_core::text_detector::TractTextDetector::global();
+        let boxes = detector
+            .detect(&rgb, meta.width, meta.height)
+            .map_err(IpcError::from)?;
+        let bands = ocr_core::auto_roi::detect_single_frame_bands(&boxes);
+        let sample_boxes = boxes
+            .iter()
+            .map(|b| {
+                let cx = b.x + b.w * 0.5;
+                let cy = b.y + b.h * 0.5;
+                let band_index = bands
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, band)| {
+                        let band_bottom = band.roi.y + band.roi.h;
+                        let band_right = band.roi.x + band.roi.w;
+                        let inside = cy >= band.roi.y - 0.02
+                            && cy <= band_bottom + 0.02
+                            && cx >= band.roi.x - 0.02
+                            && cx <= band_right + 0.02;
+                        if !inside {
+                            return None;
+                        }
+                        let vertical = (cy - (band.roi.y + band.roi.h * 0.5)).abs();
+                        Some((index, vertical))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(index, _)| index);
+                ocr_core::auto_roi::DetectedSampleBox {
+                    x: b.x,
+                    y: b.y,
+                    w: b.w,
+                    h: b.h,
+                    confidence: b.confidence,
+                    band_index,
+                }
+            })
+            .collect();
+        let result = AutoRoiResult {
+            bands,
+            samples: vec![ocr_core::auto_roi::AutoRoiSample {
+                time_ms,
+                boxes: sample_boxes,
+            }],
+            backend: detector.name().to_string(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        };
+        Ok(map_auto_roi_result(
+            result,
+            started.elapsed().as_millis() as u64,
+        ))
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("单帧框选任务异常：{e}")))?
+}
+
+type PreviewOcrTarget = (
+    String,
+    u8,
+    ocr_core::types::SubtitleWrap,
+    ocr_core::types::Roi,
+);
+type PreviewOcrSprite = (String, u8, ocr_core::types::SubtitleWrap, Vec<u8>);
+
 /// 单帧试识别：抽帧 + ROI 裁剪 + 1 行拼图请求，不写任务目录。
+///
+/// 传入 `regions` 时对每个字幕框分别裁剪并识别，顶层字段取首框结果、
+/// `total_tokens` 为各框之和；`regions` 为空时保持旧单 `roi` 行为。
 #[tauri::command]
 pub async fn preview_ocr_frame(
     state: State<'_, Arc<AppState>>,
@@ -1054,22 +1172,48 @@ pub async fn preview_ocr_frame(
         .or_else(|| settings.run.target_language.clone());
     let stitch_width = req.stitch_width.unwrap_or(settings.run.stitch_width);
     let stitch_cfg = StitchConfig::for_width(stitch_width, 1);
-    let roi = req.roi.to_roi();
     let ffmpeg_path = req.ffmpeg_path.or_else(|| settings.ffmpeg_pathbuf());
     let ffprobe_path = req.ffprobe_path.or_else(|| settings.ffprobe_pathbuf());
     let path = req.path;
-    let primary_wrap = req.primary_wrap;
     let time_ms = (req.timestamp_sec * 1000.0).round() as u64;
 
-    let sprite = tauri::async_runtime::spawn_blocking(move || {
-        let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
-        let frame =
-            ffmpeg::extract_preview_jpeg(&tools, &path, time_ms, None).map_err(IpcError::from)?;
-        let cropped = crop_preview_jpeg(&frame, &roi)?;
-        ocr_core::stitch::render_single_jpeg(&cropped, &stitch_cfg).map_err(IpcError::from)
-    })
-    .await
-    .map_err(|e| IpcError::new("io", format!("预览抽帧任务异常：{e}")))??;
+    let mut regions = req.regions;
+    regions.sort_by_key(|region| region.slot);
+    let is_multi = !regions.is_empty();
+    let legacy_roi = req.roi.to_roi();
+    let primary_wrap = req.primary_wrap;
+    let targets: Vec<PreviewOcrTarget> = if is_multi {
+        regions
+            .iter()
+            .map(|region| {
+                (
+                    region.id.clone(),
+                    region.slot,
+                    region.wrap.clone(),
+                    region.roi.to_roi(),
+                )
+            })
+            .collect()
+    } else {
+        vec![(String::new(), 0, primary_wrap.clone(), legacy_roi)]
+    };
+
+    let sprites =
+        tauri::async_runtime::spawn_blocking(move || -> IpcResult<Vec<PreviewOcrSprite>> {
+            let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+            let frame = ffmpeg::extract_preview_jpeg(&tools, &path, time_ms, None)
+                .map_err(IpcError::from)?;
+            let mut sprites = Vec::with_capacity(targets.len());
+            for (id, slot, wrap, roi) in targets {
+                let cropped = crop_preview_jpeg(&frame, &roi)?;
+                let sprite = ocr_core::stitch::render_single_jpeg(&cropped, &stitch_cfg)
+                    .map_err(IpcError::from)?;
+                sprites.push((id, slot, wrap, sprite.jpeg));
+            }
+            Ok(sprites)
+        })
+        .await
+        .map_err(|e| IpcError::new("io", format!("预览抽帧任务异常：{e}")))??;
 
     let client = tauri::async_runtime::spawn_blocking(move || {
         VlmClient::new(api, RetryConfig::default(), stitch_cfg)
@@ -1079,27 +1223,77 @@ pub async fn preview_ocr_frame(
     .await
     .map_err(|e| IpcError::new("io", format!("构造客户端异常：{e}")))??;
 
-    let smoke = client
-        .smoke(&sprite.jpeg, 1, mode)
-        .await
-        .map_err(|e| redact_ipc_error(IpcError::from(e), &api_key))?;
-    let (text, secondary_text) = smoke
-        .parsed
-        .as_ref()
-        .and_then(|parsed| parsed.items.first())
-        .map(|item| map_preview_texts(mode, &item.zh, &item.en))
-        .unwrap_or_default();
-    // 试识别只裁剪主框区，主语与副语都按主框区包装统一套壳，与批量导出按框区
-    // 包装的语义保持一致；`[OCR_FAILED]` 与空行由 `apply` 自动跳过。
-    let (text, secondary_text) = apply_preview_wrap(&primary_wrap, text, secondary_text);
+    let mut region_results = Vec::new();
+    let mut first_text: Option<(String, String)> = None;
+    let mut parse_errors: Vec<Option<String>> = Vec::new();
+    let mut total_tokens = 0u64;
+
+    for (index, (id, slot, wrap, jpeg)) in sprites.into_iter().enumerate() {
+        let smoke = client
+            .smoke(&jpeg, 1, mode)
+            .await
+            .map_err(|e| redact_ipc_error(IpcError::from(e), &api_key))?;
+        let tokens = smoke.usage.total_tokens;
+        total_tokens = total_tokens.saturating_add(tokens);
+        let (raw_text, raw_secondary) = smoke
+            .parsed
+            .as_ref()
+            .and_then(|parsed| parsed.items.first())
+            .map(|item| map_preview_texts(mode, &item.zh, &item.en))
+            .unwrap_or_default();
+        // 试识别只裁剪主框区（或单个 region），主语与副语都按该框包装统一套壳，
+        // 与批量导出按框区包装的语义保持一致；`[OCR_FAILED]` 与空行由 `apply` 自动跳过。
+        let (text, secondary_text) = apply_preview_wrap(&wrap, raw_text, raw_secondary);
+        let parse_error = redact_preview_parse_error(smoke.parse_error, &api_key);
+        parse_errors.push(parse_error.clone());
+        if index == 0 {
+            first_text = Some((text.clone(), secondary_text.clone()));
+        }
+        if is_multi {
+            region_results.push(PreviewOcrRegionResult {
+                id,
+                slot,
+                text,
+                secondary_text,
+                tokens,
+                parse_error,
+            });
+        }
+    }
+
+    let (text, secondary_text) = first_text.unwrap_or_default();
     Ok(PreviewOcrResultDto {
         text,
         secondary_text,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        total_tokens: smoke.usage.total_tokens,
+        total_tokens,
         model,
-        parse_error: smoke.parse_error.map(|text| redact_secret(&text, &api_key)),
+        parse_error: aggregate_preview_parse_errors(&parse_errors),
+        region_results,
     })
+}
+
+/// 脱敏单框试识别的解析错误，供每框结果与顶层聚合共用。
+fn redact_preview_parse_error(error: Option<String>, api_key: &str) -> Option<String> {
+    error.map(|text| redact_secret(&text, api_key))
+}
+
+/// 汇总多框解析错误并标注框号（1-based）；无错误时返回 `None`。
+fn aggregate_preview_parse_errors(parse_errors: &[Option<String>]) -> Option<String> {
+    let parts: Vec<String> = parse_errors
+        .iter()
+        .enumerate()
+        .filter_map(|(index, error)| {
+            error
+                .as_ref()
+                .map(|text| format!("框{}: {text}", index + 1))
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("；"))
+    }
 }
 
 /// 设置预览（不落盘、不请求网络），供无任务时检查 ROI 配置合法性。
@@ -1159,19 +1353,22 @@ mod tests {
     fn smoke_proxy_resolution_respects_explicit_clear() {
         let old = "http://127.0.0.1:7890";
         // 显式空串明确表示直连，不回退到旧代理或 api.proxy_url。
-        assert_eq!(resolve_smoke_proxy(Some(""), old), None);
-        assert_eq!(resolve_smoke_proxy(Some("   "), old), None);
+        assert_eq!(resolve_smoke_proxy(Some(""), old, true), None);
+        assert_eq!(resolve_smoke_proxy(Some("   "), old, true), None);
         assert_eq!(
-            resolve_smoke_proxy(Some("  socks5://127.0.0.1:1080  "), old),
+            resolve_smoke_proxy(Some("  socks5://127.0.0.1:1080  "), old, true),
             Some("socks5://127.0.0.1:1080".into())
         );
         // 缺省时仅使用请求内 api.proxy_url。
         assert_eq!(
-            resolve_smoke_proxy(None, "  http://127.0.0.1:8888  "),
+            resolve_smoke_proxy(None, "  http://127.0.0.1:8888  ", true),
             Some("http://127.0.0.1:8888".into())
         );
-        assert_eq!(resolve_smoke_proxy(None, ""), None);
-        assert_eq!(resolve_smoke_proxy(None, "   "), None);
+        assert_eq!(resolve_smoke_proxy(None, "", true), None);
+        assert_eq!(resolve_smoke_proxy(None, "   ", true), None);
+        // 开关关闭时即使有地址/显式覆盖也直连。
+        assert_eq!(resolve_smoke_proxy(Some(old), old, false), None);
+        assert_eq!(resolve_smoke_proxy(None, old, false), None);
     }
 
     #[test]
@@ -1216,6 +1413,48 @@ mod tests {
             apply_preview_wrap(&wrap, String::new(), String::new()),
             (String::new(), String::new())
         );
+    }
+
+    #[test]
+    fn preview_multi_box_parse_errors_are_retained_and_aggregated() {
+        let api_key = "sk-live-secret-123456";
+        let raw_errors = vec![
+            None,
+            Some(format!("第 2 框输出缺少时间戳 key={api_key}")),
+            Some("第 3 框尾行缺失".into()),
+        ];
+        let redacted: Vec<Option<String>> = raw_errors
+            .into_iter()
+            .map(|error| redact_preview_parse_error(error, api_key))
+            .collect();
+        let regions: Vec<PreviewOcrRegionResult> = redacted
+            .iter()
+            .enumerate()
+            .map(|(index, parse_error)| PreviewOcrRegionResult {
+                id: format!("region-{index}"),
+                slot: (index + 1) as u8,
+                text: String::new(),
+                secondary_text: String::new(),
+                tokens: 0,
+                parse_error: parse_error.clone(),
+            })
+            .collect();
+        // 每框保留各自的脱敏错误，且密钥不泄露。
+        assert!(regions[0].parse_error.is_none());
+        let second = regions[1]
+            .parse_error
+            .as_deref()
+            .expect("第 2 框错误应保留");
+        assert!(!second.contains(api_key), "{second}");
+        assert!(second.contains("***"), "{second}");
+        assert_eq!(regions[2].parse_error.as_deref(), Some("第 3 框尾行缺失"));
+        // 顶层聚合所有出错框号，不再只保留首框。
+        let summary = aggregate_preview_parse_errors(&redacted).expect("顶层应聚合解析错误");
+        assert!(summary.contains("框2: "), "{summary}");
+        assert!(summary.contains("框3: "), "{summary}");
+        assert!(!summary.contains("框1: "), "{summary}");
+        assert!(!summary.contains(api_key), "{summary}");
+        assert_eq!(aggregate_preview_parse_errors(&[None, None]), None);
     }
 
     #[test]
