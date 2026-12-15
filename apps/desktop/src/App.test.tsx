@@ -41,6 +41,7 @@ import * as ipc from "./ipc/commands";
 import * as events from "./ipc/events";
 import type { TaskDto, VideoMetaDto } from "./ipc/types";
 import { createRegion } from "./lib/regions";
+import { hasRoi } from "./lib/roi";
 import { useProject } from "./store/useProject";
 import { useProof } from "./store/useProof";
 import { useQueue } from "./store/useQueue";
@@ -425,6 +426,41 @@ describe("App 区域设置栏与预估成本", () => {
     expect(useProject.getState().roi.w).toBeCloseTo(0.25);
   });
 
+  it("存在 3 个有效框时点击重置：全部框清空、画布无框且 X/Y/宽/高归零", () => {
+    const regions = [
+      createRegion({ slot: 1, roi: { x: 0.1, y: 0.1, w: 0.3, h: 0.1 } }),
+      createRegion({ slot: 2, roi: { x: 0.2, y: 0.4, w: 0.4, h: 0.1 } }),
+      createRegion({ slot: 3, roi: { x: 0.3, y: 0.7, w: 0.5, h: 0.1 } }),
+    ];
+    useProject.setState({
+      regions,
+      defaultRegions: regions,
+      activeRegionId: regions[0].id,
+      roi: regions[0].roi,
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 0 },
+    });
+    render(<App />);
+
+    expect(screen.getAllByRole("group", { name: /字幕区域（框/ })).toHaveLength(3);
+    fireEvent.click(screen.getByRole("button", { name: "重置" }));
+
+    const state = useProject.getState();
+    expect(state.regions.filter((region) => hasRoi(region.roi))).toHaveLength(0);
+    expect(state.regions).toHaveLength(1);
+    expect(state.regions[0].slot).toBe(1);
+    expect(state.regions[0].roi).toEqual({ x: 0, y: 0, w: 0, h: 0 });
+    expect(state.activeRegionId).toBe(state.regions[0].id);
+    expect(state.roi).toEqual({ x: 0, y: 0, w: 0, h: 0 });
+
+    expect(screen.queryAllByRole("group", { name: /字幕区域（框/ })).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "框2" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "框3" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("框1 X (px)")).toHaveValue(0);
+    expect(screen.getByLabelText("框1 Y (px)")).toHaveValue(0);
+    expect(screen.getByLabelText("框1 宽 (px)")).toHaveValue(0);
+    expect(screen.getByLabelText("框1 高 (px)")).toHaveValue(0);
+  });
+
   it("自动框选成功后替换当前 regions 并选中首个区域", async () => {
     vi.mocked(ipc.autoDetectRoi).mockResolvedValue({
       regions: [
@@ -459,7 +495,7 @@ describe("App 区域设置栏与预估成本", () => {
     });
     render(<App />);
 
-    fireEvent.click(screen.getByRole("button", { name: "自动框选" }));
+    fireEvent.click(screen.getByRole("button", { name: "全片自动框选" }));
 
     await waitFor(() =>
       expect(ipc.autoDetectRoi).toHaveBeenCalledWith({ path: "/videos/ep1.mkv" }),
@@ -484,7 +520,7 @@ describe("App 区域设置栏与预估成本", () => {
     render(<App />);
     const before = useProject.getState().regions;
 
-    fireEvent.click(screen.getByRole("button", { name: "自动框选" }));
+    fireEvent.click(screen.getByRole("button", { name: "全片自动框选" }));
 
     await waitFor(() =>
       expect(
@@ -561,7 +597,7 @@ describe("App 区域设置栏与预估成本", () => {
     });
     render(<App />);
 
-    fireEvent.click(screen.getByRole("button", { name: "框选当前帧" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ 补框当前帧" }));
 
     await waitFor(() =>
       expect(ipc.detectFrameRois).toHaveBeenCalledWith({
@@ -575,6 +611,62 @@ describe("App 区域设置栏与预估成本", () => {
     expect(
       useToastStore.getState().items.some((item) => item.message === "框选当前帧完成：新增 2 个字幕框"),
     ).toBe(true);
+  });
+
+  it("初始仅有 0×0 空占位框1 时，框选当前帧替换为有效框1/框2 并选中框1", async () => {
+    const ghost = createRegion({ slot: 1, roi: { x: 0, y: 0, w: 0, h: 0 } });
+    useProject.setState({
+      regions: [ghost],
+      defaultRegions: [ghost],
+      regionsByVideo: {},
+      activeRegionId: ghost.id,
+      roi: { x: 0, y: 0, w: 0, h: 0 },
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 0 },
+      timeMs: 0,
+    });
+    vi.mocked(ipc.detectFrameRois).mockResolvedValue({
+      regions: [
+        createRegion({
+          slot: 1,
+          roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.1 },
+          language: "zh",
+          detectedLanguage: "zh",
+          alignment: "an2",
+          wrap: { prefix: "", suffix: "" },
+          origin: "auto",
+        }),
+        createRegion({
+          slot: 2,
+          roi: { x: 0.1, y: 0.08, w: 0.8, h: 0.1 },
+          language: "en",
+          detectedLanguage: "en",
+          alignment: "an8",
+          wrap: { prefix: "", suffix: "" },
+          origin: "auto",
+        }),
+      ],
+      bands: [],
+      samples: [],
+      sampled_frames: 1,
+      hit_frames: 1,
+      low_confidence: false,
+      backend: "tract",
+      elapsed_ms: 20,
+      fallback_hint: null,
+    });
+    render(<App />);
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 补框当前帧" }));
+
+    await waitFor(() => expect(useProject.getState().regions).toHaveLength(2));
+    const state = useProject.getState();
+    expect(state.regions.map((region) => region.slot)).toEqual([1, 2]);
+    expect(state.regions.every((region) => hasRoi(region.roi))).toBe(true);
+    expect(state.regions[0].roi).toEqual({ x: 0.1, y: 0.8, w: 0.8, h: 0.1 });
+    expect(state.regions[1].roi).toEqual({ x: 0.1, y: 0.08, w: 0.8, h: 0.1 });
+    expect(state.regions.some((region) => region.id === ghost.id)).toBe(false);
+    expect(state.activeRegionId).toBe(state.regions[0].id);
+    expect(hasRoi(state.roi)).toBe(true);
   });
 
   it("框选当前帧未检出或全部重复时用 toast 提示且不改变 regions", async () => {
@@ -596,7 +688,7 @@ describe("App 区域设置栏与预估成本", () => {
     });
     render(<App />);
 
-    fireEvent.click(screen.getByRole("button", { name: "框选当前帧" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ 补框当前帧" }));
 
     await waitFor(() =>
       expect(

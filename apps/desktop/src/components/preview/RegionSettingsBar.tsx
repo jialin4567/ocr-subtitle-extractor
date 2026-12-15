@@ -152,6 +152,8 @@ export interface RegionSettingsBarProps {
     id: string,
     patch: Partial<Omit<SubtitleRegion, "id" | "slot">>,
   ) => void;
+  /** 「重置」：清空全部字幕框并回到单个 0×0 空白框1；未提供时退回仅清空当前框。 */
+  onResetRegions?: () => void;
   /** 自动框选当前视频字幕区；未提供时不显示入口。 */
   onAutoDetect?: () => void;
   /** 自动框选进行中：按钮显示 loading 并禁用。 */
@@ -174,6 +176,7 @@ export function RegionSettingsBar({
   onAddRegion,
   onRemoveRegion,
   onUpdateRegion,
+  onResetRegions,
   onAutoDetect,
   autoDetecting = false,
   onDetectFrame,
@@ -245,6 +248,11 @@ export function RegionSettingsBar({
         <RoiPresets
           roi={selected.roi}
           onChange={(roi) => onUpdateRegion(selected.id, { roi })}
+          onReset={
+            onResetRegions
+              ? onResetRegions
+              : () => onUpdateRegion(selected.id, { roi: { x: 0, y: 0, w: 0, h: 0 } })
+          }
         />
       )}
 
@@ -254,9 +262,10 @@ export function RegionSettingsBar({
           variant="secondary"
           loading={autoDetecting}
           onClick={onAutoDetect}
+          title="扫描整部视频自动找出常驻字幕区（底部对话、左上角歌词/注释等），并替换当前框"
           icon={<ScanSearch size={12} aria-hidden="true" />}
         >
-          自动框选
+          全片自动框选
         </Button>
       )}
       {onDetectFrame && (
@@ -265,9 +274,10 @@ export function RegionSettingsBar({
           variant="secondary"
           loading={frameDetecting}
           onClick={onDetectFrame}
+          title="仅检测当前预览画面里的文字并追加新框，适合补充漏框或偶发画面标题"
           icon={<ScanSearch size={12} aria-hidden="true" />}
         >
-          框选当前帧
+          + 补框当前帧
         </Button>
       )}
 

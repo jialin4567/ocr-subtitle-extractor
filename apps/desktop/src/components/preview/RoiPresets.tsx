@@ -10,9 +10,11 @@ const PRESETS: { label: string; roi: RoiDto }[] = [
 export interface RoiPresetsProps {
   roi: RoiDto;
   onChange: (roi: RoiDto) => void;
+  /** 「重置」：一键清空全部字幕框；未提供时退回仅清空当前框 ROI。 */
+  onReset?: () => void;
 }
 
-export function RoiPresets({ roi, onChange }: RoiPresetsProps) {
+export function RoiPresets({ roi, onChange, onReset }: RoiPresetsProps) {
   const same = (a: RoiDto, b: RoiDto) =>
     Math.abs(a.x - b.x) < 0.001 &&
     Math.abs(a.y - b.y) < 0.001 &&
@@ -32,7 +34,11 @@ export function RoiPresets({ roi, onChange }: RoiPresetsProps) {
           {preset.label}
         </Button>
       ))}
-      <Button size="sm" variant="ghost" onClick={() => onChange({ x: 0, y: 0, w: 0, h: 0 })}>
+      <Button
+        size="sm"
+        variant="ghost"
+        onClick={() => (onReset ? onReset() : onChange({ x: 0, y: 0, w: 0, h: 0 }))}
+      >
         重置
       </Button>
     </div>

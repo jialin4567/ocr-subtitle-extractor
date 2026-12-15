@@ -294,7 +294,7 @@ describe("区域设置栏", () => {
     });
   });
 
-  it("提供自动框选与框选当前帧入口，并在检测中显示 loading 禁用态", () => {
+  it("提供全片自动框选与补框当前帧入口，并在检测中显示 loading 禁用态", () => {
     const region = makeRegion(1);
     const onAutoDetect = vi.fn();
     const onDetectFrame = vi.fn();
@@ -305,10 +305,18 @@ describe("区域设置栏", () => {
       onDetectFrame,
       frameDetecting: false,
     });
-    const autoButton = screen.getByRole("button", { name: "自动框选" });
-    const frameButton = screen.getByRole("button", { name: "框选当前帧" });
+    const autoButton = screen.getByRole("button", { name: "全片自动框选" });
+    const frameButton = screen.getByRole("button", { name: "+ 补框当前帧" });
     expect(autoButton).toBeEnabled();
     expect(frameButton).toBeEnabled();
+    expect(autoButton).toHaveAttribute(
+      "title",
+      "扫描整部视频自动找出常驻字幕区（底部对话、左上角歌词/注释等），并替换当前框",
+    );
+    expect(frameButton).toHaveAttribute(
+      "title",
+      "仅检测当前预览画面里的文字并追加新框，适合补充漏框或偶发画面标题",
+    );
     fireEvent.click(autoButton);
     fireEvent.click(frameButton);
     expect(onAutoDetect).toHaveBeenCalledTimes(1);
@@ -329,7 +337,7 @@ describe("区域设置栏", () => {
         frameDetecting
       />,
     );
-    expect(screen.getByRole("button", { name: "自动框选" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "框选当前帧" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "全片自动框选" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "+ 补框当前帧" })).toBeDisabled();
   });
 });

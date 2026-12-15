@@ -34,6 +34,7 @@ import {
   createRegion,
   nextFreeSlot,
   roiOverlapRatio,
+  type RegionSlot,
 } from "./lib/regions";
 import { hasRoi } from "./lib/roi";
 import { baseFileName, saveProofWithGuard } from "./lib/proofSave";
@@ -115,6 +116,7 @@ export default function App() {
   const removeRegion = useProject((s) => s.removeRegion);
   const selectRegion = useProject((s) => s.selectRegion);
   const updateRegion = useProject((s) => s.updateRegion);
+  const resetRegions = useProject((s) => s.resetRegions);
   const addVideos = useProject((s) => s.addVideos);
   const selectVideo = useProject((s) => s.selectVideo);
   const seek = useProject((s) => s.seek);
@@ -535,10 +537,39 @@ export default function App() {
       });
       const current = useProject.getState();
       if (current.video?.path !== video.path) return;
-      const existing = current.regions;
-      const next = [...existing];
-      for (const detected of result.regions) {
-        if (!hasRoi(detected.roi)) continue;
+      const existingAll = current.regions;
+      const existingValid = existingAll.filter((region) => hasRoi(region.roi));
+      const detectedValid = result.regions.filter((detected) => hasRoi(detected.roi));
+
+      if (existingValid.length === 0) {
+        if (detectedValid.length > 0) {
+          const created = detectedValid.slice(0, MAX_REGIONS).map((detected, index) =>
+            createRegion({
+              slot: (index + 1) as RegionSlot,
+              roi: detected.roi,
+              language: detected.language,
+              detectedLanguage: detected.detectedLanguage,
+              alignment: detected.alignment,
+              wrap: detected.wrap,
+              origin: "auto",
+            }),
+          );
+          current.replaceRegions(created);
+          current.selectRegion(created[0].id);
+          toast.success(`框选当前帧完成：新增 ${created.length} 个字幕框`);
+        } else if (result.regions.length === 0) {
+          toast.info(
+            "框选当前帧未检测到字幕框",
+            result.fallback_hint ?? "未检测到文字框，请手动框选",
+          );
+        } else {
+          toast.info("框选当前帧无新增字幕框", "检测到的框与现有框重复或已达 6 框上限");
+        }
+        return;
+      }
+
+      const next = [...existingValid];
+      for (const detected of detectedValid) {
         if (next.length >= MAX_REGIONS) break;
         if (next.some((region) => roiOverlapRatio(region.roi, detected.roi) > 0.6)) {
           continue;
@@ -557,11 +588,17 @@ export default function App() {
           }),
         );
       }
-      const added = next.slice(existing.length);
+      const added = next.slice(existingValid.length);
+      const removedPlaceholders = existingAll.length !== existingValid.length;
       if (added.length > 0) {
         current.replaceRegions(next);
         current.selectRegion(added[0].id);
         toast.success(`框选当前帧完成：新增 ${added.length} 个字幕框`);
+      } else if (removedPlaceholders) {
+        // 即使没有新增，也不保留任何 0×0 幽灵占位框。
+        current.replaceRegions(next);
+        current.selectRegion(existingValid[0]?.id);
+        toast.info("框选当前帧无新增字幕框", "检测到的框与现有框重复或已达 6 框上限");
       } else if (result.regions.length === 0) {
         toast.info(
           "框选当前帧未检测到字幕框",
@@ -861,6 +898,7 @@ export default function App() {
                       }}
                       onRemoveRegion={removeRegion}
                       onUpdateRegion={updateRegion}
+                      onResetRegions={resetRegions}
                       onAutoDetect={() => void handleAutoDetect()}
                       autoDetecting={autoDetecting}
                       onDetectFrame={() => void handleDetectFrame()}

@@ -10,6 +10,7 @@ vi.mock("../ipc/commands", () => ({
 import * as ipc from "../ipc/commands";
 import type { PreviewFrameDto, SubtitleWrap, VideoMetaDto } from "../ipc/types";
 import { createRegion } from "../lib/regions";
+import { hasRoi } from "../lib/roi";
 import { useProject } from "./useProject";
 
 const video: VideoMetaDto = {
@@ -259,6 +260,42 @@ describe("useProject 多字幕框", () => {
     // 旧字段同步：主框 = regions[0]。
     expect(state.roi).toEqual(state.regions[0].roi);
     expect(state.primaryAlignment).toBe(state.regions[0].alignment);
+  });
+
+  it("addRegion 清理 0×0 空占位框，新框占用槽位 1 且有效", () => {
+    const ghost = createRegion({ slot: 1, roi: { x: 0, y: 0, w: 0, h: 0 } });
+    useProject.setState({
+      regions: [ghost],
+      defaultRegions: [ghost],
+      activeRegionId: ghost.id,
+    });
+
+    const id = useProject.getState().addRegion();
+    const state = useProject.getState();
+    expect(id).toBeTruthy();
+    expect(state.regions).toHaveLength(1);
+    expect(state.regions[0].id).toBe(id);
+    expect(state.regions[0].id).not.toBe(ghost.id);
+    expect(state.regions[0].slot).toBe(1);
+    expect(hasRoi(state.regions[0].roi)).toBe(true);
+    expect(state.activeRegionId).toBe(id);
+  });
+
+  it("resetRegions 从 3 个有效框一键清空为单个 0×0 空白框1", () => {
+    useProject.getState().addRegion({ x: 0.1, y: 0.1, w: 0.3, h: 0.1 });
+    useProject.getState().addRegion({ x: 0.2, y: 0.4, w: 0.4, h: 0.1 });
+    useProject.getState().addRegion({ x: 0.3, y: 0.7, w: 0.5, h: 0.1 });
+    expect(useProject.getState().regions).toHaveLength(3);
+
+    useProject.getState().resetRegions();
+    const state = useProject.getState();
+    expect(state.regions).toHaveLength(1);
+    expect(state.regions[0].slot).toBe(1);
+    expect(state.regions[0].roi).toEqual({ x: 0, y: 0, w: 0, h: 0 });
+    expect(hasRoi(state.regions[0].roi)).toBe(false);
+    expect(state.activeRegionId).toBe(state.regions[0].id);
+    expect(state.roi).toEqual({ x: 0, y: 0, w: 0, h: 0 });
+    expect(state.dualRoi).toBe(false);
   });
 
   it("删掉框2后新建优先复用空缺的最小槽位 2", () => {

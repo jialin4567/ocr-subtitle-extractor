@@ -26,7 +26,7 @@ import {
   type RegionLanguage,
   type SubtitleRegion,
 } from "../lib/regions";
-import { clampRoi } from "../lib/roi";
+import { clampRoi, hasRoi } from "../lib/roi";
 import { EMPTY_SUBTITLE_WRAP, normalizeSubtitleWrap } from "../lib/subtitleWrap";
 
 /** 副框区默认位置：画面上方一行（双层字幕常见布局）。 */
@@ -125,6 +125,8 @@ interface ProjectState extends LegacySnapshot {
   removeRegion: (id: string) => void;
   /** 整组替换（自动框选 / 预设 / 撤销恢复）。 */
   replaceRegions: (regions: SubtitleRegion[]) => void;
+  /** 一键清空全部字幕框：只保留槽位 1 的 0×0 空白占位框。 */
+  resetRegions: () => void;
   /** 把当前视频的框组复制到指定视频，返回复制数量、比例告警与撤销快照。 */
   applyRegionsToVideos: (targetVideoPaths: string[]) => ApplyRegionsResult;
   setDetectedBoxes: (path: string, boxes: DetectedBox[]) => void;
@@ -553,10 +555,12 @@ export const useProject = create<ProjectState>((set, get) => {
       })),
     addRegion: (roi, options) => {
       const s = get();
-      if (!canAddRegion(s.regions)) return undefined;
-      const slot = nextFreeSlot(s.regions);
+      // 清理 0×0 等无效空占位框，避免新增框落到槽位 2 而槽位 1 幽灵残留。
+      const validRegions = s.regions.filter((region) => hasRoi(region.roi));
+      if (!canAddRegion(validRegions)) return undefined;
+      const slot = nextFreeSlot(validRegions);
       if (slot === undefined) return undefined;
-      const nextRoi = clampRoi(roi ?? defaultRegionRoi(s.regions));
+      const nextRoi = clampRoi(roi ?? defaultRegionRoi(validRegions));
       const region = createRegion({
         slot,
         roi: nextRoi,
@@ -565,7 +569,7 @@ export const useProject = create<ProjectState>((set, get) => {
         wrap: EMPTY_SUBTITLE_WRAP,
         origin: "manual",
       });
-      set(commitRegions(s, [...s.regions, region], region.id));
+      set(commitRegions(s, [...validRegions, region], region.id));
       return region.id;
     },
     updateRegion: (id, patch) =>
@@ -591,6 +595,17 @@ export const useProject = create<ProjectState>((set, get) => {
       set((s) => {
         const next = normalizeRegions(regions).slice(0, MAX_REGIONS);
         return commitRegions(s, next, s.activeRegionId);
+      }),
+    resetRegions: () =>
+      set((s) => {
+        const blank = createRegion({
+          slot: 1,
+          roi: { x: 0, y: 0, w: 0, h: 0 },
+          alignment: s.primaryAlignment,
+          wrap: s.primaryWrap,
+          origin: "manual",
+        });
+        return commitRegions(s, [blank], blank.id);
       }),
     applyRegionsToVideos: (targetVideoPaths) => {
       const state = get();
