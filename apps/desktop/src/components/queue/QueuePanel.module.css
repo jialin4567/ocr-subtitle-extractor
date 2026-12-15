@@ -93,6 +93,16 @@
   color: var(--text-1);
 }
 
+.headAction:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.headAction:disabled:hover {
+  background: transparent;
+  color: var(--text-2);
+}
+
 .collapse {
   display: inline-flex;
   align-items: center;

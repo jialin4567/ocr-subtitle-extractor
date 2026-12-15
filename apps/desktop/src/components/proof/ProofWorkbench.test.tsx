@@ -328,4 +328,55 @@ describe("ProofWorkbench", () => {
     fireEvent.click(screen.getByRole("button", { name: "不保存" }));
     await waitFor(() => expect(ipc.loadSubtitleFile).toHaveBeenCalledWith("/videos/next.srt"));
   });
+
+  it("无未保存修改时点击清空直接关闭字幕并清除视频绑定", () => {
+    resetProof({
+      filePath: "/videos/movie.srt",
+      videoPath: "/videos/movie.mkv",
+      cues,
+      comparisonEnabled: true,
+    });
+    render(<ProofWorkbench />);
+
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+
+    const state = useProof.getState();
+    expect(state.filePath).toBeUndefined();
+    expect(state.videoPath).toBeUndefined();
+    expect(state.cues).toEqual([]);
+    expect(state.comparisonEnabled).toBe(false);
+    expect(screen.queryByText(/Hello world/)).not.toBeInTheDocument();
+    expect(screen.getByText("字幕校对")).toBeInTheDocument();
+  });
+
+  it("有未保存修改时清空需确认，取消保留当前字幕", async () => {
+    resetProof({ filePath: "/videos/movie.srt", cues, dirty: true, modified: [1] });
+    render(<ProofWorkbench />);
+
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    expect(await screen.findByText("有未保存的字幕修改")).toBeInTheDocument();
+    expect(screen.getByText(/关闭并清空前是否保存/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(useProof.getState().filePath).toBe("/videos/movie.srt");
+    expect(useProof.getState().cues).toEqual(cues);
+
+    // 再次确认并选择「不保存」后关闭。
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    fireEvent.click(screen.getByRole("button", { name: "不保存" }));
+    expect(useProof.getState().filePath).toBeUndefined();
+    expect(useProof.getState().cues).toEqual([]);
+  });
+
+  it("有未保存修改时选择保存并清空，先写回再关闭文档", async () => {
+    resetProof({ filePath: "/videos/movie.srt", cues, dirty: true, modified: [1] });
+    render(<ProofWorkbench />);
+
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    fireEvent.click(await screen.findByRole("button", { name: "保存并继续" }));
+
+    await waitFor(() => expect(ipc.saveSubtitleFile).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(useProof.getState().filePath).toBeUndefined());
+    expect(useProof.getState().cues).toEqual([]);
+  });
 });

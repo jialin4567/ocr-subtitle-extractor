@@ -13,6 +13,7 @@ import type {
   TaskProgress,
   TaskStatus,
 } from "../ipc/types";
+import { isEndedTask } from "../lib/queue";
 import { normalizeSubtitleWrap } from "../lib/subtitleWrap";
 import { useSettings } from "./useSettings";
 
@@ -57,7 +58,8 @@ interface QueueState {
   pause: (taskId: string) => Promise<void>;
   resume: (taskId: string) => Promise<void>;
   remove: (taskId: string, deleteDir: boolean) => Promise<void>;
-  dismissCompleted: () => void;
+  /** 清空已结束任务（done / partial / error / paused），返回成功移除的数量。 */
+  clearFinished: () => Promise<number>;
   patchProgress: (taskId: string, progress: TaskProgress) => void;
   setStatus: (taskId: string, status: TaskStatus) => void;
   openOutput: (taskId: string) => Promise<void>;
@@ -156,14 +158,33 @@ export const useQueue = create<QueueState>((set, get) => ({
       set({ error: errorText(err) });
     }
   },
-  dismissCompleted: () =>
-    set((s) => {
-      const done = s.tasks.filter((t) => t.status === "done").map((t) => t.task_id);
-      return {
-        tasks: s.tasks.filter((t) => t.status !== "done"),
-        dismissedIds: [...s.dismissedIds, ...done],
-      };
-    }),
+  clearFinished: async () => {
+    const finished = get().tasks.filter(isEndedTask);
+    if (finished.length === 0) return 0;
+    const results = await Promise.allSettled(
+      finished.map((task) =>
+        ipc.removeTask({ task_id: task.task_id, delete_dir: false }),
+      ),
+    );
+    const removed: string[] = [];
+    let firstError: string | undefined;
+    results.forEach((result, position) => {
+      if (result.status === "fulfilled") removed.push(finished[position].task_id);
+      else if (!firstError) firstError = errorText(result.reason);
+    });
+    if (removed.length > 0) {
+      const removedSet = new Set(removed);
+      set((s) => ({
+        tasks: s.tasks.filter((t) => !removedSet.has(t.task_id)),
+        dismissedIds: [...s.dismissedIds, ...removed],
+        selectedId: s.selectedId && removedSet.has(s.selectedId) ? undefined : s.selectedId,
+        ...(firstError ? { error: firstError } : {}),
+      }));
+    } else if (firstError) {
+      set({ error: firstError });
+    }
+    return removed.length;
+  },
   patchProgress: (taskId, progress) =>
     set((s) => ({
       tasks: s.tasks.map((t) =>

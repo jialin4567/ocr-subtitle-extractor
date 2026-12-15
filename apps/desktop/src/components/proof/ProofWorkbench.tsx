@@ -9,6 +9,7 @@ import {
   Search,
   SpellCheck,
   Undo2,
+  X,
 } from "lucide-react";
 
 import { isTauriRuntime } from "../../ipc/commands";
@@ -88,6 +89,7 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
   const [dictionaryOpen, setDictionaryOpen] = useState(false);
   const [pendingOpenPath, setPendingOpenPath] = useState<string | null>(null);
   const [pendingEditIndex, setPendingEditIndex] = useState<number | null>(null);
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const cueTableRef = useRef<CueTableHandle>(null);
 
   /** 结构变化前提交并关闭行内草稿，避免重新编号后草稿落到别的字幕条。 */
@@ -249,6 +251,30 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
     if (target) await performOpen(target);
   }, [pendingOpenPath, performOpen]);
 
+  /** 关闭当前字幕：清空文档、预览视频绑定与画面字幕对照叠加层。 */
+  const closeDocument = useCallback(() => {
+    setPendingOpenPath(null);
+    setCloseConfirmOpen(false);
+    useProof.getState().closeFile();
+    toast.info("已清空当前字幕");
+  }, []);
+
+  const requestClose = useCallback(() => {
+    // 先提交并关闭行内草稿，草稿内的修改同样会触发未保存确认。
+    if (!closeEditorDrafts()) return;
+    if (useProof.getState().dirty) {
+      setCloseConfirmOpen(true);
+      return;
+    }
+    closeDocument();
+  }, [closeDocument, closeEditorDrafts]);
+
+  const confirmSaveAndClose = useCallback(async () => {
+    const ok = await saveCurrent();
+    if (!ok) return;
+    closeDocument();
+  }, [closeDocument, saveCurrent]);
+
   const runSpell = useCallback(async () => {
     if (!closeEditorDrafts()) return;
     // 先刷新词典状态，确保语言下拉与安装情况是最新的。
@@ -407,6 +433,15 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
         >
           撤销
         </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          icon={<X size={13} aria-hidden="true" />}
+          onClick={requestClose}
+          title="清空当前加载的字幕（含未保存确认）"
+        >
+          清空
+        </Button>
       </header>
 
       <div className={styles.filterBar}>
@@ -495,6 +530,16 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
         onSaveAndContinue={() => void confirmSaveAndSwitch()}
         onDiscard={() => void confirmDiscardAndSwitch()}
         onCancel={() => setPendingOpenPath(null)}
+      />
+
+      <UnsavedConfirmDialog
+        open={closeConfirmOpen}
+        intent="close"
+        fileName={filePath ? baseFileName(filePath) : undefined}
+        busy={saving}
+        onSaveAndContinue={() => void confirmSaveAndClose()}
+        onDiscard={closeDocument}
+        onCancel={() => setCloseConfirmOpen(false)}
       />
     </div>
   );

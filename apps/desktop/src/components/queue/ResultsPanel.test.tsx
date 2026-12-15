@@ -255,4 +255,49 @@ describe("ResultsPanel 识别结果对照", () => {
     expect(useProof.getState().cues).toEqual([CUES[0]]);
     expect(useProof.getState().dirty).toBe(true);
   });
+
+  it("无未保存修改时点击清空直接关闭当前字幕", () => {
+    render(<ResultsPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+
+    const state = useProof.getState();
+    expect(state.filePath).toBeUndefined();
+    expect(state.videoPath).toBeUndefined();
+    expect(state.cues).toEqual([]);
+    expect(screen.getByText("还没有识别结果")).toBeInTheDocument();
+  });
+
+  it("有未保存修改时取消清空保留文档，不保存后关闭", async () => {
+    useProof.setState({ dirty: true, modified: [1] });
+    render(<ResultsPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    expect(await screen.findByText("有未保存的字幕修改")).toBeInTheDocument();
+    expect(screen.getByText(/关闭并清空前是否保存/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(useProof.getState().filePath).toBe("/videos/movie.srt");
+
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    fireEvent.click(screen.getByRole("button", { name: "不保存" }));
+    expect(useProof.getState().filePath).toBeUndefined();
+    expect(screen.getByText("还没有识别结果")).toBeInTheDocument();
+  });
+
+  it("清空按钮先用草稿内容触发未保存确认", async () => {
+    render(<ResultsPanel />);
+
+    fireEvent.doubleClick(screen.getByRole("button", { name: "第 2 条字幕" }));
+    fireEvent.change(screen.getByLabelText("编辑第 2 条字幕"), {
+      target: { value: "未提交草稿" },
+    });
+    expect(useProof.getState().dirty).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+
+    expect(await screen.findByText("有未保存的字幕修改")).toBeInTheDocument();
+    expect(useProof.getState().cues[1].text).toBe("未提交草稿");
+    expect(useProof.getState().dirty).toBe(true);
+  });
 });

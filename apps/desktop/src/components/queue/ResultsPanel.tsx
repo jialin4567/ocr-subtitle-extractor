@@ -16,6 +16,7 @@ import {
   Timer,
   Trash2,
   Undo2,
+  X,
 } from "lucide-react";
 
 import { isEditableTarget } from "../../hooks/useHotkeys";
@@ -33,6 +34,8 @@ import {
   saveProofWithGuard,
 } from "../../lib/proofSave";
 import { useProof } from "../../store/useProof";
+import { toast } from "../../store/useToast";
+import { UnsavedConfirmDialog } from "../proof/UnsavedConfirmDialog";
 import { Button } from "../ui/Button";
 import { ContextMenu, type ContextMenuItem } from "../ui/ContextMenu";
 import styles from "./ResultsPanel.module.css";
@@ -94,6 +97,7 @@ export function ResultsPanel({
   const [timeDraft, setTimeDraft] = useState<TimeDraft | null>(null);
   const [timeError, setTimeError] = useState<string | undefined>();
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
 
   const editingDraftRef = useRef<EditingDraft | null>(null);
   const timeDraftRef = useRef<TimeDraft | null>(null);
@@ -311,6 +315,32 @@ export function ResultsPanel({
     useProof.getState().undoEdit();
   };
 
+  /** 关闭当前字幕：清空共享文档与预览视频绑定，画面字幕对照随之隐藏。 */
+  const closeDocument = () => {
+    cancel();
+    closeTimeEditor();
+    setCloseConfirmOpen(false);
+    useProof.getState().closeFile();
+    toast.info("已清空当前字幕");
+  };
+
+  const requestClose = () => {
+    // 先提交行内草稿，草稿内的修改同样进入未保存确认流程。
+    if (!prepareStructuralChange()) return;
+    if (useProof.getState().dirty) {
+      setCloseConfirmOpen(true);
+      return;
+    }
+    closeDocument();
+  };
+
+  const saveAndClose = async () => {
+    if (!flush()) return;
+    const ok = await saveProofWithGuard();
+    if (!ok) return;
+    closeDocument();
+  };
+
   const onEditorKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter" && !event.shiftKey) {
@@ -469,6 +499,15 @@ export function ResultsPanel({
           }}
         >
           导出 SRT
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          icon={<X size={12} aria-hidden="true" />}
+          onClick={requestClose}
+          title="清空当前加载的字幕（含未保存确认）"
+        >
+          清空
         </Button>
       </div>
 
@@ -677,6 +716,16 @@ export function ResultsPanel({
         items={menuItems}
         onClose={() => setMenu(null)}
         ariaLabel="字幕操作"
+      />
+
+      <UnsavedConfirmDialog
+        open={closeConfirmOpen}
+        intent="close"
+        fileName={filePath ? baseFileName(filePath) : undefined}
+        busy={saving}
+        onSaveAndContinue={() => void saveAndClose()}
+        onDiscard={closeDocument}
+        onCancel={() => setCloseConfirmOpen(false)}
       />
     </div>
   );

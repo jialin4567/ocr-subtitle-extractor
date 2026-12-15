@@ -5,23 +5,32 @@ export interface UnsavedConfirmDialogProps {
   open: boolean;
   fileName?: string;
   targetName?: string;
+  /** 切换文档（默认）或关闭 / 清空当前字幕。 */
+  intent?: "switch" | "close";
   busy?: boolean;
   onSaveAndContinue: () => void;
   onDiscard: () => void;
   onCancel: () => void;
 }
 
-/** 切换或重新打开字幕前存在未保存修改时的确认弹窗。 */
+/** 切换、关闭或重新打开字幕前存在未保存修改时的确认弹窗。 */
 export function UnsavedConfirmDialog({
   open,
   fileName,
   targetName,
+  intent = "switch",
   busy = false,
   onSaveAndContinue,
   onDiscard,
   onCancel,
 }: UnsavedConfirmDialogProps) {
   if (!open) return null;
+  const detail =
+    intent === "close"
+      ? `当前字幕${fileName ? `「${fileName}」` : ""}有未保存的修改，关闭并清空前是否保存？`
+      : `当前字幕${fileName ? `「${fileName}」` : ""}有未保存的修改${
+          targetName ? `，切换到「${targetName}」前是否保存？` : "，切换前是否保存？"
+        }`;
   return (
     <Dialog
       open={open}
@@ -41,10 +50,7 @@ export function UnsavedConfirmDialog({
         </>
       }
     >
-      <p style={{ margin: 0 }}>
-        当前字幕{fileName ? `「${fileName}」` : ""}有未保存的修改
-        {targetName ? `，切换到「${targetName}」前是否保存？` : "，切换前是否保存？"}
-      </p>
+      <p style={{ margin: 0 }}>{detail}</p>
     </Dialog>
   );
 }

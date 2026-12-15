@@ -1,9 +1,15 @@
 import type { TaskDto, TaskStatus } from "../ipc/types";
 
 const RUNNING: TaskStatus[] = ["probing", "extracting", "recognizing"];
+const ENDED: TaskStatus[] = ["done", "partial", "error", "paused"];
 
 export function isRunningTask(task: TaskDto): boolean {
   return RUNNING.includes(task.status);
+}
+
+/** 已结束任务：可安全从队列清理，不影响运行中与等待任务。 */
+export function isEndedTask(task: TaskDto): boolean {
+  return ENDED.includes(task.status);
 }
 
 /**

@@ -3,7 +3,7 @@ import { ChevronDown, Eraser, ListChecks, X } from "lucide-react";
 
 import type { SubtitleCueDto, TaskDto, VideoMetaDto } from "../../ipc/types";
 import { isEditableTarget } from "../../hooks/useHotkeys";
-import { firstWaitingTask, hasRunningTask } from "../../lib/queue";
+import { firstWaitingTask, hasRunningTask, isEndedTask } from "../../lib/queue";
 import { useProject } from "../../store/useProject";
 import { useProof } from "../../store/useProof";
 import { useQueue } from "../../store/useQueue";
@@ -66,7 +66,7 @@ export function QueuePanel({
   const remove = useQueue((s) => s.remove);
   const openOutput = useQueue((s) => s.openOutput);
   const revealOutput = useQueue((s) => s.revealOutput);
-  const dismissCompleted = useQueue((s) => s.dismissCompleted);
+  const clearFinished = useQueue((s) => s.clearFinished);
   const error = useQueue((s) => s.error);
   const clearError = useQueue((s) => s.clearError);
 
@@ -86,6 +86,7 @@ export function QueuePanel({
   const [removeTarget, setRemoveTarget] = useState<TaskDto | null>(null);
   const [deleteDir, setDeleteDir] = useState(false);
   const [aspectOpen, setAspectOpen] = useState(false);
+  const [clearing, setClearing] = useState(false);
 
   const warningMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -121,9 +122,12 @@ export function QueuePanel({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selectedPendingPath, removeVideos]);
 
-  const completed = tasks.filter((t) => t.status === "done").length;
+  const finished = tasks.filter(isEndedTask).length;
   const waitingNext = firstWaitingTask(tasks);
   const running = hasRunningTask(tasks);
+  const hasWaiting = tasks.some((task) => task.status === "waiting");
+  // 队列里还有运行中 / 等待任务时，按钮只清理已结束项，文案明确不误伤。
+  const clearLabel = running || hasWaiting ? "清空已结束" : "清空队列";
   const failedAspect = aspectWarnings.filter((w) => w.deviation_percent > 5);
 
   useEffect(() => {
@@ -147,6 +151,18 @@ export function QueuePanel({
     setRemoveTarget(null);
     await remove(target.task_id, deleteDir);
     toast.success(deleteDir ? "任务与断点目录已删除" : "已从队列移除，断点仍保留");
+  };
+
+  /** 清空已结束任务；运行中与等待任务保持不变，断点目录保留。 */
+  const requestClearQueue = async () => {
+    if (clearing || finished === 0) return;
+    setClearing(true);
+    try {
+      const removed = await clearFinished();
+      if (removed > 0) toast.success(`已清空 ${removed} 个已结束任务`, "运行中与等待任务已保留");
+    } finally {
+      setClearing(false);
+    }
   };
 
   return (
@@ -174,14 +190,20 @@ export function QueuePanel({
           <span className={styles.count}>{resultCount}</span>
         </button>
         <span className={styles.spacer} />
-        {tab === "queue" && completed > 0 && (
+        {tab === "queue" && finished > 0 && (
           <button
             type="button"
             className={styles.headAction}
-            onClick={() => dismissCompleted()}
-            title="清理已完成任务（保留文件与任务目录）"
+            disabled={clearing}
+            onClick={() => void requestClearQueue()}
+            title={
+              clearLabel === "清空已结束"
+                ? "清空已结束任务（运行中与等待任务保持不变，断点目录保留）"
+                : "清空已结束任务（保留断点目录）"
+            }
           >
-            <Eraser size={13} aria-hidden="true" /> 清理已完成
+            <Eraser size={13} aria-hidden="true" />{" "}
+            {clearing ? "清空中…" : clearLabel}
           </button>
         )}
         <button

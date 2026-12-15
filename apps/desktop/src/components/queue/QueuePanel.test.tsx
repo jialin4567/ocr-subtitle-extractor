@@ -207,14 +207,43 @@ describe("QueuePanel", () => {
     );
   });
 
-  it("清理已完成任务后不再显示，也不影响等待任务", () => {
+  it("无运行 / 等待任务时点击「清空队列」移除全部已结束任务并保留断点目录", async () => {
     seed([
       task({ status: "done", resumable: false, task_id: "a-1", srt_path: "/v/a.srt" }),
-      task({ status: "waiting", resumable: false, task_id: "b-2" }),
+      task({ status: "partial", resumable: false, task_id: "c-3" }),
+      task({ status: "error", resumable: false, task_id: "d-4" }),
+      task({ status: "paused", resumable: true, task_id: "e-5" }),
     ]);
     render(<QueuePanel onSelectTask={noop} onSelectVideo={noop} onOpenLogs={noop} />);
-    fireEvent.click(screen.getByRole("button", { name: /清理已完成/ }));
-    expect(screen.queryByText("完成")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /清空队列/ }));
+
+    await waitFor(() => expect(useQueue.getState().tasks).toHaveLength(0));
+    expect(ipc.removeTask).toHaveBeenCalledTimes(4);
+    expect(ipc.removeTask).toHaveBeenCalledWith({ task_id: "a-1", delete_dir: false });
+    expect(useQueue.getState().dismissedIds).toEqual(
+      expect.arrayContaining(["a-1", "c-3", "d-4", "e-5"]),
+    );
+  });
+
+  it("有运行中任务时按钮明确为清空已结束，且不破坏运行态", async () => {
+    seed([
+      task({ status: "recognizing", resumable: false, task_id: "run-1" }),
+      task({ status: "done", resumable: false, task_id: "done-2", srt_path: "/v/b.srt" }),
+      task({ status: "waiting", resumable: false, task_id: "wait-3" }),
+    ]);
+    render(<QueuePanel onSelectTask={noop} onSelectVideo={noop} onOpenLogs={noop} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /清空已结束/ }));
+
+    await waitFor(() =>
+      expect(useQueue.getState().tasks.map((t) => t.task_id)).toEqual([
+        "run-1",
+        "wait-3",
+      ]),
+    );
+    expect(ipc.removeTask).toHaveBeenCalledTimes(1);
+    expect(ipc.removeTask).toHaveBeenCalledWith({ task_id: "done-2", delete_dir: false });
+    expect(screen.getByText("识别中")).toBeInTheDocument();
     expect(screen.getAllByText("等待").length).toBeGreaterThan(0);
   });
 
