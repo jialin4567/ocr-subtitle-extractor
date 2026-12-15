@@ -66,6 +66,7 @@ pub fn run() {
             commands::get_cache_dir_info,
             commands::open_cache_dir,
             commands::clear_completed_cache,
+            commands::auto_detect_roi,
             commands::preview_ocr_frame,
             proof::load_subtitle_file,
             proof::save_subtitle_file,

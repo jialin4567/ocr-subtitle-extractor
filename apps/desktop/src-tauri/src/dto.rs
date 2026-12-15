@@ -8,7 +8,8 @@ use ocr_core::config::ApiConfig;
 use ocr_core::error::OcrError;
 use ocr_core::ffmpeg::SubtitleStreamInfo;
 use ocr_core::types::{
-    DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleWrap, VideoMeta,
+    DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleRegionConfig,
+    SubtitleWrap, VideoMeta,
 };
 use serde::{Deserialize, Serialize};
 
@@ -151,7 +152,7 @@ impl VideoMetaDto {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoiDto {
     pub x: f32,
     pub y: f32,
@@ -173,6 +174,68 @@ impl From<Roi> for RoiDto {
 impl RoiDto {
     pub fn to_roi(&self) -> Roi {
         Roi::new(self.x, self.y, self.w, self.h)
+    }
+}
+
+fn default_region_slot() -> u8 {
+    1
+}
+
+fn default_region_language() -> String {
+    "auto".into()
+}
+
+/// 多字幕框配置（与前端 `SubtitleRegion` 字段保持 camelCase 一致）。
+///
+/// 旧前端不传 `regions` 时缺省为空，core 会回退到 `roi` / `secondary_roi`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleRegionDto {
+    /// 前端 React key / 选中标识；旧请求缺省为空串。
+    #[serde(default)]
+    pub id: String,
+    /// 1-based 槽位序号（1~6），决定颜色与「框N」名称。
+    #[serde(default = "default_region_slot")]
+    pub slot: u8,
+    pub roi: RoiDto,
+    /// 框体语言：`auto` / `zh` / `zh-tw` / `en` / `ja` / `ko`。
+    #[serde(default = "default_region_language")]
+    pub language: String,
+    /// 自动框选检测到的语言；仅作展示记录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_language: Option<String>,
+    #[serde(default)]
+    pub alignment: SubtitleAlignment,
+    #[serde(default)]
+    pub wrap: SubtitleWrap,
+    /// 来源：`manual` / `auto` / `preset` / `legacy`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+impl SubtitleRegionDto {
+    /// 转为 core 区域配置；字幕语言由任务级 `mode` 承担，区域不覆写 `mode`。
+    pub fn to_config(&self) -> SubtitleRegionConfig {
+        SubtitleRegionConfig {
+            slot: self.slot,
+            roi: self.roi.to_roi(),
+            mode: None,
+            alignment: self.alignment,
+            wrap: self.wrap.clone(),
+        }
+    }
+
+    pub fn from_config(config: &SubtitleRegionConfig) -> Self {
+        Self {
+            id: format!("region-{}", config.slot),
+            slot: config.slot,
+            roi: RoiDto::from(config.roi),
+            language: default_region_language(),
+            detected_language: None,
+            alignment: config.alignment,
+            wrap: config.wrap.clone(),
+            origin: None,
+        }
     }
 }
 
@@ -224,6 +287,9 @@ pub struct ApiSettings {
     /// 每分钟最大请求数；缺省/`Some(0)` 表示不限速。
     #[serde(default)]
     pub rpm: Option<u32>,
+    /// 可选 HTTP/HTTPS/SOCKS5 代理地址；空串表示直连（旧 settings.json 兼容）。
+    #[serde(default)]
+    pub proxy_url: String,
 }
 
 fn default_true() -> bool {
@@ -252,6 +318,10 @@ impl std::fmt::Debug for ApiSettings {
             .field("disable_thinking", &self.disable_thinking)
             .field("rpm", &self.rpm)
             .field(
+                "proxy_url",
+                &ocr_core::vlm::redact_proxy_url(&self.proxy_url),
+            )
+            .field(
                 "extra_body_keys",
                 &self
                     .extra_body
@@ -275,11 +345,18 @@ impl Default for ApiSettings {
             disable_thinking: true,
             extra_body: None,
             rpm: None,
+            proxy_url: String::new(),
         }
     }
 }
 
 impl ApiSettings {
+    /// 规整后的代理地址；空串/纯空白返回 `None` 表示直连。
+    pub fn proxy_url_opt(&self) -> Option<String> {
+        let trimmed = self.proxy_url.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
     pub fn to_api_config(&self) -> ApiConfig {
         ApiConfig {
             base_url: self.base_url.clone(),
@@ -291,6 +368,7 @@ impl ApiSettings {
             disable_thinking: self.disable_thinking,
             extra_body: self.extra_body.clone(),
             rpm: self.rpm,
+            proxy_url: self.proxy_url_opt(),
         }
     }
 
@@ -306,6 +384,10 @@ impl ApiSettings {
         }
         if self.model.trim().is_empty() {
             return Err(IpcError::new("config", "缺少模型名"));
+        }
+        if let Some(proxy) = self.proxy_url_opt() {
+            ocr_core::vlm::build_http_client(self.timeout_secs, Some(&proxy))
+                .map_err(IpcError::from)?;
         }
         self.to_api_config().validate().map_err(IpcError::from)
     }
@@ -415,6 +497,9 @@ pub struct RunSettings {
     /// 仅 `en` 单语模式生效的目标语言（如“韩语”）；缺省为空表示“仅外文（自动）”。
     #[serde(default)]
     pub target_language: Option<String>,
+    /// 启用文字检测去重；旧 settings.json 缺省为 true。
+    #[serde(default = "default_true")]
+    pub text_det_dedup: bool,
 }
 
 impl Default for RunSettings {
@@ -428,6 +513,7 @@ impl Default for RunSettings {
             batch_size: 12,
             mode: OcrMode::Auto,
             target_language: None,
+            text_det_dedup: true,
         }
     }
 }
@@ -740,6 +826,9 @@ pub struct TaskDto {
     /// 副框区字幕首尾包装。
     #[serde(default)]
     pub secondary_wrap: SubtitleWrap,
+    /// 多字幕框配置；为空时前端按旧 `roi` / `secondary_roi` 回退。
+    #[serde(default)]
+    pub regions: Vec<SubtitleRegionDto>,
     /// 内封 PGS 字幕轨序号（0-based）；`Some` 表示直出 OCR、不抽帧。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgs_subtitle_index: Option<usize>,
@@ -895,6 +984,9 @@ pub struct ResumableTaskDto {
     /// 副框区字幕首尾包装。
     #[serde(default)]
     pub secondary_wrap: SubtitleWrap,
+    /// 多字幕框配置；旧清单缺省为空，回退主/副框。
+    #[serde(default)]
+    pub regions: Vec<SubtitleRegionDto>,
     /// 若来自内封 PGS 直出任务，续跑时恢复到 `TaskDto`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgs_subtitle_index: Option<usize>,
@@ -997,6 +1089,99 @@ pub struct PreviewOcrResultDto {
     pub parse_error: Option<String>,
 }
 
+/// 自动框选请求：视频路径与可选探测参数。
+#[derive(Debug, Clone, Deserialize)]
+pub struct AutoDetectRoiRequest {
+    /// 目标视频路径；兼容 `video_path` 别名。
+    #[serde(alias = "video_path")]
+    pub path: PathBuf,
+    /// 最多保留字幕带数量，缺省/越界由 core 钳制到 1~6（默认 4）。
+    #[serde(default)]
+    pub max_regions: Option<usize>,
+    /// 第一阶段抽样帧数；缺省使用 core 默认 16。
+    #[serde(default)]
+    pub initial_samples: Option<usize>,
+    /// 两阶段抽样总上限；缺省使用 core 默认 36。
+    #[serde(default)]
+    pub max_samples: Option<usize>,
+    /// 避开片头片尾的比例；缺省使用 core 默认 0.08。
+    #[serde(default)]
+    pub trim_edge_ratio: Option<f32>,
+    /// 覆盖全局设置中的 ffmpeg 路径。
+    #[serde(default)]
+    pub ffmpeg_path: Option<PathBuf>,
+    /// 覆盖全局设置中的 ffprobe 路径。
+    #[serde(default)]
+    pub ffprobe_path: Option<PathBuf>,
+}
+
+/// 自动框选检测框（归一化坐标 `0..1`，左上原点）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoRoiBoxDto {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub confidence: f32,
+    /// 所属字幕带下标；`None` 表示未命中任何字幕带（台标/杂字）。
+    #[serde(default)]
+    pub band_index: Option<usize>,
+}
+
+/// 单个抽样时间点及该帧全部检测框。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoRoiSampleDto {
+    pub time_ms: u64,
+    #[serde(default)]
+    pub boxes: Vec<AutoRoiBoxDto>,
+}
+
+/// 聚类后的字幕带（含 P2 双语合并字段占位）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoRoiBandDto {
+    pub roi: RoiDto,
+    pub score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_language: Option<String>,
+    #[serde(default)]
+    pub alignment_hint: SubtitleAlignment,
+    /// 目前为 `single`；`bilingual_merged` 与 `sub_rois` 为 P2 预留。
+    #[serde(default = "default_roi_band_kind")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_rois: Vec<RoiDto>,
+    #[serde(default)]
+    pub sample_count: usize,
+}
+
+fn default_roi_band_kind() -> String {
+    "single".into()
+}
+
+/// 自动框选结构化结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoDetectRoiResult {
+    /// 可直接回填前端 `SubtitleRegion[]` 的预填框；无结果时为空。
+    pub regions: Vec<SubtitleRegionDto>,
+    /// 字幕带明细（含分数、对齐提示与检测语言）。
+    pub bands: Vec<AutoRoiBandDto>,
+    /// 抽样帧与检测框叠加层数据。
+    pub samples: Vec<AutoRoiSampleDto>,
+    /// 实际抽样帧数。
+    pub sampled_frames: usize,
+    /// 命中字幕带的帧数。
+    pub hit_frames: usize,
+    /// 结果为空或存在低置信字幕带时为 `true`。
+    pub low_confidence: bool,
+    /// 推理后端名称。
+    pub backend: String,
+    /// 总耗时（毫秒）。
+    pub elapsed_ms: u64,
+    /// 空结果/低置信时给前端的回退提示文案。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_hint: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheDirInfoDto {
     pub path: String,
@@ -1025,6 +1210,9 @@ pub struct SmokeRequest {
     pub mode: OcrMode,
     #[serde(default)]
     pub preview_jpeg_base64: Option<String>,
+    /// 测试连接覆盖的代理地址；显式空串表示直连，缺省时使用 `api.proxy_url`。
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1048,6 +1236,9 @@ pub struct EnqueueTasksRequest {
     /// 副框区字幕首尾包装。
     #[serde(default)]
     pub secondary_wrap: SubtitleWrap,
+    /// 多字幕框配置（最多 6 个，camelCase 字段）；为空时回退 `roi` / `secondary_roi`。
+    #[serde(default)]
+    pub regions: Vec<SubtitleRegionDto>,
     /// 传入后对该批视频使用内封 PGS 字幕轨直出 OCR（0-based）。
     #[serde(default)]
     pub pgs_subtitle_index: Option<usize>,
@@ -1327,6 +1518,34 @@ mod tests {
     }
 
     #[test]
+    fn legacy_run_settings_missing_text_det_dedup_defaults_true() {
+        let legacy = serde_json::json!({
+            "fps": 2.0,
+            "dedup_mode": "iou",
+            "iou_threshold": 0.8,
+            "mad_threshold": 0.02,
+            "stitch_width": 1280,
+            "batch_size": 18,
+            "mode": "auto"
+        });
+        let run: RunSettings = serde_json::from_value(legacy).unwrap();
+        assert!(run.text_det_dedup);
+
+        let explicit: RunSettings = serde_json::from_value(serde_json::json!({
+            "fps": 2.0,
+            "dedup_mode": "iou",
+            "iou_threshold": 0.8,
+            "mad_threshold": 0.02,
+            "stitch_width": 1280,
+            "batch_size": 18,
+            "mode": "auto",
+            "text_det_dedup": false
+        }))
+        .unwrap();
+        assert!(!explicit.text_det_dedup);
+    }
+
+    #[test]
     fn preview_request_accepts_auto_mode_and_target_language() {
         let req: PreviewOcrFrameRequest = serde_json::from_value(serde_json::json!({
             "path": "/v/a.mp4",
@@ -1488,6 +1707,80 @@ mod tests {
         assert!(payload.failed_batch_indices.is_empty());
         assert_eq!(payload.prompt_tokens, 0);
         assert_eq!(payload.completion_tokens, 0);
+    }
+
+    #[test]
+    fn proxy_debug_and_validation_never_leak_credentials() {
+        for proxy in [
+            "http://alice:supersecret@127.0.0.1:7890",
+            "socks4://alice:supersecret@127.0.0.1:1080",
+            "http://alice:supersecret@127.0.0.1:badport",
+        ] {
+            let api = ApiSettings {
+                base_url: "https://example.com/v1".into(),
+                api_key: "k".into(),
+                model: "m".into(),
+                proxy_url: proxy.into(),
+                ..Default::default()
+            };
+            let dbg = format!("{api:?}");
+            assert!(!dbg.contains("alice"), "{dbg}");
+            assert!(!dbg.contains("supersecret"), "{dbg}");
+            assert!(dbg.contains("***@127.0.0.1"), "{dbg}");
+
+            if let Err(err) = api.validate() {
+                let msg = err.to_string();
+                assert!(!msg.contains("alice"), "{msg}");
+                assert!(!msg.contains("supersecret"), "{msg}");
+            }
+        }
+
+        // 非法代理协议必须校验失败且错误不含原始凭据。
+        let bad = ApiSettings {
+            base_url: "https://example.com/v1".into(),
+            api_key: "k".into(),
+            model: "m".into(),
+            proxy_url: "socks4://alice:supersecret@127.0.0.1:1080".into(),
+            ..Default::default()
+        };
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(!err.contains("alice"), "{err}");
+        assert!(!err.contains("supersecret"), "{err}");
+    }
+
+    #[test]
+    fn legacy_settings_missing_proxy_url_defaults_empty() {
+        // 旧 settings.json 没有 proxy_url 字段：应默认空串直连，不报反序列化错误。
+        let legacy = serde_json::json!({
+            "api": {
+                "base_url": "https://example.com/v1",
+                "api_key": "sk-legacy-123456",
+                "model": "old-model",
+                "concurrency": 4,
+                "timeout_secs": 120,
+                "json_object": true
+            }
+        });
+        let settings: Settings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(settings.api.proxy_url, "");
+        assert!(settings.api.proxy_url_opt().is_none());
+        assert!(settings.api.to_api_config().proxy_url.is_none());
+
+        // 显式配置代理时透传到 core ApiConfig。
+        let explicit: ApiSettings = serde_json::from_value(serde_json::json!({
+            "base_url": "https://example.com/v1",
+            "api_key": "sk-legacy-123456",
+            "model": "old-model",
+            "concurrency": 4,
+            "timeout_secs": 120,
+            "json_object": true,
+            "proxy_url": "  http://127.0.0.1:7890  "
+        }))
+        .unwrap();
+        assert_eq!(
+            explicit.to_api_config().proxy_url.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
     }
 
     #[test]
@@ -1703,5 +1996,43 @@ mod tests {
         assert!(task.secondary_wrap.is_empty());
         assert_eq!(task.progress.prompt_tokens, 0);
         assert_eq!(task.progress.completion_tokens, 0);
+        assert!(task.regions.is_empty());
+    }
+
+    #[test]
+    fn enqueue_request_regions_accept_camel_case_and_default_empty() {
+        let legacy: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"]
+        }))
+        .unwrap();
+        assert!(legacy.regions.is_empty());
+
+        let req: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"],
+            "regions": [{
+                "id": "r1",
+                "slot": 2,
+                "roi": {"x": 0.1, "y": 0.2, "w": 0.8, "h": 0.1},
+                "language": "zh",
+                "detectedLanguage": "zh",
+                "alignment": "an8",
+                "wrap": {"prefix": "<i>", "suffix": "</i>"},
+                "origin": "auto"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(req.regions.len(), 1);
+        let region = &req.regions[0];
+        assert_eq!(region.id, "r1");
+        assert_eq!(region.slot, 2);
+        assert_eq!(region.language, "zh");
+        assert_eq!(region.detected_language.as_deref(), Some("zh"));
+        assert_eq!(region.alignment, SubtitleAlignment::An8);
+        assert_eq!(region.origin.as_deref(), Some("auto"));
+        let cfg = region.to_config();
+        assert_eq!(cfg.slot, 2);
+        assert_eq!(cfg.alignment, SubtitleAlignment::An8);
+        assert_eq!(cfg.wrap.prefix, "<i>");
+        assert_eq!(cfg.wrap.suffix, "</i>");
     }
 }

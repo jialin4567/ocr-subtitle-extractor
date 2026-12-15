@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { SlidersHorizontal } from "lucide-react";
+import { ScanSearch, SlidersHorizontal } from "lucide-react";
 
 import type { RoiDto, SubtitleAlignment, SubtitleWrap, VideoMetaDto } from "../../ipc/types";
 import { roiFromPixels, roiToPixels } from "../../lib/roi";
+import { Button } from "../ui/Button";
 import { Switch } from "../ui/Switch";
 import { AlignmentPicker } from "./AlignmentPicker";
 import { RoiPresets } from "./RoiPresets";
@@ -147,6 +148,10 @@ export interface RegionSettingsBarProps {
   secondaryWrap: SubtitleWrap;
   onPrimaryWrapChange: (value: SubtitleWrap) => void;
   onSecondaryWrapChange: (value: SubtitleWrap) => void;
+  /** 自动框选当前视频字幕区；未提供时不显示入口。 */
+  onAutoDetect?: () => void;
+  /** 自动框选进行中：按钮显示 loading 并禁用。 */
+  autoDetecting?: boolean;
 }
 
 /**
@@ -167,6 +172,8 @@ export function RegionSettingsBar({
   secondaryWrap,
   onPrimaryWrapChange,
   onSecondaryWrapChange,
+  onAutoDetect,
+  autoDetecting = false,
 }: RegionSettingsBarProps) {
   return (
     <section className={styles.bar} aria-label="区域设置">
@@ -175,6 +182,17 @@ export function RegionSettingsBar({
         区域设置
       </span>
       <RoiPresets roi={roi} onChange={onRoiChange} />
+      {onAutoDetect && (
+        <Button
+          size="sm"
+          variant="secondary"
+          loading={autoDetecting}
+          onClick={onAutoDetect}
+          icon={<ScanSearch size={12} aria-hidden="true" />}
+        >
+          自动框选
+        </Button>
+      )}
       <span className={styles.divider} aria-hidden="true" />
       <span className={styles.dimensions} title="当前视频分辨率">
         {video.width}×{video.height}

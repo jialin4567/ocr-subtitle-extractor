@@ -707,6 +707,7 @@ mod tests {
             secondary_alignment: ocr_core::types::SubtitleAlignment::An8,
             primary_wrap: ocr_core::types::SubtitleWrap::default(),
             secondary_wrap: ocr_core::types::SubtitleWrap::default(),
+            regions: Vec::new(),
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),

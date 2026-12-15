@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../ipc/commands", async (importOriginal) => {
@@ -10,6 +10,7 @@ vi.mock("../../ipc/commands", async (importOriginal) => {
   };
 });
 
+import { testConnection } from "../../ipc/commands";
 import type { ProviderProfileDto } from "../../ipc/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../store/useSettings";
 import { useToastStore } from "../../store/useToast";
@@ -277,5 +278,46 @@ describe("ApiSection 配置档与计价", () => {
     fireEvent.blur(textarea);
     expect(useSettings.getState().settings.profiles[1].api.extra_body).toBeUndefined();
     expect(useSettings.getState().settings.api.extra_body).toBeUndefined();
+  });
+
+  it("代理地址默认留空，输入后同步活跃配置档并透传给连通测试", async () => {
+    vi.mocked(testConnection).mockResolvedValue({
+      ok: true,
+      latency_ms: 500,
+      tokens: 12,
+      content_excerpt: "",
+    });
+    const p1 = profile({
+      id: "p1",
+      name: "档位",
+      api: {
+        ...DEFAULT_SETTINGS.api,
+        base_url: "https://p1.example/v1",
+        model: "model-p1",
+        api_key: "sk-p1",
+        proxy_url: "",
+      },
+    });
+    seed({ profiles: [p1], active_ocr_profile_id: "p1", api: p1.api });
+    render(<ApiSection />);
+
+    const proxy = screen.getByLabelText("代理地址") as HTMLInputElement;
+    expect(proxy).toHaveValue("");
+    expect(proxy).toHaveAttribute(
+      "placeholder",
+      "留空直连，支持 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891",
+    );
+
+    fireEvent.change(proxy, { target: { value: "socks5://127.0.0.1:7891" } });
+    expect(useSettings.getState().settings.api.proxy_url).toBe("socks5://127.0.0.1:7891");
+    expect(useSettings.getState().settings.profiles[0].api.proxy_url).toBe(
+      "socks5://127.0.0.1:7891",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "测试连通" }));
+    await waitFor(() => expect(testConnection).toHaveBeenCalledTimes(1));
+    const req = vi.mocked(testConnection).mock.calls[0][0];
+    expect(req.api.proxy_url).toBe("socks5://127.0.0.1:7891");
+    expect(req.proxy_url).toBe("socks5://127.0.0.1:7891");
   });
 });

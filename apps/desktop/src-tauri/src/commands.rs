@@ -276,17 +276,38 @@ pub async fn save_settings(
     Ok(settings)
 }
 
+/// 解析测试连接实际使用的代理：显式 `proxy_url`（含空串表示直连）优先，
+/// 缺省时仅使用请求内 `api.proxy_url`，绝不回退到已保存设置。
+fn resolve_smoke_proxy(req_proxy: Option<&str>, api_proxy: &str) -> Option<String> {
+    match req_proxy {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        None => {
+            let trimmed = api_proxy.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+    }
+}
+
 #[tauri::command]
-pub async fn test_connection(req: SmokeRequest) -> IpcResult<SmokeResultDto> {
-    req.api.validate()?;
-    let api_key = req.api.api_key.clone();
+pub async fn test_connection(
+    _state: State<'_, Arc<AppState>>,
+    req: SmokeRequest,
+) -> IpcResult<SmokeResultDto> {
+    let mut api_settings = req.api;
+    let proxy_url = resolve_smoke_proxy(req.proxy_url.as_deref(), &api_settings.proxy_url);
+    api_settings.proxy_url = proxy_url.unwrap_or_default();
+    api_settings.validate()?;
+    let api_key = api_settings.api_key.clone();
     let jpeg = match &req.preview_jpeg_base64 {
         Some(b64) if !b64.trim().is_empty() => base64::engine::general_purpose::STANDARD
             .decode(b64.trim())
             .map_err(|e| IpcError::new("media", format!("预览图解码失败：{e}")))?,
         _ => BUILTIN_SAMPLE_JPEG.to_vec(),
     };
-    let api = req.api.to_api_config();
+    let api = api_settings.to_api_config();
     let mode = req.mode;
     let result = tauri::async_runtime::spawn_blocking(move || {
         let client = VlmClient::new(api, RetryConfig::default(), StitchConfig::default())?;
@@ -348,6 +369,7 @@ pub async fn list_resumable_tasks(
             secondary_alignment: item.secondary_alignment,
             primary_wrap: item.primary_wrap.clone(),
             secondary_wrap: item.secondary_wrap.clone(),
+            regions: item.regions.clone(),
             pgs_subtitle_index: item.pgs_subtitle_index,
             run,
             export: ExportSettings::default(),
@@ -417,6 +439,7 @@ pub async fn start_task(
             secondary_alignment: req.secondary_alignment,
             primary_wrap: req.primary_wrap.clone(),
             secondary_wrap: req.secondary_wrap.clone(),
+            regions: req.regions.clone(),
             pgs_subtitle_index: req.pgs_subtitle_index,
             run: req.run.clone(),
             export: req.export.clone(),
@@ -861,6 +884,153 @@ fn apply_preview_wrap(
     (wrap.apply(&text), wrap.apply(&secondary_text))
 }
 
+/// 自动框选结果 DTO 组装（供命令与单测复用）。
+use ocr_core::auto_roi::AutoRoiResult;
+
+pub(crate) fn map_auto_roi_result(result: AutoRoiResult, elapsed_ms: u64) -> AutoDetectRoiResult {
+    const LOW_CONFIDENCE_SCORE: f32 = 0.45;
+
+    let low_confidence = result.bands.is_empty()
+        || result
+            .bands
+            .iter()
+            .any(|band| band.score < LOW_CONFIDENCE_SCORE);
+    let regions: Vec<SubtitleRegionDto> = result
+        .bands
+        .iter()
+        .enumerate()
+        .map(|(index, band)| {
+            let language = band
+                .detected_language
+                .clone()
+                .unwrap_or_else(|| "auto".into());
+            SubtitleRegionDto {
+                id: format!("auto-{}", index + 1),
+                slot: (index + 1).min(ocr_core::types::MAX_SUBTITLE_REGIONS) as u8,
+                roi: RoiDto::from(band.roi),
+                language,
+                detected_language: band.detected_language.clone(),
+                alignment: band.alignment_hint,
+                wrap: ocr_core::types::SubtitleWrap::default(),
+                origin: Some("auto".into()),
+            }
+        })
+        .collect();
+    let bands: Vec<AutoRoiBandDto> = result
+        .bands
+        .iter()
+        .map(|band| AutoRoiBandDto {
+            roi: RoiDto::from(band.roi),
+            score: band.score,
+            detected_language: band.detected_language.clone(),
+            alignment_hint: band.alignment_hint,
+            kind: "single".into(),
+            sub_rois: Vec::new(),
+            sample_count: band.sample_count,
+        })
+        .collect();
+    let hit_frames = result
+        .samples
+        .iter()
+        .filter(|sample| sample.boxes.iter().any(|b| b.band_index.is_some()))
+        .count();
+    let sampled_frames = result.samples.len();
+    let samples: Vec<AutoRoiSampleDto> = result
+        .samples
+        .into_iter()
+        .map(|sample| AutoRoiSampleDto {
+            time_ms: sample.time_ms,
+            boxes: sample
+                .boxes
+                .into_iter()
+                .map(|b| AutoRoiBoxDto {
+                    x: b.x,
+                    y: b.y,
+                    w: b.w,
+                    h: b.h,
+                    confidence: b.confidence,
+                    band_index: b.band_index,
+                })
+                .collect(),
+        })
+        .collect();
+    let fallback_hint = if result.bands.is_empty() {
+        Some("未检测到字幕区，请手动框选".into())
+    } else if low_confidence {
+        Some("检测置信度偏低，建议人工确认框选结果或手动微调".into())
+    } else {
+        None
+    };
+    AutoDetectRoiResult {
+        regions,
+        bands,
+        samples,
+        sampled_frames,
+        hit_frames,
+        low_confidence,
+        backend: result.backend,
+        elapsed_ms,
+        fallback_hint,
+    }
+}
+
+/// 自动框选：两阶段抽样整帧文本检测并聚类出字幕带/预填多框。
+#[tauri::command]
+pub async fn auto_detect_roi(
+    state: State<'_, Arc<AppState>>,
+    req: AutoDetectRoiRequest,
+) -> IpcResult<AutoDetectRoiResult> {
+    let started = std::time::Instant::now();
+    if !req.path.is_file() {
+        return Err(IpcError::new(
+            "config",
+            format!("视频不存在或不是文件：{}", req.path.display()),
+        ));
+    }
+    let settings = state.settings_snapshot();
+    let ffmpeg_path = req.ffmpeg_path.or_else(|| settings.ffmpeg_pathbuf());
+    let ffprobe_path = req.ffprobe_path.or_else(|| settings.ffprobe_pathbuf());
+    let mut opts = ocr_core::auto_roi::AutoRoiOptions::default();
+    if let Some(max_regions) = req.max_regions {
+        opts.max_regions = max_regions;
+    }
+    if let Some(initial_samples) = req.initial_samples {
+        opts.initial_samples = initial_samples;
+    }
+    if let Some(max_samples) = req.max_samples {
+        opts.max_samples = max_samples;
+    }
+    if let Some(trim_edge_ratio) = req.trim_edge_ratio {
+        if !trim_edge_ratio.is_finite() {
+            return Err(IpcError::new("config", "trim_edge_ratio 非法"));
+        }
+        opts.trim_edge_ratio = trim_edge_ratio.clamp(0.0, 0.45);
+    }
+    let path = req.path;
+
+    tauri::async_runtime::spawn_blocking(move || -> IpcResult<AutoDetectRoiResult> {
+        let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+        let detector = ocr_core::text_detector::TractTextDetector::global();
+        // 自动框选为一次性交互操作，当前不暴露单独取消命令。
+        let cancel = AtomicBool::new(false);
+        let result = ocr_core::auto_roi::auto_detect_video_rois(
+            &tools,
+            &path,
+            &opts,
+            detector,
+            |_done, _total| {},
+            &cancel,
+        )
+        .map_err(IpcError::from)?;
+        Ok(map_auto_roi_result(
+            result,
+            started.elapsed().as_millis() as u64,
+        ))
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("自动框选任务异常：{e}")))?
+}
+
 /// 单帧试识别：抽帧 + ROI 裁剪 + 1 行拼图请求，不写任务目录。
 #[tauri::command]
 pub async fn preview_ocr_frame(
@@ -986,6 +1156,25 @@ mod tests {
     }
 
     #[test]
+    fn smoke_proxy_resolution_respects_explicit_clear() {
+        let old = "http://127.0.0.1:7890";
+        // 显式空串明确表示直连，不回退到旧代理或 api.proxy_url。
+        assert_eq!(resolve_smoke_proxy(Some(""), old), None);
+        assert_eq!(resolve_smoke_proxy(Some("   "), old), None);
+        assert_eq!(
+            resolve_smoke_proxy(Some("  socks5://127.0.0.1:1080  "), old),
+            Some("socks5://127.0.0.1:1080".into())
+        );
+        // 缺省时仅使用请求内 api.proxy_url。
+        assert_eq!(
+            resolve_smoke_proxy(None, "  http://127.0.0.1:8888  "),
+            Some("http://127.0.0.1:8888".into())
+        );
+        assert_eq!(resolve_smoke_proxy(None, ""), None);
+        assert_eq!(resolve_smoke_proxy(None, "   "), None);
+    }
+
+    #[test]
     fn preview_text_mapping_handles_auto_mode() {
         // 双语：主语言/中文进主字幕，外语进副字幕。
         assert_eq!(
@@ -1067,6 +1256,7 @@ mod tests {
             secondary_alignment: ocr_core::types::SubtitleAlignment::An8,
             primary_wrap: ocr_core::types::SubtitleWrap::default(),
             secondary_wrap: ocr_core::types::SubtitleWrap::default(),
+            regions: Vec::new(),
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),
@@ -1219,5 +1409,63 @@ mod tests {
             let _ = std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755));
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_roi_result_maps_regions_and_hints() {
+        use ocr_core::auto_roi::{AutoRoiResult, AutoRoiSample, DetectedBand, DetectedSampleBox};
+        use ocr_core::types::{Roi, SubtitleAlignment};
+
+        let empty = map_auto_roi_result(
+            AutoRoiResult {
+                bands: Vec::new(),
+                samples: Vec::new(),
+                backend: "tract".into(),
+                elapsed_ms: 1,
+            },
+            12,
+        );
+        assert!(empty.regions.is_empty());
+        assert!(empty.low_confidence);
+        assert_eq!(
+            empty.fallback_hint.as_deref(),
+            Some("未检测到字幕区，请手动框选")
+        );
+        assert_eq!(empty.elapsed_ms, 12);
+
+        let result = AutoRoiResult {
+            bands: vec![DetectedBand {
+                roi: Roi::new(0.1, 0.8, 0.8, 0.1),
+                score: 0.8,
+                alignment_hint: SubtitleAlignment::An2,
+                detected_language: None,
+                sample_count: 3,
+            }],
+            samples: vec![AutoRoiSample {
+                time_ms: 1000,
+                boxes: vec![DetectedSampleBox {
+                    x: 0.1,
+                    y: 0.8,
+                    w: 0.8,
+                    h: 0.1,
+                    confidence: 0.9,
+                    band_index: Some(0),
+                }],
+            }],
+            backend: "tract".into(),
+            elapsed_ms: 2,
+        };
+        let out = map_auto_roi_result(result, 20);
+        assert_eq!(out.regions.len(), 1);
+        assert_eq!(out.regions[0].slot, 1);
+        assert_eq!(out.regions[0].language, "auto");
+        assert_eq!(out.regions[0].origin.as_deref(), Some("auto"));
+        assert_eq!(out.regions[0].alignment, SubtitleAlignment::An2);
+        assert_eq!(out.bands.len(), 1);
+        assert_eq!(out.bands[0].kind, "single");
+        assert_eq!(out.sampled_frames, 1);
+        assert_eq!(out.hit_frames, 1);
+        assert!(!out.low_confidence);
+        assert!(out.fallback_hint.is_none());
     }
 }

@@ -137,6 +137,7 @@ export function ApiSection() {
         api,
         mode,
         preview_jpeg_base64: preview?.jpeg_base64,
+        proxy_url: api.proxy_url,
       });
       if (smoke.ok) {
         const parsed = smoke.parsed_n !== undefined ? ` · ${smoke.parsed_n} 条解析` : "";
@@ -333,6 +334,22 @@ export function ApiSection() {
             icon={showKey ? <EyeOff size={14} /> : <Eye size={14} />}
           />
         </div>
+      </Field>
+
+      <Field
+        label="代理地址"
+        htmlFor="settings-proxy_url"
+        hint="支持 HTTP / HTTPS / SOCKS5 代理，用于访问 GPT、Gemini 等海外模型与 AI 审阅"
+      >
+        <input
+          id="settings-proxy_url"
+          data-settings-field="proxy_url"
+          value={api.proxy_url ?? ""}
+          placeholder="留空直连，支持 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891"
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => setApi({ proxy_url: event.target.value })}
+        />
       </Field>
 
       <Field

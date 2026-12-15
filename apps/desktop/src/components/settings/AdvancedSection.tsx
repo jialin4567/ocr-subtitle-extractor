@@ -5,6 +5,7 @@ import { toast } from "../../store/useToast";
 import { Button } from "../ui/Button";
 import { Field } from "../ui/Field";
 import { Segmented } from "../ui/Segmented";
+import { Switch } from "../ui/Switch";
 import styles from "./settings.module.css";
 
 export function AdvancedSection() {
@@ -47,6 +48,21 @@ export function AdvancedSection() {
             { value: "mad", label: "MAD" },
           ]}
           onChange={(dedup_mode) => setRun({ dedup_mode })}
+        />
+      </div>
+
+      <div className={styles.row}>
+        <span className={styles.rowLabel}>
+          本地模型辅助去重
+          <span className={styles.rowHint}>
+            {" "}
+            · 先用内置小模型过滤无字幕帧并在文字区局部去重，防止静止背景吞掉短字幕并节省 Token（快语速短剧建议 fps=3）
+          </span>
+        </span>
+        <Switch
+          label="本地模型辅助去重"
+          checked={run.text_det_dedup ?? true}
+          onChange={(text_det_dedup) => setRun({ text_det_dedup })}
         />
       </div>
 

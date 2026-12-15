@@ -489,6 +489,61 @@ pub struct RecognizeReport {
     pub batch_errors: Vec<(u32, String)>,
 }
 
+/// 脱敏代理 URL，安全用于日志、`Debug` 与错误提示。
+///
+/// 去除首尾空白；空串返回 `""`；无合法 `scheme://` 时返回
+/// `"<invalid-proxy-url>"`；authority 含 `userinfo@` 时替换为 `***@`，
+/// 绝不输出原始用户名和密码。
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "<invalid-proxy-url>".into();
+    };
+    let scheme_valid = !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !scheme_valid {
+        return "<invalid-proxy-url>".into();
+    }
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(auth_end);
+    let redacted_authority = match authority.rsplit_once('@') {
+        Some((_, host)) if !host.is_empty() => format!("***@{host}"),
+        Some(_) => "***@".to_string(),
+        None => authority.to_string(),
+    };
+    format!("{scheme}://{redacted_authority}{tail}")
+}
+
+/// 构造带超时与可选代理的 HTTP 客户端，供 VLM 请求及桌面端连接测试复用。
+///
+/// `proxy_url` 为 `None`、空串或纯空白时保持默认直连行为；非空时仅允许
+/// `http://`、`https://`、`socks5://`、`socks5h://`（大小写不敏感）。
+pub fn build_http_client(timeout_secs: u64, proxy_url: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs.max(1)));
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = proxy.to_ascii_lowercase();
+        let supported = ["http://", "https://", "socks5://", "socks5h://"]
+            .iter()
+            .any(|scheme| lower.starts_with(scheme));
+        if !supported {
+            return Err(OcrError::Config(
+                "不支持的代理协议，仅支持 http://、https://、socks5://、socks5h://".into(),
+            ));
+        }
+        let proxy = reqwest::Proxy::all(proxy)
+            .map_err(|_| OcrError::Config("代理地址格式无效（请检查协议、主机与端口）".into()))?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|_| OcrError::Api("构造 HTTP 客户端失败（请检查超时与代理配置）".into()))
+}
+
 /// OpenAI 兼容视觉客户端：`recognize_all` 内部用信号量控制并发（默认 4）。
 #[derive(Clone)]
 pub struct VlmClient {
@@ -510,10 +565,7 @@ impl VlmClient {
     pub fn new(api: ApiConfig, retry: RetryConfig, stitch_cfg: StitchConfig) -> Result<Self> {
         api.validate()?;
         let rate_limiter = RpmLimiter::new(api.rpm);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(api.timeout_secs.max(1)))
-            .build()
-            .map_err(|e| OcrError::Api(format!("构造 HTTP 客户端失败：{e}")))?;
+        let http = build_http_client(api.timeout_secs, api.proxy_url.as_deref())?;
         let json_object = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(api.json_object));
         let suppress_thinking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         Ok(Self {
@@ -2365,5 +2417,90 @@ mod tests {
         }
         assert_eq!(server.hits.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_http_client_accepts_supported_proxy_schemes_and_direct() {
+        for proxy in [None, Some(""), Some("   ")] {
+            assert!(
+                build_http_client(15, proxy).is_ok(),
+                "直连应可构建：{proxy:?}"
+            );
+        }
+        for proxy in [
+            "http://127.0.0.1:7890",
+            "https://127.0.0.1:7890",
+            "socks5://127.0.0.1:7891",
+            "socks5h://127.0.0.1:7891",
+            "HTTP://127.0.0.1:7890",
+            "SOCKS5H://127.0.0.1:7891",
+            "  socks5://127.0.0.1:7891  ",
+        ] {
+            assert!(
+                build_http_client(15, Some(proxy)).is_ok(),
+                "受支持代理应可构建：{proxy}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_http_client_rejects_unsupported_proxy_schemes() {
+        for proxy in [
+            "ftp://127.0.0.1:21",
+            "127.0.0.1:7890",
+            "socks4://127.0.0.1:1080",
+        ] {
+            let err = build_http_client(15, Some(proxy)).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("代理") && msg.contains("协议"),
+                "非法代理应返回明确中文错误（{proxy}）：{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_proxy_url_strips_credentials() {
+        assert_eq!(redact_proxy_url(""), "");
+        assert_eq!(redact_proxy_url("   "), "");
+        assert_eq!(redact_proxy_url("127.0.0.1:7890"), "<invalid-proxy-url>");
+        assert_eq!(redact_proxy_url("://bad"), "<invalid-proxy-url>");
+        assert_eq!(
+            redact_proxy_url("http://alice:supersecret@127.0.0.1:7890"),
+            "http://***@127.0.0.1:7890"
+        );
+        assert_eq!(
+            redact_proxy_url("  socks5://alice:supersecret@127.0.0.1:1080  "),
+            "socks5://***@127.0.0.1:1080"
+        );
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+        for raw in [
+            "http://alice:supersecret@127.0.0.1:7890",
+            "socks4://alice:supersecret@127.0.0.1:1080",
+            "http://alice:supersecret@127.0.0.1:badport",
+        ] {
+            let redacted = redact_proxy_url(raw);
+            assert!(!redacted.contains("alice"), "{redacted}");
+            assert!(!redacted.contains("supersecret"), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn proxy_errors_never_leak_credentials() {
+        for proxy in [
+            "socks4://alice:supersecret@127.0.0.1:1080",
+            "ftp://alice:supersecret@127.0.0.1:21",
+            "http://alice:supersecret@127.0.0.1:badport",
+            "alice:supersecret@127.0.0.1:7890",
+        ] {
+            let err = build_http_client(15, Some(proxy))
+                .expect_err(&format!("应拒绝非法代理：{proxy}"))
+                .to_string();
+            assert!(!err.contains("alice"), "错误不得泄漏用户名：{err}");
+            assert!(!err.contains("supersecret"), "错误不得泄漏密码：{err}");
+        }
     }
 }

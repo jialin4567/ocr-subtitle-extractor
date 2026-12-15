@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ocr_core::config::ApiConfig;
-use ocr_core::vlm::{build_text_chat_request, thinking_related_rejection, RpmLimiter};
+use ocr_core::vlm::{
+    build_http_client, build_text_chat_request, thinking_related_rejection, RpmLimiter,
+};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 
@@ -607,10 +609,7 @@ async fn run_review_core<F>(
 ) where
     F: Fn(&ReviewProgressPayload),
 {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(api.timeout_secs.max(1)))
-        .build()
-    {
+    let client = match build_http_client(api.timeout_secs, api.proxy_url.as_deref()) {
         Ok(client) => client,
         Err(err) => {
             if let Some(batch_index) = selected.first().copied() {

@@ -135,9 +135,13 @@ fn run_cfg(api: ApiConfig, video: Option<PathBuf>, task_dir: PathBuf) -> RunConf
         secondary_alignment: ocr_core::types::SubtitleAlignment::An8,
         primary_wrap: ocr_core::types::SubtitleWrap::default(),
         secondary_wrap: ocr_core::types::SubtitleWrap::default(),
+        regions: Vec::new(),
         mode: OcrMode::Bilingual,
         target_language: None,
         fps: SAMPLE_FPS,
+        // 本夹具合成的是黑底白色竖条几何图案而非真实字幕文字，文本检测器会全部判空，
+        // 无法覆盖像素去重链路；此处显式关闭，专测原像素去重与关键帧语义。
+        text_det_dedup: false,
         dedup_mode: DedupMode::Iou,
         dedup_iou_threshold: None,
         dedup_mad_threshold: None,
@@ -149,6 +153,7 @@ fn run_cfg(api: ApiConfig, video: Option<PathBuf>, task_dir: PathBuf) -> RunConf
         resume_dir: None,
         task_dir: Some(task_dir),
         api,
+        proxy_url: None,
         ffmpeg_path: None,
         ffprobe_path: None,
         pgs_subtitle_index: None,

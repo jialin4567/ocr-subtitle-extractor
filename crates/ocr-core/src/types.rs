@@ -423,7 +423,89 @@ impl SubtitleWrap {
     }
 }
 
-/// SRT 文件编码。
+// ---------------------------------------------------------------------------
+// 多字幕区域（最多 6 个）
+// ---------------------------------------------------------------------------
+
+/// 多字幕框上限。旧单/双框完全兼容，多框仅在此基础上扩展。
+pub const MAX_SUBTITLE_REGIONS: usize = 6;
+
+fn default_region_slot() -> u8 {
+    1
+}
+
+/// 单个字幕区域配置：位置 + 可选识别模式 + 对齐标签 + 首尾包装。
+///
+/// 旧单框/双框字段（`roi` / `secondary_roi` 等）仍保留；当 `regions` 为空时，
+/// 由 [`crate::types::Manifest::effective_regions`] /
+/// [`crate::config::RunConfig::effective_regions`] 自动回退成 1~2 个区域，
+/// 保证既有 CLI 参数、旧 `manifest.json` 与测试行为不变。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleRegionConfig {
+    /// 1-based 槽位序号；仅用于展示与稳定排序。
+    #[serde(default = "default_region_slot")]
+    pub slot: u8,
+    pub roi: Roi,
+    /// `None` 时继承任务级 `mode`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<OcrMode>,
+    #[serde(default)]
+    pub alignment: SubtitleAlignment,
+    #[serde(default)]
+    pub wrap: SubtitleWrap,
+}
+
+impl SubtitleRegionConfig {
+    pub fn new(slot: u8, roi: Roi, alignment: SubtitleAlignment) -> Self {
+        Self {
+            slot,
+            roi,
+            mode: None,
+            alignment,
+            wrap: SubtitleWrap::default(),
+        }
+    }
+
+    /// 区域自己的模式优先，缺省回退到任务级模式。
+    pub fn effective_mode(&self, fallback: OcrMode) -> OcrMode {
+        self.mode.unwrap_or(fallback)
+    }
+}
+
+/// 由旧单/双框字段构造区域列表（1~2 个）。
+fn legacy_regions(
+    primary: Option<Roi>,
+    primary_alignment: SubtitleAlignment,
+    primary_wrap: &SubtitleWrap,
+    secondary: Option<Roi>,
+    secondary_alignment: SubtitleAlignment,
+    secondary_wrap: &SubtitleWrap,
+    mode: OcrMode,
+) -> Vec<SubtitleRegionConfig> {
+    let mut out = Vec::with_capacity(2);
+    if let Some(roi) = primary {
+        out.push(SubtitleRegionConfig {
+            slot: 1,
+            roi,
+            mode: Some(mode),
+            alignment: primary_alignment,
+            wrap: primary_wrap.clone(),
+        });
+    }
+    if let Some(roi) = secondary {
+        out.push(SubtitleRegionConfig {
+            slot: (out.len() + 1) as u8,
+            roi,
+            mode: Some(mode),
+            alignment: secondary_alignment,
+            wrap: secondary_wrap.clone(),
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SRT 文件编码。
 ///
 /// 序列化固定为 `utf8` / `utf8bom`，反序列化额外兼容 `utf8_bom` / `utf-8-bom`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,6 +588,9 @@ pub struct Manifest {
     /// 副框区字幕首尾包装；旧清单缺省为空包装。
     #[serde(default)]
     pub secondary_wrap: SubtitleWrap,
+    /// 多字幕框（最多 6 个）；旧清单缺省为空，回退到 `roi` + `secondary_roi`。
+    #[serde(default)]
+    pub regions: Vec<SubtitleRegionConfig>,
     pub mode: OcrMode,
     /// 仅 `en` 单语模式生效的目标语言；旧清单缺省为 `None`（仅外文自动）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -548,6 +633,7 @@ impl Manifest {
             secondary_alignment: SubtitleAlignment::An8,
             primary_wrap: SubtitleWrap::default(),
             secondary_wrap: SubtitleWrap::default(),
+            regions: Vec::new(),
             mode,
             target_language: None,
             fps,
@@ -591,6 +677,35 @@ impl Manifest {
         self.primary_wrap = primary_wrap;
         self.secondary_wrap = secondary_wrap;
         self
+    }
+
+    /// 写入多字幕框配置（构建器链式调用，最多 [`MAX_SUBTITLE_REGIONS`] 个）。
+    pub fn with_regions(mut self, regions: Vec<SubtitleRegionConfig>) -> Self {
+        self.regions = regions.into_iter().take(MAX_SUBTITLE_REGIONS).collect();
+        self
+    }
+
+    /// 实际生效的区域列表：
+    /// - `regions` 非空时直接使用（最多 6 个）；
+    /// - 为空时由旧字段 `roi` + `secondary_roi` 构造 1~2 个，保证旧清单 100% 兼容。
+    pub fn effective_regions(&self) -> Vec<SubtitleRegionConfig> {
+        if !self.regions.is_empty() {
+            return self
+                .regions
+                .iter()
+                .take(MAX_SUBTITLE_REGIONS)
+                .cloned()
+                .collect();
+        }
+        legacy_regions(
+            Some(self.roi),
+            self.primary_alignment,
+            &self.primary_wrap,
+            self.secondary_roi,
+            self.secondary_alignment,
+            &self.secondary_wrap,
+            self.mode,
+        )
     }
 }
 

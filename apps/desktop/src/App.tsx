@@ -17,7 +17,7 @@ import { VideoInfoBar } from "./components/preview/VideoInfoBar";
 import { SettingsDrawer } from "./components/settings/SettingsDrawer";
 import { ToastViewport } from "./components/ui/Toast";
 import { useHotkeys } from "./hooks/useHotkeys";
-import { isTauriRuntime } from "./ipc/commands";
+import { autoDetectRoi, isTauriRuntime } from "./ipc/commands";
 import { subscribeTaskEvents } from "./ipc/events";
 import type { Appearance, SubtitleCueDto, TaskDto, TaskStatus } from "./ipc/types";
 import {
@@ -25,6 +25,7 @@ import {
   formatMoney,
   resolvePricing,
 } from "./lib/cost";
+import { findActiveCues } from "./lib/comparison";
 import { cueSeekTargetMs, stripAssTags } from "./lib/proof";
 import { hasRoi } from "./lib/roi";
 import { baseFileName, saveProofWithGuard } from "./lib/proofSave";
@@ -91,6 +92,7 @@ export default function App() {
   const previewError = useProject((s) => s.previewError);
   const importing = useProject((s) => s.importing);
   const roi = useProject((s) => s.roi);
+  const regions = useProject((s) => s.regions);
   const dualRoi = useProject((s) => s.dualRoi);
   const secondaryRoi = useProject((s) => s.secondaryRoi);
   const primaryAlignment = useProject((s) => s.primaryAlignment);
@@ -121,6 +123,7 @@ export default function App() {
   const loadLogs = useLog((s) => s.load);
 
   const [view, setView] = useState<WorkbenchView>("extract");
+  const [autoDetecting, setAutoDetecting] = useState(false);
   const [rightTab, setRightTab] = useState<QueuePanelTab>("queue");
   const openProofFile = useProof((s) => s.openFile);
   const proofFilePath = useProof((s) => s.filePath);
@@ -422,17 +425,19 @@ export default function App() {
         } 行、${dualRoi ? "双框区（两套识别）" : "单框区"}与当前单价估算（${priceSummary}），实际以任务统计为准`
       : undefined;
 
-  // 画面字幕对照：优先选中行，未选中时取当前播放头命中的字幕条。
-  const comparisonCue = useMemo(() => {
-    if (proofCues.length === 0) return undefined;
+  // 画面字幕对照：当前播放头命中的全部字幕（可多条）；选中行优先，允许同屏并行。
+  const comparisonCues = useMemo(() => {
+    if (proofCues.length === 0) return [] as SubtitleCueDto[];
+    const active = findActiveCues(proofCues, timeMs);
     if (proofViewerIndex !== undefined) {
       const selected = proofCues.find((cue) => cue.index === proofViewerIndex);
-      if (selected) return selected;
+      if (selected && !active.some((cue) => cue.index === selected.index)) {
+        active.unshift(selected);
+      }
     }
-    return proofCues.find(
-      (cue) => timeMs >= cue.start_ms && timeMs <= cue.end_ms,
-    );
+    return active;
   }, [proofCues, proofViewerIndex, timeMs]);
+  const comparisonCue = comparisonCues[0];
   // 画面字幕对照：只要当前预览视频已有对应字幕即可叠加。
   // 优先使用字幕文档记录的绑定视频；旧文档/先导入字幕后导入视频时，
   // 再按任务关系推断：能匹配当前视频的任务即可用，完全不属于任何任务的
@@ -451,6 +456,33 @@ export default function App() {
   }, [proofCues.length, proofVideoPath, video, proofFilePath, queueTasks]);
   const comparisonText =
     comparisonAvailable && comparisonCue ? stripAssTags(comparisonCue.text) : "";
+
+  const handleAutoDetect = useCallback(async () => {
+    if (!video || autoDetecting) return;
+    setAutoDetecting(true);
+    try {
+      const result = await autoDetectRoi({ path: video.path });
+      const current = useProject.getState();
+      if (current.video?.path === video.path && result.regions.length > 0) {
+        current.replaceRegions(result.regions);
+        const first = useProject.getState().regions[0];
+        if (first) current.selectRegion(first.id);
+      }
+      if (result.fallback_hint || result.regions.length === 0) {
+        toast.info("自动框选未完成", result.fallback_hint ?? "未检测到字幕区，请手动框选");
+      } else {
+        toast.success(`自动框选完成：${result.regions.length} 个字幕框`);
+      }
+    } catch (err) {
+      const e = err as { message?: string; hint?: string };
+      const detail = e?.hint
+        ? `${e.message ?? "自动框选失败"}（${e.hint}）`
+        : String(e?.message ?? err);
+      toast.error("自动框选失败", detail);
+    } finally {
+      setAutoDetecting(false);
+    }
+  }, [autoDetecting, video]);
 
   const start = useCallback(async () => {
     if (!ffmpegReady || videos.length === 0 || (roiNeeded && !roiReady)) {
@@ -495,6 +527,7 @@ export default function App() {
           primaryWrap,
           secondaryWrap: dualRoi ? secondaryWrap : undefined,
           secondaryRoi: dualRoi ? secondaryRoi : undefined,
+          regions: pgsIndex === undefined ? regions : undefined,
         },
       );
       if (useQueue.getState().error) {
@@ -512,6 +545,7 @@ export default function App() {
     pgsTracks,
     primaryAlignment,
     primaryWrap,
+    regions,
     roi,
     roiNeeded,
     roiReady,
@@ -734,6 +768,8 @@ export default function App() {
                       secondaryWrap={secondaryWrap}
                       onPrimaryWrapChange={setPrimaryWrap}
                       onSecondaryWrapChange={setSecondaryWrap}
+                      onAutoDetect={() => void handleAutoDetect()}
+                      autoDetecting={autoDetecting}
                     />
                   )}
                   <PreviewCanvas
@@ -750,6 +786,10 @@ export default function App() {
                     comparisonText={comparisonText}
                     comparisonVisible={comparisonAvailable && comparisonEnabled}
                     comparisonFontSize={previewComparisonFontSize}
+                    activeCues={
+                      comparisonAvailable && comparisonEnabled ? comparisonCues : undefined
+                    }
+                    regions={regions}
                     onRetry={() => void retryPreview()}
                   />
                   <div className={styles.controls}>

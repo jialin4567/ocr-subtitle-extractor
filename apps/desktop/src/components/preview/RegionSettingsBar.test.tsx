@@ -232,4 +232,34 @@ describe("区域设置栏", () => {
       screen.getByRole("button", { name: "主语首尾包装：<…>" }),
     ).toBeInTheDocument();
   });
+
+  it("提供自动框选入口并在检测中显示 loading 禁用态", () => {
+    const onAutoDetect = vi.fn();
+    const { rerender } = renderBar({ onAutoDetect, autoDetecting: false });
+    const button = screen.getByRole("button", { name: "自动框选" });
+    expect(button).toBeEnabled();
+    fireEvent.click(button);
+    expect(onAutoDetect).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <RegionSettingsBar
+        video={video}
+        roi={ROI}
+        onRoiChange={vi.fn()}
+        dualRoi={false}
+        onDualRoiChange={vi.fn()}
+        primaryAlignment="an2"
+        secondaryAlignment="an8"
+        onPrimaryAlignmentChange={vi.fn()}
+        onSecondaryAlignmentChange={vi.fn()}
+        primaryWrap={{ prefix: "", suffix: "" }}
+        secondaryWrap={{ prefix: "", suffix: "" }}
+        onPrimaryWrapChange={vi.fn()}
+        onSecondaryWrapChange={vi.fn()}
+        onAutoDetect={onAutoDetect}
+        autoDetecting
+      />,
+    );
+    expect(screen.getByRole("button", { name: "自动框选" })).toBeDisabled();
+  });
 });

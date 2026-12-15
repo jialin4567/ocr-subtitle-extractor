@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AspectRequest,
   AspectWarningDto,
+  AutoDetectRoiRequest,
+  AutoDetectRoiResponse,
   CacheDirInfoDto,
   ClearCacheResultDto,
   DetectFfmpegRequest,
@@ -144,6 +146,10 @@ export const clearCompletedCache = () =>
 
 export const previewOcrFrame = (req: PreviewOcrFrameRequest) =>
   call<PreviewOcrResultDto>("preview_ocr_frame", { req });
+
+/** 自动框选：两阶段抽样整帧文本检测并聚类出字幕带/预填多框。 */
+export const autoDetectRoi = (req: AutoDetectRoiRequest) =>
+  call<AutoDetectRoiResponse>("auto_detect_roi", { req });
 
 // ---------------------------------------------------------------------------
 // 字幕校对工作台（Milestone 3B-1 后端命令）

@@ -96,9 +96,11 @@ fn cmd_run(
             args.secondary_prefix,
             args.secondary_suffix,
         ),
+        regions: Vec::new(),
         mode: args.mode,
         target_language: args.target_language,
         fps: args.fps,
+        text_det_dedup: !args.no_text_det_dedup,
         dedup_mode: args.dedup_mode,
         dedup_iou_threshold: None,
         dedup_mad_threshold: None,
@@ -110,6 +112,12 @@ fn cmd_run(
         resume_dir: args.resume,
         task_dir: args.task_dir,
         api: merge_api(&args.api)?,
+        proxy_url: args
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         ffmpeg_path,
         ffprobe_path,
         pgs_subtitle_index: args.pgs_track,

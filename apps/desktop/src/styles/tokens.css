@@ -133,3 +133,36 @@
     --drawer-w: 100vw;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   多字幕框：固定槽位 6 色高对比调色板（浅色/深色共用，画布恒为深色底）。
+   画布边框、角标、列表色块与字幕对照条左侧色条统一复用。
+   --------------------------------------------------------------------------- */
+:root {
+  --region-1: #0a84ff;
+  --region-1-weak: rgba(10, 132, 255, 0.14);
+  --region-1-on: #ffffff;
+  --region-2: #ff9f0a;
+  --region-2-weak: rgba(255, 159, 10, 0.16);
+  --region-2-on: #1d1d1f;
+  --region-3: #30d158;
+  --region-3-weak: rgba(48, 209, 88, 0.16);
+  --region-3-on: #1d1d1f;
+  --region-4: #bf5af2;
+  --region-4-weak: rgba(191, 90, 242, 0.16);
+  --region-4-on: #ffffff;
+  --region-5: #ff453a;
+  --region-5-weak: rgba(255, 69, 58, 0.16);
+  --region-5-on: #ffffff;
+  --region-6: #64d2ff;
+  --region-6-weak: rgba(100, 210, 255, 0.18);
+  --region-6-on: #1d1d1f;
+  /* 列表行与画布描边 */
+  --region-row-h: 32px;
+  --region-stroke: 1.5px;
+  --region-stroke-active: 2px;
+  /* 字幕对照条：与框体间距、同组堆叠间距、左侧色条宽度 */
+  --cmp-gap: 6px;
+  --cmp-stack-gap: 4px;
+  --cmp-bar-w: 3px;
+}

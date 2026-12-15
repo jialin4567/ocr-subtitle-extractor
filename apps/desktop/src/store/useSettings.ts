@@ -25,6 +25,7 @@ export const DEFAULT_SETTINGS: Settings = {
     timeout_secs: 120,
     json_object: true,
     disable_thinking: true,
+    proxy_url: "",
   },
   run: {
     fps: 2,
@@ -35,6 +36,7 @@ export const DEFAULT_SETTINGS: Settings = {
     batch_size: 12,
     mode: "auto",
     target_language: undefined,
+    text_det_dedup: true,
   },
   export: {
     mode: "bilingual",

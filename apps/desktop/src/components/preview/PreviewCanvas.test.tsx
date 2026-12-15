@@ -2,6 +2,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PreviewFrameDto, VideoMetaDto } from "../../ipc/types";
+import { createRegion } from "../../lib/regions";
 import { PreviewCanvas } from "./PreviewCanvas";
 
 const preview: PreviewFrameDto = {
@@ -214,5 +215,142 @@ describe("PreviewCanvas 双框区", () => {
     expect(screen.getByRole("note", { name: "字幕对照" })).toHaveStyle({
       fontSize: "40px",
     });
+  });
+});
+
+describe("PreviewCanvas 按框体就近字幕对照", () => {
+  beforeEach(() => {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+  });
+
+  afterEach(cleanup);
+
+  const regions = [
+    createRegion({ slot: 1, roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.1 }, alignment: "an2" }),
+    createRegion({ slot: 2, roi: { x: 0.1, y: 0.04, w: 0.8, h: 0.1 }, alignment: "an8" }),
+  ];
+  const cues = [
+    { index: 1, start_ms: 0, end_ms: 1_000, text: "{\\an2}底部对白" },
+    { index: 2, start_ms: 0, end_ms: 1_000, text: "{\\an8}顶部标题" },
+  ];
+
+  it("双框同一时间点的字幕按各自框体同时展示，且不再走底部兜底", () => {
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        comparisonText="兜底文本"
+        comparisonVisible
+        activeCues={cues}
+        regions={regions}
+        onRetry={() => {}}
+      />,
+    );
+
+    const top = screen.getByRole("note", { name: "框2 字幕对照" });
+    const bottom = screen.getByRole("note", { name: "框1 字幕对照" });
+    expect(top).toHaveTextContent("顶部标题");
+    expect(bottom).toHaveTextContent("底部对白");
+    // 贴在各自框体旁：顶部框的对照条在上方，底部框的在下方。
+    expect(parseFloat(top.style.top)).toBeLessThan(parseFloat(bottom.style.top));
+    expect(screen.queryByRole("note", { name: "字幕对照" })).not.toBeInTheDocument();
+  });
+
+  it("只有一条命中字幕时仍然只渲染一条对照条", () => {
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        comparisonVisible
+        activeCues={[cues[0]]}
+        regions={regions}
+        onRetry={() => {}}
+      />,
+    );
+
+    const overlay = screen.getByRole("note", { name: "框1 字幕对照" });
+    expect(overlay).toHaveTextContent("底部对白");
+  });
+
+  it("没有框时退回底部居中的兜底对照", () => {
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        comparisonText="仅导入视频与 SRT 的兜底"
+        comparisonVisible
+        activeCues={cues}
+        regions={[]}
+        onRetry={() => {}}
+      />,
+    );
+
+    expect(screen.getByRole("note", { name: "字幕对照" })).toHaveTextContent(
+      "仅导入视频与 SRT 的兜底",
+    );
+  });
+
+  it("每条对照条都跟随 comparisonFontSize 字号", () => {
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        comparisonVisible
+        comparisonFontSize={28}
+        activeCues={cues}
+        regions={regions}
+        onRetry={() => {}}
+      />,
+    );
+
+    expect(screen.getByRole("note", { name: "框1 字幕对照" })).toHaveStyle({
+      fontSize: "28px",
+    });
+    expect(screen.getByRole("note", { name: "框2 字幕对照" })).toHaveStyle({
+      fontSize: "28px",
+    });
+  });
+
+  it("贴近画布底边的框，对照条自动翻到框体正上方", () => {
+    const bottomRegion = [
+      createRegion({ slot: 1, roi: { x: 0.1, y: 0.9, w: 0.8, h: 0.08 }, alignment: "an2" }),
+    ];
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={bottomRegion[0].roi}
+        onRoiChange={() => {}}
+        comparisonVisible
+        activeCues={[{ index: 1, start_ms: 0, end_ms: 1_000, text: "贴底字幕" }]}
+        regions={bottomRegion}
+        onRetry={() => {}}
+      />,
+    );
+
+    const overlay = screen.getByRole("note", { name: "框1 字幕对照" });
+    // 框在画面底部（y = 0.9），对照条必须落在框上方（百分比 < 90）。
+    expect(overlay).toHaveAttribute("data-side", "above");
+    expect(parseFloat(overlay.style.top)).toBeLessThan(90);
   });
 });

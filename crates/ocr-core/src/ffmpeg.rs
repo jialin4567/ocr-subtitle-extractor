@@ -623,6 +623,58 @@ pub fn extract_preview_jpeg(
     Ok(bytes)
 }
 
+/// 按时间点抽取一整帧并输出 `rgb24` 裸数据（宽高须与 `probe_video` 一致）。
+///
+/// 供自动框选抽样器使用：与预览一致采用输入式 seek + `format=rgb24`，
+/// 规避 10-bit HDR 片源色彩异常；失败或数据不足时返回媒体错误。
+pub fn extract_frame_rgb24(
+    tools: &FfmpegTools,
+    input: &Path,
+    at_ms: u64,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return Err(OcrError::Media("抽取整帧失败：视频分辨率非法".into()));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| OcrError::Media("抽取整帧失败：帧尺寸溢出".into()))?;
+    let output = tools
+        .command(&tools.ffmpeg)
+        .args(["-nostdin", "-loglevel", "error"])
+        .arg("-ss")
+        .arg(format!("{:.3}", at_ms as f64 / 1000.0))
+        .arg("-i")
+        .arg(input)
+        .args([
+            "-an",
+            "-sn",
+            "-frames:v",
+            "1",
+            "-vf",
+            "format=rgb24",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
+        .output()
+        .map_err(|e| OcrError::Media(format!("启动 ffmpeg 抽帧失败：{e}")))?;
+
+    let mut bytes = output.stdout;
+    if !output.status.success() || bytes.len() < expected {
+        return Err(OcrError::Media(format!(
+            "按时间点 {at_ms}ms 抽取整帧失败：{}",
+            tail(&String::from_utf8_lossy(&output.stderr), 400)
+        )));
+    }
+    bytes.truncate(expected);
+    Ok(bytes)
+}
+
 // ---------------------------------------------------------------------------
 // 抽帧管道
 // ---------------------------------------------------------------------------

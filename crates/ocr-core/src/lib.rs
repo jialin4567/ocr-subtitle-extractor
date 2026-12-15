@@ -25,6 +25,9 @@ pub mod store;
 pub mod types;
 pub mod vlm;
 
+pub mod auto_roi;
+pub mod text_detector;
+
 pub use types::SubtitleWrap;
 
 pub const APP_NAME: &str = "ocr-hardsub";

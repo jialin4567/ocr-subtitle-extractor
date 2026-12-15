@@ -14,6 +14,7 @@ import type {
   TaskStatus,
 } from "../ipc/types";
 import { isEndedTask } from "../lib/queue";
+import type { SubtitleRegion } from "../lib/regions";
 import { normalizeSubtitleWrap } from "../lib/subtitleWrap";
 import { useSettings } from "./useSettings";
 
@@ -35,6 +36,8 @@ export interface StartTaskOptions {
   primaryWrap?: SubtitleWrap;
   /** 副框区字幕首尾包装；缺省无包装。 */
   secondaryWrap?: SubtitleWrap;
+  /** 当前多字幕框配置；为空时后端回退 roi / secondary_roi。 */
+  regions?: SubtitleRegion[];
 }
 
 interface QueueState {
@@ -120,6 +123,9 @@ export const useQueue = create<QueueState>((set, get) => ({
         // PGS 直出不做 ROI 裁切，副框区一律不传。
         ...(pgsIndex === undefined && options?.secondaryRoi
           ? { secondary_roi: options.secondaryRoi }
+          : {}),
+        ...(options?.regions && options.regions.length > 0
+          ? { regions: options.regions }
           : {}),
         ...(pgsIndex !== undefined ? { pgs_subtitle_index: pgsIndex } : {}),
       });

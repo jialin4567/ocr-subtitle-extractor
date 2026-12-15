@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{OcrError, Result};
 use crate::types::{
-    DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleWrap,
+    DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleRegionConfig,
+    SubtitleWrap, MAX_SUBTITLE_REGIONS,
 };
+use crate::vlm::redact_proxy_url;
 
 /// OpenAI 兼容接口配置。
 ///
@@ -30,6 +32,9 @@ pub struct ApiConfig {
     /// 每分钟最大请求数；`None` 或 `Some(0)` 表示不限速。
     #[serde(default)]
     pub rpm: Option<u32>,
+    /// 可选 HTTP/HTTPS/SOCKS5 代理地址；`None` 或空串表示直连。
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 impl std::fmt::Debug for ApiConfig {
@@ -51,6 +56,10 @@ impl std::fmt::Debug for ApiConfig {
                     .unwrap_or_default(),
             )
             .field("rpm", &self.rpm)
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_proxy_url),
+            )
             .finish()
     }
 }
@@ -67,6 +76,7 @@ impl Default for ApiConfig {
             disable_thinking: true,
             extra_body: None,
             rpm: None,
+            proxy_url: None,
         }
     }
 }
@@ -154,7 +164,7 @@ fn env_nonempty(keys: &[&str]) -> Option<String> {
 }
 
 /// 一次任务的全部解析后配置（CLI 最终产物；阶段 2 由 Tauri command 构造同结构）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RunConfig {
     pub input: Option<PathBuf>,
     pub roi: Option<Roi>,
@@ -173,12 +183,18 @@ pub struct RunConfig {
     /// 副框区字幕首尾包装。
     #[serde(default)]
     pub secondary_wrap: SubtitleWrap,
+    /// 多字幕框（最多 6 个）；为空时自动回退到 `roi` + `secondary_roi`。
+    #[serde(default)]
+    pub regions: Vec<SubtitleRegionConfig>,
     pub mode: OcrMode,
     /// 仅 `en` 单语模式生效的目标语言（如 `"韩语"` / `"日语"` / `"英语"`）。
     /// `None` 或空串表示“仅外文（自动）”。
     #[serde(default)]
     pub target_language: Option<String>,
     pub fps: f32,
+    /// 是否使用文本检测器驱动抽帧去重（默认开启）。
+    #[serde(default = "default_true")]
+    pub text_det_dedup: bool,
     pub dedup_mode: DedupMode,
     /// 覆盖去重阈值（None 使用引擎默认：IoU 0.80 / MAD 0.02）。
     pub dedup_iou_threshold: Option<f32>,
@@ -192,6 +208,9 @@ pub struct RunConfig {
     /// 显式任务目录（新跑时使用；默认 `./tasks/<视频名>-<时间戳>`）。
     pub task_dir: Option<PathBuf>,
     pub api: ApiConfig,
+    /// 可选 HTTP/HTTPS/SOCKS5 代理地址；`None` 或空串表示直连。
+    #[serde(default)]
+    pub proxy_url: Option<String>,
     /// 显式指定的 ffmpeg / ffprobe（None 时自动探测）。
     pub ffmpeg_path: Option<PathBuf>,
     pub ffprobe_path: Option<PathBuf>,
@@ -201,8 +220,50 @@ pub struct RunConfig {
     pub dry_run: bool,
 }
 
+impl std::fmt::Debug for RunConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunConfig")
+            .field("input", &self.input)
+            .field("roi", &self.roi)
+            .field("primary_alignment", &self.primary_alignment)
+            .field("secondary_roi", &self.secondary_roi)
+            .field("secondary_alignment", &self.secondary_alignment)
+            .field("primary_wrap", &self.primary_wrap)
+            .field("secondary_wrap", &self.secondary_wrap)
+            .field("regions", &self.regions)
+            .field("mode", &self.mode)
+            .field("target_language", &self.target_language)
+            .field("fps", &self.fps)
+            .field("text_det_dedup", &self.text_det_dedup)
+            .field("dedup_mode", &self.dedup_mode)
+            .field("dedup_iou_threshold", &self.dedup_iou_threshold)
+            .field("dedup_mad_threshold", &self.dedup_mad_threshold)
+            .field("stitch_width", &self.stitch_width)
+            .field("batch_size", &self.batch_size)
+            .field("export", &self.export)
+            .field("encoding", &self.encoding)
+            .field("output", &self.output)
+            .field("resume_dir", &self.resume_dir)
+            .field("task_dir", &self.task_dir)
+            .field("api", &self.api)
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_proxy_url),
+            )
+            .field("ffmpeg_path", &self.ffmpeg_path)
+            .field("ffprobe_path", &self.ffprobe_path)
+            .field("pgs_subtitle_index", &self.pgs_subtitle_index)
+            .field("dry_run", &self.dry_run)
+            .finish()
+    }
+}
+
 fn default_secondary_alignment() -> SubtitleAlignment {
     SubtitleAlignment::An8
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for RunConfig {
@@ -215,9 +276,11 @@ impl Default for RunConfig {
             secondary_alignment: SubtitleAlignment::An8,
             primary_wrap: SubtitleWrap::default(),
             secondary_wrap: SubtitleWrap::default(),
+            regions: Vec::new(),
             mode: OcrMode::Bilingual,
             target_language: None,
             fps: 2.0,
+            text_det_dedup: true,
             dedup_mode: DedupMode::Iou,
             dedup_iou_threshold: None,
             dedup_mad_threshold: None,
@@ -229,6 +292,7 @@ impl Default for RunConfig {
             resume_dir: None,
             task_dir: None,
             api: ApiConfig::default(),
+            proxy_url: None,
             ffmpeg_path: None,
             ffprobe_path: None,
             pgs_subtitle_index: None,
@@ -264,6 +328,8 @@ impl RunConfig {
             }
             match &self.roi {
                 Some(roi) => roi.validate()?,
+                // 多区域配置时 ROI 由 regions 提供。
+                None if !self.regions.is_empty() => {}
                 // PGS 图形字幕直出 OCR 不使用 ROI；其余场景仍强制要求。
                 None if self.pgs_subtitle_index.is_some() => {}
                 None => {
@@ -275,6 +341,22 @@ impl RunConfig {
         }
         if let Some(roi2) = &self.secondary_roi {
             roi2.validate()?;
+        }
+        if self.regions.len() > MAX_SUBTITLE_REGIONS {
+            return Err(OcrError::Config(format!(
+                "字幕区域最多 {MAX_SUBTITLE_REGIONS} 个，实际 {} 个",
+                self.regions.len()
+            )));
+        }
+        for (index, region) in self.regions.iter().enumerate() {
+            region.roi.validate()?;
+            if region.slot as usize > MAX_SUBTITLE_REGIONS {
+                return Err(OcrError::Config(format!(
+                    "第 {} 个字幕区域 slot 应在 1~{MAX_SUBTITLE_REGIONS}，实际 {}",
+                    index + 1,
+                    region.slot
+                )));
+            }
         }
 
         if !(1.0..=5.0).contains(&self.fps) {
@@ -329,6 +411,40 @@ impl RunConfig {
         self.input.as_ref().map(|p| p.with_extension("srt"))
     }
 
+    /// 实际生效的区域列表：
+    /// - `regions` 非空时直接使用（最多 6 个）；
+    /// - 为空时由旧字段 `roi` + `secondary_roi` 构造 1~2 个，保证既有 CLI / 配置兼容。
+    pub fn effective_regions(&self) -> Vec<SubtitleRegionConfig> {
+        if !self.regions.is_empty() {
+            return self
+                .regions
+                .iter()
+                .take(MAX_SUBTITLE_REGIONS)
+                .cloned()
+                .collect();
+        }
+        let mut out = Vec::with_capacity(2);
+        if let Some(roi) = self.roi {
+            out.push(SubtitleRegionConfig {
+                slot: 1,
+                roi,
+                mode: Some(self.mode),
+                alignment: self.primary_alignment,
+                wrap: self.primary_wrap.clone(),
+            });
+        }
+        if let Some(roi) = self.secondary_roi {
+            out.push(SubtitleRegionConfig {
+                slot: (out.len() + 1) as u8,
+                roi,
+                mode: Some(self.mode),
+                alignment: self.secondary_alignment,
+                wrap: self.secondary_wrap.clone(),
+            });
+        }
+        out
+    }
+
     /// 供 `run --dry-run` 与日志展示的确定性计划文本。
     pub fn plan_text(&self) -> String {
         let input = self
@@ -360,6 +476,15 @@ impl RunConfig {
                 "副 ROI      : {roi2}（位置 {}，独立子目录 secondary）\n",
                 self.secondary_alignment
             ));
+        }
+        let regions = self.effective_regions();
+        if regions.len() > 2 {
+            for region in regions.iter().skip(2) {
+                s.push_str(&format!(
+                    "区域 {}      : {}（位置 {}，独立子目录 region_{}）\n",
+                    region.slot, region.roi, region.alignment, region.slot
+                ));
+            }
         }
         if !self.primary_wrap.is_empty() {
             s.push_str(&format!(
@@ -534,6 +659,34 @@ mod tests {
         let roundtrip: RunConfig =
             serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(roundtrip.target_language.as_deref(), Some("韩语"));
+    }
+
+    #[test]
+    fn debug_redacts_proxy_credentials() {
+        for proxy in [
+            "http://alice:supersecret@127.0.0.1:7890",
+            "socks4://alice:supersecret@127.0.0.1:1080",
+            "http://alice:supersecret@127.0.0.1:badport",
+        ] {
+            let api = ApiConfig {
+                proxy_url: Some(proxy.into()),
+                ..Default::default()
+            };
+            let api_debug = format!("{api:?}");
+            assert!(!api_debug.contains("alice"), "{api_debug}");
+            assert!(!api_debug.contains("supersecret"), "{api_debug}");
+            assert!(api_debug.contains("***@127.0.0.1"), "{api_debug}");
+
+            let run = RunConfig {
+                api: ApiConfig::default(),
+                proxy_url: Some(proxy.into()),
+                ..Default::default()
+            };
+            let run_debug = format!("{run:?}");
+            assert!(!run_debug.contains("alice"), "{run_debug}");
+            assert!(!run_debug.contains("supersecret"), "{run_debug}");
+            assert!(run_debug.contains("***@127.0.0.1"), "{run_debug}");
+        }
     }
 
     #[test]

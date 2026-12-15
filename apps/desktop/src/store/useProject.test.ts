@@ -9,6 +9,7 @@ vi.mock("../ipc/commands", () => ({
 
 import * as ipc from "../ipc/commands";
 import type { PreviewFrameDto, SubtitleWrap, VideoMetaDto } from "../ipc/types";
+import { createRegion } from "../lib/regions";
 import { useProject } from "./useProject";
 
 const video: VideoMetaDto = {
@@ -208,5 +209,150 @@ describe("useProject 批量导入", () => {
     expect(useProject.getState().aspectWarnings).toEqual([
       { path: other.path, deviation_percent: 25 },
     ]);
+  });
+});
+
+describe("useProject 多字幕框", () => {
+  const wide: VideoMetaDto = {
+    path: "/tmp/ep01.mkv",
+    width: 1920,
+    height: 1080,
+    duration_ms: 120_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
+  const narrow: VideoMetaDto = {
+    path: "/tmp/ep02.mkv",
+    width: 1440,
+    height: 1080,
+    duration_ms: 120_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
+
+  beforeEach(() => {
+    useProject.setState({
+      videos: [wide, narrow],
+      video: wide,
+      regions: [],
+      defaultRegions: [],
+      regionsByVideo: {},
+      activeRegionId: undefined,
+      roi: { x: 0.05, y: 0.8, w: 0.9, h: 0.12 },
+      dualRoi: false,
+      secondaryRoi: { x: 0.05, y: 0.04, w: 0.9, h: 0.1 },
+      primaryAlignment: "an2",
+      secondaryAlignment: "an8",
+      primaryWrap: { prefix: "", suffix: "" },
+      secondaryWrap: { prefix: "", suffix: "" },
+    });
+  });
+
+  it("新建框从槽位 1 开始，并自动成为激活框", () => {
+    const id = useProject.getState().addRegion();
+    expect(id).toBeTruthy();
+    const state = useProject.getState();
+    expect(state.regions).toHaveLength(1);
+    expect(state.regions[0].slot).toBe(1);
+    expect(state.regions[0].language).toBe("auto");
+    expect(state.activeRegionId).toBe(id);
+    // 旧字段同步：主框 = regions[0]。
+    expect(state.roi).toEqual(state.regions[0].roi);
+    expect(state.primaryAlignment).toBe(state.regions[0].alignment);
+  });
+
+  it("删掉框2后新建优先复用空缺的最小槽位 2", () => {
+    const state = useProject.getState();
+    state.addRegion();
+    const second = state.addRegion();
+    state.addRegion();
+    expect(useProject.getState().regions.map((region) => region.slot)).toEqual([1, 2, 3]);
+
+    useProject.getState().removeRegion(second!);
+    expect(useProject.getState().regions.map((region) => region.slot)).toEqual([1, 3]);
+
+    const reused = useProject.getState().addRegion();
+    expect(reused).not.toBe(second);
+    expect(useProject.getState().regions.map((region) => region.slot)).toEqual([1, 2, 3]);
+  });
+
+  it("上限 6 个框，满额后 addRegion 返回 undefined", () => {
+    for (let i = 0; i < 6; i += 1) {
+      expect(useProject.getState().addRegion()).toBeTruthy();
+    }
+    expect(useProject.getState().regions).toHaveLength(6);
+    expect(useProject.getState().addRegion()).toBeUndefined();
+    expect(useProject.getState().regions).toHaveLength(6);
+  });
+
+  it("updateRegion / removeRegion / replaceRegions 同步派生旧字段", () => {
+    const first = useProject.getState().addRegion();
+    const second = useProject.getState().addRegion();
+
+    useProject.getState().updateRegion(second!, { language: "en", wrap: { prefix: "(", suffix: ")" } });
+    let state = useProject.getState();
+    const updated = state.regions.find((region) => region.id === second)!;
+    expect(updated.language).toBe("en");
+    expect(state.dualRoi).toBe(true);
+    expect(state.secondaryWrap).toEqual({ prefix: "(", suffix: ")" });
+
+    useProject.getState().removeRegion(second!);
+    state = useProject.getState();
+    expect(state.dualRoi).toBe(false);
+    expect(state.activeRegionId).toBeUndefined();
+
+    const snapshot = [
+      { ...state.regions[0], id: first!, alignment: "an5" as const },
+    ];
+    useProject.getState().replaceRegions(snapshot);
+    expect(useProject.getState().primaryAlignment).toBe("an5");
+    expect(useProject.getState().regions).toHaveLength(1);
+  });
+
+  it("replaceRegions 规范化非法槽位并按槽位排序", () => {
+    const base = createRegion({ slot: 1, roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.12 } });
+    useProject.getState().replaceRegions([
+      { ...base, id: "a", slot: 3 },
+      { ...base, id: "b", slot: 1 },
+    ] as never);
+    const state = useProject.getState();
+    expect(state.regions.map((region) => region.slot)).toEqual([1, 3]);
+  });
+
+  it("应用到其他视频：复制框组、提示宽高比偏差并返回撤销快照", () => {
+    useProject.getState().addRegion({ x: 0.1, y: 0.8, w: 0.8, h: 0.12 });
+    const source = useProject.getState().regions;
+
+    const result = useProject.getState().applyRegionsToVideos([wide.path, narrow.path, "/tmp/gone.mkv"]);
+
+    expect(result.count).toBe(1);
+    expect(result.applied).toEqual([narrow.path]);
+    expect(result.aspectWarnings).toEqual([narrow.path]);
+    expect(result.missing).toEqual(["/tmp/gone.mkv"]);
+    expect(Object.keys(result.previousMap)).toEqual([narrow.path]);
+
+    const copied = useProject.getState().regionsByVideo[narrow.path];
+    expect(copied).toHaveLength(source.length);
+    expect(copied[0].roi).toEqual(source[0].roi);
+    // 跨视频复制必须重新生成 id，避免选中态串台。
+    expect(copied[0].id).not.toBe(source[0].id);
+    // 来源视频自身不覆盖、不重复计数。
+    expect(result.applied).not.toContain(wide.path);
+  });
+
+  it("按视频保存：切换视频时装载各自的框组", async () => {
+    useProject.getState().addRegion({ x: 0.1, y: 0.8, w: 0.8, h: 0.12 });
+    useProject.getState().addRegion({ x: 0.05, y: 0.04, w: 0.9, h: 0.1 });
+    expect(useProject.getState().regionsByVideo[wide.path]).toHaveLength(2);
+
+    await useProject.getState().selectVideo(narrow.path);
+    // 未单独配置的视频沿用项目默认框组。
+    expect(useProject.getState().regions).toHaveLength(2);
+
+    useProject.getState().removeRegion(useProject.getState().regions[1].id);
+    expect(useProject.getState().regionsByVideo[narrow.path]).toHaveLength(1);
+
+    await useProject.getState().selectVideo(wide.path);
+    expect(useProject.getState().regions).toHaveLength(2);
   });
 });

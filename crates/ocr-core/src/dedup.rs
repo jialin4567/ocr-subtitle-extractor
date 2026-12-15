@@ -3,6 +3,9 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
+
+use crate::auto_roi::TextBox;
 use crate::error::{OcrError, Result};
 use crate::types::{DedupAction, DedupDecision, DedupMode, FrameEntry};
 
@@ -153,7 +156,7 @@ impl DedupConfig {
 }
 
 /// 一次流式去重的完整统计，供日志与报告消费。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DedupStats {
     /// 进入去重器的总帧数（含空白帧）。
     pub total_frames: u64,
@@ -165,6 +168,9 @@ pub struct DedupStats {
     pub sim_06_08: u64,
     pub sim_ge_08: u64,
     pub elapsed_ms: u64,
+    /// 检测器判空（`boxes.is_empty()`）而被空白状态机处理的帧数。
+    #[serde(default)]
+    pub det_blank_filtered: usize,
 }
 
 impl DedupStats {
@@ -597,6 +603,53 @@ fn similarity_with_otsu(
     }
 }
 
+/// 0.1ms 级局部网格静止快筛：逐条带比较步长 2 采样的平均绝对灰度差。
+///
+/// 仅当所有条带（横向最多 12 个）归一化 MAD 都 `< 0.004` 时返回 `true`，
+/// 任何局部小字变化都会让对应条带的 MAD 明显超标，因此不会漏检。
+pub fn frames_locally_static(prev: &GrayFrame, cur: &GrayFrame) -> bool {
+    const STRIPS: usize = 12;
+    const MAX_STRIP_MAD: f32 = 0.004;
+
+    if prev.width != cur.width || prev.height != cur.height {
+        return false;
+    }
+    let w = prev.width as usize;
+    let h = prev.height as usize;
+    if w == 0 || h == 0 {
+        return prev.data.len() == cur.data.len();
+    }
+    if prev.data.len() != w * h || cur.data.len() != w * h {
+        return false;
+    }
+
+    let strips = w.min(STRIPS);
+    for s in 0..strips {
+        let x0 = s * w / strips;
+        let x1 = (s + 1) * w / strips;
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        let mut y = 0usize;
+        while y < h {
+            let row = y * w;
+            let mut x = x0;
+            while x < x1 {
+                sum += prev.data[row + x].abs_diff(cur.data[row + x]) as u64;
+                count += 1;
+                x += 2;
+            }
+            y += 2;
+        }
+        if count > 0 {
+            let strip_mad = sum as f32 / (count as f32 * 255.0);
+            if strip_mad >= MAX_STRIP_MAD {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// 空白帧过滤（宁松勿严）：仅剔除几乎无高亮像素的纯背景帧。
 ///
 /// 额外亮度/对比度底限用于挡住暗场噪点与极低动态范围背景，避免 Otsu
@@ -669,6 +722,152 @@ pub struct ScoredVerdict {
     pub timestamp_ms: u64,
 }
 
+/// 兼容别名：流式去重判定结果（含 verdict / score / timestamp）。
+pub type DedupVerdict = ScoredVerdict;
+
+/// 归一化文字区域外接框（坐标范围 `[0.0, 1.0]`）。
+#[derive(Debug, Clone, Copy)]
+struct NormalizedRect {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl NormalizedRect {
+    fn full() -> Self {
+        Self {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 1.0,
+        }
+    }
+
+    fn width(self) -> f32 {
+        (self.x1 - self.x0).max(0.0)
+    }
+
+    fn height(self) -> f32 {
+        (self.y1 - self.y0).max(0.0)
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    fn bbox_iou(self, other: Self) -> f32 {
+        let ix0 = self.x0.max(other.x0);
+        let iy0 = self.y0.max(other.y0);
+        let ix1 = self.x1.min(other.x1);
+        let iy1 = self.y1.min(other.y1);
+        let inter = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+        let union = self.width() * self.height() + other.width() * other.height() - inter;
+        if union <= f32::EPSILON {
+            0.0
+        } else {
+            inter / union
+        }
+    }
+
+    fn width_ratio(self, other: Self) -> f32 {
+        let a = self.width();
+        let b = other.width();
+        let max_w = a.max(b);
+        if max_w <= f32::EPSILON {
+            1.0
+        } else {
+            a.min(b) / max_w
+        }
+    }
+
+    fn expand_clamped(self, pad_x: f32, pad_y: f32) -> Self {
+        Self {
+            x0: (self.x0 - pad_x).clamp(0.0, 1.0),
+            y0: (self.y0 - pad_y).clamp(0.0, 1.0),
+            x1: (self.x1 + pad_x).clamp(0.0, 1.0),
+            y1: (self.y1 + pad_y).clamp(0.0, 1.0),
+        }
+    }
+
+    fn pixel_bounds(self, width: u32, height: u32) -> (usize, usize, usize, usize) {
+        let w = width as f32;
+        let h = height as f32;
+        let x0 = (self.x0 * w).floor().clamp(0.0, w) as usize;
+        let y0 = (self.y0 * h).floor().clamp(0.0, h) as usize;
+        let x1 = (self.x1 * w).ceil().clamp(0.0, w) as usize;
+        let y1 = (self.y1 * h).ceil().clamp(0.0, h) as usize;
+        (x0, y0, x1, y1)
+    }
+}
+
+fn union_boxes_rect(boxes: &[TextBox]) -> NormalizedRect {
+    if boxes.is_empty() {
+        return NormalizedRect::full();
+    }
+    let mut x0 = 1.0f32;
+    let mut y0 = 1.0f32;
+    let mut x1 = 0.0f32;
+    let mut y1 = 0.0f32;
+    for b in boxes {
+        let bx0 = b.x.min(b.x + b.w).clamp(0.0, 1.0);
+        let by0 = b.y.min(b.y + b.h).clamp(0.0, 1.0);
+        let bx1 = b.x.max(b.x + b.w).clamp(0.0, 1.0);
+        let by1 = b.y.max(b.y + b.h).clamp(0.0, 1.0);
+        x0 = x0.min(bx0);
+        y0 = y0.min(by0);
+        x1 = x1.max(bx1);
+        y1 = y1.max(by1);
+    }
+    NormalizedRect { x0, y0, x1, y1 }
+}
+
+fn crop_gray(gray: &GrayFrame, rect: NormalizedRect) -> GrayFrame {
+    let w = gray.width as usize;
+    let h = gray.height as usize;
+    if w == 0 || h == 0 || gray.data.len() != w * h {
+        return gray.clone();
+    }
+    let (x0, y0, x1, y1) = rect.pixel_bounds(gray.width, gray.height);
+    let cw = x1.saturating_sub(x0);
+    let ch = y1.saturating_sub(y0);
+    if cw < 4 || ch < 4 {
+        return gray.clone();
+    }
+    let mut data = Vec::with_capacity(cw * ch);
+    for y in y0..y1 {
+        let row = y * w;
+        data.extend_from_slice(&gray.data[row + x0..row + x1]);
+    }
+    GrayFrame::new(cw as u32, ch as u32, data)
+}
+
+/// 水平切分灰度帧的 `[x0, x1)` 子区域，用于局部文字框内的分格相似度比较。
+fn slice_horizontal(gray: &GrayFrame, x0: usize, x1: usize) -> GrayFrame {
+    let w = gray.width as usize;
+    let h = gray.height as usize;
+    if w == 0 || h == 0 || gray.data.len() != w * h {
+        return gray.clone();
+    }
+    let x0 = x0.min(w);
+    let x1 = x1.min(w).max(x0);
+    let cw = x1.saturating_sub(x0);
+    if cw == 0 {
+        return GrayFrame::new(0, 0, Vec::new());
+    }
+    let mut data = Vec::with_capacity(cw * h);
+    for y in 0..h {
+        let row = y * w;
+        data.extend_from_slice(&gray.data[row + x0..row + x1]);
+    }
+    GrayFrame::new(cw as u32, h as u32, data)
+}
+
 /// 有状态去重器：只维护「段首锚点」。
 ///
 /// - 与段首 `sim_anchor >= threshold` 判重；
@@ -677,6 +876,8 @@ pub struct ScoredVerdict {
 pub struct DedupStream {
     cfg: DedupConfig,
     anchor: Option<GrayFrame>,
+    /// 当前锚点帧对应的检测文字框（归一化坐标）。
+    anchor_boxes: Vec<TextBox>,
     /// 当前字幕段已持续的帧数（含段首帧）。
     current_segment_len: u32,
     blank_run: u32,
@@ -695,6 +896,7 @@ impl DedupStream {
         Self {
             cfg,
             anchor: None,
+            anchor_boxes: Vec::new(),
             current_segment_len: 0,
             blank_run: 0,
             first_blank_ms: 0,
@@ -739,24 +941,7 @@ impl DedupStream {
         self.stats.total_frames += 1;
 
         if is_blank(&frame, self.cfg.min_fg_ratio) {
-            if self.blank_run == 0 {
-                self.first_blank_ms = timestamp_ms;
-            }
-            self.blank_run += 1;
-            // 空白帧不更新锚点/上一帧：防止字幕淡入淡出把同一句拆成多段。
-            let verdict = if !self.closed && self.blank_run >= self.cfg.blank_hold.max(1) {
-                self.closed = true;
-                self.anchor = None;
-                self.settle_segment();
-                FrameVerdict::SegmentEnd
-            } else {
-                FrameVerdict::Blank
-            };
-            return ScoredVerdict {
-                verdict,
-                score: 0.0,
-                timestamp_ms: self.first_blank_ms,
-            };
+            return self.handle_blank_frame(timestamp_ms);
         }
 
         self.blank_run = 0;
@@ -767,6 +952,7 @@ impl DedupStream {
 
         if self.closed || self.anchor.is_none() {
             self.anchor = Some(cur);
+            self.anchor_boxes.clear();
             self.closed = false;
             self.current_segment_len = 1;
             self.stats.kept_frames += 1;
@@ -796,6 +982,7 @@ impl DedupStream {
         } else {
             self.settle_segment();
             self.anchor = Some(cur);
+            self.anchor_boxes.clear();
             self.current_segment_len = 1;
             self.stats.kept_frames += 1;
             ScoredVerdict {
@@ -804,6 +991,174 @@ impl DedupStream {
                 timestamp_ms,
             }
         }
+    }
+
+    /// 带检测文字框的流式推入：以检测器判空作为真空白，并按文字框几何与局部
+    /// 区域做去重，避免静止高纹理背景把短/长字幕切换或字形变化吞掉。
+    pub fn push_with_text_boxes(
+        &mut self,
+        frame: GrayFrame,
+        timestamp_ms: u64,
+        boxes: &[TextBox],
+    ) -> ScoredVerdict {
+        self.stats.total_frames += 1;
+
+        if boxes.is_empty() {
+            self.stats.det_blank_filtered += 1;
+            return self.handle_blank_frame(timestamp_ms);
+        }
+
+        self.blank_run = 0;
+        let cur = downsample_for_similarity(frame);
+        self.update_otsu(&cur.data);
+
+        if self.closed || self.anchor.is_none() {
+            self.reset_anchor(cur, boxes);
+            return ScoredVerdict {
+                verdict: FrameVerdict::NewSegment,
+                score: 1.0,
+                timestamp_ms,
+            };
+        }
+
+        let anchor_rect = union_boxes_rect(&self.anchor_boxes);
+        let cur_rect = union_boxes_rect(boxes);
+        let geom_iou = anchor_rect.bbox_iou(cur_rect);
+        let width_ratio = anchor_rect.width_ratio(cur_rect);
+        let width_delta = (anchor_rect.width() - cur_rect.width()).abs();
+        let center_dx =
+            (((anchor_rect.x0 + anchor_rect.x1) - (cur_rect.x0 + cur_rect.x1)) * 0.5).abs();
+        if (width_delta > 0.06 && width_ratio < 0.78)
+            || (geom_iou < 0.70 && (width_delta > 0.06 || center_dx > 0.05))
+        {
+            let score = geom_iou.min(width_ratio);
+            self.settle_segment();
+            self.reset_anchor(cur, boxes);
+            return ScoredVerdict {
+                verdict: FrameVerdict::NewSegment,
+                score,
+                timestamp_ms,
+            };
+        }
+
+        let threshold = match self.cfg.mode {
+            DedupMode::Iou => self.cfg.similarity_threshold().max(0.85),
+            DedupMode::Mad => self.cfg.similarity_threshold().max(1.0 - 0.015),
+        };
+        let otsu = self.median_otsu();
+        let local_rect = anchor_rect.union(cur_rect).expand_clamped(0.03, 0.08);
+        let (sim, forced_split) = {
+            let anchor = self.anchor.as_ref().expect("anchor 已确认存在");
+            if anchor.width == cur.width && anchor.height == cur.height {
+                let anchor_crop = crop_gray(anchor, local_rect);
+                let cur_crop = crop_gray(&cur, local_rect);
+                let sim_local = similarity_with_otsu(&anchor_crop, &cur_crop, &self.cfg, otsu);
+                let crop_w = anchor_crop.width.min(cur_crop.width);
+                let crop_h = anchor_crop.height.min(cur_crop.height);
+                let num_cells =
+                    ((crop_w as f32 / (crop_h.max(1) as f32 * 1.4)).round() as usize).clamp(1, 8);
+                let mut min_cell_sim: Option<f32> = None;
+                if num_cells >= 2
+                    && crop_w as usize / num_cells >= 8
+                    && anchor_crop.width == cur_crop.width
+                    && anchor_crop.height == cur_crop.height
+                {
+                    let width_us = anchor_crop.width as usize;
+                    let local_w = local_rect.width();
+                    for cell in 0..num_cells {
+                        let x0 = cell * width_us / num_cells;
+                        let x1 = (cell + 1) * width_us / num_cells;
+                        // 换算回整帧 ROI 归一化 x 区间，仅覆盖文本框的有效格才投票。
+                        let cell_x1 = local_rect.x0 + (x0 as f32 / width_us as f32) * local_w;
+                        let cell_x2 = local_rect.x0 + (x1 as f32 / width_us as f32) * local_w;
+                        let cell_w = cell_x2 - cell_x1;
+                        if cell_w <= f32::EPSILON {
+                            continue;
+                        }
+                        let covered = self.anchor_boxes.iter().chain(boxes.iter()).any(|b| {
+                            let bx0 = b.x.min(b.x + b.w).clamp(0.0, 1.0);
+                            let bx1 = b.x.max(b.x + b.w).clamp(0.0, 1.0);
+                            let inter = (cell_x2.min(bx1) - cell_x1.max(bx0)).max(0.0);
+                            inter / cell_w >= 0.40
+                        });
+                        if !covered {
+                            continue;
+                        }
+                        let anchor_cell = slice_horizontal(&anchor_crop, x0, x1);
+                        let cur_cell = slice_horizontal(&cur_crop, x0, x1);
+                        let cell_sim =
+                            similarity_with_otsu(&anchor_cell, &cur_cell, &self.cfg, otsu);
+                        min_cell_sim = Some(match min_cell_sim {
+                            Some(prev) => prev.min(cell_sim),
+                            None => cell_sim,
+                        });
+                    }
+                }
+                if let Some(min_sim) = min_cell_sim {
+                    let cell_threshold = match self.cfg.mode {
+                        DedupMode::Iou => 0.72_f64.min(threshold as f64) as f32,
+                        DedupMode::Mad => 0.96_f64.min(threshold as f64) as f32,
+                    };
+                    if min_sim < cell_threshold {
+                        (sim_local.min(min_sim), true)
+                    } else {
+                        (sim_local, false)
+                    }
+                } else {
+                    (sim_local, false)
+                }
+            } else {
+                (similarity_with_otsu(anchor, &cur, &self.cfg, otsu), false)
+            }
+        };
+        self.record_similarity(sim);
+
+        if !forced_split && sim >= threshold {
+            self.current_segment_len += 1;
+            ScoredVerdict {
+                verdict: FrameVerdict::Duplicate,
+                score: sim,
+                timestamp_ms,
+            }
+        } else {
+            self.settle_segment();
+            self.reset_anchor(cur, boxes);
+            ScoredVerdict {
+                verdict: FrameVerdict::NewSegment,
+                score: sim,
+                timestamp_ms,
+            }
+        }
+    }
+
+    fn handle_blank_frame(&mut self, timestamp_ms: u64) -> ScoredVerdict {
+        if self.blank_run == 0 {
+            self.first_blank_ms = timestamp_ms;
+        }
+        self.blank_run += 1;
+        // 空白帧不更新锚点/上一帧：防止字幕淡入淡出把同一句拆成多段。
+        let verdict = if !self.closed && self.blank_run >= self.cfg.blank_hold.max(1) {
+            self.closed = true;
+            self.anchor = None;
+            self.anchor_boxes.clear();
+            self.settle_segment();
+            FrameVerdict::SegmentEnd
+        } else {
+            FrameVerdict::Blank
+        };
+        ScoredVerdict {
+            verdict,
+            score: 0.0,
+            timestamp_ms: self.first_blank_ms,
+        }
+    }
+
+    fn reset_anchor(&mut self, frame: GrayFrame, boxes: &[TextBox]) {
+        self.anchor = Some(frame);
+        self.anchor_boxes = boxes.to_vec();
+        self.closed = false;
+        self.current_segment_len = 1;
+        self.stats.kept_frames += 1;
     }
 
     fn settle_segment(&mut self) {
@@ -1650,6 +2005,7 @@ mod tests {
             sim_06_08: 5,
             sim_ge_08: 7,
             elapsed_ms: 250,
+            det_blank_filtered: 0,
         };
         assert_eq!(
             stats.summary(),
@@ -1935,5 +2291,249 @@ mod tests {
         );
         assert_eq!(stream.push(blank, 2000).verdict, FrameVerdict::SegmentEnd);
         assert_eq!(stream.finish().kept_frames, 1);
+    }
+
+    #[test]
+    fn det_empty_boxes_on_textured_background_is_blank_then_short_subtitle_starts_segment() {
+        let mut stream = DedupStream::new(DedupConfig::default());
+        let mut bg = Vec::with_capacity((BRIGHT_W * BRIGHT_H) as usize);
+        for y in 0..BRIGHT_H {
+            for x in 0..BRIGHT_W {
+                let base =
+                    80 + ((x / 7 + y / 5) % 3) as u8 * 40 + ((x / 11 + y / 3) % 2) as u8 * 20;
+                bg.push(base);
+            }
+        }
+        let bg_frame = GrayFrame::new(BRIGHT_W, BRIGHT_H, bg.clone());
+        let blank = stream.push_with_text_boxes(bg_frame, 30_000, &[]);
+        assert_eq!(blank.verdict, FrameVerdict::Blank);
+
+        let mut with_text = bg;
+        draw_fake_glyph(&mut with_text, BRIGHT_W, BRIGHT_H, 800, 50, 0x1234);
+        draw_fake_glyph(&mut with_text, BRIGHT_W, BRIGHT_H, 850, 50, 0x5678);
+        let frame = GrayFrame::new(BRIGHT_W, BRIGHT_H, with_text);
+        let boxes = [TextBox::new(
+            790.0 / BRIGHT_W as f32,
+            40.0 / BRIGHT_H as f32,
+            120.0 / BRIGHT_W as f32,
+            80.0 / BRIGHT_H as f32,
+            0.9,
+        )];
+        let first = stream.push_with_text_boxes(frame, 31_000, &boxes);
+        assert_eq!(first.verdict, FrameVerdict::NewSegment);
+        assert_eq!(stream.stats().det_blank_filtered, 1);
+    }
+
+    #[test]
+    fn short_to_long_text_box_cuts_new_segment_on_static_background() {
+        let mut stream = DedupStream::new(DedupConfig::default());
+        let short_frame = bright_sentence_frame(2, 0x11);
+        let long_frame = bright_sentence_frame(9, 0x22);
+        let short_box = [TextBox::new(0.43, 0.25, 0.07, 0.50, 0.9)];
+        let long_box = [TextBox::new(0.36, 0.25, 0.28, 0.50, 0.9)];
+
+        assert_eq!(
+            stream
+                .push_with_text_boxes(short_frame, 0, &short_box)
+                .verdict,
+            FrameVerdict::NewSegment
+        );
+        let second = stream.push_with_text_boxes(long_frame, 500, &long_box);
+        assert_eq!(second.verdict, FrameVerdict::NewSegment);
+        assert_eq!(stream.finish().kept_frames, 2);
+    }
+
+    #[test]
+    fn unchanged_glyphs_with_changing_outside_background_are_duplicate() {
+        let (width, height) = (640u32, 128u32);
+        let mut a_data = vec![120u8; (width * height) as usize];
+        draw_fake_glyph(&mut a_data, width, height, 240, 38, 0x1111);
+        draw_fake_glyph(&mut a_data, width, height, 310, 38, 0x2222);
+        let a = GrayFrame::new(width, height, a_data.clone());
+
+        // 只有文字框并集外扩区域（x≈204..436, y≈21..107）之外发生剧烈背景变化。
+        let mut b_data = a_data;
+        for y in 0..height {
+            for x in 0..width {
+                let in_local = (204..=436).contains(&x) && (21..=107).contains(&y);
+                if !in_local {
+                    b_data[(y * width + x) as usize] =
+                        if (x / 8 + y / 8) % 2 == 0 { 10 } else { 250 };
+                }
+            }
+        }
+        let b = GrayFrame::new(width, height, b_data);
+        let boxes = [TextBox::new(0.35, 0.25, 0.30, 0.50, 0.9)];
+
+        let mut stream = DedupStream::new(DedupConfig::default());
+        assert_eq!(
+            stream.push_with_text_boxes(a, 0, &boxes).verdict,
+            FrameVerdict::NewSegment
+        );
+        let verdict = stream.push_with_text_boxes(b, 500, &boxes);
+        assert_eq!(
+            verdict.verdict,
+            FrameVerdict::Duplicate,
+            "框内字形未变时不应因框外背景变化拆段，score={}",
+            verdict.score
+        );
+    }
+
+    #[test]
+    fn text_boxes_ignores_moving_background_in_gap_between_two_boxes() {
+        let (width, height) = (640u32, 128u32);
+        let mut a_data = vec![BRIGHT_BG; (width * height) as usize];
+        // 两段分立的相同字幕框：x=128..256 与 x=384..512，y=32..96。
+        for x0 in [145u32, 401u32] {
+            fill_rect(&mut a_data, (width, height), x0, 45, 50, 6, BRIGHT_INK);
+            fill_rect(&mut a_data, (width, height), x0, 58, 6, 30, BRIGHT_INK);
+            fill_rect(&mut a_data, (width, height), x0 + 24, 58, 30, 6, BRIGHT_INK);
+            fill_rect(&mut a_data, (width, height), x0 + 44, 58, 6, 30, BRIGHT_INK);
+        }
+        let a = GrayFrame::new(width, height, a_data.clone());
+
+        // 两个文本框间隙（x=256..384）与外扩边距（x=108..128、512..532）
+        // 发生剧烈背景亮度变化（平滑过渡，避免边界伪梯度），字形保持完全一致。
+        let mut b_data = a_data;
+        for y in 0..height {
+            for x in 0..width {
+                let value = if (256..384).contains(&x) {
+                    // 间隙内由 205 平滑降到 20 再回升，平均亮度差约 90。
+                    let dist = (x as i32 - 320).abs();
+                    (20 + dist * 185 / 64).min(205) as u8
+                } else if (108..128).contains(&x) {
+                    (80 + (x as i32 - 108) * 125 / 20) as u8
+                } else if (512..532).contains(&x) {
+                    (205 - (x as i32 - 512) * 125 / 20) as u8
+                } else {
+                    continue;
+                };
+                b_data[(y * width + x) as usize] = value;
+            }
+        }
+        let b = GrayFrame::new(width, height, b_data);
+        let boxes = [
+            TextBox::new(0.20, 0.25, 0.20, 0.50, 0.9),
+            TextBox::new(0.60, 0.25, 0.20, 0.50, 0.9),
+        ];
+
+        let mut stream = DedupStream::new(DedupConfig::default());
+        assert_eq!(
+            stream.push_with_text_boxes(a, 0, &boxes).verdict,
+            FrameVerdict::NewSegment
+        );
+        let verdict = stream.push_with_text_boxes(b, 500, &boxes);
+        assert_eq!(
+            verdict.verdict,
+            FrameVerdict::Duplicate,
+            "纯背景间隙/边距变化不应触发强制切段，score={}",
+            verdict.score
+        );
+        assert_eq!(stream.finish().kept_frames, 1);
+    }
+
+    #[test]
+    fn equal_width_box_glyph_change_cuts_new_segment() {
+        let (width, height) = (640u32, 128u32);
+        let make = |seed: u32| {
+            let mut data = vec![BRIGHT_BG; (width * height) as usize];
+            draw_fake_glyph(&mut data, width, height, 200, 34, seed);
+            draw_fake_glyph(&mut data, width, height, 270, 34, seed.wrapping_add(0x99));
+            draw_fake_glyph(&mut data, width, height, 340, 34, seed.wrapping_add(0x123));
+            GrayFrame::new(width, height, data)
+        };
+        let a = make(0xAAAA);
+        let b = make(0xBBBB);
+        let boxes = [TextBox::new(0.25, 0.20, 0.50, 0.60, 0.9)];
+
+        let mut stream = DedupStream::new(DedupConfig::default());
+        assert_eq!(
+            stream.push_with_text_boxes(a.clone(), 0, &boxes).verdict,
+            FrameVerdict::NewSegment
+        );
+        assert_eq!(
+            stream.push_with_text_boxes(a, 500, &boxes).verdict,
+            FrameVerdict::Duplicate
+        );
+        let changed = stream.push_with_text_boxes(b, 1000, &boxes);
+        assert_eq!(
+            changed.verdict,
+            FrameVerdict::NewSegment,
+            "等宽框内字形变化应切新段，score={}",
+            changed.score
+        );
+    }
+
+    #[test]
+    fn text_boxes_absorbs_small_db_box_jitter_without_splitting() {
+        let frame = bright_sentence_frame(2, 0x33);
+        // 同字幕 2 字窄框：帧 2 框宽从 0.10 微抖到 0.13（|Δw|=0.03 < 0.06，
+        // 但 width_ratio≈0.77 < 0.78），应被绝对死区吸收而不拆段。
+        let narrow_box = [TextBox::new(0.45, 0.25, 0.10, 0.50, 0.9)];
+        let jittered_box = [TextBox::new(0.435, 0.25, 0.13, 0.50, 0.9)];
+
+        let mut stream = DedupStream::new(DedupConfig::default());
+        assert_eq!(
+            stream
+                .push_with_text_boxes(frame.clone(), 0, &narrow_box)
+                .verdict,
+            FrameVerdict::NewSegment
+        );
+        let second = stream.push_with_text_boxes(frame, 500, &jittered_box);
+        assert_eq!(
+            second.verdict,
+            FrameVerdict::Duplicate,
+            "短字幕检测框轻微抖动不应拆段，score={}",
+            second.score
+        );
+        assert_eq!(stream.finish().kept_frames, 1);
+    }
+
+    #[test]
+    fn text_boxes_splits_single_char_difference_like_shifu() {
+        let (width, height) = (640u32, 128u32);
+        let make = |left_seed: u32, right_seed: u32| {
+            let mut data = vec![BRIGHT_BG; (width * height) as usize];
+            draw_fake_glyph(&mut data, width, height, 230, 34, left_seed);
+            draw_fake_glyph(&mut data, width, height, 345, 34, right_seed);
+            GrayFrame::new(width, height, data)
+        };
+        // 左字完全一致，仅右字局部笔画改变（模拟「师父 → 师傅」）。
+        let before = make(0x1111, 0x2222);
+        let after = make(0x1111, 0x3333);
+        let boxes = [TextBox::new(0.35, 0.25, 0.30, 0.50, 0.9)];
+
+        let mut stream = DedupStream::new(DedupConfig::default());
+        assert_eq!(
+            stream.push_with_text_boxes(before, 0, &boxes).verdict,
+            FrameVerdict::NewSegment
+        );
+        let changed = stream.push_with_text_boxes(after, 500, &boxes);
+        assert_eq!(
+            changed.verdict,
+            FrameVerdict::NewSegment,
+            "框内单侧单字变化应被水平分格检出并拆段，score={}",
+            changed.score
+        );
+        assert_eq!(stream.finish().kept_frames, 2);
+    }
+
+    #[test]
+    fn frames_locally_static_detects_small_single_glyph_change() {
+        let (width, height) = (320u32, 96u32);
+        let base = GrayFrame::new(width, height, vec![100u8; (width * height) as usize]);
+        assert!(frames_locally_static(&base, &base.clone()));
+
+        let mut changed = base.data.clone();
+        for y in 40..48 {
+            for x in 100..108 {
+                changed[(y * width + x) as usize] = 255;
+            }
+        }
+        let changed = GrayFrame::new(width, height, changed);
+        assert!(
+            !frames_locally_static(&base, &changed),
+            "单个局部小字块变化不得被判为静止"
+        );
     }
 }

@@ -42,6 +42,12 @@
   user-select: none;
 }
 
+/* 多条对照条：左侧色条对应框体槽位，位置由 JS 按框体就近计算（top/left/maxWidth 内联）。 */
+.comparisonBar {
+  border-left: var(--cmp-bar-w) solid var(--region-1);
+  padding-left: calc(0.6em + 2px);
+}
+
 /* 画布右上角当前时间戳：等宽字体半透明徽章，不遮挡底部主体字幕。 */
 .timestamp {
   position: absolute;

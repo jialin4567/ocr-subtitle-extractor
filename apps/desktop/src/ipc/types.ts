@@ -1,5 +1,7 @@
 // 与 Rust `src-tauri/src/dto.rs` 一一对应；字段名保持 snake_case。
 
+import type { SubtitleRegion } from "../lib/regions";
+
 export type DedupMode = "iou" | "mad";
 export type OcrMode = "auto" | "bilingual" | "zh" | "en";
 export type ExportMode = "bilingual" | "zh" | "en";
@@ -101,6 +103,8 @@ export interface ApiSettings {
   extra_body?: Record<string, unknown>;
   /** 每分钟最大请求数；缺省或 0 表示不限速。 */
   rpm?: number;
+  /** 请求代理地址（http/https/socks5）；缺省或空串表示直连。 */
+  proxy_url?: string;
 }
 
 /** 可复用的供应商配置档：API 参数 + 独立计价。 */
@@ -125,6 +129,8 @@ export interface RunSettings {
   mode: OcrMode;
   /** 仅 `en` 单语模式生效的目标语言（如“韩语”）；缺省表示“仅外文（自动）”。 */
   target_language?: string;
+  /** 本地小模型辅助去重（过滤无字幕帧并在文字区局部去重）；缺省为 true。 */
+  text_det_dedup?: boolean;
 }
 
 export interface ExportSettings {
@@ -214,6 +220,8 @@ export interface TaskDto {
   primary_wrap: SubtitleWrap;
   /** 副框区字幕首尾包装。 */
   secondary_wrap: SubtitleWrap;
+  /** 多字幕框配置；为空时后端按旧 `roi` / `secondary_roi` 回退。 */
+  regions?: SubtitleRegion[];
   /** 内封 PGS 字幕轨序号（0-based）；存在时任务走 PGS 直出 OCR。 */
   pgs_subtitle_index?: number;
   run: RunSettings;
@@ -320,6 +328,8 @@ export interface ResumableTaskDto {
   primary_wrap: SubtitleWrap;
   /** 副框区字幕首尾包装。 */
   secondary_wrap: SubtitleWrap;
+  /** 多字幕框配置；旧清单缺省时回退主/副框。 */
+  regions?: SubtitleRegion[];
   /** 来自内封 PGS 直出任务时的字幕轨序号。 */
   pgs_subtitle_index?: number;
   batches_done: number;
@@ -371,6 +381,56 @@ export interface PreviewOcrResultDto {
   parse_error?: string;
 }
 
+/** 自动框选入参（`auto_detect_roi`）；后端兼容 `video_path` 别名。 */
+export interface AutoDetectRoiRequest {
+  path: string;
+  max_regions?: number;
+  initial_samples?: number;
+  max_samples?: number;
+  trim_edge_ratio?: number;
+}
+
+/** 自动框选抽样帧中的单个检测框（归一化坐标 0..1）。 */
+export interface AutoRoiBoxDto {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  confidence: number;
+  /** 命中字幕带下标；未命中时为 null/undefined。 */
+  band_index?: number | null;
+}
+
+/** 单个抽样时间点及该帧全部检测框。 */
+export interface AutoRoiSampleDto {
+  time_ms: number;
+  boxes: AutoRoiBoxDto[];
+}
+
+/** 聚类后的字幕带明细。 */
+export interface AutoRoiBandDto {
+  roi: RoiDto;
+  score: number;
+  detected_language?: string | null;
+  alignment_hint: SubtitleAlignment;
+  kind: string;
+  sub_rois?: RoiDto[];
+  sample_count: number;
+}
+
+/** 自动框选结果（`auto_detect_roi`）。 */
+export interface AutoDetectRoiResponse {
+  regions: SubtitleRegion[];
+  bands: AutoRoiBandDto[];
+  samples: AutoRoiSampleDto[];
+  sampled_frames: number;
+  hit_frames: number;
+  low_confidence: boolean;
+  backend: string;
+  elapsed_ms: number;
+  fallback_hint: string | null;
+}
+
 export interface DetectFfmpegRequest {
   ffmpeg_path?: string;
   ffprobe_path?: string;
@@ -399,6 +459,8 @@ export interface SmokeRequest {
   api: ApiSettings;
   mode: OcrMode;
   preview_jpeg_base64?: string;
+  /** 可选顶层代理地址；缺省回退 `api.proxy_url`。 */
+  proxy_url?: string;
 }
 
 export interface EnqueueTasksRequest {
@@ -414,6 +476,8 @@ export interface EnqueueTasksRequest {
   primary_wrap: SubtitleWrap;
   /** 副框区字幕首尾包装。 */
   secondary_wrap: SubtitleWrap;
+  /** 多字幕框配置（最多 6 个）；为空时后端回退 `roi` / `secondary_roi`。 */
+  regions?: SubtitleRegion[];
   /** 该批视频统一使用内封 PGS 字幕轨直出 OCR（0-based）；缺省按硬字幕 ROI 提取。 */
   pgs_subtitle_index?: number;
   run: RunSettings;

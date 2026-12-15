@@ -214,7 +214,6 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     cfg.validate()?;
     let task_dir = resolve_task_dir(cfg);
     let resuming = cfg.resume_dir.is_some();
-    let secondary_dir = task_dir.join("secondary");
     let primary_manifest = if resuming {
         let store = TaskStore::open(&task_dir)?;
         if store.has_manifest() {
@@ -229,177 +228,160 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         || primary_manifest
             .as_ref()
             .is_some_and(|m| m.pgs_subtitle_index.is_some());
-    let primary_alignment = if cfg.primary_alignment != SubtitleAlignment::An2 {
-        cfg.primary_alignment
-    } else {
-        primary_manifest
-            .as_ref()
-            .map(|m| m.primary_alignment)
-            .unwrap_or(cfg.primary_alignment)
-    };
-    let secondary_alignment = if cfg.secondary_alignment != SubtitleAlignment::An8 {
-        cfg.secondary_alignment
-    } else {
-        primary_manifest
-            .as_ref()
-            .map(|m| m.secondary_alignment)
-            .unwrap_or(cfg.secondary_alignment)
-    };
-    // 包装与位置标签一样：显式配置优先，否则沿用旧 manifest 里持久化的包装。
-    let primary_wrap = if !cfg.primary_wrap.is_empty() {
-        cfg.primary_wrap.clone()
-    } else {
-        primary_manifest
-            .as_ref()
-            .map(|m| m.primary_wrap.clone())
-            .unwrap_or_default()
-    };
-    let secondary_wrap = if !cfg.secondary_wrap.is_empty() {
-        cfg.secondary_wrap.clone()
-    } else {
-        primary_manifest
-            .as_ref()
-            .map(|m| m.secondary_wrap.clone())
-            .unwrap_or_default()
-    };
-    let secondary_roi = cfg
-        .secondary_roi
-        .or_else(|| primary_manifest.as_ref().and_then(|m| m.secondary_roi));
-    let has_secondary_manifest = secondary_dir.join(crate::MANIFEST_FILE).is_file();
-    let dual = !pgs_mode && (secondary_roi.is_some() || (resuming && has_secondary_manifest));
+    let regions = resolve_effective_regions(cfg, primary_manifest.as_ref(), &task_dir, resuming);
 
-    if !dual {
+    // 单框区（含 PGS 直出）保持原有流程与导出行为完全不变。
+    if pgs_mode || regions.len() <= 1 {
         let mut single_cfg = cfg.clone();
-        single_cfg.primary_wrap = primary_wrap;
-        single_cfg.secondary_wrap = secondary_wrap;
-        let (report, _) = run_single(&single_cfg, hooks, primary_alignment, true).await?;
+        let alignment = regions
+            .first()
+            .map(|r| r.alignment)
+            .unwrap_or(cfg.primary_alignment);
+        if let Some(region) = regions.first() {
+            single_cfg.roi = Some(region.roi);
+            single_cfg.primary_alignment = region.alignment;
+            single_cfg.primary_wrap = region.wrap.clone();
+            single_cfg.mode = region.effective_mode(cfg.mode);
+            single_cfg.regions = if pgs_mode {
+                Vec::new()
+            } else {
+                regions.clone()
+            };
+        }
+        let (report, _) = run_single(&single_cfg, hooks, alignment, true).await?;
         return Ok(report);
     }
 
+    // ---- 多框区（2~6 个）：逐区域独立识别，最后按时间轴合并导出同一份 SRT ----
     let started = Instant::now();
-    // ---- 主框区 ----
-    let mut primary_cfg = cfg.clone();
-    primary_cfg.primary_alignment = primary_alignment;
-    primary_cfg.secondary_roi = secondary_roi;
-    primary_cfg.secondary_alignment = secondary_alignment;
-    primary_cfg.primary_wrap = primary_wrap;
-    primary_cfg.secondary_wrap = secondary_wrap.clone();
-    primary_cfg.output = None;
-    primary_cfg.task_dir = Some(task_dir.clone());
-    let (mut report, primary_entries) =
-        run_single(&primary_cfg, hooks.clone(), primary_alignment, false).await?;
-    report.task_dir = task_dir.clone();
-    if report.cancelled {
-        return Ok(report);
-    }
+    let mut report: Option<PipelineReport> = None;
+    let mut entries: Vec<AlignedSegment> = Vec::new();
+    let mut base = ProgressBase::default();
 
-    // ---- 副框区：独立子目录，复用同一套抽帧/去重/拼图/识别/续跑 ----
-    let mut secondary_cfg = cfg.clone();
-    secondary_cfg.secondary_roi = None;
-    secondary_cfg.primary_alignment = secondary_alignment;
-    secondary_cfg.secondary_alignment = secondary_alignment;
-    // 副框子目录的 manifest 以 primary_wrap 记录本次实际生效的包装，续跑可直接沿用。
-    secondary_cfg.primary_wrap = secondary_wrap.clone();
-    secondary_cfg.secondary_wrap = secondary_wrap;
-    secondary_cfg.roi = secondary_roi.or(cfg.roi);
-    secondary_cfg.output = None;
-    if resuming && has_secondary_manifest {
-        secondary_cfg.resume_dir = Some(secondary_dir.clone());
-        secondary_cfg.task_dir = None;
-    } else {
-        // 续跑时若副框尚未生成 manifest.json，改用主框持久化的视频路径 + secondary_roi 重新抽帧执行。
-        secondary_cfg.resume_dir = None;
-        secondary_cfg.task_dir = Some(secondary_dir.clone());
-        if resuming {
-            if let Some(pm) = &primary_manifest {
-                secondary_cfg.input = cfg.input.clone().or_else(|| Some(pm.video.path.clone()));
-                secondary_cfg.mode = pm.mode;
-                secondary_cfg.target_language = pm.target_language.clone();
-                secondary_cfg.fps = pm.fps;
-                secondary_cfg.dedup_mode = pm.dedup_mode;
-                secondary_cfg.stitch_width = pm.stitch_width;
-                secondary_cfg.batch_size = pm.batch_size;
+    for (index, region) in regions.iter().enumerate() {
+        let region_dir = region_task_dir(&task_dir, index);
+        let mut region_cfg = cfg.clone();
+        region_cfg.roi = Some(region.roi);
+        region_cfg.primary_alignment = region.alignment;
+        region_cfg.secondary_roi = None;
+        region_cfg.secondary_alignment = region.alignment;
+        region_cfg.primary_wrap = region.wrap.clone();
+        region_cfg.secondary_wrap = region.wrap.clone();
+        region_cfg.mode = region.effective_mode(cfg.mode);
+        region_cfg.output = None;
+        region_cfg.regions = if index == 0 {
+            regions.clone()
+        } else {
+            Vec::new()
+        };
+
+        if index == 0 {
+            // 主框 manifest 继续持久化旧双框字段，保证旧版本/旧断点续跑可读。
+            if let Some(second) = regions.get(1) {
+                region_cfg.secondary_roi = Some(second.roi);
+                region_cfg.secondary_alignment = second.alignment;
+                region_cfg.secondary_wrap = second.wrap.clone();
             }
+            region_cfg.task_dir = Some(task_dir.clone());
+            region_cfg.resume_dir = cfg.resume_dir.clone();
+        } else {
+            let has_region_manifest = region_dir.join(crate::MANIFEST_FILE).is_file();
+            if resuming && has_region_manifest {
+                region_cfg.resume_dir = Some(region_dir.clone());
+                region_cfg.task_dir = None;
+            } else {
+                region_cfg.resume_dir = None;
+                region_cfg.task_dir = Some(region_dir.clone());
+                if resuming {
+                    if let Some(pm) = &primary_manifest {
+                        region_cfg.input =
+                            cfg.input.clone().or_else(|| Some(pm.video.path.clone()));
+                        region_cfg.target_language = pm.target_language.clone();
+                        region_cfg.fps = pm.fps;
+                        region_cfg.dedup_mode = pm.dedup_mode;
+                        region_cfg.stitch_width = pm.stitch_width;
+                        region_cfg.batch_size = pm.batch_size;
+                    }
+                }
+            }
+        }
+
+        let region_hooks = offset_progress_hooks(&hooks, &base);
+        let (mut region_report, region_entries) =
+            run_single(&region_cfg, region_hooks, region.alignment, false).await?;
+        entries.extend(region_entries);
+
+        let region_batches_done = region_report.batches_skipped + region_report.batches_run;
+        let region_batches_total = region_report.batches_total;
+        let region_frames_extracted = region_report.frames_extracted;
+        let region_frames_kept = region_report.frames_kept;
+        let region_usage = region_report.usage;
+        let region_failed_batches = region_report.batch_errors;
+        let region_failed_indices = region_report.failed_batch_indices.clone();
+        let cancelled = region_report.cancelled;
+        let offset_batches = base.batches_total;
+
+        match &mut report {
+            None => {
+                region_report.task_dir = task_dir.clone();
+                report = Some(region_report);
+            }
+            Some(total) => {
+                let mut incoming = region_report;
+                for index in &mut incoming.failed_batch_indices {
+                    *index += offset_batches;
+                }
+                total.frames_extracted += incoming.frames_extracted;
+                total.frames_kept += incoming.frames_kept;
+                total.batches_total += incoming.batches_total;
+                total.batches_skipped += incoming.batches_skipped;
+                total.batches_run += incoming.batches_run;
+                total.requests += incoming.requests;
+                total.splits += incoming.splits;
+                total.retries += incoming.retries;
+                total.usage.prompt_tokens += incoming.usage.prompt_tokens;
+                total.usage.completion_tokens += incoming.usage.completion_tokens;
+                total.usage.total_tokens += incoming.usage.total_tokens;
+                total.failed_rows += incoming.failed_rows;
+                total.items_parsed += incoming.items_parsed;
+                total.batch_errors += incoming.batch_errors;
+                total.parse_failed_batches += incoming.parse_failed_batches;
+                if total.dedup.is_none() {
+                    total.dedup = incoming.dedup;
+                }
+                total
+                    .failed_batch_indices
+                    .extend(incoming.failed_batch_indices);
+                total.failed_batch_indices.sort_unstable();
+                total.stages.probe += incoming.stages.probe;
+                total.stages.extract += incoming.stages.extract;
+                total.stages.recognize += incoming.stages.recognize;
+                total.stages.export += incoming.stages.export;
+                total.cancelled = incoming.cancelled;
+            }
+        }
+
+        base.frames_extracted += region_frames_extracted;
+        base.frames_kept += region_frames_kept as usize;
+        base.batches_done += region_batches_done;
+        base.batches_total += region_batches_total;
+        base.tokens += region_usage.total_tokens;
+        base.prompt_tokens += region_usage.prompt_tokens;
+        base.completion_tokens += region_usage.completion_tokens;
+        base.failed_batches += region_failed_batches;
+        base.failed_batch_indices.extend(
+            region_failed_indices
+                .iter()
+                .map(|index| index + offset_batches),
+        );
+        base.failed_batch_indices.sort_unstable();
+        if cancelled {
+            break;
         }
     }
 
-    // 包装进度回调：副框阶段在主框已完成基数上累加，避免进度条与 Token 归零。
-    let primary_frames_extracted = report.frames_extracted;
-    let primary_frames_kept = report.frames_kept as usize;
-    let primary_batches_done = report.batches_skipped + report.batches_run;
-    let primary_batches_total = report.batches_total;
-    let primary_tokens = report.usage.total_tokens;
-    let primary_prompt_tokens = report.usage.prompt_tokens;
-    let primary_completion_tokens = report.usage.completion_tokens;
-    let primary_failed_batches = report.batch_errors;
-    let primary_failed_indices = report.failed_batch_indices.clone();
-    let secondary_hooks = PipelineHooks {
-        cancel: hooks.cancel.clone(),
-        progress: hooks.progress.as_ref().map(|cb| {
-            let cb = cb.clone();
-            let primary_failed_indices = primary_failed_indices.clone();
-            Arc::new(move |ev: &ProgressEvent| {
-                let mut merged = ev.clone();
-                merged.frames_extracted += primary_frames_extracted;
-                merged.frames_kept += primary_frames_kept;
-                merged.batches_done += primary_batches_done;
-                merged.batches_total += primary_batches_total;
-                merged.tokens += primary_tokens;
-                merged.prompt_tokens += primary_prompt_tokens;
-                merged.completion_tokens += primary_completion_tokens;
-                merged.failed_batches += primary_failed_batches;
-                if !primary_failed_indices.is_empty() || !ev.failed_batch_indices.is_empty() {
-                    let mut indices = primary_failed_indices.clone();
-                    indices.extend(
-                        ev.failed_batch_indices
-                            .iter()
-                            .map(|i| i + primary_batches_total),
-                    );
-                    indices.sort_unstable();
-                    merged.failed_batch_indices = indices;
-                }
-                if let Some(idx) = ev.batch_index {
-                    merged.batch_index = Some(idx + primary_batches_total as u32);
-                }
-                cb(&merged);
-            }) as ProgressCallback
-        }),
-    };
-
-    let (secondary_report, secondary_entries) =
-        run_single(&secondary_cfg, secondary_hooks, secondary_alignment, false).await?;
-
-    // ---- 合并统计（帧数 / 批次 / Token / 请求） ----
-    let primary_batches = report.batches_total;
-    report.frames_extracted += secondary_report.frames_extracted;
-    report.frames_kept += secondary_report.frames_kept;
-    report.batches_total += secondary_report.batches_total;
-    report.batches_skipped += secondary_report.batches_skipped;
-    report.batches_run += secondary_report.batches_run;
-    report.requests += secondary_report.requests;
-    report.usage.prompt_tokens += secondary_report.usage.prompt_tokens;
-    report.usage.completion_tokens += secondary_report.usage.completion_tokens;
-    report.usage.total_tokens += secondary_report.usage.total_tokens;
-    report.failed_rows += secondary_report.failed_rows;
-    report.items_parsed += secondary_report.items_parsed;
-    report.batch_errors += secondary_report.batch_errors;
-    report.parse_failed_batches += secondary_report.parse_failed_batches;
-    if report.dedup.is_none() {
-        report.dedup = secondary_report.dedup;
-    }
-    report.failed_batch_indices.extend(
-        secondary_report
-            .failed_batch_indices
-            .iter()
-            .map(|i| i + primary_batches),
-    );
-    report.failed_batch_indices.sort_unstable();
-    report.stages.probe += secondary_report.stages.probe;
-    report.stages.extract += secondary_report.stages.extract;
-    report.stages.recognize += secondary_report.stages.recognize;
-    report.stages.export += secondary_report.stages.export;
-    report.cancelled = secondary_report.cancelled;
-
+    let mut report = report.unwrap_or_default();
+    report.task_dir = task_dir.clone();
     if report.cancelled {
         report.total = started.elapsed();
         hooks.emit(ProgressEvent {
@@ -411,7 +393,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             tokens: report.usage.total_tokens,
             prompt_tokens: report.usage.prompt_tokens,
             completion_tokens: report.usage.completion_tokens,
-            message: Some("收到取消信号，已保留主/副框区完成批次".into()),
+            message: Some("收到取消信号，已保留各框区完成批次".into()),
             failed_batches: report.batch_errors,
             failed_batch_indices: report.failed_batch_indices.clone(),
             ..Default::default()
@@ -419,10 +401,8 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         return Ok(report);
     }
 
-    // ---- 合并主/副框区条目：按 (start_ms, end_ms) 排序并重新编号 ----
+    // ---- 合并所有框区条目：按 (start_ms, end_ms) 排序后导出同一份 SRT ----
     let started_export = Instant::now();
-    let mut entries = primary_entries;
-    entries.extend(secondary_entries);
     srt::sort_aligned(&mut entries);
     let output = resolve_output_path(cfg, &task_dir);
     let text = srt::render_srt_aligned(&entries, cfg.export);
@@ -442,7 +422,6 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     report.output = Some(output.clone());
     report.task_dir = task_dir.clone();
     report.total = started.elapsed();
-    // 合并汇总：双框区合并排序导出完成后输出最终条数。
     hooks.emit(ProgressEvent {
         stage: PipelineStage::Export,
         frames_extracted: report.frames_extracted,
@@ -468,10 +447,168 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         completion_tokens: report.usage.completion_tokens,
         failed_batches: report.batch_errors,
         failed_batch_indices: report.failed_batch_indices.clone(),
-        message: Some(format!("已导出（主+副框区）{}", output.display())),
+        message: Some(format!("已导出（多框区）{}", output.display())),
         ..Default::default()
     });
     Ok(report)
+}
+
+/// 多框区进度累加基数（后一个框区在主框已完成基数上继续累加）。
+#[derive(Debug, Clone, Default)]
+struct ProgressBase {
+    frames_extracted: u64,
+    frames_kept: usize,
+    batches_done: usize,
+    batches_total: usize,
+    tokens: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    failed_batches: usize,
+    failed_batch_indices: Vec<usize>,
+}
+
+/// 把区域内部进度事件映射到全局累计进度，避免进度条与 Token 归零。
+fn offset_progress_hooks(hooks: &PipelineHooks, base: &ProgressBase) -> PipelineHooks {
+    let progress = hooks.progress.as_ref().map(|cb| {
+        let cb = cb.clone();
+        let base = base.clone();
+        Arc::new(move |ev: &ProgressEvent| {
+            let mut merged = ev.clone();
+            merged.frames_extracted += base.frames_extracted;
+            merged.frames_kept += base.frames_kept;
+            merged.batches_done += base.batches_done;
+            merged.batches_total += base.batches_total;
+            merged.tokens += base.tokens;
+            merged.prompt_tokens += base.prompt_tokens;
+            merged.completion_tokens += base.completion_tokens;
+            merged.failed_batches += base.failed_batches;
+            if !base.failed_batch_indices.is_empty() || !ev.failed_batch_indices.is_empty() {
+                let mut indices = base.failed_batch_indices.clone();
+                indices.extend(
+                    ev.failed_batch_indices
+                        .iter()
+                        .map(|i| i + base.batches_total),
+                );
+                indices.sort_unstable();
+                merged.failed_batch_indices = indices;
+            }
+            if let Some(idx) = ev.batch_index {
+                merged.batch_index = Some(idx + base.batches_total as u32);
+            }
+            cb(&merged);
+        }) as ProgressCallback
+    });
+    PipelineHooks {
+        cancel: hooks.cancel.clone(),
+        progress,
+    }
+}
+
+/// 区域子目录：第 1 个用主任务目录，第 2 个保持 `secondary/`，第 3~6 个用 `region_N/`。
+fn region_task_dir(task_dir: &Path, index: usize) -> PathBuf {
+    match index {
+        0 => task_dir.to_path_buf(),
+        1 => task_dir.join("secondary"),
+        n => task_dir.join(format!("region_{}", n + 1)),
+    }
+}
+
+/// 解析本次实际要跑的区域列表，兼容旧 manifest 与显式 `regions` 配置。
+fn resolve_effective_regions(
+    cfg: &RunConfig,
+    manifest: Option<&Manifest>,
+    task_dir: &Path,
+    resuming: bool,
+) -> Vec<crate::types::SubtitleRegionConfig> {
+    if !cfg.regions.is_empty() {
+        return cfg
+            .regions
+            .iter()
+            .take(crate::types::MAX_SUBTITLE_REGIONS)
+            .cloned()
+            .collect();
+    }
+    if !resuming {
+        return cfg.effective_regions();
+    }
+    let Some(manifest) = manifest else {
+        return cfg.effective_regions();
+    };
+    if !manifest.regions.is_empty() {
+        let mut regions: Vec<_> = manifest
+            .regions
+            .iter()
+            .take(crate::types::MAX_SUBTITLE_REGIONS)
+            .cloned()
+            .collect();
+        if let Some(first) = regions.first_mut() {
+            if cfg.primary_alignment != SubtitleAlignment::An2 {
+                first.alignment = cfg.primary_alignment;
+            }
+            if !cfg.primary_wrap.is_empty() {
+                first.wrap = cfg.primary_wrap.clone();
+            }
+        }
+        if let Some(second) = regions.get_mut(1) {
+            if cfg.secondary_alignment != SubtitleAlignment::An8 {
+                second.alignment = cfg.secondary_alignment;
+            }
+            if !cfg.secondary_wrap.is_empty() {
+                second.wrap = cfg.secondary_wrap.clone();
+            }
+        }
+        return regions;
+    }
+
+    let primary_roi = cfg.roi.unwrap_or(manifest.roi);
+    let primary_alignment = if cfg.primary_alignment != SubtitleAlignment::An2 {
+        cfg.primary_alignment
+    } else {
+        manifest.primary_alignment
+    };
+    let primary_wrap = if !cfg.primary_wrap.is_empty() {
+        cfg.primary_wrap.clone()
+    } else {
+        manifest.primary_wrap.clone()
+    };
+    let mut regions = vec![crate::types::SubtitleRegionConfig {
+        slot: 1,
+        roi: primary_roi,
+        mode: Some(manifest.mode),
+        alignment: primary_alignment,
+        wrap: primary_wrap,
+    }];
+
+    let secondary_dir = task_dir.join("secondary");
+    let has_secondary_manifest = secondary_dir.join(crate::MANIFEST_FILE).is_file();
+    let secondary_roi = cfg.secondary_roi.or(manifest.secondary_roi);
+    if secondary_roi.is_some() || has_secondary_manifest {
+        let roi = secondary_roi.unwrap_or_else(|| {
+            TaskStore::open(&secondary_dir)
+                .ok()
+                .and_then(|store| store.load_manifest().ok())
+                .map(|m| m.roi)
+                .unwrap_or(primary_roi)
+        });
+        let alignment = if cfg.secondary_alignment != SubtitleAlignment::An8 {
+            cfg.secondary_alignment
+        } else {
+            manifest.secondary_alignment
+        };
+        let wrap = if !cfg.secondary_wrap.is_empty() {
+            cfg.secondary_wrap.clone()
+        } else {
+            manifest.secondary_wrap.clone()
+        };
+        regions.push(crate::types::SubtitleRegionConfig {
+            slot: (regions.len() + 1) as u8,
+            roi,
+            mode: Some(manifest.mode),
+            alignment,
+            wrap,
+        });
+    }
+    regions
 }
 
 /// 单框区完整流程；`final_export` 为 false 时只返回条目，由双框区调度统一导出。
@@ -558,6 +695,7 @@ async fn run_single(
             let extract_dir = task_dir.clone();
             let extract_hooks = hooks.clone();
             let extract_fps = cfg.fps;
+            let extract_text_det_dedup = cfg.text_det_dedup;
             let extract_dedup = DedupConfig {
                 mode: cfg.dedup_mode,
                 iou_threshold: cfg.dedup_iou_threshold.unwrap_or(0.80),
@@ -570,6 +708,7 @@ async fn run_single(
                     &extract_meta,
                     &roi,
                     extract_fps,
+                    extract_text_det_dedup,
                     extract_dedup,
                     &extract_dir,
                     &extract_store,
@@ -619,6 +758,7 @@ async fn run_single(
             cfg.secondary_alignment,
         )
         .with_wrap(cfg.primary_wrap.clone(), cfg.secondary_wrap.clone())
+        .with_regions(cfg.regions.clone())
         .with_target_language(cfg.target_language.clone());
         store.save_manifest(&manifest)?;
         report.frames_extracted = extraction.frames_extracted;
@@ -751,8 +891,18 @@ async fn run_single(
             None
         } else {
             let stitch_cfg = StitchConfig::for_width(manifest.stitch_width, batch_size);
+            let mut api = cfg.api.clone();
+            if api
+                .proxy_url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                api.proxy_url = cfg.proxy_url.clone();
+            }
             Some(Arc::new(
-                VlmClient::new(cfg.api.clone(), RetryConfig::default(), stitch_cfg)?
+                VlmClient::new(api, RetryConfig::default(), stitch_cfg)?
                     .with_target_language(manifest.target_language.clone()),
             ))
         };
@@ -1241,11 +1391,13 @@ fn extract_keyframes(
     meta: &VideoMeta,
     roi: &crate::types::Roi,
     fps: f32,
+    text_det_dedup: bool,
     dedup_cfg: DedupConfig,
     task_dir: &Path,
     store: &TaskStore,
     hooks: &PipelineHooks,
 ) -> Result<Extraction> {
+    let started = Instant::now();
     let spec = FramePipeSpec::from_roi(&meta.path, roi, meta.width, meta.height, fps)?;
     let mut reader = FrameReader::open(tools, &spec)?;
     let decoder = reader.hwaccel().label().to_string();
@@ -1274,6 +1426,9 @@ fn extract_keyframes(
     let mut extracted = 0u64;
     let mut last_ts = 0u64;
     let mut cancelled = false;
+    let mut det_warned = false;
+    let mut det_active = text_det_dedup;
+    let mut det_consecutive_failures: usize = 0;
     use std::io::Write as _;
     let mut decisions = std::io::BufWriter::new(std::fs::File::create(store.decisions_path())?);
     let threshold = dedup_cfg.similarity_threshold();
@@ -1287,7 +1442,44 @@ fn extract_keyframes(
             break;
         };
         let gray = GrayFrame::from_rgb24(&frame.data, frame.width, frame.height)?;
-        let verdict = stream.push(gray, frame.timestamp_ms);
+        let verdict = if det_active {
+            let detector = crate::text_detector::TractTextDetector::global();
+            let detection = detector.detect_roi_detail(&frame.data, frame.width, frame.height);
+            if hooks.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            match detection {
+                Ok(detail) => {
+                    det_consecutive_failures = 0;
+                    stream.push_with_text_boxes(gray, frame.timestamp_ms, &detail.boxes)
+                }
+                Err(err) => {
+                    det_consecutive_failures += 1;
+                    let tripped = det_consecutive_failures >= 3;
+                    if !det_warned || tripped {
+                        if tripped {
+                            det_active = false;
+                            tracing::warn!(
+                                error = %err,
+                                consecutive_failures = det_consecutive_failures,
+                                "文本检测器连续推理失败，本轮彻底降级回像素去重"
+                            );
+                        } else {
+                            tracing::warn!(
+                                error = %err,
+                                consecutive_failures = det_consecutive_failures,
+                                "文本检测器推理失败，暂回退到像素去重（后续同类错误不再重复告警）"
+                            );
+                        }
+                        det_warned = true;
+                    }
+                    stream.push(gray, frame.timestamp_ms)
+                }
+            }
+        } else {
+            stream.push(gray, frame.timestamp_ms)
+        };
         let keep = matches!(verdict.verdict, FrameVerdict::NewSegment);
         if keep {
             // 仅去重使用灰度；关键帧保留原始 RGB 色彩供预览与 VLM 使用。
@@ -1330,6 +1522,14 @@ fn extract_keyframes(
     if cancelled {
         let _ = decisions.flush();
         let dedup_stats = stream.finish();
+        tracing::info!(
+            text_det_dedup,
+            sampled_frames = extracted,
+            kept_frames = 0usize,
+            det_blank_filtered = dedup_stats.det_blank_filtered,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "抽帧去重结束（已取消）"
+        );
         return Ok(Extraction {
             frames: Vec::new(),
             frames_extracted: extracted,
@@ -1347,6 +1547,14 @@ fn extract_keyframes(
     collector.finish(last_ts + tail_ms)?;
     // 流结束结算最后一段（单帧段计入统计）并冻结去重耗时。
     let dedup_stats = stream.finish();
+    tracing::info!(
+        text_det_dedup,
+        sampled_frames = extracted,
+        kept_frames = collector.buffer().len(),
+        det_blank_filtered = dedup_stats.det_blank_filtered,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "抽帧去重结束"
+    );
     let buffer = collector.into_buffer();
     // 关键帧必须全部落盘后才能写 manifest。
     let mut buffer = buffer;

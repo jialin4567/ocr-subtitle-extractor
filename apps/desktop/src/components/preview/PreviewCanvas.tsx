@@ -1,9 +1,17 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ImageOff } from "lucide-react";
 
 import { useReducedMotion } from "../../hooks/useReducedMotion";
-import type { PreviewFrameDto, RoiDto, VideoMetaDto } from "../../ipc/types";
+import type { PreviewFrameDto, RoiDto, SubtitleCueDto, VideoMetaDto } from "../../ipc/types";
+import {
+  alignmentToTextAlign,
+  estimateComparisonHeight,
+  layoutComparisons,
+  routeCuesToRegions,
+} from "../../lib/comparison";
 import { formatDuration } from "../../lib/format";
+import { regionColor, regionLabel, type SubtitleRegion } from "../../lib/regions";
+import { hasRoi, roiToPixels } from "../../lib/roi";
 import {
   clampPreviewComparisonFontSize,
   PREVIEW_COMPARISON_FONT_SIZE_DEFAULT,
@@ -31,6 +39,10 @@ export interface PreviewCanvasProps {
   comparisonVisible?: boolean;
   /** 字幕对照叠加字号（px，12~40），默认 20。 */
   comparisonFontSize?: number;
+  /** 当前时间点命中的全部字幕：按框体就近渲染多条对照条。 */
+  activeCues?: SubtitleCueDto[];
+  /** 字幕框组：有框时对照条贴在对应框体旁，无框时退回底部居中展示。 */
+  regions?: SubtitleRegion[];
   onRetry: () => void;
 }
 
@@ -55,6 +67,20 @@ function fitBox(containerW: number, containerH: number, ratio: number): Box {
   };
 }
 
+interface RegionBar {
+  id: string;
+  slot: SubtitleRegion["slot"];
+  label: string;
+  text: string;
+  color: string;
+  side: "below" | "above";
+  /** 相对画面宽度/高度的百分比，避免依赖像素测量。 */
+  topPercent: number;
+  leftPercent: number;
+  maxWidthPercent: number;
+  textAlign: "left" | "center" | "right";
+}
+
 /** 恒定深色画布；等比居中显示 JPEG，抽帧期间保留旧帧。 */
 export function PreviewCanvas({
   preview,
@@ -70,6 +96,8 @@ export function PreviewCanvas({
   comparisonText,
   comparisonVisible = false,
   comparisonFontSize = PREVIEW_COMPARISON_FONT_SIZE_DEFAULT,
+  activeCues,
+  regions,
   onRetry,
 }: PreviewCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -106,6 +134,68 @@ export function PreviewCanvas({
     fontSize: `${fontSize}px`,
   };
 
+  // 首帧尚未测到画布尺寸时用视频比例推一个等价的布局空间，位置仍以百分比落地。
+  const layoutWidth = box.width > 0 ? box.width : 1280;
+  const layoutHeight = box.height > 0 ? box.height : Math.round(1280 / ratio);
+
+  const regionBars = useMemo<RegionBar[]>(() => {
+    if (!comparisonVisible || !activeCues?.length || !regions?.length) return [];
+    const drawable = regions.filter((region) => hasRoi(region.roi));
+    if (drawable.length === 0) return [];
+    const routed = routeCuesToRegions(activeCues, drawable);
+    if (routed.length === 0) return [];
+
+    const byId = new Map(drawable.map((region) => [region.id, region]));
+    const items = routed.map((entry) => {
+      const region = byId.get(entry.regionId);
+      const rect = region
+        ? roiToPixels(region.roi, layoutWidth, layoutHeight)
+        : { x: 0, y: 0, w: 0, h: 0 };
+      return {
+        id: entry.regionId,
+        slot: entry.slot,
+        text: entry.text,
+        alignment: entry.alignment,
+        rect,
+        height: estimateComparisonHeight(entry.text, fontSize),
+        width: Math.min(Math.max(rect.w, layoutWidth * 0.4), layoutWidth * 0.92),
+      };
+    });
+    const placements = layoutComparisons(
+      items.map((item) => ({
+        id: item.id,
+        regionRect: item.rect,
+        height: item.height,
+        width: item.width,
+      })),
+      { width: layoutWidth, height: layoutHeight },
+    );
+    const placementById = new Map(placements.map((placement) => [placement.id, placement]));
+
+    return items.map((item) => {
+      const placement = placementById.get(item.id);
+      const half = item.width / 2;
+      const minCenter = 4 + half;
+      const maxCenter = Math.max(minCenter, layoutWidth - 4 - half);
+      const centerX = Math.min(
+        Math.max(placement?.centerX ?? item.rect.x + item.rect.w / 2, minCenter),
+        maxCenter,
+      );
+      return {
+        id: item.id,
+        slot: item.slot,
+        label: regionLabel(item.slot),
+        text: item.text,
+        color: regionColor(item.slot),
+        side: placement?.side ?? "below",
+        topPercent: ((placement?.top ?? 0) / layoutHeight) * 100,
+        leftPercent: (centerX / layoutWidth) * 100,
+        maxWidthPercent: (item.width / layoutWidth) * 100,
+        textAlign: alignmentToTextAlign(item.alignment),
+      };
+    });
+  }, [activeCues, comparisonVisible, fontSize, layoutHeight, layoutWidth, regions]);
+
   return (
     <div className={styles.canvas} ref={containerRef}>
       {preview && (
@@ -134,7 +224,27 @@ export function PreviewCanvas({
             secondaryRoi={dualRoi ? secondaryRoi : undefined}
             onSecondaryChange={dualRoi ? onSecondaryRoiChange : undefined}
           />
-          {comparisonVisible && comparisonText && (
+          {regionBars.map((bar) => (
+            <div
+              key={bar.id}
+              className={`${styles.comparison} ${styles.comparisonBar}`}
+              style={{
+                top: `${bar.topPercent}%`,
+                left: `${bar.leftPercent}%`,
+                maxWidth: `${bar.maxWidthPercent}%`,
+                fontSize: `${fontSize}px`,
+                borderLeftColor: bar.color,
+                textAlign: bar.textAlign,
+              }}
+              data-region-slot={bar.slot}
+              data-side={bar.side}
+              role="note"
+              aria-label={`${bar.label} 字幕对照`}
+            >
+              {bar.text}
+            </div>
+          ))}
+          {regionBars.length === 0 && comparisonVisible && comparisonText && (
             <div
               className={styles.comparison}
               style={overlayStyle}

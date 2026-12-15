@@ -241,6 +241,7 @@ async fn cli_run_resume_and_smoke_send() {
                 &roi,
                 "--fps",
                 "5",
+                "--no-text-det-dedup",
                 "--batch-size",
                 "18",
                 "--stitch-width",

@@ -6,6 +6,7 @@ vi.mock("../ipc/commands", () => ({
 
 import * as ipc from "../ipc/commands";
 import type { RoiDto } from "../ipc/types";
+import { createRegion } from "../lib/regions";
 import { DEFAULT_SETTINGS, useSettings } from "./useSettings";
 import { useQueue } from "./useQueue";
 
@@ -108,5 +109,33 @@ describe("useQueue.start 双框区/对齐透传", () => {
       secondary_alignment: "an8",
     });
     expect(payload).not.toHaveProperty("secondary_roi");
+  });
+
+  it("多字幕框配置非空时随入队请求透传，空数组不传", async () => {
+    vi.mocked(ipc.startTask).mockResolvedValue([]);
+    const regions = [
+      createRegion({ slot: 1, roi: ROI, origin: "manual" }),
+      createRegion({ slot: 2, roi: SECONDARY, origin: "auto" }),
+    ];
+    await useQueue.getState().start(
+      ["/videos/e.mkv"],
+      ROI,
+      DEFAULT_SETTINGS.run,
+      DEFAULT_SETTINGS.export,
+      { regions },
+    );
+    expect(ipc.startTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({ regions, roi: ROI }),
+    );
+
+    vi.mocked(ipc.startTask).mockClear();
+    await useQueue.getState().start(
+      ["/videos/f.mkv"],
+      ROI,
+      DEFAULT_SETTINGS.run,
+      DEFAULT_SETTINGS.export,
+      { regions: [] },
+    );
+    expect(vi.mocked(ipc.startTask).mock.calls[0][0]).not.toHaveProperty("regions");
   });
 });

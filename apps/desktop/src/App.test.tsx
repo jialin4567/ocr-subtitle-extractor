@@ -27,6 +27,7 @@ vi.mock("./ipc/commands", async (importOriginal) => {
     }),
     loadSubtitleFile: vi.fn(),
     saveSubtitleFile: vi.fn(),
+    autoDetectRoi: vi.fn(),
   };
 });
 
@@ -380,6 +381,81 @@ describe("App 区域设置栏与预估成本", () => {
     expect(useProject.getState().roi.w).toBeCloseTo(0.25);
   });
 
+  it("自动框选成功后替换当前 regions 并选中首个区域", async () => {
+    vi.mocked(ipc.autoDetectRoi).mockResolvedValue({
+      regions: [
+        {
+          id: "auto-1",
+          slot: 1,
+          roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.1 },
+          language: "zh",
+          detectedLanguage: "zh",
+          alignment: "an2",
+          wrap: { prefix: "", suffix: "" },
+          origin: "auto",
+        },
+        {
+          id: "auto-2",
+          slot: 2,
+          roi: { x: 0.1, y: 0.08, w: 0.8, h: 0.1 },
+          language: "en",
+          alignment: "an8",
+          wrap: { prefix: "", suffix: "" },
+          origin: "auto",
+        },
+      ],
+      bands: [],
+      samples: [],
+      sampled_frames: 12,
+      hit_frames: 10,
+      low_confidence: false,
+      backend: "tract",
+      elapsed_ms: 50,
+      fallback_hint: null,
+    });
+    render(<App />);
+
+    fireEvent.click(screen.getByRole("button", { name: "自动框选" }));
+
+    await waitFor(() =>
+      expect(ipc.autoDetectRoi).toHaveBeenCalledWith({ path: "/videos/ep1.mkv" }),
+    );
+    await waitFor(() => expect(useProject.getState().regions).toHaveLength(2));
+    expect(useProject.getState().regions.map((r) => r.id)).toEqual(["auto-1", "auto-2"]);
+    expect(useProject.getState().activeRegionId).toBe("auto-1");
+  });
+
+  it("自动框选返回 fallback_hint 或空框时展示提示且不阻塞手动框选", async () => {
+    vi.mocked(ipc.autoDetectRoi).mockResolvedValue({
+      regions: [],
+      bands: [],
+      samples: [],
+      sampled_frames: 8,
+      hit_frames: 0,
+      low_confidence: true,
+      backend: "tract",
+      elapsed_ms: 30,
+      fallback_hint: "未检测到字幕区，请手动框选",
+    });
+    render(<App />);
+    const before = useProject.getState().regions;
+
+    fireEvent.click(screen.getByRole("button", { name: "自动框选" }));
+
+    await waitFor(() =>
+      expect(
+        useToastStore
+          .getState()
+          .items.some(
+            (item) =>
+              item.message === "自动框选未完成" &&
+              item.details === "未检测到字幕区，请手动框选",
+          ),
+      ).toBe(true),
+    );
+    expect(useProject.getState().regions).toEqual(before);
+  });
+
   it("预估成本药丸位于开始提取附近，并随双框区开关实时刷新", () => {
     render(<App />);
 
@@ -412,17 +488,17 @@ describe("App 区域设置栏与预估成本", () => {
     const toggle = screen.getByRole("switch", { name: "字幕对照" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("20px")).toBeInTheDocument();
-    expect(screen.queryByRole("note", { name: "字幕对照" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("note", { name: "框1 字幕对照" })).not.toBeInTheDocument();
 
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-checked", "true");
-    const overlay = screen.getByRole("note", { name: "字幕对照" });
+    const overlay = screen.getByRole("note", { name: "框1 字幕对照" });
     expect(overlay).toHaveTextContent("手动导入第一句");
 
     // 调整字号立即作用于画面叠加层。
     fireEvent.click(screen.getByRole("button", { name: "增大预览字幕字号" }));
     expect(screen.getByText("22px")).toBeInTheDocument();
-    expect(screen.getByRole("note", { name: "字幕对照" })).toHaveStyle({
+    expect(screen.getByRole("note", { name: "框1 字幕对照" })).toHaveStyle({
       fontSize: "22px",
     });
   });
@@ -442,7 +518,7 @@ describe("App 区域设置栏与预估成本", () => {
 
     render(<App />);
     expect(screen.getByRole("switch", { name: "字幕对照" })).toBeInTheDocument();
-    expect(screen.getByRole("note", { name: "字幕对照" })).toHaveTextContent(
+    expect(screen.getByRole("note", { name: "框1 字幕对照" })).toHaveTextContent(
       "手动导入第一句",
     );
 
@@ -461,6 +537,32 @@ describe("App 区域设置栏与预估成本", () => {
     });
 
     expect(screen.queryByRole("switch", { name: "字幕对照" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("note", { name: "字幕对照" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("note", { name: "框1 字幕对照" })).not.toBeInTheDocument();
+  });
+
+  it("清空当前字幕立即隐藏画面字幕对照叠加层", () => {
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 1_200 },
+      timeMs: 1_200,
+    });
+    useProof.setState({
+      docGen: 1,
+      filePath: "/subs/manual.srt",
+      videoPath: "/videos/ep1.mkv",
+      cues: [{ index: 1, start_ms: 1_000, end_ms: 2_000, text: "待清空字幕" }],
+      comparisonEnabled: true,
+    });
+
+    render(<App />);
+    expect(screen.getByRole("note", { name: "框1 字幕对照" })).toHaveTextContent("待清空字幕");
+
+    fireEvent.click(
+      screen.getAllByTitle("清空当前加载的字幕（含未保存确认）")[0],
+    );
+
+    expect(useProof.getState().filePath).toBeUndefined();
+    expect(useProof.getState().videoPath).toBeUndefined();
+    expect(screen.queryByRole("switch", { name: "字幕对照" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("note", { name: "框1 字幕对照" })).not.toBeInTheDocument();
   });
 });

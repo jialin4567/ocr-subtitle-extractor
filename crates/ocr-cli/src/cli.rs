@@ -133,6 +133,9 @@ pub struct RunArgs {
     /// 抽帧率（1~5）
     #[arg(long, default_value_t = 2.0, value_name = "FPS")]
     pub fps: f32,
+    /// 关闭本地小模型前置文字检测去重（默认开启）
+    #[arg(long)]
+    pub no_text_det_dedup: bool,
     /// 去重算法
     #[arg(long, default_value = "iou", value_name = "MODE")]
     pub dedup_mode: DedupMode,
@@ -160,6 +163,9 @@ pub struct RunArgs {
     /// 使用内封 PGS 图形字幕轨直出 OCR（0-based 字幕轨序号，免视频抽帧）
     #[arg(long, value_name = "INDEX")]
     pub pgs_track: Option<usize>,
+    /// 可选代理地址（支持 http/https/socks5/socks5h）
+    #[arg(long, value_name = "URL")]
+    pub proxy: Option<String>,
     /// 仅校验参数并打印执行计划，不触碰媒体与网络
     #[arg(long)]
     pub dry_run: bool,
