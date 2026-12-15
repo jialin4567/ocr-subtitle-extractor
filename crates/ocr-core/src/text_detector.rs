@@ -179,7 +179,7 @@ impl TractTextDetector {
     pub fn detect_high_res(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextBox>> {
         let params = DbPostProcessParams {
             thresh: 0.20,
-            box_thresh: 0.35,
+            box_thresh: 0.42,
             unclip_ratio: 1.6,
             min_area: 6.0,
             min_side: 2.0,

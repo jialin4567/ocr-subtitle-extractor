@@ -276,10 +276,19 @@ pub fn dbnet_postprocess(
             let (mut min_x, mut max_x, mut min_y, mut max_y) = (start_x, start_x, start_y, start_y);
             let mut count = 0usize;
             let mut prob_sum = 0.0f32;
+            let (mut sum_x, mut sum_y) = (0.0f64, 0.0f64);
+            let (mut sum_xx, mut sum_yy, mut sum_xy) = (0.0f64, 0.0f64, 0.0f64);
 
             while let Some((x, y)) = queue.pop_front() {
                 count += 1;
                 prob_sum += prob_map[y * map_w + x];
+                let fx = x as f64;
+                let fy = y as f64;
+                sum_x += fx;
+                sum_y += fy;
+                sum_xx += fx * fx;
+                sum_yy += fy * fy;
+                sum_xy += fx * fy;
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
                 min_y = min_y.min(y);
@@ -314,6 +323,39 @@ pub fn dbnet_postprocess(
             let bw = (max_x - min_x + 1) as f32;
             let bh = (max_y - min_y + 1) as f32;
             if area < params.min_area || bw.min(bh) < params.min_side {
+                continue;
+            }
+
+            // 连通域 PCA 倾角过滤：拉长且明显倾斜/竖排（如病历单、手机屏、竖排文字）直接丢弃。
+            let n = count as f64;
+            let mean_x = sum_x / n;
+            let mean_y = sum_y / n;
+            let mu20 = (sum_xx / n - mean_x * mean_x).max(0.0);
+            let mu02 = (sum_yy / n - mean_y * mean_y).max(0.0);
+            let mu11 = sum_xy / n - mean_x * mean_y;
+            let half_diff = (mu20 - mu02) * 0.5;
+            let disc = (half_diff * half_diff + mu11 * mu11).sqrt();
+            let trace_half = (mu20 + mu02) * 0.5;
+            let lambda1 = trace_half + disc;
+            let lambda2 = (trace_half - disc).max(0.0);
+            let aspect = bw.max(bh) / bw.min(bh).max(1.0);
+            let elongated = aspect >= 1.8 || lambda1 > 3.0 * lambda2.max(1e-6);
+            if elongated {
+                let mut angle_deg = 0.5 * (2.0 * mu11).atan2(mu20 - mu02).to_degrees();
+                while angle_deg > 90.0 {
+                    angle_deg -= 180.0;
+                }
+                while angle_deg < -90.0 {
+                    angle_deg += 180.0;
+                }
+                if lambda1 > 3.0 * lambda2.max(1e-6) && angle_deg.abs() > 11.0 {
+                    continue;
+                }
+            }
+
+            // 过滤极稀疏大空框（如被误检的大块纸面/背景）。
+            let aabb_area = bw * bh;
+            if aabb_area >= 400.0 && area / aabb_area < 0.22 {
                 continue;
             }
 
@@ -524,6 +566,19 @@ fn is_corner_logo_rect(x: f32, y: f32, w: f32, h: f32) -> bool {
         return false;
     }
     w < 0.14 && h < 0.06
+}
+
+/// 紧贴四角且极窄小的台标/水印块（如右下角「小玩剧」）。
+///
+/// 只拦截 `w < 0.12 && h < 0.06` 的角落极小水印，左上角宽行歌词/注释不会命中。
+fn is_small_corner_watermark(b: &TextBox) -> bool {
+    let cx = b.cx();
+    let cy = b.cy();
+    let in_corner = (cx < 0.22 || cx > 0.78) && (cy < 0.18 || cy > 0.82);
+    if !in_corner {
+        return false;
+    }
+    b.w < 0.12 && b.h < 0.06
 }
 
 /// 过滤极微噪点与全图超巨型误检框（不再误杀贴左字幕片段）。
@@ -903,12 +958,98 @@ pub fn merge_adjacent_bands(mut bands: Vec<DetectedBand>) -> Vec<DetectedBand> {
     merged
 }
 
+fn filtered_single_frame_boxes(boxes: &[TextBox]) -> Vec<TextBox> {
+    let filtered: Vec<TextBox> = boxes
+        .iter()
+        .filter_map(sanitize_box)
+        .filter(|b| !is_edge_noise(b) && b.h <= 0.16 && !is_small_corner_watermark(b))
+        .collect();
+    merge_same_line_boxes(filtered)
+}
+
+/// 单帧相邻行合并：只合并竖直紧贴、水平明显对齐且总高受控的行，
+/// 避免大框滚雪球吞并远处行或跨列吞并。
+fn single_frame_bands_should_merge(a: &DetectedBand, b: &DetectedBand) -> bool {
+    let a_bottom = a.roi.y + a.roi.h;
+    let b_bottom = b.roi.y + b.roi.h;
+    let gap = if b.roi.y >= a_bottom {
+        b.roi.y - a_bottom
+    } else if a.roi.y >= b_bottom {
+        a.roi.y - b_bottom
+    } else {
+        0.0
+    };
+    let min_h = a.roi.h.min(b.roi.h).max(1e-6);
+    if gap > min_h * 0.75 {
+        return false;
+    }
+    let y1 = a.roi.y.min(b.roi.y);
+    let y2 = a_bottom.max(b_bottom).clamp(0.0, 1.0);
+    if y2 - y1 > 0.22 {
+        return false;
+    }
+    let a_right = a.roi.x + a.roi.w;
+    let b_right = b.roi.x + b.roi.w;
+    let overlap = (a_right.min(b_right) - a.roi.x.max(b.roi.x)).max(0.0);
+    let narrower = a.roi.w.min(b.roi.w).max(1e-6);
+    let overlap_ratio = overlap / narrower;
+    let both_left_aligned = (a.roi.x - b.roi.x).abs() <= 0.08;
+    let a_cx = a.roi.x + a.roi.w * 0.5;
+    let b_cx = b.roi.x + b.roi.w * 0.5;
+    let both_centered = (a_cx - 0.5).abs() <= 0.08 && (b_cx - 0.5).abs() <= 0.08;
+    overlap_ratio >= 0.35 || both_left_aligned || both_centered
+}
+
+fn merge_single_frame_bands(mut bands: Vec<DetectedBand>) -> Vec<DetectedBand> {
+    if bands.len() < 2 {
+        return bands;
+    }
+    bands.sort_by(|a, b| a.roi.y.total_cmp(&b.roi.y));
+    loop {
+        let mut changed = false;
+        let mut i = 0;
+        while i < bands.len() {
+            let mut j = i + 1;
+            while j < bands.len() {
+                if !single_frame_bands_should_merge(&bands[i], &bands[j]) {
+                    j += 1;
+                    continue;
+                }
+                let band = bands.remove(j);
+                let target = &mut bands[i];
+                let x1 = target.roi.x.min(band.roi.x).clamp(0.0, 1.0);
+                let y1 = target.roi.y.min(band.roi.y).clamp(0.0, 1.0);
+                let x2 = (target.roi.x + target.roi.w)
+                    .max(band.roi.x + band.roi.w)
+                    .clamp(0.0, 1.0);
+                let y2 = (target.roi.y + target.roi.h)
+                    .max(band.roi.y + band.roi.h)
+                    .clamp(0.0, 1.0);
+                let w = (x2 - x1).max(0.001).min(1.0 - x1);
+                let h = (y2 - y1).max(0.001).min(1.0 - y1);
+                target.roi = Roi::new(x1, y1, w, h);
+                target.sample_count = target.sample_count.max(band.sample_count);
+                target.score = target.score.max(band.score);
+                target.alignment_hint = alignment_for_center(y1 + h * 0.5);
+                if target.detected_language.is_none() {
+                    target.detected_language = band.detected_language;
+                }
+                changed = true;
+            }
+            i += 1;
+        }
+        if !changed {
+            break;
+        }
+    }
+    bands
+}
+
 /// 单帧文本框 → 噪声过滤后贴合边界的候选带（相邻行自动合并）。
 ///
-/// 供后端「框选当前帧」直接复用，与跨帧聚类的几何过滤/合并规则保持一致。
+/// 供后端「框选当前帧」直接复用，并优先返回底部主字幕带。
 pub fn detect_single_frame_bands(boxes: &[TextBox]) -> Vec<DetectedBand> {
-    // 微噪点过滤 + 同行碎片合并；用户主动框当前帧，不做台标/角标过滤。
-    let merged = filtered_merged_boxes(boxes);
+    let merged = filtered_single_frame_boxes(boxes);
     let mut bands = Vec::new();
     for b in merged {
         let vertical_pad = b.h * 0.20;
@@ -928,7 +1069,25 @@ pub fn detect_single_frame_bands(boxes: &[TextBox]) -> Vec<DetectedBand> {
             sample_count: 1,
         });
     }
-    merge_adjacent_bands(bands)
+    let mut bands = merge_single_frame_bands(bands);
+    // 排序优先级：底部主字幕区优先 → 顶部字幕区次之 → 其余按置信度降序。
+    bands.sort_by(|a, b| {
+        let zone = |band: &DetectedBand| {
+            let cy = band.roi.y + band.roi.h * 0.5;
+            if cy >= 0.72 {
+                0u8
+            } else if cy <= 0.25 {
+                1u8
+            } else {
+                2u8
+            }
+        };
+        zone(a)
+            .cmp(&zone(b))
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| a.roi.y.total_cmp(&b.roi.y))
+    });
+    bands
 }
 
 fn select_bands(mut bands: Vec<DetectedBand>, max_regions: usize) -> Vec<DetectedBand> {
@@ -1393,6 +1552,88 @@ mod tests {
         assert!((boxes[0].h - 0.2).abs() < 1e-5);
     }
 
+    fn fill_rotated_rect(
+        map: &mut [f32],
+        size: usize,
+        angle_deg: f64,
+        half_len: f64,
+        half_thick: f64,
+    ) {
+        let cx = size as f64 * 0.5;
+        let cy = size as f64 * 0.5;
+        let angle = angle_deg.to_radians();
+        let (sin, cos) = angle.sin_cos();
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f64 - cx;
+                let dy = y as f64 - cy;
+                let u = dx * cos + dy * sin;
+                let v = -dx * sin + dy * cos;
+                if u.abs() <= half_len && v.abs() <= half_thick {
+                    map[y * size + x] = 0.9;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dbnet_pca_rejects_tilted_text_and_keeps_horizontal_and_near_square() {
+        let params = DbPostProcessParams {
+            unclip_ratio: 0.0,
+            ..Default::default()
+        };
+
+        // 22° 倾斜的长条文字连通域：因 PCA 倾角 > 11° 被剔除。
+        let mut tilted = vec![0.0f32; 64 * 64];
+        fill_rotated_rect(&mut tilted, 64, 22.0, 18.0, 4.0);
+        let tilted_boxes = dbnet_postprocess(&tilted, 64, 64, 64, 64, 640, 640, &params);
+        assert!(
+            tilted_boxes.is_empty(),
+            "倾斜 22° 文字应被丢弃：{tilted_boxes:?}"
+        );
+
+        // 0° 水平字幕完整保留。
+        let mut horizontal = vec![0.0f32; 64 * 64];
+        fill_rotated_rect(&mut horizontal, 64, 0.0, 18.0, 4.0);
+        let horizontal_boxes = dbnet_postprocess(&horizontal, 64, 64, 64, 64, 640, 640, &params);
+        assert_eq!(
+            horizontal_boxes.len(),
+            1,
+            "水平字幕应保留：{horizontal_boxes:?}"
+        );
+
+        // 近方形单字（如「嗯」）不满足拉长条件，绝不误杀。
+        let mut glyph = vec![0.0f32; 32 * 32];
+        for y in 12..20 {
+            for x in 12..20 {
+                glyph[y * 32 + x] = 0.9;
+            }
+        }
+        let glyph_boxes = dbnet_postprocess(&glyph, 32, 32, 32, 32, 320, 320, &params);
+        assert_eq!(glyph_boxes.len(), 1, "近方形单字应保留：{glyph_boxes:?}");
+    }
+
+    #[test]
+    fn dbnet_rejects_sparse_large_box() {
+        // 20×20 近方形空心大外框：填充率约 19% < 22%，但形状不拉长，专测填充率过滤。
+        let mut map = vec![0.0f32; 32 * 32];
+        for y in 4..24 {
+            for x in 4..24 {
+                if x == 4 || x == 23 || y == 4 || y == 23 {
+                    map[y * 32 + x] = 0.9;
+                }
+            }
+        }
+        let params = DbPostProcessParams {
+            unclip_ratio: 0.0,
+            min_area: 1.0,
+            min_side: 1.0,
+            ..Default::default()
+        };
+        let boxes = dbnet_postprocess(&map, 32, 32, 32, 32, 320, 320, &params);
+        assert!(boxes.is_empty(), "极稀疏大空框应被丢弃：{boxes:?}");
+    }
+
     // -----------------------------------------------------------------------
     // 时空聚类 / 多字幕带
     // -----------------------------------------------------------------------
@@ -1580,9 +1821,9 @@ mod tests {
     #[test]
     fn bottom_right_small_watermark_is_filtered() {
         let watermark = TextBox::new(0.90, 0.94, 0.08, 0.04, 0.99);
-        // 单帧入口不做台标过滤，用户主动框选时保留原始检测框。
+        // 单帧入口同样过滤紧贴右下角的极小水印（w < 0.12 && h < 0.06）。
         let single = detect_single_frame_bands(&[watermark]);
-        assert_eq!(single.len(), 1, "{single:?}");
+        assert!(single.is_empty(), "单帧右下角小水印应被过滤：{single:?}");
 
         let mut samples = Vec::new();
         for frame in 0..10u64 {
@@ -1591,6 +1832,33 @@ mod tests {
         let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
         assert_eq!(bands.len(), 1, "只应保留主字幕带：{bands:?}");
         assert!(bands[0].roi.y > 0.60, "{:?}", bands[0].roi);
+    }
+
+    #[test]
+    fn single_frame_bottom_main_subtitle_is_ordered_first() {
+        // 中部道具字置信度更高、顶部也有字幕，但底部主字幕必须排 bands[0]。
+        let boxes = vec![
+            TextBox::new(0.30, 0.42, 0.40, 0.07, 0.99),
+            TextBox::new(0.58, 0.60, 0.25, 0.06, 0.98),
+            TextBox::new(0.30, 0.08, 0.40, 0.07, 0.85),
+            TextBox::new(0.22, 0.84, 0.56, 0.08, 0.90),
+        ];
+        let bands = detect_single_frame_bands(&boxes);
+        assert_eq!(bands.len(), 4, "{bands:?}");
+        let first_cy = bands[0].roi.y + bands[0].roi.h * 0.5;
+        assert!(first_cy >= 0.72, "底部主字幕应排在 bands[0]：{bands:?}");
+        // 顶部字幕优先于中部其他框。
+        let top_cy = bands[1].roi.y + bands[1].roi.h * 0.5;
+        assert!(top_cy <= 0.25, "顶部字幕应排第二：{bands:?}");
+        // 其余按置信度降序（0.99 的框排在 0.98 的框前）。
+        assert!(bands[2].score >= bands[3].score, "{bands:?}");
+
+        // 单帧过高大块（h > 0.16）直接丢弃。
+        let giant = TextBox::new(0.20, 0.20, 0.60, 0.20, 0.95);
+        assert!(
+            detect_single_frame_bands(&[giant]).is_empty(),
+            "单帧过高巨框应被丢弃"
+        );
     }
 
     #[test]
