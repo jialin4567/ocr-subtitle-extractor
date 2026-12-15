@@ -68,6 +68,51 @@ jobs:
             echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
           fi
 
+      # 从 CHANGELOG.md 提取当前版本段落；未匹配时优雅回退为只展示下方原有说明。
+      - name: Extract release notes from CHANGELOG
+        id: changelog
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node <<'NODE' >> "$GITHUB_OUTPUT"
+          const fs = require('fs');
+          const tag = process.env.TAG || '';
+          let notes = '';
+          try {
+            const text = fs.readFileSync('CHANGELOG.md', 'utf8');
+            const lines = text.split(/\r?\n/);
+            const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const heading = new RegExp(`^##\\s+\\[${escaped}\\](?:\\s|$)`);
+            let start = -1;
+            for (let i = 0; i < lines.length; i += 1) {
+              if (heading.test(lines[i])) {
+                start = i + 1;
+                break;
+              }
+            }
+            if (start !== -1) {
+              const collected = [];
+              for (let i = start; i < lines.length; i += 1) {
+                if (/^##\s+\[/.test(lines[i])) break;
+                collected.push(lines[i]);
+              }
+              notes = collected.join('\n').trim();
+            }
+          } catch (err) {
+            console.warn(`读取 CHANGELOG.md 失败，将使用默认 Release 说明: ${err.message}`);
+          }
+          const notesBlock = notes
+            ? `## 更新与修复内容\n\n${notes}\n\n---\n\n`
+            : '';
+          const delimiter = 'EOF_CHANGELOG_NOTES';
+          console.log(`found=${notes ? 'true' : 'false'}`);
+          console.log(`release_body_prefix<<${delimiter}`);
+          console.log(notesBlock);
+          console.log(delimiter);
+          NODE
+
       # 未购买签名证书：构建未签名安装包，Release 说明中给出放行步骤。
       # macOS 显式传入 tauri.macos-test.conf.json 覆盖 productName 为 ASCII，避免中文卷标导致 bundle_dmg.sh 失败。
       - name: Build desktop bundles
@@ -82,7 +127,7 @@ jobs:
           releaseDraft: false
           prerelease: false
           releaseBody: |
-            ## 下载说明
+            ${{ steps.changelog.outputs.release_body_prefix }}## 下载说明
 
             - **macOS**：`aarch64` 对应 Apple Silicon，`x86_64` 对应 Intel；下载 `.dmg`。
             - **Windows**：下载 `.msi` 或 `.exe` 安装包；想要免安装可直接下 `ocr-windows-x64-portable_*.zip`，解压即用（绿色便携版）。
@@ -236,3 +281,113 @@ jobs:
             tar -C dist-cli -czf "${OUT}.tar.gz" ocr
             gh release upload "${TAG}" "${OUT}.tar.gz" --clobber
           fi
+
+  # 历史 Release 说明回填：发布新版本时顺带为旧版本补齐 CHANGELOG 内容。
+  # continue-on-error 保证此轻量任务失败不会阻断主发布构建。
+  backfill-release-notes:
+    name: Backfill historical release notes
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve current release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            VERSION=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+            echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Backfill historical release notes from CHANGELOG
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('fs');
+          const os = require('os');
+          const path = require('path');
+          const { execFileSync } = require('child_process');
+
+          const currentTag = (process.env.CURRENT_TAG || '').trim();
+          const changelogPath = 'CHANGELOG.md';
+          const text = fs.readFileSync(changelogPath, 'utf8');
+          const lines = text.split(/\r?\n/);
+          const sections = [];
+          let currentHeading = null;
+          let collected = [];
+
+          const flush = () => {
+            if (!currentHeading) return;
+            const notes = collected.join('\n').trim();
+            if (notes) sections.push({ tag: currentHeading, notes });
+            currentHeading = null;
+            collected = [];
+          };
+
+          for (const line of lines) {
+            const match = line.match(/^##\s+\[([^\]]+)\](?:\s|$)/);
+            if (match) {
+              flush();
+              currentHeading = match[1].trim();
+            } else if (currentHeading) {
+              collected.push(line);
+            }
+          }
+          flush();
+
+          const tempDir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'release-backfill-'));
+          try {
+            for (const { tag, notes } of sections) {
+              if (!tag || tag === currentTag) continue;
+
+              let existingBody = '';
+              try {
+                const raw = execFileSync('gh', ['release', 'view', tag, '--json', 'body'], {
+                  encoding: 'utf8',
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                });
+                const parsed = raw ? JSON.parse(raw) : {};
+                existingBody = typeof parsed.body === 'string' ? parsed.body : '';
+              } catch (err) {
+                console.log(`跳过 ${tag}：未找到对应 Release 或读取失败`);
+                continue;
+              }
+
+              if (
+                existingBody.includes('### 更新与修复内容') ||
+                existingBody.includes('## 更新与修复内容')
+              ) {
+                console.log(`跳过 ${tag}：Release 说明已包含更新与修复内容`);
+                continue;
+              }
+
+              const prefix = `### 更新与修复内容\n\n${notes}\n\n---\n\n`;
+              const nextBody = existingBody.trim() ? `${prefix}${existingBody}` : prefix;
+              const notesFile = path.join(
+                tempDir,
+                `release-notes-${tag.replace(/[^A-Za-z0-9._-]/g, '_')}.md`,
+              );
+              fs.writeFileSync(notesFile, nextBody.endsWith('\n') ? nextBody : `${nextBody}\n`, 'utf8');
+
+              try {
+                execFileSync('gh', ['release', 'edit', tag, '--notes-file', notesFile], {
+                  stdio: 'inherit',
+                });
+                console.log(`已回填 ${tag} 的 Release 说明`);
+              } catch (err) {
+                console.warn(`回填 ${tag} 失败：${err.message}`);
+              }
+            }
+          } finally {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+          }
+          NODE
