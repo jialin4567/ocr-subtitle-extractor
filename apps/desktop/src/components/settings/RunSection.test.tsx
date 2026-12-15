@@ -51,6 +51,29 @@ describe("RunSection 多语种识别模式", () => {
     fireEvent.change(select, { target: { value: "" } });
     expect(useSettings.getState().settings.run.target_language).toBeUndefined();
   });
+
+  it("识别模式说明文字随所选模式动态切换", () => {
+    render(<RunSection />);
+
+    expect(
+      screen.getByText("自动识别：画面出现什么语言就原样提取，适合语种未知或混排影片。"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "双语" }));
+    expect(
+      screen.getByText("双语：同时提取中文与外语字幕，适合双语对照或中外混排影片。"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "仅中文" }));
+    expect(
+      screen.getByText("仅中文：只提取中文字幕，忽略外语台词与画面外文。"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "仅外文" }));
+    expect(
+      screen.getByText("仅外文：只提取外语字幕，可进一步指定目标语种。"),
+    ).toBeInTheDocument();
+  });
 });
 
 describe("ExportSection 导出语言文案", () => {

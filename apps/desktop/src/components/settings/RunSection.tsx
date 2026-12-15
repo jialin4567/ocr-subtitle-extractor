@@ -27,6 +27,13 @@ const SAMPLE_INTERVALS: { value: string; label: string }[] = [
   { value: "5", label: "0.2s" },
 ];
 
+const MODE_NOTES: Record<OcrMode, string> = {
+  auto: "自动识别：画面出现什么语言就原样提取，适合语种未知或混排影片。",
+  bilingual: "双语：同时提取中文与外语字幕，适合双语对照或中外混排影片。",
+  zh: "仅中文：只提取中文字幕，忽略外语台词与画面外文。",
+  en: "仅外文：只提取外语字幕，可进一步指定目标语种。",
+};
+
 export function RunSection() {
   const settings = useSettings((s) => s.settings);
   const setRun = useSettings((s) => s.setRun);
@@ -90,9 +97,7 @@ export function RunSection() {
           ]}
           onChange={(mode) => setRun({ mode })}
         />
-        <p className={styles.note}>
-          自动识别：画面出现什么语言就原样提取，适合语种未知或混排影片。
-        </p>
+        <p className={styles.note}>{MODE_NOTES[settings.run.mode]}</p>
       </div>
 
       {settings.run.mode === "en" && (
