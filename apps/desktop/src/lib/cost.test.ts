@@ -4,8 +4,10 @@ import type { Settings } from "../ipc/types";
 import { DEFAULT_SETTINGS } from "../store/useSettings";
 import {
   calculateActualCost,
+  computeActualUsage,
   currencySymbol,
   estimateEpisodeCost,
+  formatActualUsage,
   formatMoney,
   resolvePricing,
 } from "./cost";
@@ -124,6 +126,15 @@ describe("calculateActualCost", () => {
     expect(calculateActualCost(100, 20, 120, { currency: "CNY" })).toBeUndefined();
   });
 
+  it("token 为 0 时返回 undefined，即使已配置单价", () => {
+    expect(
+      calculateActualCost(0, 0, 0, { input: 2, output: 8, currency: "CNY" }),
+    ).toBeUndefined();
+    expect(
+      calculateActualCost(0, 0, 0, { combined: 10, currency: "CNY" }),
+    ).toBeUndefined();
+  });
+
   it("分项单价仅填一侧或一侧填 0 时正常计算", () => {
     expect(
       calculateActualCost(1_000_000, 500_000, 1_500_000, { input: 2, currency: "CNY" }),
@@ -145,6 +156,69 @@ describe("calculateActualCost", () => {
         currency: "CNY",
       }),
     ).toBe(0);
+  });
+});
+
+describe("computeActualUsage / formatActualUsage", () => {
+  it("按分项 token 与同一份单价表计算实际消耗并紧凑展示", () => {
+    const usage = computeActualUsage(
+      {
+        batches_done: 182,
+        prompt_tokens: 200_000,
+        completion_tokens: 34_000,
+        tokens: 234_000,
+        frames_extracted: 300,
+        frames_kept: 260,
+        model: "qwen-vl-max",
+      },
+      { input: 0.5, output: 2, currency: "CNY" },
+    );
+    expect(usage.tokens).toBe(234_000);
+    expect(usage.batches).toBe(182);
+    expect(usage.frames).toBe(260);
+    expect(usage.cost).toBeCloseTo(0.168, 6);
+    expect(formatActualUsage(usage)).toBe("实耗 182 批 · 23.4万 tok · 实费 ¥0.168");
+  });
+
+  it("frames_kept 缺省或为 0 时回退 frames_extracted", () => {
+    expect(
+      computeActualUsage(
+        { batches_done: 2, frames_extracted: 300, frames_kept: 0 },
+        { currency: "CNY" },
+      ).frames,
+    ).toBe(300);
+    expect(
+      computeActualUsage({ batches_done: 2, frames_extracted: 300 }, { currency: "CNY" })
+        .frames,
+    ).toBe(300);
+    expect(
+      computeActualUsage({ batches_done: 2, frames_kept: 120 }, { currency: "CNY" }).frames,
+    ).toBe(120);
+  });
+
+  it("缺少单价或 token 为 0 时只展示批数与 Token", () => {
+    const noPrice = computeActualUsage(
+      { batches_done: 18, prompt_tokens: 10_000, completion_tokens: 2_000 },
+      { currency: "CNY" },
+    );
+    expect(noPrice.cost).toBeUndefined();
+    expect(formatActualUsage(noPrice)).toBe("实耗 18 批 · 1.2万 tok");
+
+    const zero = computeActualUsage(
+      { batches_done: 4, tokens: 0 },
+      { input: 2, output: 8, currency: "USD" },
+    );
+    expect(zero.cost).toBeUndefined();
+    expect(formatActualUsage(zero)).toBe("实耗 4 批");
+  });
+
+  it("旧任务缺少分项 token 时回退总 token 与综合单价", () => {
+    const usage = computeActualUsage(
+      { batches_done: 10, tokens: 1_500_000 },
+      { combined: 10, currency: "CNY" },
+    );
+    expect(usage.cost).toBeCloseTo(15, 6);
+    expect(formatActualUsage(usage)).toBe("实耗 10 批 · 150万 tok · 实费 ¥15.00");
   });
 });
 

@@ -10,6 +10,7 @@ import type {
   SubtitleWrap,
 } from "../../ipc/types";
 import { formatDuration } from "../../lib/format";
+import { normalizeSlot, regionColor, type SubtitleRegion } from "../../lib/regions";
 import {
   clampPreviewComparisonFontSize,
   PREVIEW_COMPARISON_FONT_SIZE_DEFAULT,
@@ -42,6 +43,8 @@ export interface PreviewOcrBarProps {
   ffprobePath?: string;
   /** 主框区字幕首尾包装；空包装时不下发。 */
   primaryWrap?: SubtitleWrap;
+  /** 当前多字幕框配置；多框时透传给后端并分组展示结果。 */
+  regions?: SubtitleRegion[];
   /** 试识别前先清空设置防抖队列并等待落盘。 */
   onFlushSettings?: () => Promise<void>;
   /** 是否已有识别结果可做「字幕对照」叠加。 */
@@ -80,6 +83,7 @@ export function PreviewOcrBar({
   ffmpegPath,
   ffprobePath,
   primaryWrap,
+  regions,
   onFlushSettings,
   comparisonAvailable = false,
   comparisonEnabled = false,
@@ -124,6 +128,7 @@ export function PreviewOcrBar({
         ...(primaryWrap && !subtitleWrapIsEmpty(primaryWrap)
           ? { primary_wrap: primaryWrap }
           : {}),
+        ...(regions && regions.length > 0 ? { regions } : {}),
         ...(ffmpegPath ? { ffmpeg_path: ffmpegPath } : {}),
         ...(ffprobePath ? { ffprobe_path: ffprobePath } : {}),
       });
@@ -175,7 +180,11 @@ export function PreviewOcrBar({
         >
           试识别当前帧
         </Button>
-        <span className={styles.hint}>按当前帧与 ROI 试跑一次，不写入任务队列</span>
+        <span className={styles.hint}>
+          {regions && regions.length > 1
+            ? `按当前帧与 ${regions.length} 个字幕框试跑一次，不写入任务队列`
+            : "按当前帧与 ROI 试跑一次，不写入任务队列"}
+        </span>
         {comparisonAvailable && (
           <>
             <span className={styles.divider} aria-hidden="true" />
@@ -249,8 +258,53 @@ export function PreviewOcrBar({
               onClick={close}
             />
           </div>
-          <p className={styles.text}>{result.text || "（未识别到主字幕）"}</p>
-          {result.secondary_text && <p className={styles.secondary}>{result.secondary_text}</p>}
+          {result.region_results && result.region_results.length > 1 ? (
+            <div className={styles.regionList}>
+              {result.region_results.map((region) => {
+                const empty =
+                  !region.text && !region.secondary_text && !region.parse_error;
+                const color = regionColor(normalizeSlot(region.slot) ?? 1);
+                return (
+                  <div
+                    key={region.id}
+                    className={styles.regionGroup}
+                    data-region-slot={region.slot}
+                  >
+                    <div className={styles.regionHead}>
+                      <span
+                        className={styles.regionDot}
+                        style={{ background: color }}
+                        aria-hidden="true"
+                      />
+                      <span className={styles.regionName}>框{region.slot}</span>
+                    </div>
+                    {empty ? (
+                      <p className={styles.regionEmpty}>（本框未识别到字幕）</p>
+                    ) : (
+                      <>
+                        {region.text && <p className={styles.text}>{region.text}</p>}
+                        {region.secondary_text && (
+                          <p className={styles.secondary}>{region.secondary_text}</p>
+                        )}
+                        {region.parse_error && (
+                          <p className={styles.warn}>
+                            解析失败：{region.parse_error}
+                          </p>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <>
+              <p className={styles.text}>{result.text || "（未识别到主字幕）"}</p>
+              {result.secondary_text && (
+                <p className={styles.secondary}>{result.secondary_text}</p>
+              )}
+            </>
+          )}
           {result.parse_error && (
             <p className={styles.warn}>解析提示：{result.parse_error}</p>
           )}

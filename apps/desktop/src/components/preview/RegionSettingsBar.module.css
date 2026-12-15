@@ -92,31 +92,83 @@
   min-width: var(--sp-2);
 }
 
-.dualToggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.dualLabel {
-  flex: none;
-  color: var(--text-2);
-  white-space: nowrap;
-}
-
-.alignments {
+.regionTabs {
   display: flex;
   align-items: center;
-  gap: var(--sp-1);
+  gap: 4px;
+  flex-wrap: wrap;
   min-width: 0;
 }
 
-.wraps {
+.regionChip {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.regionChip[data-active] {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+}
+
+.regionSelect {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 5px;
+  border: 0;
+  background: transparent;
+  color: var(--text-1);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+}
+
+.regionSelect:hover {
+  background: var(--bg-hover);
+}
+
+.regionSelect:focus-visible,
+.regionRemove:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.regionDot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.regionRemove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+  line-height: 1;
+}
+
+.regionRemove:hover {
+  background: var(--bg-hover);
+  color: var(--danger, #ff453a);
+}
+
+.currentControls {
   display: flex;
   align-items: center;
   gap: var(--sp-1);
+  flex-wrap: wrap;
   min-width: 0;
 }
 

@@ -41,8 +41,11 @@ export interface PreviewCanvasProps {
   comparisonFontSize?: number;
   /** 当前时间点命中的全部字幕：按框体就近渲染多条对照条。 */
   activeCues?: SubtitleCueDto[];
-  /** 字幕框组：有框时对照条贴在对应框体旁，无框时退回底部居中展示。 */
+  /** 字幕框组：有框时全部渲染到画布并支持自由选中、拖拽与缩放；同时用于对照条就近布局。 */
   regions?: SubtitleRegion[];
+  selectedRegionId?: string;
+  onSelectRegion?: (id: string) => void;
+  onRegionChange?: (id: string, roi: RoiDto) => void;
   onRetry: () => void;
 }
 
@@ -98,6 +101,9 @@ export function PreviewCanvas({
   comparisonFontSize = PREVIEW_COMPARISON_FONT_SIZE_DEFAULT,
   activeCues,
   regions,
+  selectedRegionId,
+  onSelectRegion,
+  onRegionChange,
   onRetry,
 }: PreviewCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -223,6 +229,10 @@ export function PreviewCanvas({
             onChange={onRoiChange}
             secondaryRoi={dualRoi ? secondaryRoi : undefined}
             onSecondaryChange={dualRoi ? onSecondaryRoiChange : undefined}
+            regions={regions}
+            selectedRegionId={selectedRegionId}
+            onSelectRegion={onSelectRegion}
+            onRegionChange={onRegionChange}
           />
           {regionBars.map((bar) => (
             <div

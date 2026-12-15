@@ -15,6 +15,7 @@ vi.mock("../../ipc/commands", () => ({
 
 import type { SubtitleCueDto } from "../../ipc/types";
 import { useProof } from "../../store/useProof";
+import { useToastStore } from "../../store/useToast";
 import { ResultsPanel } from "./ResultsPanel";
 
 const CUES: SubtitleCueDto[] = [
@@ -283,6 +284,72 @@ describe("ResultsPanel 识别结果对照", () => {
     fireEvent.click(screen.getByRole("button", { name: "不保存" }));
     expect(useProof.getState().filePath).toBeUndefined();
     expect(screen.getByText("还没有识别结果")).toBeInTheDocument();
+  });
+
+  it("点击「繁→简」转换全部繁体字幕、提示成功并支持撤销还原", () => {
+    useToastStore.setState({ items: [] });
+    useProof.setState({
+      ...useProof.getInitialState(),
+      filePath: "/videos/movie.srt",
+      cues: [
+        { index: 1, start_ms: 1_000, end_ms: 3_000, text: "{\\an2}我們" },
+        { index: 2, start_ms: 4_000, end_ms: 5_000, text: "韓國女性富豪" },
+      ],
+      comparisonEnabled: true,
+    });
+    render(<ResultsPanel />);
+
+    const button = screen.getByRole("button", { name: "繁→简" });
+    expect(button).toHaveAttribute(
+      "title",
+      "将当前字幕中的繁体中文一键转为简体（支持撤销）",
+    );
+    fireEvent.click(button);
+
+    expect(useProof.getState().cues.map((cue) => cue.text)).toEqual([
+      "{\\an2}我们",
+      "韩国女性富豪",
+    ]);
+    expect(useProof.getState().dirty).toBe(true);
+    expect(useToastStore.getState().items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "success",
+          message: "已将 2 条繁体字幕转为简体",
+          details: "可点击撤销恢复",
+        }),
+      ]),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /^撤销/ }));
+    expect(useProof.getState().cues.map((cue) => cue.text)).toEqual([
+      "{\\an2}我們",
+      "韓國女性富豪",
+    ]);
+  });
+
+  it("当前字幕已是简体时点击「繁→简」仅提示无需转换", () => {
+    useToastStore.setState({ items: [] });
+    render(<ResultsPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: "繁→简" }));
+
+    expect(useProof.getState().undo).toHaveLength(0);
+    expect(useToastStore.getState().items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "info",
+          message: "当前字幕已是简体，无需转换",
+        }),
+      ]),
+    );
+  });
+
+  it("无字幕条目时禁用「繁→简」按钮", () => {
+    useProof.setState({ ...useProof.getInitialState(), filePath: "/videos/empty.srt", cues: [] });
+    render(<ResultsPanel />);
+
+    expect(screen.getByRole("button", { name: "繁→简" })).toBeDisabled();
   });
 
   it("清空按钮先用草稿内容触发未保存确认", async () => {

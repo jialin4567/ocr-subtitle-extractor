@@ -11,6 +11,16 @@ export function formatTokens(n: number): string {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
 }
 
+/** 实际消耗 token 的紧凑中文写法：23.4万 / 110万 / 2.3k。 */
+export function formatCompactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  const trim = (value: number) => value.toFixed(1).replace(/\.0$/, "");
+  if (n >= 100_000_000) return `${trim(n / 100_000_000)}亿`;
+  if (n >= 10_000) return `${trim(n / 10_000)}万`;
+  if (n >= 1_000) return `${trim(n / 1_000)}k`;
+  return String(Math.round(n));
+}
+
 /**
  * 按每百万 token 单价换算预估费用。
  * 金额很小时保留 4 位小数，较大时保留 2 位，避免「≈ ¥0.00」看不清。

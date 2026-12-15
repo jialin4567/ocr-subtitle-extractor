@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { clamp, formatBytes, formatCost, formatDuration, formatTokens } from "./format";
+import {
+  clamp,
+  formatBytes,
+  formatCompactTokens,
+  formatCost,
+  formatDuration,
+  formatTokens,
+} from "./format";
 import { maskKey } from "./mask";
 import { clampRoi } from "./roi";
 
@@ -10,6 +17,10 @@ describe("format helpers", () => {
     expect(formatDuration(3_725_000)).toBe("1:02:05");
     expect(formatTokens(999)).toBe("999");
     expect(formatTokens(1500)).toBe("1.5k");
+    expect(formatCompactTokens(234_000)).toBe("23.4万");
+    expect(formatCompactTokens(1_100_000)).toBe("110万");
+    expect(formatCompactTokens(2_340)).toBe("2.3k");
+    expect(formatCompactTokens(0)).toBe("0");
   });
 
   it("按每百万 token 单价估算费用", () => {

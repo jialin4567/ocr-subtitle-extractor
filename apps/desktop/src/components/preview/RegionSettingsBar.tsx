@@ -1,10 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { ScanSearch, SlidersHorizontal } from "lucide-react";
 
-import type { RoiDto, SubtitleAlignment, SubtitleWrap, VideoMetaDto } from "../../ipc/types";
+import type { RoiDto, VideoMetaDto } from "../../ipc/types";
+import {
+  MAX_REGIONS,
+  canAddRegion,
+  regionColor,
+  regionLabel,
+  type SubtitleRegion,
+} from "../../lib/regions";
 import { roiFromPixels, roiToPixels } from "../../lib/roi";
 import { Button } from "../ui/Button";
-import { Switch } from "../ui/Switch";
 import { AlignmentPicker } from "./AlignmentPicker";
 import { RoiPresets } from "./RoiPresets";
 import { SubtitleWrapPicker } from "./SubtitleWrapPicker";
@@ -44,6 +50,7 @@ function parsePixelField(raw: string): number | undefined {
 }
 
 interface RoiPixelInputsProps {
+  label: string;
   roi: RoiDto;
   width: number;
   height: number;
@@ -51,12 +58,12 @@ interface RoiPixelInputsProps {
 }
 
 /**
- * 主框像素微调：随视频原始分辨率显示 X/Y/宽/高 (px)。
+ * 当前选中框的像素微调：随视频原始分辨率显示 X/Y/宽/高 (px)。
  * 有效有限数字实时换算并回写归一化 ROI；编辑中清空（`""`）不提前提交为 0；
  * 失焦或非组合输入回车时统一夹紧，非法/空串则回退当前有效像素值。
  * 拖动框导致 `roi` 变化时数值自动同步（编辑中不打断输入）。
  */
-function RoiPixelInputs({ roi, width, height, onChange }: RoiPixelInputsProps) {
+function RoiPixelInputs({ label, roi, width, height, onChange }: RoiPixelInputsProps) {
   const pixels = roiToPixels(roi, width, height);
   const [draft, setDraft] = useState<PixelDraft>(() => toDraft(pixels));
   const editingRef = useRef(false);
@@ -94,7 +101,7 @@ function RoiPixelInputs({ roi, width, height, onChange }: RoiPixelInputsProps) {
             inputMode="numeric"
             min={0}
             step={1}
-            aria-label={`主框 ${field.label} (px)`}
+            aria-label={`${label} ${field.label} (px)`}
             value={draft[field.key]}
             onFocus={() => {
               editingRef.current = true;
@@ -133,55 +140,114 @@ function RoiPixelInputs({ roi, width, height, onChange }: RoiPixelInputsProps) {
 
 export interface RegionSettingsBarProps {
   video: VideoMetaDto;
-  roi: RoiDto;
-  onRoiChange: (roi: RoiDto) => void;
-  /** 双框区开关；开启后显示框1/框2 九宫格位置选择。 */
-  dualRoi: boolean;
-  onDualRoiChange: (enabled: boolean) => void;
-  primaryAlignment: SubtitleAlignment;
-  secondaryAlignment: SubtitleAlignment;
-  onPrimaryAlignmentChange: (value: SubtitleAlignment) => void;
-  onSecondaryAlignmentChange: (value: SubtitleAlignment) => void;
-  /** 主框区字幕首尾包装；单个框区也会显示入口。 */
-  primaryWrap: SubtitleWrap;
-  /** 副框区字幕首尾包装；仅双框区开启时显示入口。 */
-  secondaryWrap: SubtitleWrap;
-  onPrimaryWrapChange: (value: SubtitleWrap) => void;
-  onSecondaryWrapChange: (value: SubtitleWrap) => void;
+  /** 当前视频的全部字幕框（最多 6 个）。 */
+  regions: SubtitleRegion[];
+  /** 当前选中的框 id；缺省回退第一个框。 */
+  selectedRegionId?: string;
+  onSelectRegion: (id: string) => void;
+  /** 新增一个框，自动占用最小空闲槽位；满 6 个时按钮禁用。 */
+  onAddRegion: () => void;
+  onRemoveRegion: (id: string) => void;
+  onUpdateRegion: (
+    id: string,
+    patch: Partial<Omit<SubtitleRegion, "id" | "slot">>,
+  ) => void;
   /** 自动框选当前视频字幕区；未提供时不显示入口。 */
   onAutoDetect?: () => void;
   /** 自动框选进行中：按钮显示 loading 并禁用。 */
   autoDetecting?: boolean;
+  /** 框选当前帧：单帧检测并追加新框；未提供时不显示入口。 */
+  onDetectFrame?: () => void;
+  /** 框选当前帧进行中：按钮显示 loading 并禁用。 */
+  frameDetecting?: boolean;
 }
 
 /**
- * 预览画布上方的紧凑「区域设置」栏：预设、像素微调与双框区设置集中于此，
- * 让底部播放控制栏只保留步进、进度、时间码与试识别。
+ * 预览画布上方的紧凑「区域设置」栏：多框管理、预设、像素微调与
+ * 当前选中框的对齐/首尾包装集中于此；单框/多框逻辑统一。
  */
 export function RegionSettingsBar({
   video,
-  roi,
-  onRoiChange,
-  dualRoi,
-  onDualRoiChange,
-  primaryAlignment,
-  secondaryAlignment,
-  onPrimaryAlignmentChange,
-  onSecondaryAlignmentChange,
-  primaryWrap,
-  secondaryWrap,
-  onPrimaryWrapChange,
-  onSecondaryWrapChange,
+  regions,
+  selectedRegionId,
+  onSelectRegion,
+  onAddRegion,
+  onRemoveRegion,
+  onUpdateRegion,
   onAutoDetect,
   autoDetecting = false,
+  onDetectFrame,
+  frameDetecting = false,
 }: RegionSettingsBarProps) {
+  const selected =
+    regions.find((region) => region.id === selectedRegionId) ?? regions[0];
+  const selectedLabel = selected ? regionLabel(selected.slot) : "框1";
+  const canAdd = canAddRegion(regions);
+
   return (
     <section className={styles.bar} aria-label="区域设置">
       <span className={styles.title}>
         <SlidersHorizontal size={12} aria-hidden="true" />
         区域设置
       </span>
-      <RoiPresets roi={roi} onChange={onRoiChange} />
+
+      <div className={styles.regionTabs} role="group" aria-label="字幕框列表">
+        {regions.map((region) => {
+          const label = regionLabel(region.slot);
+          const active = selected?.id === region.id;
+          return (
+            <span
+              key={region.id}
+              className={styles.regionChip}
+              data-active={active || undefined}
+            >
+              <button
+                type="button"
+                className={styles.regionSelect}
+                aria-pressed={active}
+                title={`选择${label}`}
+                onClick={() => onSelectRegion(region.id)}
+              >
+                <span
+                  className={styles.regionDot}
+                  style={{ background: regionColor(region.slot) }}
+                  aria-hidden="true"
+                />
+                <span>{label}</span>
+              </button>
+              {regions.length > 1 && (
+                <button
+                  type="button"
+                  className={styles.regionRemove}
+                  aria-label={`删除${label}`}
+                  title={`删除${label}`}
+                  onClick={() => onRemoveRegion(region.id)}
+                >
+                  ×
+                </button>
+              )}
+            </span>
+          );
+        })}
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={!canAdd}
+          onClick={onAddRegion}
+        >
+          {`+ 添加框 (${regions.length}/${MAX_REGIONS})`}
+        </Button>
+      </div>
+
+      <span className={styles.divider} aria-hidden="true" />
+
+      {selected && (
+        <RoiPresets
+          roi={selected.roi}
+          onChange={(roi) => onUpdateRegion(selected.id, { roi })}
+        />
+      )}
+
       {onAutoDetect && (
         <Button
           size="sm"
@@ -193,49 +259,50 @@ export function RegionSettingsBar({
           自动框选
         </Button>
       )}
+      {onDetectFrame && (
+        <Button
+          size="sm"
+          variant="secondary"
+          loading={frameDetecting}
+          onClick={onDetectFrame}
+          icon={<ScanSearch size={12} aria-hidden="true" />}
+        >
+          框选当前帧
+        </Button>
+      )}
+
       <span className={styles.divider} aria-hidden="true" />
       <span className={styles.dimensions} title="当前视频分辨率">
         {video.width}×{video.height}
       </span>
-      <RoiPixelInputs
-        roi={roi}
-        width={video.width}
-        height={video.height}
-        onChange={onRoiChange}
-      />
-      <span className={styles.spacer} />
-      <span className={styles.dualToggle}>
-        <span className={styles.dualLabel}>双框区</span>
-        <Switch label="双框区" checked={dualRoi} onChange={onDualRoiChange} />
-      </span>
-      {dualRoi && (
-        <div className={styles.alignments}>
-          <AlignmentPicker
-            label="框1"
-            value={primaryAlignment}
-            onChange={onPrimaryAlignmentChange}
+
+      {selected && (
+        <>
+          <RoiPixelInputs
+            key={selected.id}
+            label={selectedLabel}
+            roi={selected.roi}
+            width={video.width}
+            height={video.height}
+            onChange={(roi) => onUpdateRegion(selected.id, { roi })}
           />
-          <AlignmentPicker
-            label="框2"
-            value={secondaryAlignment}
-            onChange={onSecondaryAlignmentChange}
-          />
-        </div>
+          <span className={styles.spacer} />
+          <div className={styles.currentControls}>
+            <AlignmentPicker
+              label={selectedLabel}
+              value={selected.alignment}
+              onChange={(alignment) =>
+                onUpdateRegion(selected.id, { alignment })
+              }
+            />
+            <SubtitleWrapPicker
+              label={selectedLabel}
+              value={selected.wrap}
+              onChange={(wrap) => onUpdateRegion(selected.id, { wrap })}
+            />
+          </div>
+        </>
       )}
-      <div className={styles.wraps}>
-        <SubtitleWrapPicker
-          label="主语"
-          value={primaryWrap}
-          onChange={onPrimaryWrapChange}
-        />
-        {dualRoi && (
-          <SubtitleWrapPicker
-            label="副语"
-            value={secondaryWrap}
-            onChange={onSecondaryWrapChange}
-          />
-        )}
-      </div>
     </section>
   );
 }

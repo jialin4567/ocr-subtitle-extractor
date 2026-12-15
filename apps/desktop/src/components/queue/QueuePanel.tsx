@@ -221,7 +221,7 @@ export function QueuePanel({
         </button>
       </div>
 
-      <div className={styles.body}>
+      <div className={styles.body} data-tab={tab}>
         {tab === "results" ? (
           <ResultsPanel
             onSeekCue={onSeekCue}

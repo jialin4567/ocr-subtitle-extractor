@@ -1,7 +1,18 @@
-import { useRef, type KeyboardEvent } from "react";
+import {
+  useRef,
+  type CSSProperties,
+  type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 
 import type { RoiDto } from "../../ipc/types";
-import { useRoiDrag } from "../../hooks/useRoiDrag";
+import { useRoiDrag, type RoiDragTarget } from "../../hooks/useRoiDrag";
+import {
+  regionColor,
+  regionLabel,
+  type RegionSlot,
+  type SubtitleRegion,
+} from "../../lib/regions";
 import { applyRoiDrag, formatRoi, hasRoi, type RoiHandle } from "../../lib/roi";
 import styles from "./RoiLayer.module.css";
 
@@ -28,24 +39,51 @@ const EMPTY_ROI: RoiDto = { x: 0, y: 0, w: 0, h: 0 };
 const noop = () => {};
 
 export interface RoiLayerProps {
-  roi: RoiDto;
-  onChange: (roi: RoiDto) => void;
-  /** 副框区：传入时同时渲染橙色框 2，可独立拖拽/缩放。 */
+  /** 旧版单框参数；传入 `regions` 时忽略。 */
+  roi?: RoiDto;
+  onChange?: (roi: RoiDto) => void;
+  /** 旧版副框区：传入时同时渲染框 2，可独立拖拽/缩放。 */
   secondaryRoi?: RoiDto;
   onSecondaryChange?: (roi: RoiDto) => void;
+  /** 多字幕框（最多 6 个）：全部渲染并支持选中、拖拽与缩放。 */
+  regions?: SubtitleRegion[];
+  selectedRegionId?: string;
+  onSelectRegion?: (id: string) => void;
+  onRegionChange?: (id: string, roi: RoiDto) => void;
 }
 
 type Drag = ReturnType<typeof useRoiDrag>;
 
-interface RoiBoxProps {
-  drag: Drag;
-  tone: "primary" | "secondary";
+interface RoiItem {
+  id: string;
   label: string;
+  roi: RoiDto;
+  tone: "primary" | "secondary" | "slot";
+  color?: string;
   onChange: (roi: RoiDto) => void;
+  selectable: boolean;
 }
 
-function RoiBox({ drag, tone, label, onChange }: RoiBoxProps) {
-  const { viewRoi, dragging, mode, begin } = drag;
+interface RoiBoxProps {
+  item: RoiItem;
+  viewRoi: RoiDto;
+  dragging: boolean;
+  mode: Drag["mode"];
+  selected: boolean;
+  masked: boolean;
+  onBegin: (mode: Parameters<Drag["begin"]>[0], event: ReactPointerEvent<HTMLElement>) => void;
+}
+
+function RoiBox({
+  item,
+  viewRoi,
+  dragging,
+  mode,
+  selected,
+  masked,
+  onBegin,
+}: RoiBoxProps) {
+  const { label, onChange, tone, color } = item;
   const active = hasRoi(viewRoi);
   if (!active) return null;
   const showBubble = dragging && mode !== "create" ? true : dragging;
@@ -64,23 +102,33 @@ function RoiBox({ drag, tone, label, onChange }: RoiBoxProps) {
     onChange(applyRoiDrag(viewRoi, handle, dx, dy));
   };
 
+  const slotColor = color
+    ? ({ "--region-color": color, borderColor: color } as CSSProperties)
+    : undefined;
+  const secondary = tone === "secondary";
+
   return (
     <div
-      className={`${styles.box} ${tone === "secondary" ? styles.boxSecondary : ""}`}
+      className={`${styles.box} ${secondary ? styles.boxSecondary : ""} ${
+        masked ? "" : styles.boxMuted
+      } ${selected && item.selectable ? styles.boxSelected : ""}`}
       style={{
         left: `${viewRoi.x * 100}%`,
         top: `${viewRoi.y * 100}%`,
         width: `${viewRoi.w * 100}%`,
         height: `${viewRoi.h * 100}%`,
+        ...slotColor,
       }}
-      onPointerDown={(event) => begin("move", event)}
+      data-selected={selected || undefined}
+      onPointerDown={(event) => onBegin("move", event)}
       aria-label={`字幕区域（${label}）`}
       role="group"
     >
       <span
         className={`${styles.label} ${labelBelow ? styles.labelBelow : ""} ${
-          tone === "secondary" ? styles.labelSecondary : ""
+          secondary ? styles.labelSecondary : ""
         }`}
+        style={color ? { borderColor: color } : undefined}
         data-placement={labelBelow ? "below" : "above"}
         aria-hidden="true"
       >
@@ -88,7 +136,7 @@ function RoiBox({ drag, tone, label, onChange }: RoiBoxProps) {
       </span>
       {showBubble && (
         <span
-          className={`${styles.bubble} ${tone === "secondary" ? styles.bubbleSecondary : ""}`}
+          className={`${styles.bubble} ${secondary ? styles.bubbleSecondary : ""}`}
           style={bubbleStyle}
         >
           {formatRoi(viewRoi)}
@@ -102,9 +150,14 @@ function RoiBox({ drag, tone, label, onChange }: RoiBoxProps) {
           tabIndex={0}
           aria-label={`${label}${handle.label}`}
           aria-valuetext={formatRoi(viewRoi)}
-          className={`${styles.handle} ${tone === "secondary" ? styles.handleSecondary : ""}`}
-          style={{ left: handle.left, top: handle.top, cursor: handle.cursor }}
-          onPointerDown={(event) => begin(handle.id, event)}
+          className={`${styles.handle} ${secondary ? styles.handleSecondary : ""}`}
+          style={{
+            left: handle.left,
+            top: handle.top,
+            cursor: handle.cursor,
+            ...(color ? ({ "--region-color": color } as CSSProperties) : undefined),
+          }}
+          onPointerDown={(event) => onBegin(handle.id, event)}
           onKeyDown={(event) => nudge(handle.id, event)}
         />
       ))}
@@ -113,25 +166,85 @@ function RoiBox({ drag, tone, label, onChange }: RoiBoxProps) {
 }
 
 /** 暗色遮罩 + 8 个控制点；ROI 使用 0~1 相对比例，缩放窗口不漂移。 */
-export function RoiLayer({ roi, onChange, secondaryRoi, onSecondaryChange }: RoiLayerProps) {
+export function RoiLayer({
+  roi,
+  onChange,
+  secondaryRoi,
+  onSecondaryChange,
+  regions,
+  selectedRegionId,
+  onSelectRegion,
+  onRegionChange,
+}: RoiLayerProps) {
   const boundsRef = useRef<HTMLDivElement>(null);
-  const primary = useRoiDrag({ roi, onChange, boundsRef });
-  const secondary = useRoiDrag({
-    roi: secondaryRoi ?? EMPTY_ROI,
-    onChange: onSecondaryChange ?? noop,
-    boundsRef,
-  });
-  const primaryActive = hasRoi(primary.viewRoi);
+  const controller = useRoiDrag({ roi: EMPTY_ROI, onChange: noop, boundsRef });
+  const multi = regions !== undefined;
+
+  const items: RoiItem[] = multi
+    ? regions.map((region) => ({
+        id: region.id,
+        label: regionLabel(region.slot),
+        roi: region.roi,
+        tone: "slot",
+        color: regionColor(region.slot as RegionSlot),
+        onChange: (next) => onRegionChange?.(region.id, next),
+        selectable: true,
+      }))
+    : [
+        {
+          id: "__primary",
+          label: "框1",
+          roi: roi ?? EMPTY_ROI,
+          tone: "primary",
+          onChange: onChange ?? noop,
+          selectable: false,
+        },
+        ...(secondaryRoi && onSecondaryChange
+          ? [
+              {
+                id: "__secondary",
+                label: "框2",
+                roi: secondaryRoi,
+                tone: "secondary" as const,
+                onChange: onSecondaryChange,
+                selectable: false,
+              },
+            ]
+          : []),
+      ];
+
+  const selectedItem = multi
+    ? items.find((item) => item.id === selectedRegionId) ?? items[0]
+    : items[0];
+  const hasDrawable = items.some((item) => hasRoi(item.roi));
+
+  const beginFor = (item: RoiItem, mode: Parameters<Drag["begin"]>[0], event: ReactPointerEvent<HTMLElement>) => {
+    if (item.selectable) onSelectRegion?.(item.id);
+    const target: RoiDragTarget = {
+      id: item.id,
+      roi: item.roi,
+      onChange: item.onChange,
+    };
+    controller.begin(mode, event, target);
+  };
 
   const moveWhole = (event: KeyboardEvent) => {
-    if (event.target !== event.currentTarget) return;
+    if (event.target !== event.currentTarget || !selectedItem) return;
     const step = event.shiftKey ? 0.02 : 0.005;
     const dx = event.key === "ArrowLeft" ? -step : event.key === "ArrowRight" ? step : 0;
     const dy = event.key === "ArrowUp" ? -step : event.key === "ArrowDown" ? step : 0;
     if (dx === 0 && dy === 0) return;
     event.preventDefault();
-    onChange(applyRoiDrag(roi, "move", dx, dy));
+    selectedItem.onChange(applyRoiDrag(selectedItem.roi, "move", dx, dy));
   };
+
+  const createOnBackground = (event: ReactPointerEvent<HTMLElement>) => {
+    if (!selectedItem || hasRoi(selectedItem.roi)) return;
+    beginFor(selectedItem, "create", event);
+  };
+
+  const isDraggingItem = (id: string) =>
+    controller.dragging && controller.dragId === id;
 
   return (
     <div
@@ -141,38 +254,29 @@ export function RoiLayer({ roi, onChange, secondaryRoi, onSecondaryChange }: Roi
       aria-label="字幕区域选择"
       tabIndex={0}
       onPointerDown={(event) => {
-        if (!primaryActive) primary.begin("create", event);
+        if (event.target === event.currentTarget) createOnBackground(event);
       }}
-      onPointerMove={(event) => {
-        primary.move(event);
-        secondary.move(event);
-      }}
-      onPointerUp={(event) => {
-        primary.end(event);
-        secondary.end(event);
-      }}
-      onPointerCancel={(event) => {
-        primary.end(event);
-        secondary.end(event);
-      }}
-      onLostPointerCapture={(event) => {
-        primary.end(event);
-        secondary.end(event);
-      }}
+      onPointerMove={(event) => controller.move(event)}
+      onPointerUp={(event) => controller.end(event)}
+      onPointerCancel={(event) => controller.end(event)}
+      onLostPointerCapture={(event) => controller.end(event)}
       onKeyDown={moveWhole}
     >
-      {!primaryActive && (
+      {!hasDrawable && (
         <p className={styles.hint}>在画面上拖拽，框选字幕区域</p>
       )}
-      <RoiBox drag={primary} tone="primary" label="框1" onChange={onChange} />
-      {secondaryRoi && onSecondaryChange && (
+      {items.map((item, index) => (
         <RoiBox
-          drag={secondary}
-          tone="secondary"
-          label="框2"
-          onChange={onSecondaryChange}
+          key={item.id}
+          item={item}
+          viewRoi={isDraggingItem(item.id) ? controller.viewRoi : item.roi}
+          dragging={isDraggingItem(item.id)}
+          mode={isDraggingItem(item.id) ? controller.mode : undefined}
+          selected={item.id === selectedItem?.id}
+          masked={multi ? item.id === selectedItem?.id : index === 0}
+          onBegin={(mode, event) => beginFor(item, mode, event)}
         />
-      )}
+      ))}
     </div>
   );
 }

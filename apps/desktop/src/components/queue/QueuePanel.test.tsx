@@ -189,6 +189,51 @@ describe("QueuePanel", () => {
     expect(onSelectTask).toHaveBeenCalledWith(expect.objectContaining({ task_id: task().task_id }));
   });
 
+  it("已完成任务卡片紧凑展示实耗批数、Token 与实际费用，无单价时省略费用", () => {
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        input_cost_per_million: 0.5,
+        output_cost_per_million: 2,
+        currency: "CNY",
+      },
+      loaded: true,
+      saving: false,
+    });
+    seed([
+      task({
+        status: "done",
+        resumable: false,
+        srt_path: "/videos/movie.srt",
+        progress: {
+          frames_extracted: 300,
+          frames_kept: 260,
+          batches_done: 182,
+          batches_total: 182,
+          tokens: 234_000,
+          prompt_tokens: 200_000,
+          completion_tokens: 34_000,
+        },
+      }),
+    ]);
+    const { unmount } = render(
+      <QueuePanel onSelectTask={noop} onSelectVideo={noop} onOpenLogs={noop} />,
+    );
+    expect(screen.getByTestId("actual-usage")).toHaveTextContent(
+      "实耗 182 批 · 23.4万 tok · 实费 ¥0.168",
+    );
+    unmount();
+
+    useSettings.setState({
+      settings: { ...DEFAULT_SETTINGS, currency: "CNY" },
+      loaded: true,
+      saving: false,
+    });
+    render(<QueuePanel onSelectTask={noop} onSelectVideo={noop} onOpenLogs={noop} />);
+    expect(screen.getByTestId("actual-usage")).toHaveTextContent("实耗 182 批 · 23.4万 tok");
+    expect(screen.getByTestId("actual-usage")).not.toHaveTextContent("实费");
+  });
+
   it("完成任务的校对按钮把任务交给上层加载字幕", () => {
     const onProofread = vi.fn();
     seed([task({ status: "done", resumable: false, srt_path: "/videos/movie.srt" })]);

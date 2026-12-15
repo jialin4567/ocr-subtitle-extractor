@@ -19,6 +19,7 @@ import {
   isReviewSuggestionStale,
 } from "../lib/proof";
 import { clampReviewBatchSize, clampReviewConcurrency } from "../lib/settings";
+import { convertCuesToSimplified } from "../lib/traditionalToSimplified";
 import { useSettings } from "./useSettings";
 
 function errorText(err: unknown): string {
@@ -208,6 +209,8 @@ interface ProofState {
   /** 删除目标 cue 并重新连续编号；成功返回 true。 */
   deleteCue: (cueIndex: number) => boolean;
   undoEdit: () => void;
+  /** 将当前字幕中的繁体中文一键转为简体（整批进入撤销栈）；返回变更条数。 */
+  convertAllToSimplified: () => number;
   save: (options?: SaveSubtitleOptions) => Promise<boolean>;
   saveAs: (
     path: string,
@@ -667,6 +670,26 @@ export const useProof = create<ProofState>((set, get) => {
         },
       });
       return true;
+    },
+
+    convertAllToSimplified: () => {
+      const { cues, review, modified, spellIssues, revision } = get();
+      const result = convertCuesToSimplified(cues);
+      if (result.changedCount === 0) return 0;
+      const changedIndices: number[] = [];
+      cues.forEach((cue, position) => {
+        if (result.cues[position].text !== cue.text) changedIndices.push(cue.index);
+      });
+      const changedSet = new Set(changedIndices);
+      set({
+        cues: result.cues,
+        undo: pushUndo(cues, review.suggestions),
+        dirty: true,
+        revision: revision + 1,
+        modified: uniqueSorted([...modified, ...changedIndices]),
+        spellIssues: spellIssues.filter((issue) => !changedSet.has(issue.cue_index)),
+      });
+      return result.changedCount;
     },
 
     undoEdit: () => {

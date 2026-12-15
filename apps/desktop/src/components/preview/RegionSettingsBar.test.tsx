@@ -1,7 +1,14 @@
+import { useState } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { VideoMetaDto } from "../../ipc/types";
+import {
+  createRegion,
+  nextFreeSlot,
+  sortRegions,
+  type SubtitleRegion,
+} from "../../lib/regions";
 import { RegionSettingsBar } from "./RegionSettingsBar";
 
 const video: VideoMetaDto = {
@@ -15,251 +22,314 @@ const video: VideoMetaDto = {
 
 const ROI = { x: 0.1, y: 0.5, w: 0.5, h: 0.1 };
 
+function makeRegion(slot: 1 | 2 | 3 | 4 | 5 | 6, roi = ROI): SubtitleRegion {
+  return createRegion({ slot, roi });
+}
+
 function renderBar(
   overrides: Partial<Parameters<typeof RegionSettingsBar>[0]> = {},
 ) {
+  const regions = overrides.regions ?? [makeRegion(1)];
   return render(
     <RegionSettingsBar
       video={video}
-      roi={ROI}
-      onRoiChange={vi.fn()}
-      dualRoi={false}
-      onDualRoiChange={vi.fn()}
-      primaryAlignment="an2"
-      secondaryAlignment="an8"
-      onPrimaryAlignmentChange={vi.fn()}
-      onSecondaryAlignmentChange={vi.fn()}
-      primaryWrap={{ prefix: "", suffix: "" }}
-      secondaryWrap={{ prefix: "", suffix: "" }}
-      onPrimaryWrapChange={vi.fn()}
-      onSecondaryWrapChange={vi.fn()}
+      regions={regions}
+      selectedRegionId={regions[0]?.id}
+      onSelectRegion={vi.fn()}
+      onAddRegion={vi.fn()}
+      onRemoveRegion={vi.fn()}
+      onUpdateRegion={vi.fn()}
       {...overrides}
     />,
+  );
+}
+
+function StatefulBar() {
+  const [regions, setRegions] = useState<SubtitleRegion[]>([makeRegion(1)]);
+  const [selectedId, setSelectedId] = useState<string | undefined>(regions[0]?.id);
+  const add = () => {
+    const slot = nextFreeSlot(regions);
+    if (slot === undefined) return;
+    const region = createRegion({
+      slot,
+      roi: { x: 0.1, y: 0.05 + slot * 0.1, w: 0.4, h: 0.08 },
+    });
+    setRegions((prev) => sortRegions([...prev, region]));
+    setSelectedId(region.id);
+  };
+  const remove = (id: string) => {
+    const next = regions.filter((region) => region.id !== id);
+    setRegions(next);
+    if (selectedId === id) setSelectedId(next[0]?.id);
+  };
+  const update = (
+    id: string,
+    patch: Partial<Omit<SubtitleRegion, "id" | "slot">>,
+  ) => {
+    setRegions((prev) =>
+      prev.map((region) => (region.id === id ? { ...region, ...patch } : region)),
+    );
+  };
+  return (
+    <RegionSettingsBar
+      video={video}
+      regions={regions}
+      selectedRegionId={selectedId}
+      onSelectRegion={setSelectedId}
+      onAddRegion={add}
+      onRemoveRegion={remove}
+      onUpdateRegion={update}
+    />
   );
 }
 
 afterEach(cleanup);
 
 describe("区域设置栏", () => {
-  it("按视频分辨率展示像素值，并提供底部双语区/单行/重置预设", () => {
-    const onRoiChange = vi.fn();
-    renderBar({ onRoiChange });
+  it("按视频分辨率展示当前选中框的像素值，并提供底部双语区/单行/重置预设", () => {
+    const region = makeRegion(1);
+    const onUpdateRegion = vi.fn();
+    renderBar({ regions: [region], onUpdateRegion });
 
     expect(screen.getByText("1920×1080")).toBeInTheDocument();
-    expect(screen.getByLabelText("主框 X (px)")).toHaveValue(192);
-    expect(screen.getByLabelText("主框 Y (px)")).toHaveValue(540);
-    expect(screen.getByLabelText("主框 宽 (px)")).toHaveValue(960);
-    expect(screen.getByLabelText("主框 高 (px)")).toHaveValue(108);
+    expect(screen.getByLabelText("框1 X (px)")).toHaveValue(192);
+    expect(screen.getByLabelText("框1 Y (px)")).toHaveValue(540);
+    expect(screen.getByLabelText("框1 宽 (px)")).toHaveValue(960);
+    expect(screen.getByLabelText("框1 高 (px)")).toHaveValue(108);
 
     fireEvent.click(screen.getByRole("button", { name: "底部单行" }));
-    expect(onRoiChange).toHaveBeenCalledWith({ x: 0.1, y: 0.86, w: 0.8, h: 0.1 });
+    expect(onUpdateRegion).toHaveBeenCalledWith(region.id, {
+      roi: { x: 0.1, y: 0.86, w: 0.8, h: 0.1 },
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "重置" }));
-    expect(onRoiChange).toHaveBeenCalledWith({ x: 0, y: 0, w: 0, h: 0 });
+    expect(onUpdateRegion).toHaveBeenCalledWith(region.id, {
+      roi: { x: 0, y: 0, w: 0, h: 0 },
+    });
   });
 
-  it("像素输入实时换算为归一化 ROI，越界值失焦时夹紧", () => {
-    const onRoiChange = vi.fn();
-    renderBar({ onRoiChange });
+  it("像素输入实时换算为归一化 ROI 并回写当前选中框，越界值失焦时夹紧", () => {
+    const region = makeRegion(1);
+    const onUpdateRegion = vi.fn();
+    renderBar({ regions: [region], onUpdateRegion });
 
-    const xInput = screen.getByLabelText("主框 X (px)");
+    const xInput = screen.getByLabelText("框1 X (px)");
     fireEvent.change(xInput, { target: { value: "200" } });
-    expect(onRoiChange).toHaveBeenLastCalledWith({
-      x: 200 / 1920,
-      y: 540 / 1080,
-      w: 960 / 1920,
-      h: 108 / 1080,
+    expect(onUpdateRegion).toHaveBeenLastCalledWith(region.id, {
+      roi: {
+        x: 200 / 1920,
+        y: 540 / 1080,
+        w: 960 / 1920,
+        h: 108 / 1080,
+      },
     });
 
     fireEvent.change(xInput, { target: { value: "5000" } });
     fireEvent.blur(xInput);
     // 宽度 960px 时 x 最大为 1920 - 960 = 960。
-    expect(onRoiChange).toHaveBeenLastCalledWith({
-      x: 0.5,
-      y: 0.5,
-      w: 0.5,
-      h: 0.1,
+    expect(onUpdateRegion).toHaveBeenLastCalledWith(region.id, {
+      roi: {
+        x: 0.5,
+        y: 0.5,
+        w: 0.5,
+        h: 0.1,
+      },
     });
   });
 
   it("编辑中清空输入框不提前提交为 0，失焦回退当前有效像素值", () => {
-    const onRoiChange = vi.fn();
-    renderBar({ onRoiChange });
+    const onUpdateRegion = vi.fn();
+    renderBar({ onUpdateRegion });
 
-    const xInput = screen.getByLabelText("主框 X (px)");
+    const xInput = screen.getByLabelText("框1 X (px)");
     fireEvent.focus(xInput);
     fireEvent.change(xInput, { target: { value: "" } });
-    expect(onRoiChange).not.toHaveBeenCalled();
+    expect(onUpdateRegion).not.toHaveBeenCalled();
     expect(xInput).toHaveValue(null);
 
     fireEvent.blur(xInput);
-    expect(onRoiChange).not.toHaveBeenCalled();
+    expect(onUpdateRegion).not.toHaveBeenCalled();
     expect(xInput).toHaveValue(192);
   });
 
   it("输入法组合回车不触发提交，非组合回车正常提交并归一化", () => {
-    const onRoiChange = vi.fn();
-    renderBar({ onRoiChange });
+    const region = makeRegion(1);
+    const onUpdateRegion = vi.fn();
+    renderBar({ regions: [region], onUpdateRegion });
 
-    const xInput = screen.getByLabelText("主框 X (px)");
+    const xInput = screen.getByLabelText("框1 X (px)");
     fireEvent.focus(xInput);
     fireEvent.change(xInput, { target: { value: "" } });
 
     // IME 组合期间按 Enter（isComposing / keyCode 229）不得触发提交或回退。
     fireEvent.keyDown(xInput, { key: "Enter", isComposing: true });
-    expect(onRoiChange).not.toHaveBeenCalled();
+    expect(onUpdateRegion).not.toHaveBeenCalled();
     expect(xInput).toHaveValue(null);
 
     fireEvent.keyDown(xInput, { key: "Enter", keyCode: 229 });
-    expect(onRoiChange).not.toHaveBeenCalled();
+    expect(onUpdateRegion).not.toHaveBeenCalled();
     expect(xInput).toHaveValue(null);
 
     fireEvent.change(xInput, { target: { value: "384" } });
-    onRoiChange.mockClear();
+    onUpdateRegion.mockClear();
     fireEvent.keyDown(xInput, { key: "Enter", isComposing: false });
-    expect(onRoiChange).toHaveBeenCalledTimes(1);
-    expect(onRoiChange).toHaveBeenLastCalledWith({
-      x: 384 / 1920,
-      y: 540 / 1080,
-      w: 960 / 1920,
-      h: 108 / 1080,
+    expect(onUpdateRegion).toHaveBeenCalledTimes(1);
+    expect(onUpdateRegion).toHaveBeenLastCalledWith(region.id, {
+      roi: {
+        x: 384 / 1920,
+        y: 540 / 1080,
+        w: 960 / 1920,
+        h: 108 / 1080,
+      },
     });
   });
 
-  it("画布上拖动 ROI 后，像素微调输入自动同步新值", () => {
-    const { rerender } = renderBar();
+  it("画布上拖动当前 ROI 后，像素微调输入自动同步新值", () => {
+    const region = makeRegion(1);
+    const { rerender } = renderBar({ regions: [region] });
 
-    expect(screen.getByLabelText("主框 X (px)")).toHaveValue(192);
+    expect(screen.getByLabelText("框1 X (px)")).toHaveValue(192);
     rerender(
       <RegionSettingsBar
         video={video}
-        roi={{ x: 0.25, y: 0.5, w: 0.4, h: 0.12 }}
-        onRoiChange={vi.fn()}
-        dualRoi={false}
-        onDualRoiChange={vi.fn()}
-        primaryAlignment="an2"
-        secondaryAlignment="an8"
-        onPrimaryAlignmentChange={vi.fn()}
-        onSecondaryAlignmentChange={vi.fn()}
-        primaryWrap={{ prefix: "", suffix: "" }}
-        secondaryWrap={{ prefix: "", suffix: "" }}
-        onPrimaryWrapChange={vi.fn()}
-        onSecondaryWrapChange={vi.fn()}
+        regions={[
+          {
+            ...region,
+            roi: { x: 0.25, y: 0.5, w: 0.4, h: 0.12 },
+          },
+        ]}
+        selectedRegionId={region.id}
+        onSelectRegion={vi.fn()}
+        onAddRegion={vi.fn()}
+        onRemoveRegion={vi.fn()}
+        onUpdateRegion={vi.fn()}
       />,
     );
 
-    expect(screen.getByLabelText("主框 X (px)")).toHaveValue(480);
-    expect(screen.getByLabelText("主框 宽 (px)")).toHaveValue(768);
-    expect(screen.getByLabelText("主框 高 (px)")).toHaveValue(130);
+    expect(screen.getByLabelText("框1 X (px)")).toHaveValue(480);
+    expect(screen.getByLabelText("框1 宽 (px)")).toHaveValue(768);
+    expect(screen.getByLabelText("框1 高 (px)")).toHaveValue(130);
   });
 
-  it("双框区开关开启后展示框1/框2九宫格选择器", () => {
-    const onDualRoiChange = vi.fn();
-    const onPrimaryAlignmentChange = vi.fn();
+  it("多框管理：连续添加至 6 个框后禁用添加，删除框后恢复可用", () => {
+    render(<StatefulBar />);
 
-    const { rerender } = renderBar({ dualRoi: false, onDualRoiChange });
-    const toggle = screen.getByRole("switch", { name: "双框区" });
-    const label = screen.getByText("双框区");
-    expect(label.parentElement).toBe(toggle.parentElement);
-    expect(toggle).toHaveAttribute("aria-checked", "false");
-    fireEvent.click(toggle);
-    expect(onDualRoiChange).toHaveBeenCalledWith(true);
+    const addButton = () => screen.getByRole("button", { name: /添加框/ });
+    expect(addButton()).toHaveTextContent("+ 添加框 (1/6)");
+    expect(addButton()).toBeEnabled();
+
+    for (let i = 0; i < 5; i += 1) {
+      fireEvent.click(addButton());
+    }
+    expect(addButton()).toHaveTextContent("+ 添加框 (6/6)");
+    expect(addButton()).toBeDisabled();
+    for (let slot = 1; slot <= 6; slot += 1) {
+      expect(screen.getByRole("button", { name: `框${slot}` })).toBeInTheDocument();
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "删除框3" }));
+    expect(screen.queryByRole("button", { name: "框3" })).not.toBeInTheDocument();
+    expect(addButton()).toHaveTextContent("+ 添加框 (5/6)");
+    expect(addButton()).toBeEnabled();
+  });
+
+  it("点击彩色标签切换当前框，并支持删除多余框", () => {
+    const first = makeRegion(1);
+    const second = makeRegion(2, { x: 0.2, y: 0.1, w: 0.6, h: 0.12 });
+    const onSelectRegion = vi.fn();
+    const onRemoveRegion = vi.fn();
+    renderBar({
+      regions: [first, second],
+      selectedRegionId: first.id,
+      onSelectRegion,
+      onRemoveRegion,
+    });
+
+    expect(screen.getByRole("button", { name: "框1" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "框2" }));
+    expect(onSelectRegion).toHaveBeenCalledWith(second.id);
+
+    fireEvent.click(screen.getByRole("button", { name: "删除框2" }));
+    expect(onRemoveRegion).toHaveBeenCalledWith(second.id);
+  });
+
+  it("选中框切换后，像素、对齐与包装控件均指向新选中的框", () => {
+    const first = makeRegion(1);
+    const second = makeRegion(2, { x: 0.2, y: 0.1, w: 0.6, h: 0.12 });
+    const onSelectRegion = vi.fn();
+    const onUpdateRegion = vi.fn();
+    const { rerender } = renderBar({
+      regions: [first, second],
+      selectedRegionId: first.id,
+      onSelectRegion,
+      onUpdateRegion,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "框2" }));
+    expect(onSelectRegion).toHaveBeenCalledWith(second.id);
 
     rerender(
       <RegionSettingsBar
         video={video}
-        roi={ROI}
-        onRoiChange={vi.fn()}
-        dualRoi
-        onDualRoiChange={onDualRoiChange}
-        primaryAlignment="an2"
-        secondaryAlignment="an8"
-        onPrimaryAlignmentChange={onPrimaryAlignmentChange}
-        onSecondaryAlignmentChange={vi.fn()}
-        primaryWrap={{ prefix: "", suffix: "" }}
-        secondaryWrap={{ prefix: "", suffix: "" }}
-        onPrimaryWrapChange={vi.fn()}
-        onSecondaryWrapChange={vi.fn()}
+        regions={[first, second]}
+        selectedRegionId={second.id}
+        onSelectRegion={onSelectRegion}
+        onAddRegion={vi.fn()}
+        onRemoveRegion={vi.fn()}
+        onUpdateRegion={onUpdateRegion}
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "框1：下中" }));
-    fireEvent.click(screen.getByRole("radio", { name: "框1 上中" }));
-    expect(onPrimaryAlignmentChange).toHaveBeenCalledWith("an8");
+    expect(screen.getByLabelText("框2 X (px)")).toHaveValue(384);
+    expect(screen.getByLabelText("框2 宽 (px)")).toHaveValue(1152);
 
-    expect(screen.getByRole("button", { name: "框2：上中" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "框2：上中" }));
+    fireEvent.click(screen.getByRole("radio", { name: "框2 下中" }));
+    expect(onUpdateRegion).toHaveBeenCalledWith(second.id, { alignment: "an2" });
+
+    fireEvent.click(screen.getByRole("button", { name: "框2首尾包装：无" }));
+    fireEvent.click(screen.getByRole("button", { name: "框2预设：()" }));
+    expect(onUpdateRegion).toHaveBeenCalledWith(second.id, {
+      wrap: { prefix: "(", suffix: ")" },
+    });
   });
 
-  it("主语包装入口始终显示并在触发按钮回显预设，副语入口仅双框区开启时显示", () => {
-    const onPrimaryWrapChange = vi.fn();
-    const { rerender } = renderBar({ onPrimaryWrapChange });
-
-    const primaryTrigger = screen.getByRole("button", { name: "主语首尾包装：无" });
-    expect(primaryTrigger).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^副语首尾包装/ })).not.toBeInTheDocument();
-
-    fireEvent.click(primaryTrigger);
-    fireEvent.click(screen.getByRole("button", { name: "主语预设：()" }));
-    expect(onPrimaryWrapChange).toHaveBeenCalledWith({ prefix: "(", suffix: ")" });
-    expect(
-      screen.queryByRole("group", { name: "主语首尾包装预设" }),
-    ).not.toBeInTheDocument();
-
-    rerender(
-      <RegionSettingsBar
-        video={video}
-        roi={ROI}
-        onRoiChange={vi.fn()}
-        dualRoi
-        onDualRoiChange={vi.fn()}
-        primaryAlignment="an2"
-        secondaryAlignment="an8"
-        onPrimaryAlignmentChange={vi.fn()}
-        onSecondaryAlignmentChange={vi.fn()}
-        primaryWrap={{ prefix: "(", suffix: ")" }}
-        secondaryWrap={{ prefix: "【", suffix: "】" }}
-        onPrimaryWrapChange={vi.fn()}
-        onSecondaryWrapChange={vi.fn()}
-      />,
-    );
-    expect(screen.getByRole("button", { name: "主语首尾包装：()" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "副语首尾包装：【】" })).toBeInTheDocument();
-  });
-
-  it("自定义前后缀在触发按钮以「前缀…后缀」回显", () => {
-    renderBar({ primaryWrap: { prefix: "<", suffix: ">" } });
-    expect(
-      screen.getByRole("button", { name: "主语首尾包装：<…>" }),
-    ).toBeInTheDocument();
-  });
-
-  it("提供自动框选入口并在检测中显示 loading 禁用态", () => {
+  it("提供自动框选与框选当前帧入口，并在检测中显示 loading 禁用态", () => {
+    const region = makeRegion(1);
     const onAutoDetect = vi.fn();
-    const { rerender } = renderBar({ onAutoDetect, autoDetecting: false });
-    const button = screen.getByRole("button", { name: "自动框选" });
-    expect(button).toBeEnabled();
-    fireEvent.click(button);
+    const onDetectFrame = vi.fn();
+    const { rerender } = renderBar({
+      regions: [region],
+      onAutoDetect,
+      autoDetecting: false,
+      onDetectFrame,
+      frameDetecting: false,
+    });
+    const autoButton = screen.getByRole("button", { name: "自动框选" });
+    const frameButton = screen.getByRole("button", { name: "框选当前帧" });
+    expect(autoButton).toBeEnabled();
+    expect(frameButton).toBeEnabled();
+    fireEvent.click(autoButton);
+    fireEvent.click(frameButton);
     expect(onAutoDetect).toHaveBeenCalledTimes(1);
+    expect(onDetectFrame).toHaveBeenCalledTimes(1);
 
     rerender(
       <RegionSettingsBar
         video={video}
-        roi={ROI}
-        onRoiChange={vi.fn()}
-        dualRoi={false}
-        onDualRoiChange={vi.fn()}
-        primaryAlignment="an2"
-        secondaryAlignment="an8"
-        onPrimaryAlignmentChange={vi.fn()}
-        onSecondaryAlignmentChange={vi.fn()}
-        primaryWrap={{ prefix: "", suffix: "" }}
-        secondaryWrap={{ prefix: "", suffix: "" }}
-        onPrimaryWrapChange={vi.fn()}
-        onSecondaryWrapChange={vi.fn()}
+        regions={[region]}
+        selectedRegionId={region.id}
+        onSelectRegion={vi.fn()}
+        onAddRegion={vi.fn()}
+        onRemoveRegion={vi.fn()}
+        onUpdateRegion={vi.fn()}
         onAutoDetect={onAutoDetect}
         autoDetecting
+        onDetectFrame={onDetectFrame}
+        frameDetecting
       />,
     );
     expect(screen.getByRole("button", { name: "自动框选" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "框选当前帧" })).toBeDisabled();
   });
 });

@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PreviewFrameDto, VideoMetaDto } from "../../ipc/types";
@@ -215,6 +215,66 @@ describe("PreviewCanvas 双框区", () => {
     expect(screen.getByRole("note", { name: "字幕对照" })).toHaveStyle({
       fontSize: "40px",
     });
+  });
+});
+
+describe("PreviewCanvas 多框渲染与交互", () => {
+  beforeEach(() => {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+  });
+
+  afterEach(cleanup);
+
+  it("渲染全部 6 个框并支持选中、键盘缩放与拖拽回调", () => {
+    const regions = ([1, 2, 3, 4, 5, 6] as const).map((slot) =>
+      createRegion({
+        slot,
+        roi: { x: 0.05, y: 0.05 + (slot - 1) * 0.13, w: 0.4, h: 0.08 },
+      }),
+    );
+    const onSelectRegion = vi.fn();
+    const onRegionChange = vi.fn();
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={regions[0].roi}
+        onRoiChange={() => {}}
+        regions={regions}
+        selectedRegionId={regions[1].id}
+        onSelectRegion={onSelectRegion}
+        onRegionChange={onRegionChange}
+        onRetry={() => {}}
+      />,
+    );
+
+    for (let slot = 1; slot <= 6; slot += 1) {
+      expect(screen.getByText(`框${slot}`)).toBeInTheDocument();
+    }
+    expect(screen.getAllByRole("slider")).toHaveLength(48);
+    expect(screen.getByLabelText("字幕区域（框2）")).toHaveAttribute("data-selected", "true");
+
+    fireEvent.pointerDown(screen.getByLabelText("字幕区域（框3）"), {
+      button: 0,
+      pointerId: 1,
+    });
+    expect(onSelectRegion).toHaveBeenCalledWith(regions[2].id);
+
+    fireEvent.keyDown(screen.getByRole("slider", { name: "框4右下角" }), {
+      key: "ArrowRight",
+    });
+    expect(onRegionChange).toHaveBeenCalledTimes(1);
+    const [id, nextRoi] = onRegionChange.mock.calls[0] as [string, { w: number }];
+    expect(id).toBe(regions[3].id);
+    expect(nextRoi.w).toBeCloseTo(0.405);
   });
 });
 

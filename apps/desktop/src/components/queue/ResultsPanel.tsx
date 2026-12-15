@@ -315,6 +315,16 @@ export function ResultsPanel({
     useProof.getState().undoEdit();
   };
 
+  const handleConvertToSimplified = () => {
+    if (!prepareStructuralChange()) return;
+    const changed = useProof.getState().convertAllToSimplified();
+    if (changed > 0) {
+      toast.success(`已将 ${changed} 条繁体字幕转为简体`, "可点击撤销恢复");
+    } else {
+      toast.info("当前字幕已是简体，无需转换");
+    }
+  };
+
   /** 关闭当前字幕：清空共享文档与预览视频绑定，画面字幕对照随之隐藏。 */
   const closeDocument = () => {
     cancel();
@@ -455,60 +465,70 @@ export function ResultsPanel({
             </span>
           )}
         </span>
-        <span className={styles.spacer} />
-        <Button
-          size="sm"
-          variant="secondary"
-          icon={<Plus size={12} aria-hidden="true" />}
-          onClick={addCue}
-          title="新增一条字幕（跟随当前选中条或播放时间）"
-        >
-          新增
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          icon={<Undo2 size={12} aria-hidden="true" />}
-          disabled={undo.length === 0}
-          onClick={handleUndo}
-          title={undo.length > 0 ? `撤销上一步（可撤销 ${undo.length} 步）` : "暂无可撤销操作"}
-          aria-label={undo.length > 0 ? `撤销，可撤销 ${undo.length} 步` : "撤销"}
-        >
-          撤销{undo.length > 0 ? ` ${undo.length}` : ""}
-        </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          loading={saving}
-          icon={<Save size={12} aria-hidden="true" />}
-          onClick={() => {
-            if (!flush()) return;
-            void saveProofWithGuard();
-          }}
-        >
-          保存
-        </Button>
-        <Button
-          size="sm"
-          variant="primary"
-          disabled={saving}
-          icon={<Download size={12} aria-hidden="true" />}
-          onClick={() => {
-            if (!flush()) return;
-            void saveProofAsWithDialog("srt");
-          }}
-        >
-          导出 SRT
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          icon={<X size={12} aria-hidden="true" />}
-          onClick={requestClose}
-          title="清空当前加载的字幕（含未保存确认）"
-        >
-          清空
-        </Button>
+        <div className={styles.toolbarActions}>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<Plus size={12} aria-hidden="true" />}
+            onClick={addCue}
+            title="新增一条字幕（跟随当前选中条或播放时间）"
+          >
+            新增
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={cues.length === 0}
+            onClick={handleConvertToSimplified}
+            title="将当前字幕中的繁体中文一键转为简体（支持撤销）"
+          >
+            繁→简
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Undo2 size={12} aria-hidden="true" />}
+            disabled={undo.length === 0}
+            onClick={handleUndo}
+            title={undo.length > 0 ? `撤销上一步（可撤销 ${undo.length} 步）` : "暂无可撤销操作"}
+            aria-label={undo.length > 0 ? `撤销，可撤销 ${undo.length} 步` : "撤销"}
+          >
+            撤销{undo.length > 0 ? ` ${undo.length}` : ""}
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={saving}
+            icon={<Save size={12} aria-hidden="true" />}
+            onClick={() => {
+              if (!flush()) return;
+              void saveProofWithGuard();
+            }}
+          >
+            保存
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={saving}
+            icon={<Download size={12} aria-hidden="true" />}
+            onClick={() => {
+              if (!flush()) return;
+              void saveProofAsWithDialog("srt");
+            }}
+          >
+            导出 SRT
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<X size={12} aria-hidden="true" />}
+            onClick={requestClose}
+            title="清空当前加载的字幕（含未保存确认）"
+          >
+            清空
+          </Button>
+        </div>
       </div>
 
       <button type="button" className={styles.deepAction} onClick={onDeepProofread}>

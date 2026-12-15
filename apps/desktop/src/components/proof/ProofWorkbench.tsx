@@ -275,6 +275,16 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
     closeDocument();
   }, [closeDocument, saveCurrent]);
 
+  const convertToSimplified = useCallback(() => {
+    if (!closeEditorDrafts()) return;
+    const changed = useProof.getState().convertAllToSimplified();
+    if (changed > 0) {
+      toast.success(`已将 ${changed} 条繁体字幕转为简体`, "可点击撤销恢复");
+    } else {
+      toast.info("当前字幕已是简体，无需转换");
+    }
+  }, [closeEditorDrafts]);
+
   const runSpell = useCallback(async () => {
     if (!closeEditorDrafts()) return;
     // 先刷新词典状态，确保语言下拉与安装情况是最新的。
@@ -424,6 +434,15 @@ export function ProofWorkbench({ active = true }: ProofWorkbenchProps) {
             </Button>
           ))}
         </div>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={cues.length === 0}
+          onClick={convertToSimplified}
+          title="将当前字幕中的繁体中文一键转为简体（支持撤销）"
+        >
+          繁→简
+        </Button>
         <Button
           size="sm"
           variant="ghost"

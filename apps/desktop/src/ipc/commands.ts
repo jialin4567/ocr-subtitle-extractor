@@ -9,6 +9,7 @@ import type {
   ClearCacheResultDto,
   DetectFfmpegRequest,
   DetectFfmpegResult,
+  DetectFrameRoisRequest,
   DictionaryListDto,
   DownloadDictionaryResult,
   EnqueueTasksRequest,
@@ -150,6 +151,10 @@ export const previewOcrFrame = (req: PreviewOcrFrameRequest) =>
 /** 自动框选：两阶段抽样整帧文本检测并聚类出字幕带/预填多框。 */
 export const autoDetectRoi = (req: AutoDetectRoiRequest) =>
   call<AutoDetectRoiResponse>("auto_detect_roi", { req });
+
+/** 单帧快速框选：抽取指定时间点的单帧并检测字幕带。 */
+export const detectFrameRois = (req: DetectFrameRoisRequest) =>
+  call<AutoDetectRoiResponse>("detect_frame_rois", { req });
 
 // ---------------------------------------------------------------------------
 // 字幕校对工作台（Milestone 3B-1 后端命令）

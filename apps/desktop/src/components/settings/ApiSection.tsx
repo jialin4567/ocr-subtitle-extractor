@@ -138,6 +138,7 @@ export function ApiSection() {
         mode,
         preview_jpeg_base64: preview?.jpeg_base64,
         proxy_url: api.proxy_url,
+        proxy_enabled: api.proxy_enabled ?? false,
       });
       if (smoke.ok) {
         const parsed = smoke.parsed_n !== undefined ? ` · ${smoke.parsed_n} 条解析` : "";
@@ -336,14 +337,31 @@ export function ApiSection() {
         </div>
       </Field>
 
+      <div className={styles.row}>
+        <span className={styles.rowLabel}>
+          启用代理
+          <span className={styles.rowHint}> · 支持 HTTP / SOCKS5</span>
+        </span>
+        <Switch
+          label="启用代理 · 支持 HTTP / SOCKS5"
+          checked={api.proxy_enabled ?? false}
+          onChange={(proxy_enabled) => setApi({ proxy_enabled })}
+        />
+      </div>
+
       <Field
         label="代理地址"
         htmlFor="settings-proxy_url"
-        hint="支持 HTTP / HTTPS / SOCKS5 代理，用于访问 GPT、Gemini 等海外模型与 AI 审阅"
+        hint={
+          api.proxy_enabled
+            ? "支持 HTTP / HTTPS / SOCKS5 代理，用于访问 GPT、Gemini 等海外模型与 AI 审阅"
+            : "已停用，当前直连；打开上方开关后生效（已填写的地址会保留）"
+        }
       >
         <input
           id="settings-proxy_url"
           data-settings-field="proxy_url"
+          className={api.proxy_enabled ? undefined : styles.proxyDisabled}
           value={api.proxy_url ?? ""}
           placeholder="留空直连，支持 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891"
           autoComplete="off"

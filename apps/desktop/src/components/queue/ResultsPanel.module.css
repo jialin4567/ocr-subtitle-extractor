@@ -2,23 +2,28 @@
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
-  flex: 1;
+  flex: 1 1 0;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 
 .toolbar {
   display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-  flex: none;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  flex: 0 0 auto;
   min-width: 0;
 }
 
 .file {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 3px;
+  flex: 0 0 auto;
+  width: 100%;
   min-width: 0;
   overflow: hidden;
   color: var(--text-1);
@@ -26,6 +31,19 @@
   font-weight: var(--fw-title);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.toolbarActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.toolbarActions > button {
+  flex: none;
 }
 
 .dirtyDot {
@@ -43,11 +61,12 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
   margin: 0;
   padding: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   list-style: none;
 }
 
@@ -73,8 +92,10 @@
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  flex: none;
+  flex: 0 0 auto;
   width: 100%;
+  height: auto;
+  min-height: 0;
   padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-sm);
@@ -351,7 +372,11 @@
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: var(--sp-1);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   padding: var(--sp-5) var(--sp-3);
   color: var(--text-2);
   text-align: center;

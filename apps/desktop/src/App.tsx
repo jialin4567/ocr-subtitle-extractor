@@ -17,16 +17,24 @@ import { VideoInfoBar } from "./components/preview/VideoInfoBar";
 import { SettingsDrawer } from "./components/settings/SettingsDrawer";
 import { ToastViewport } from "./components/ui/Toast";
 import { useHotkeys } from "./hooks/useHotkeys";
-import { autoDetectRoi, isTauriRuntime } from "./ipc/commands";
+import { autoDetectRoi, detectFrameRois, isTauriRuntime } from "./ipc/commands";
 import { subscribeTaskEvents } from "./ipc/events";
 import type { Appearance, SubtitleCueDto, TaskDto, TaskStatus } from "./ipc/types";
 import {
+  computeActualUsage,
   estimateEpisodeCost,
+  formatActualUsage,
   formatMoney,
   resolvePricing,
 } from "./lib/cost";
 import { findActiveCues } from "./lib/comparison";
 import { cueSeekTargetMs, stripAssTags } from "./lib/proof";
+import {
+  MAX_REGIONS,
+  createRegion,
+  nextFreeSlot,
+  roiOverlapRatio,
+} from "./lib/regions";
 import { hasRoi } from "./lib/roi";
 import { baseFileName, saveProofWithGuard } from "./lib/proofSave";
 import { firstMissingApiField, validateRun } from "./lib/settings";
@@ -93,6 +101,7 @@ export default function App() {
   const importing = useProject((s) => s.importing);
   const roi = useProject((s) => s.roi);
   const regions = useProject((s) => s.regions);
+  const activeRegionId = useProject((s) => s.activeRegionId);
   const dualRoi = useProject((s) => s.dualRoi);
   const secondaryRoi = useProject((s) => s.secondaryRoi);
   const primaryAlignment = useProject((s) => s.primaryAlignment);
@@ -101,12 +110,11 @@ export default function App() {
   const secondaryWrap = useProject((s) => s.secondaryWrap);
   const timeMs = useProject((s) => s.timeMs);
   const setRoi = useProject((s) => s.setRoi);
-  const setDualRoi = useProject((s) => s.setDualRoi);
   const setSecondaryRoi = useProject((s) => s.setSecondaryRoi);
-  const setPrimaryAlignment = useProject((s) => s.setPrimaryAlignment);
-  const setSecondaryAlignment = useProject((s) => s.setSecondaryAlignment);
-  const setPrimaryWrap = useProject((s) => s.setPrimaryWrap);
-  const setSecondaryWrap = useProject((s) => s.setSecondaryWrap);
+  const addRegion = useProject((s) => s.addRegion);
+  const removeRegion = useProject((s) => s.removeRegion);
+  const selectRegion = useProject((s) => s.selectRegion);
+  const updateRegion = useProject((s) => s.updateRegion);
   const addVideos = useProject((s) => s.addVideos);
   const selectVideo = useProject((s) => s.selectVideo);
   const seek = useProject((s) => s.seek);
@@ -124,6 +132,7 @@ export default function App() {
 
   const [view, setView] = useState<WorkbenchView>("extract");
   const [autoDetecting, setAutoDetecting] = useState(false);
+  const [frameDetecting, setFrameDetecting] = useState(false);
   const [rightTab, setRightTab] = useState<QueuePanelTab>("queue");
   const openProofFile = useProof((s) => s.openFile);
   const proofFilePath = useProof((s) => s.filePath);
@@ -254,10 +263,38 @@ export default function App() {
           });
           const label = task?.name ?? s.task_id;
           setAnnouncement(`任务「${label}」${stateAnnouncement(s.status)}`);
-          if (s.status === "done") toast.success(`任务完成：${label}`);
-          else if (s.status === "partial") toast.error(`任务部分失败：${label}`, "可一键续跑补齐失败批次");
-          else if (s.status === "error") toast.error(`任务失败：${label}`, s.error?.message);
-          else if (s.status === "paused") toast.info(`任务已暂停：${label}`);
+          if (s.status === "done") {
+            const usageInput =
+              s.progress ??
+              task?.progress ??
+              (s.report
+                ? {
+                    batches_done: s.report.batches_run,
+                    prompt_tokens: s.report.prompt_tokens,
+                    completion_tokens: s.report.completion_tokens,
+                    tokens: s.report.total_tokens,
+                    frames_extracted: s.report.frames_extracted,
+                    frames_kept: s.report.frames_kept,
+                  }
+                : undefined);
+            const usage = usageInput
+              ? computeActualUsage(
+                  usageInput,
+                  resolvePricing(useSettings.getState().settings),
+                )
+              : undefined;
+            const details =
+              usage && (usage.batches > 0 || usage.tokens > 0)
+                ? formatActualUsage(usage)
+                : undefined;
+            toast.success(`任务完成：${label}`, details);
+          } else if (s.status === "partial") {
+            toast.error(`任务部分失败：${label}`, "可一键续跑补齐失败批次");
+          } else if (s.status === "error") {
+            toast.error(`任务失败：${label}`, s.error?.message);
+          } else if (s.status === "paused") {
+            toast.info(`任务已暂停：${label}`);
+          }
         }
       },
       onLog: appendLog,
@@ -293,6 +330,10 @@ export default function App() {
     });
   }, [videos]);
 
+  const selectedRegion = useMemo(
+    () => regions.find((region) => region.id === activeRegionId) ?? regions[0],
+    [activeRegionId, regions],
+  );
   const ffmpegReady = Boolean(ffmpeg?.ok);
   const roiReady = hasRoi(roi);
   const pgsSubtitleIndex = video ? pgsTracks[video.path] : undefined;
@@ -483,6 +524,62 @@ export default function App() {
       setAutoDetecting(false);
     }
   }, [autoDetecting, video]);
+
+  const handleDetectFrame = useCallback(async () => {
+    if (!video || frameDetecting) return;
+    setFrameDetecting(true);
+    try {
+      const result = await detectFrameRois({
+        path: video.path,
+        time_ms: Math.round(timeMs),
+      });
+      const current = useProject.getState();
+      if (current.video?.path !== video.path) return;
+      const existing = current.regions;
+      const next = [...existing];
+      for (const detected of result.regions) {
+        if (!hasRoi(detected.roi)) continue;
+        if (next.length >= MAX_REGIONS) break;
+        if (next.some((region) => roiOverlapRatio(region.roi, detected.roi) > 0.6)) {
+          continue;
+        }
+        const slot = nextFreeSlot(next);
+        if (slot === undefined) break;
+        next.push(
+          createRegion({
+            slot,
+            roi: detected.roi,
+            language: detected.language,
+            detectedLanguage: detected.detectedLanguage,
+            alignment: detected.alignment,
+            wrap: detected.wrap,
+            origin: "auto",
+          }),
+        );
+      }
+      const added = next.slice(existing.length);
+      if (added.length > 0) {
+        current.replaceRegions(next);
+        current.selectRegion(added[0].id);
+        toast.success(`框选当前帧完成：新增 ${added.length} 个字幕框`);
+      } else if (result.regions.length === 0) {
+        toast.info(
+          "框选当前帧未检测到字幕框",
+          result.fallback_hint ?? "未检测到文字框，请手动框选",
+        );
+      } else {
+        toast.info("框选当前帧无新增字幕框", "检测到的框与现有框重复或已达 6 框上限");
+      }
+    } catch (err) {
+      const e = err as { message?: string; hint?: string };
+      const detail = e?.hint
+        ? `${e.message ?? "框选当前帧失败"}（${e.hint}）`
+        : String(e?.message ?? err);
+      toast.error("框选当前帧失败", detail);
+    } finally {
+      setFrameDetecting(false);
+    }
+  }, [frameDetecting, timeMs, video]);
 
   const start = useCallback(async () => {
     if (!ffmpegReady || videos.length === 0 || (roiNeeded && !roiReady)) {
@@ -756,20 +853,18 @@ export default function App() {
                   {pgsSubtitleIndex === undefined && (
                     <RegionSettingsBar
                       video={video}
-                      roi={roi}
-                      onRoiChange={setRoi}
-                      dualRoi={dualRoi}
-                      onDualRoiChange={setDualRoi}
-                      primaryAlignment={primaryAlignment}
-                      secondaryAlignment={secondaryAlignment}
-                      onPrimaryAlignmentChange={setPrimaryAlignment}
-                      onSecondaryAlignmentChange={setSecondaryAlignment}
-                      primaryWrap={primaryWrap}
-                      secondaryWrap={secondaryWrap}
-                      onPrimaryWrapChange={setPrimaryWrap}
-                      onSecondaryWrapChange={setSecondaryWrap}
+                      regions={regions}
+                      selectedRegionId={selectedRegion?.id}
+                      onSelectRegion={selectRegion}
+                      onAddRegion={() => {
+                        addRegion();
+                      }}
+                      onRemoveRegion={removeRegion}
+                      onUpdateRegion={updateRegion}
                       onAutoDetect={() => void handleAutoDetect()}
                       autoDetecting={autoDetecting}
+                      onDetectFrame={() => void handleDetectFrame()}
+                      frameDetecting={frameDetecting}
                     />
                   )}
                   <PreviewCanvas
@@ -790,6 +885,9 @@ export default function App() {
                       comparisonAvailable && comparisonEnabled ? comparisonCues : undefined
                     }
                     regions={regions}
+                    selectedRegionId={selectedRegion?.id}
+                    onSelectRegion={selectRegion}
+                    onRegionChange={(id, nextRoi) => updateRegion(id, { roi: nextRoi })}
                     onRetry={() => void retryPreview()}
                   />
                   <div className={styles.controls}>
@@ -814,6 +912,7 @@ export default function App() {
                       ffmpegPath={settings.ffmpeg_path}
                       ffprobePath={settings.ffprobe_path}
                       primaryWrap={primaryWrap}
+                      regions={regions}
                       onFlushSettings={flushSave}
                       comparisonAvailable={comparisonAvailable}
                       comparisonEnabled={comparisonEnabled}

@@ -320,4 +320,48 @@ describe("ApiSection 配置档与计价", () => {
     expect(req.api.proxy_url).toBe("socks5://127.0.0.1:7891");
     expect(req.proxy_url).toBe("socks5://127.0.0.1:7891");
   });
+
+  it("代理开关切换保留已填写地址，并随设置同步透传给连通测试", async () => {
+    vi.mocked(testConnection).mockResolvedValue({
+      ok: true,
+      latency_ms: 300,
+      tokens: 8,
+      content_excerpt: "",
+    });
+    const p1 = profile({
+      id: "p1",
+      name: "档位",
+      api: {
+        ...DEFAULT_SETTINGS.api,
+        base_url: "https://p1.example/v1",
+        model: "model-p1",
+        api_key: "sk-p1",
+        proxy_url: "http://127.0.0.1:7890",
+        proxy_enabled: true,
+      },
+    });
+    seed({ profiles: [p1], active_ocr_profile_id: "p1", api: p1.api });
+    render(<ApiSection />);
+
+    const toggle = screen.getByRole("switch", { name: "启用代理 · 支持 HTTP / SOCKS5" });
+    const proxy = screen.getByLabelText("代理地址") as HTMLInputElement;
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(proxy).toHaveValue("http://127.0.0.1:7890");
+
+    // 关闭开关：不清空地址，仅标记停用；配置档同步为 false。
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(proxy).toHaveValue("http://127.0.0.1:7890");
+    expect(useSettings.getState().settings.api.proxy_enabled).toBe(false);
+    expect(useSettings.getState().settings.profiles[0].api.proxy_enabled).toBe(false);
+    expect(screen.getByText(/已停用，当前直连/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "测试连通" }));
+    await waitFor(() => expect(testConnection).toHaveBeenCalledTimes(1));
+    const req = vi.mocked(testConnection).mock.calls[0][0];
+    expect(req.proxy_enabled).toBe(false);
+    expect(req.proxy_url).toBe("http://127.0.0.1:7890");
+    expect(req.api.proxy_enabled).toBe(false);
+    expect(req.api.proxy_url).toBe("http://127.0.0.1:7890");
+  });
 });

@@ -7,9 +7,29 @@ vi.mock("../../ipc/commands", () => ({
 
 import { previewOcrFrame } from "../../ipc/commands";
 import type { PreviewOcrResultDto } from "../../ipc/types";
+import type { SubtitleRegion } from "../../lib/regions";
 import { PreviewOcrBar } from "./PreviewOcrBar";
 
 const ROI = { x: 0.05, y: 0.8, w: 0.9, h: 0.12 };
+
+const REGIONS: SubtitleRegion[] = [
+  {
+    id: "r1",
+    slot: 1,
+    roi: { x: 0.05, y: 0.8, w: 0.9, h: 0.12 },
+    language: "zh",
+    alignment: "an2",
+    wrap: { prefix: "", suffix: "" },
+  },
+  {
+    id: "r2",
+    slot: 2,
+    roi: { x: 0.05, y: 0.05, w: 0.9, h: 0.1 },
+    language: "en",
+    alignment: "an8",
+    wrap: { prefix: "", suffix: "" },
+  },
+];
 
 function renderBar(overrides: Partial<Parameters<typeof PreviewOcrBar>[0]> = {}) {
   return render(
@@ -152,6 +172,80 @@ describe("PreviewOcrBar 单帧试识别", () => {
       roi: ROI,
       mode: "bilingual",
     });
+  });
+
+  it("多框试识别透传 regions 并按槽位分组展示，空框显示柔和提示", async () => {
+    vi.mocked(previewOcrFrame).mockResolvedValue(
+      result({
+        text: "主字幕",
+        secondary_text: "Main subtitle",
+        region_results: [
+          { id: "r1", slot: 1, text: "中文字幕", secondary_text: "Chinese sub", tokens: 10 },
+          { id: "r2", slot: 2, text: "", secondary_text: "", tokens: 2 },
+        ],
+      }),
+    );
+    renderBar({ regions: REGIONS });
+
+    expect(screen.getByText(/2 个字幕框/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "试识别当前帧" }));
+
+    expect(await screen.findByText("中文字幕")).toBeInTheDocument();
+    expect(screen.getByText("Chinese sub")).toBeInTheDocument();
+    expect(screen.getByText("框1")).toBeInTheDocument();
+    expect(screen.getByText("框2")).toBeInTheDocument();
+    expect(screen.getByText("（本框未识别到字幕）")).toBeInTheDocument();
+    // 多框时不再回退渲染顶层主字幕文本。
+    expect(screen.queryByText("主字幕")).not.toBeInTheDocument();
+    expect(previewOcrFrame).toHaveBeenCalledWith({
+      path: "/videos/movie.mkv",
+      timestamp_sec: 12.345,
+      roi: ROI,
+      mode: "bilingual",
+      regions: REGIONS,
+    });
+  });
+
+  it("多框分组中某框存在 parse_error 时显示解析失败而非空框提示", async () => {
+    vi.mocked(previewOcrFrame).mockResolvedValue(
+      result({
+        region_results: [
+          { id: "r1", slot: 1, text: "中文字幕", secondary_text: "", tokens: 10 },
+          {
+            id: "r2",
+            slot: 2,
+            text: "",
+            secondary_text: "",
+            tokens: 2,
+            parse_error: "第 2 行缺少时间戳",
+          },
+        ],
+      }),
+    );
+    renderBar({ regions: REGIONS });
+
+    fireEvent.click(screen.getByRole("button", { name: "试识别当前帧" }));
+
+    expect(await screen.findByText("解析失败：第 2 行缺少时间戳")).toBeInTheDocument();
+    expect(screen.queryByText("（本框未识别到字幕）")).not.toBeInTheDocument();
+  });
+
+  it("单框 region_results 保持原有简洁渲染", async () => {
+    vi.mocked(previewOcrFrame).mockResolvedValue(
+      result({
+        text: "单框主字幕",
+        secondary_text: "Single sub",
+        region_results: [
+          { id: "r1", slot: 1, text: "分组文本", secondary_text: "", tokens: 8 },
+        ],
+      }),
+    );
+    renderBar({ regions: [REGIONS[0]] });
+
+    fireEvent.click(screen.getByRole("button", { name: "试识别当前帧" }));
+    expect(await screen.findByText("单框主字幕")).toBeInTheDocument();
+    expect(screen.getByText("Single sub")).toBeInTheDocument();
+    expect(screen.queryByText("分组文本")).not.toBeInTheDocument();
   });
 
   it("忽略过期响应，并在切换视频路径时清空旧结果与作废在途请求", async () => {

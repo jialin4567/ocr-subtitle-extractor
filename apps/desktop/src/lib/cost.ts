@@ -1,4 +1,5 @@
 import type { Currency, Settings } from "../ipc/types";
+import { formatCompactTokens } from "./format";
 
 /**
  * 费用估算的经验参数：
@@ -132,6 +133,10 @@ export function calculateActualCost(
   const combined = validPrice(pricing.combined);
   const hasSplit = input !== undefined || output !== undefined;
   const hasBreakdown = prompt > 0 || completion > 0;
+  const effectiveTotal = hasBreakdown ? prompt + completion : total;
+
+  // 没有任何 token 消耗时无法计算实际费用，优雅降级为 undefined。
+  if (effectiveTotal <= 0) return undefined;
 
   // 分项 token 与分项单价都齐全时优先精确计算。
   if (hasSplit && hasBreakdown) {
@@ -145,4 +150,70 @@ export function calculateActualCost(
     return Number.isFinite(cost) ? cost : undefined;
   }
   return undefined;
+}
+
+export interface ActualUsageInput {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  tokens?: number;
+  batches_done?: number;
+  frames_extracted?: number;
+  frames_kept?: number;
+  model?: string;
+}
+
+export interface ActualUsage {
+  batches: number;
+  tokens: number;
+  frames: number;
+  model?: string;
+  /** 缺少单价或 token 为 0 时为 undefined。 */
+  cost?: number;
+  currency: Currency;
+}
+
+/** 汇总已完成任务的实耗批数、Token、帧数与实际费用。 */
+export function computeActualUsage(
+  progress: ActualUsageInput,
+  pricing: CostPricing,
+): ActualUsage {
+  const prompt = Number.isFinite(progress.prompt_tokens)
+    ? Math.max(0, progress.prompt_tokens ?? 0)
+    : 0;
+  const completion = Number.isFinite(progress.completion_tokens)
+    ? Math.max(0, progress.completion_tokens ?? 0)
+    : 0;
+  const breakdown = prompt + completion;
+  const total = Number.isFinite(progress.tokens) ? Math.max(0, progress.tokens ?? 0) : 0;
+  const tokens = breakdown > 0 ? breakdown : total;
+  const batches = Number.isFinite(progress.batches_done)
+    ? Math.max(0, Math.round(progress.batches_done ?? 0))
+    : 0;
+  const framesKept =
+    Number.isFinite(progress.frames_kept) ? Math.max(0, progress.frames_kept ?? 0) : 0;
+  const framesExtracted = Number.isFinite(progress.frames_extracted)
+    ? Math.max(0, progress.frames_extracted ?? 0)
+    : 0;
+  const frames = framesKept > 0 ? framesKept : framesExtracted;
+  // 统一用分项 token 或总 token 走同一份模型单价表；无单价时返回 undefined。
+  const cost =
+    tokens > 0
+      ? calculateActualCost(prompt, completion, tokens, pricing)
+      : undefined;
+  return {
+    batches,
+    tokens,
+    frames,
+    model: progress.model,
+    cost,
+    currency: pricing.currency,
+  };
+}
+
+/** 紧凑展示：实耗 182 批 · 23.4万 tok · 实费 ¥0.128；无单价时省略费用。 */
+export function formatActualUsage(usage: ActualUsage): string {
+  const parts = [`实耗 ${usage.batches} 批`];
+  if (usage.tokens > 0) parts.push(`${formatCompactTokens(usage.tokens)} tok`);
+  if (usage.cost !== undefined) parts.push(`实费 ${formatMoney(usage.cost, usage.currency)}`);
+  return parts.join(" · ");
 }

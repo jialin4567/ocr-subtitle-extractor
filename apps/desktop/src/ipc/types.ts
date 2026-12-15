@@ -105,6 +105,8 @@ export interface ApiSettings {
   rpm?: number;
   /** 请求代理地址（http/https/socks5）；缺省或空串表示直连。 */
   proxy_url?: string;
+  /** 是否启用代理；缺省为 false。 */
+  proxy_enabled?: boolean;
 }
 
 /** 可复用的供应商配置档：API 参数 + 独立计价。 */
@@ -367,8 +369,20 @@ export interface PreviewOcrFrameRequest {
   stitch_width?: number;
   /** 试识别正文的首尾包装；后端同时兼容旧字段名 `wrap`。 */
   primary_wrap?: SubtitleWrap;
+  /** 多字幕框配置；缺省时后端回退单框 `roi`。 */
+  regions?: SubtitleRegion[];
   ffmpeg_path?: string;
   ffprobe_path?: string;
+}
+
+/** 多框试识别结果中的单框结果。 */
+export interface PreviewOcrRegionResult {
+  id: string;
+  slot: number;
+  text: string;
+  secondary_text: string;
+  tokens: number;
+  parse_error?: string;
 }
 
 /** 单帧试识别结果（`preview_ocr_frame`）。 */
@@ -379,6 +393,8 @@ export interface PreviewOcrResultDto {
   total_tokens: number;
   model: string;
   parse_error?: string;
+  /** 多框试识别时按框返回的结果；单框可为缺省。 */
+  region_results?: PreviewOcrRegionResult[];
 }
 
 /** 自动框选入参（`auto_detect_roi`）；后端兼容 `video_path` 别名。 */
@@ -431,6 +447,14 @@ export interface AutoDetectRoiResponse {
   fallback_hint: string | null;
 }
 
+/** 单帧快速框选入参（`detect_frame_rois`）：抽取指定时间点单帧检测字幕带。 */
+export interface DetectFrameRoisRequest {
+  path: string;
+  time_ms: number;
+  ffmpeg_path?: string;
+  ffprobe_path?: string;
+}
+
 export interface DetectFfmpegRequest {
   ffmpeg_path?: string;
   ffprobe_path?: string;
@@ -461,6 +485,8 @@ export interface SmokeRequest {
   preview_jpeg_base64?: string;
   /** 可选顶层代理地址；缺省回退 `api.proxy_url`。 */
   proxy_url?: string;
+  /** 是否启用代理；缺省回退 `api.proxy_enabled`。 */
+  proxy_enabled?: boolean;
 }
 
 export interface EnqueueTasksRequest {

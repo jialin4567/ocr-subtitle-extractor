@@ -26,6 +26,7 @@ export const DEFAULT_SETTINGS: Settings = {
     json_object: true,
     disable_thinking: true,
     proxy_url: "",
+    proxy_enabled: false,
   },
   run: {
     fps: 2,
@@ -125,11 +126,23 @@ function normalizeTargetLanguage(value: string | undefined): string | undefined 
   return trimmed ? trimmed : undefined;
 }
 
+/** 旧配置缺省 `proxy_enabled` 时按已填写的代理地址自动迁移。 */
+function normalizeProxyEnabled(
+  raw: { proxy_enabled?: boolean; proxy_url?: string } | undefined,
+  merged: ApiSettings,
+): ApiSettings {
+  if (typeof raw?.proxy_enabled === "boolean") return merged;
+  return { ...merged, proxy_enabled: !!merged.proxy_url?.trim() };
+}
+
 function normalizeProfiles(profiles: ProviderProfileDto[] | undefined): ProviderProfileDto[] {
   if (!Array.isArray(profiles)) return [];
   return profiles.map((profile) => ({
     ...profile,
-    api: { ...DEFAULT_SETTINGS.api, ...definedFields(profile.api ?? {}) },
+    api: normalizeProxyEnabled(profile.api, {
+      ...DEFAULT_SETTINGS.api,
+      ...definedFields(profile.api ?? {}),
+    }),
     currency: normalizeCurrency(profile.currency),
     input_cost_per_million: validCost(profile.input_cost_per_million),
     output_cost_per_million: validCost(profile.output_cost_per_million),
@@ -216,7 +229,10 @@ export const useSettings = create<SettingsState>((set, get) => {
         const base: Settings = {
           ...DEFAULT_SETTINGS,
           ...definedFields(loaded),
-          api: { ...DEFAULT_SETTINGS.api, ...definedFields(loaded.api) },
+          api: normalizeProxyEnabled(loaded.api, {
+            ...DEFAULT_SETTINGS.api,
+            ...definedFields(loaded.api),
+          }),
           run: { ...DEFAULT_SETTINGS.run, ...definedFields(loaded.run) },
           export: { ...DEFAULT_SETTINGS.export, ...definedFields(loaded.export) },
         };

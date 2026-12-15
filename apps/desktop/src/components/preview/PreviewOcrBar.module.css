@@ -125,6 +125,47 @@
   white-space: pre-wrap;
 }
 
+.regionList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.regionGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: var(--sp-1);
+  border-left: 2px solid var(--border);
+}
+
+.regionHead {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.regionDot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.regionName {
+  color: var(--text-2);
+  font-size: var(--fs-mono);
+  font-weight: var(--fw-title);
+}
+
+.regionEmpty {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-style: italic;
+  opacity: 0.75;
+}
+
 .warn {
   margin: 0;
   color: var(--warn);

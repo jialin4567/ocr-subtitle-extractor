@@ -67,7 +67,7 @@ describe("TaskRow", () => {
     expect(screen.getByText("约 ¥1.50")).toBeInTheDocument();
   });
 
-  it("任务完成时按分项 token 标注实际费用", () => {
+  it("任务完成时展示实耗批数、Token 与实际费用", () => {
     useSettings.setState({
       settings: {
         ...DEFAULT_SETTINGS,
@@ -93,10 +93,15 @@ describe("TaskRow", () => {
       />,
     );
 
-    expect(screen.getByText("约 ¥2.80")).toBeInTheDocument();
+    expect(screen.getByTestId("actual-usage")).toHaveTextContent(
+      "实耗 18 批 · 110万 tok · 实费 ¥2.80",
+    );
+    // 完成后不再重复显示运行态估算与旧 Token 元信息。
+    expect(screen.queryByText("约 ¥2.80")).not.toBeInTheDocument();
+    expect(screen.queryByText(/本次 Token/)).not.toBeInTheDocument();
   });
 
-  it("未绑定历史计价快照时完成任务也不标为实际花费，且支持单侧分项单价", () => {
+  it("完成任务支持单侧分项单价", () => {
     useSettings.setState({
       settings: {
         ...DEFAULT_SETTINGS,
@@ -122,8 +127,34 @@ describe("TaskRow", () => {
       />,
     );
 
-    expect(screen.getByText("约 $2.00")).toBeInTheDocument();
-    expect(screen.queryByText(/实际/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("actual-usage")).toHaveTextContent(
+      "实耗 18 批 · 110万 tok · 实费 $2.00",
+    );
+  });
+
+  it("完成任务未配置单价或 token 为 0 时只展示批数与 Token", () => {
+    useSettings.setState({
+      settings: { ...DEFAULT_SETTINGS, currency: "CNY" },
+    });
+    render(
+      <TaskRow
+        task={task({
+          status: "done",
+          progress: {
+            frames_extracted: 120,
+            frames_kept: 90,
+            batches_done: 18,
+            batches_total: 18,
+            tokens: 234_000,
+            prompt_tokens: 200_000,
+            completion_tokens: 34_000,
+          },
+        })}
+      />,
+    );
+
+    expect(screen.getByText("实耗 18 批 · 23.4万 tok")).toBeInTheDocument();
+    expect(screen.queryByText(/实费/)).not.toBeInTheDocument();
   });
 
   it("旧任务 failed_batches 为 0 时回退 batch_errors 标出失败批次", () => {

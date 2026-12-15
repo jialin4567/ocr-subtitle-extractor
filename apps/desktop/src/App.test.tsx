@@ -28,6 +28,7 @@ vi.mock("./ipc/commands", async (importOriginal) => {
     loadSubtitleFile: vi.fn(),
     saveSubtitleFile: vi.fn(),
     autoDetectRoi: vi.fn(),
+    detectFrameRois: vi.fn(),
   };
 });
 
@@ -39,6 +40,7 @@ vi.mock("./ipc/events", () => ({
 import * as ipc from "./ipc/commands";
 import * as events from "./ipc/events";
 import type { TaskDto, VideoMetaDto } from "./ipc/types";
+import { createRegion } from "./lib/regions";
 import { useProject } from "./store/useProject";
 import { useProof } from "./store/useProof";
 import { useQueue } from "./store/useQueue";
@@ -318,6 +320,48 @@ describe("App 队列校对未保存切换保护", () => {
       vi.useRealTimers();
     }
   });
+  it("任务完成提示附带实耗批数、Token 与实际费用", async () => {
+    let taskHandlers!: Parameters<typeof events.subscribeTaskEvents>[0];
+    vi.mocked(events.subscribeTaskEvents).mockImplementation(async (handlers) => {
+      taskHandlers = handlers;
+      return () => {};
+    });
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        input_cost_per_million: 0.5,
+        output_cost_per_million: 2,
+        currency: "CNY",
+      },
+      loaded: true,
+      saving: false,
+    });
+
+    render(<App />);
+    await waitFor(() => expect(taskHandlers).toBeDefined());
+
+    await act(async () => {
+      taskHandlers.onState?.({
+        task_id: "t-done",
+        status: "done",
+        progress: {
+          frames_extracted: 300,
+          frames_kept: 260,
+          batches_done: 182,
+          batches_total: 182,
+          tokens: 234_000,
+          prompt_tokens: 200_000,
+          completion_tokens: 34_000,
+        },
+      });
+    });
+
+    const doneToast = useToastStore
+      .getState()
+      .items.find((item) => item.message.startsWith("任务完成："));
+    expect(doneToast?.message).toMatch(/^任务完成：/);
+    expect(doneToast?.details).toBe("实耗 182 批 · 23.4万 tok · 实费 ¥0.168");
+  });
 });
 
 describe("App 区域设置栏与预估成本", () => {
@@ -374,8 +418,8 @@ describe("App 区域设置栏与预估成本", () => {
     // 技术参数不再平铺在底部，而是收进一个可悬停的「视频信息」徽章。
     expect(screen.getByText("视频信息")).toBeInTheDocument();
 
-    // 1920 宽视频中把主框宽度微调到 480px → 归一化 w = 0.25。
-    const widthInput = screen.getByLabelText("主框 宽 (px)");
+    // 1920 宽视频中把当前选中框宽度微调到 480px → 归一化 w = 0.25。
+    const widthInput = screen.getByLabelText("框1 宽 (px)");
     fireEvent.change(widthInput, { target: { value: "480" } });
     fireEvent.blur(widthInput);
     expect(useProject.getState().roi.w).toBeCloseTo(0.25);
@@ -456,17 +500,116 @@ describe("App 区域设置栏与预估成本", () => {
     expect(useProject.getState().regions).toEqual(before);
   });
 
-  it("预估成本药丸位于开始提取附近，并随双框区开关实时刷新", () => {
+  it("预估成本药丸位于开始提取附近，并随添加第二个框实时刷新", () => {
     render(<App />);
 
-    // 600s × 2fps × 75% 去重 / 每批 12 行 = 75 批（双框区翻倍为 150 批）。
+    // 600s × 2fps × 75% 去重 / 每批 12 行 = 75 批（多框区翻倍为 150 批）。
     expect(screen.getByText(/本集预计约 75 批/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("switch", { name: "双框区" }));
+    fireEvent.click(screen.getByRole("button", { name: /添加框/ }));
+    expect(useProject.getState().regions).toHaveLength(2);
     expect(screen.getByText(/本集预计约 150 批/)).toBeInTheDocument();
 
     // 开始提取按钮仍在成本药丸右侧，二者同处顶部工具栏。
     expect(screen.getByRole("button", { name: /开始提取/ })).toBeInTheDocument();
+  });
+
+  it("框选当前帧调用 detect_frame_rois，按 IoU 去重并追加新框到 regions", async () => {
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 12_500 },
+      timeMs: 12_500,
+    });
+    const existing = useProject.getState().regions[0];
+    vi.mocked(ipc.detectFrameRois).mockResolvedValue({
+      regions: [
+        createRegion({
+          slot: 1,
+          roi: { ...existing.roi },
+          language: "zh",
+          detectedLanguage: "zh",
+          alignment: "an2",
+          wrap: { prefix: "", suffix: "" },
+          origin: "auto",
+        }),
+        createRegion({
+          slot: 2,
+          roi: { x: 0.1, y: 0.05, w: 0.8, h: 0.1 },
+          language: "en",
+          detectedLanguage: "en",
+          alignment: "an8",
+          wrap: { prefix: "", suffix: "" },
+          origin: "auto",
+        }),
+        createRegion({
+          slot: 3,
+          roi: { x: 0.1, y: 0.4, w: 0.8, h: 0.1 },
+          language: "ja",
+          detectedLanguage: "ja",
+          alignment: "an5",
+          wrap: { prefix: "", suffix: "" },
+          origin: "auto",
+        }),
+      ],
+      bands: [],
+      samples: [],
+      sampled_frames: 1,
+      hit_frames: 1,
+      low_confidence: false,
+      backend: "tract",
+      elapsed_ms: 20,
+      fallback_hint: null,
+    });
+    render(<App />);
+
+    fireEvent.click(screen.getByRole("button", { name: "框选当前帧" }));
+
+    await waitFor(() =>
+      expect(ipc.detectFrameRois).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        time_ms: 12_500,
+      }),
+    );
+    await waitFor(() => expect(useProject.getState().regions).toHaveLength(3));
+    // 与已有框 IoU=1 的重复框被跳过，新框占用后续槽位。
+    expect(useProject.getState().regions.map((region) => region.slot)).toEqual([1, 2, 3]);
+    expect(
+      useToastStore.getState().items.some((item) => item.message === "框选当前帧完成：新增 2 个字幕框"),
+    ).toBe(true);
+  });
+
+  it("框选当前帧未检出或全部重复时用 toast 提示且不改变 regions", async () => {
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 0 },
+      timeMs: 0,
+    });
+    const before = useProject.getState().regions;
+    vi.mocked(ipc.detectFrameRois).mockResolvedValue({
+      regions: [],
+      bands: [],
+      samples: [],
+      sampled_frames: 1,
+      hit_frames: 0,
+      low_confidence: true,
+      backend: "tract",
+      elapsed_ms: 10,
+      fallback_hint: "未检测到字幕区",
+    });
+    render(<App />);
+
+    fireEvent.click(screen.getByRole("button", { name: "框选当前帧" }));
+
+    await waitFor(() =>
+      expect(
+        useToastStore
+          .getState()
+          .items.some(
+            (item) =>
+              item.message === "框选当前帧未检测到字幕框" &&
+              item.details === "未检测到字幕区",
+          ),
+      ).toBe(true),
+    );
+    expect(useProject.getState().regions).toEqual(before);
   });
 
   it("无队列任务但已手动导入字幕时仍显示字幕对照与字号控件，并叠加当前字幕", () => {

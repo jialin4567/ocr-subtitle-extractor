@@ -46,6 +46,17 @@
   box-shadow: none;
 }
 
+/* 多框场景仅当前选中框投射遮罩，其余框只保留彩色描边。 */
+.boxMuted {
+  box-shadow: none;
+}
+
+.boxSelected {
+  z-index: 3;
+  outline-width: 2px;
+  outline-color: rgba(255, 255, 255, 0.75);
+}
+
 /* 框外左上角徽章：半透明深底白字，绝不与框内字幕重叠。 */
 .label {
   position: absolute;
@@ -123,7 +134,7 @@
   /* 2px 实心白描边 + 深色外阴影：暗黑视频背景上依旧清晰易拖。 */
   border: 2px solid #ffffff;
   border-radius: 2px;
-  background: var(--roi-stroke);
+  background: var(--region-color, var(--roi-stroke));
   box-shadow:
     0 0 0 1px rgba(0, 0, 0, 0.55),
     0 1px 4px rgba(0, 0, 0, 0.85);

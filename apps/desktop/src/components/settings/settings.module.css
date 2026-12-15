@@ -175,6 +175,11 @@
   font-size: var(--fs-mono);
 }
 
+/* 代理停用时仅降低输入框透明度，保留已填写地址随时恢复。 */
+.proxyDisabled {
+  opacity: 0.55;
+}
+
 .path {
   overflow: hidden;
   text-overflow: ellipsis;

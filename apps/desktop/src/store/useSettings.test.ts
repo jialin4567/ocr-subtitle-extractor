@@ -238,6 +238,34 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     expect(loaded.run.target_language).toBeUndefined();
   });
 
+  it("旧配置缺省 proxy_enabled 时按 proxy_url 是否填写自动迁移", async () => {
+    expect(DEFAULT_SETTINGS.api.proxy_enabled).toBe(false);
+
+    const withUrl = {
+      ...DEFAULT_SETTINGS,
+      api: { ...DEFAULT_SETTINGS.api, proxy_url: " http://127.0.0.1:7890 ", proxy_enabled: undefined },
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(withUrl);
+    await useSettings.getState().load();
+    expect(useSettings.getState().settings.api.proxy_enabled).toBe(true);
+
+    const emptyUrl = {
+      ...DEFAULT_SETTINGS,
+      api: { ...DEFAULT_SETTINGS.api, proxy_url: "   ", proxy_enabled: undefined },
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(emptyUrl);
+    await useSettings.getState().load();
+    expect(useSettings.getState().settings.api.proxy_enabled).toBe(false);
+
+    const explicitOff = {
+      ...DEFAULT_SETTINGS,
+      api: { ...DEFAULT_SETTINGS.api, proxy_url: "http://127.0.0.1:7890", proxy_enabled: false },
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(explicitOff);
+    await useSettings.getState().load();
+    expect(useSettings.getState().settings.api.proxy_enabled).toBe(false);
+  });
+
   it("旧 settings.json 的既有 mode 与 target_language 原样保留", async () => {
     const legacy: Settings = {
       ...DEFAULT_SETTINGS,

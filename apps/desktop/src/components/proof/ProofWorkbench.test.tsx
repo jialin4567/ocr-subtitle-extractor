@@ -368,6 +368,67 @@ describe("ProofWorkbench", () => {
     expect(useProof.getState().cues).toEqual([]);
   });
 
+  it("工具栏「繁→简」转换全部繁体字幕并可通过「撤销」一步还原", () => {
+    resetProof({
+      filePath: "/videos/movie.srt",
+      cues: [
+        { index: 1, start_ms: 0, end_ms: 1000, text: "{\\an8}<i>我們</i>" },
+        { index: 2, start_ms: 1000, end_ms: 2000, text: "美麗動人" },
+      ],
+    });
+    render(<ProofWorkbench />);
+
+    const button = screen.getByRole("button", { name: "繁→简" });
+    expect(button).toHaveAttribute(
+      "title",
+      "将当前字幕中的繁体中文一键转为简体（支持撤销）",
+    );
+    fireEvent.click(button);
+
+    expect(useProof.getState().cues.map((cue) => cue.text)).toEqual([
+      "{\\an8}<i>我们</i>",
+      "美丽动人",
+    ]);
+    expect(useProof.getState().dirty).toBe(true);
+    expect(useToastStore.getState().items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "success",
+          message: "已将 2 条繁体字幕转为简体",
+          details: "可点击撤销恢复",
+        }),
+      ]),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+    expect(useProof.getState().cues.map((cue) => cue.text)).toEqual([
+      "{\\an8}<i>我們</i>",
+      "美麗動人",
+    ]);
+    expect(useProof.getState().dirty).toBe(false);
+  });
+
+  it("工具栏「繁→简」对已简体字幕不修改并可提示无需转换", () => {
+    resetProof({
+      filePath: "/videos/movie.srt",
+      cues: [{ index: 1, start_ms: 0, end_ms: 1000, text: "我们已经是简体" }],
+    });
+    render(<ProofWorkbench />);
+
+    fireEvent.click(screen.getByRole("button", { name: "繁→简" }));
+
+    expect(useProof.getState().undo).toHaveLength(0);
+    expect(useProof.getState().dirty).toBe(false);
+    expect(useToastStore.getState().items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "info",
+          message: "当前字幕已是简体，无需转换",
+        }),
+      ]),
+    );
+  });
+
   it("有未保存修改时选择保存并清空，先写回再关闭文档", async () => {
     resetProof({ filePath: "/videos/movie.srt", cues, dirty: true, modified: [1] });
     render(<ProofWorkbench />);

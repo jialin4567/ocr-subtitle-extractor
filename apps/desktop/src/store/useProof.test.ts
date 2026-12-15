@@ -1307,3 +1307,53 @@ describe("useProof 生命周期与数据安全回归", () => {
     expect(useProof.getState().filePath).toBe("/subs/b.srt");
   });
 });
+
+describe("useProof 一键繁体转简体", () => {
+  it("转换全部繁体字幕后推入撤销栈，undo 一步还原", () => {
+    useProof.setState({
+      ...useProof.getInitialState(),
+      filePath: "/subs/tw.srt",
+      cues: [
+        { index: 1, start_ms: 0, end_ms: 1_000, text: "{\\an8}<i>我們</i>" },
+        { index: 2, start_ms: 1_000, end_ms: 2_000, text: "韓國女性富豪" },
+        { index: 3, start_ms: 2_000, end_ms: 3_000, text: "Hello world" },
+      ],
+    });
+
+    const changed = useProof.getState().convertAllToSimplified();
+    let state = useProof.getState();
+    expect(changed).toBe(2);
+    expect(state.cues.map((cue) => cue.text)).toEqual([
+      "{\\an8}<i>我们</i>",
+      "韩国女性富豪",
+      "Hello world",
+    ]);
+    expect(state.dirty).toBe(true);
+    expect(state.undo).toHaveLength(1);
+    expect(state.undo[0].dirty).toBe(false);
+
+    useProof.getState().undoEdit();
+    state = useProof.getState();
+    expect(state.cues.map((cue) => cue.text)).toEqual([
+      "{\\an8}<i>我們</i>",
+      "韓國女性富豪",
+      "Hello world",
+    ]);
+    expect(state.dirty).toBe(false);
+    expect(state.undo).toHaveLength(0);
+  });
+
+  it("已是简体时不写历史栈也不改变 dirty", () => {
+    useProof.setState({
+      ...useProof.getInitialState(),
+      filePath: "/subs/cn.srt",
+      cues: [{ index: 1, start_ms: 0, end_ms: 1_000, text: "我们已经是简体" }],
+      dirty: false,
+    });
+
+    expect(useProof.getState().convertAllToSimplified()).toBe(0);
+    const state = useProof.getState();
+    expect(state.undo).toHaveLength(0);
+    expect(state.dirty).toBe(false);
+  });
+});

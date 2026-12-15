@@ -18,7 +18,13 @@ import {
 
 import * as ipc from "../../ipc/commands";
 import type { TaskDto, TaskStatus } from "../../ipc/types";
-import { calculateActualCost, formatMoney, resolvePricing } from "../../lib/cost";
+import {
+  calculateActualCost,
+  computeActualUsage,
+  formatActualUsage,
+  formatMoney,
+  resolvePricing,
+} from "../../lib/cost";
 import { formatTokens } from "../../lib/format";
 import { copyText } from "../../lib/clipboard";
 import { hasSubtitleOutput } from "../../lib/proof";
@@ -119,8 +125,15 @@ export function TaskRow({
   const settingsModel = settings.api.model;
   const modelName = model ?? settingsModel;
   const spentTokens = (prompt_tokens ?? 0) + (completion_tokens ?? 0) || tokens;
+  // 已完成任务展示最终实耗（批数 / Token / 实际费用），运行中仍显示实时估算。
+  const actualUsage =
+    task.status === "done" ? computeActualUsage(task.progress, pricing) : undefined;
+  const actualUsageLabel =
+    actualUsage && (actualUsage.batches > 0 || actualUsage.tokens > 0)
+      ? formatActualUsage(actualUsage)
+      : undefined;
   const actualCost =
-    spentTokens > 0
+    task.status !== "done" && spentTokens > 0
       ? calculateActualCost(prompt_tokens, completion_tokens, tokens, pricing)
       : undefined;
   const estimatedCost =
@@ -174,10 +187,14 @@ export function TaskRow({
 
       <div className={styles.meta}>
         <span>已采样 {sampledFrames} 帧</span>
-        <span>
-          批次 {batches_done} / {batches_total || "—"}
-        </span>
-        <span>本次 Token {formatTokens(tokens)}</span>
+        {task.status !== "done" && (
+          <>
+            <span>
+              批次 {batches_done} / {batches_total || "—"}
+            </span>
+            <span>本次 Token {formatTokens(tokens)}</span>
+          </>
+        )}
         {modelName && (
           <span className={styles.model} title={`模型：${modelName}`}>
             {modelName}
@@ -210,6 +227,18 @@ export function TaskRow({
         )}
         {resumed && <span className={styles.resumed}>已从第 {resumed_from} 批续接</span>}
       </div>
+
+      {actualUsageLabel && (
+        <p
+          className={styles.actualUsage}
+          data-testid="actual-usage"
+          title={`${actualUsage?.frames ? `保留 ${actualUsage.frames} 帧 · ` : ""}${
+            actualUsage?.model ? `模型 ${actualUsage.model} · ` : ""
+          }按当前单价与本次 Token 计算实际费用`}
+        >
+          {actualUsageLabel}
+        </p>
+      )}
 
       {task.status === "partial" && (
         <p className={styles.warnLine}>

@@ -1,20 +1,24 @@
 .panel {
   display: flex;
   flex-direction: column;
-  flex: none;
+  flex: 0 0 auto;
+  align-self: stretch;
   width: 300px;
   min-height: 0;
+  max-height: 100%;
+  overflow: hidden;
   border-left: 1px solid var(--border);
   background: var(--bg-surface);
 }
 
 .head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-1);
-  flex: none;
-  height: 36px;
-  padding: 0 var(--sp-2);
+  gap: 4px var(--sp-1);
+  flex: 0 0 auto;
+  min-height: 40px;
+  padding: 4px var(--sp-2);
   border-bottom: 1px solid var(--border);
   color: var(--text-1);
 }
@@ -23,7 +27,9 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  height: 36px;
+  flex: 0 0 auto;
+  height: 30px;
+  min-height: 30px;
   padding: 0 var(--sp-1);
   border: 0;
   border-bottom: 2px solid transparent;
@@ -128,7 +134,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
   padding: var(--sp-2);
   overflow-y: auto;
@@ -136,6 +142,11 @@
 
 .panel[data-collapsed] .body {
   display: none;
+}
+
+/* 识别结果 Tab 自己管理内部滚动：顶部栏固定，仅字幕列表滚动。 */
+.body[data-tab="results"] {
+  overflow: hidden;
 }
 
 .aspectTip {
@@ -296,11 +307,15 @@
   }
 
   .body {
-    max-height: calc(40vh - 36px);
+    max-height: calc(40vh - 41px);
   }
 
   .panel[data-collapsed] {
-    max-height: 36px;
+    max-height: none;
+  }
+
+  .panel[data-collapsed] .head {
+    border-bottom-color: transparent;
   }
 }
 
