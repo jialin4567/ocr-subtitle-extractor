@@ -1,0 +1,29 @@
+{
+  "v4": {
+    "name": "ch_PP-OCRv4_det",
+    "url": "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+    "bytes": 4745517, "mib": 4.53,
+    "sha256": "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+    "input": {"name": "x", "shape": [1, 3, "H", "W"], "dtype": "float32"},
+    "output": {"name": "sigmoid_0.tmp_0", "shape": [1, 1, "H", "W"], "dtype": "float32"},
+    "opset": 12, "hw": "dynamic"
+  },
+  "v5": {
+    "name": "PP-OCRv5_mobile_det",
+    "url": "https://huggingface.co/bukuroo/PPOCRv5-ONNX/resolve/main/ppocrv5-mobile-det.onnx",
+    "bytes": 4748769, "mib": 4.53,
+    "sha256": "d7fe3ea74652890722c0f4d02458b7261d9f5ae6c92904d05707c9eb155c7924",
+    "input": {"name": "x", "shape": [1, 3, "H", "W"], "dtype": "float32"},
+    "output": {"name": "fetch_name_0", "shape": [1, 1, "H", "W"], "dtype": "float32"},
+    "opset": 14, "hw": "dynamic"
+  },
+  "ml": {
+    "name": "Multilingual_PP-OCRv3_det",
+    "url": "https://huggingface.co/cycloneboy/Multilingual_PP-OCRv3_det_infer/resolve/main/model.onnx",
+    "bytes": 2421639, "mib": 2.31,
+    "sha256": "710f794f8920a3dc63537ad87060f0ad9997c50894d64c07fae7bd11eca61797",
+    "input": {"name": "x", "shape": [1, 3, 960, 960], "dtype": "float32"},
+    "output": {"name": "sigmoid_0.tmp_0", "shape": [1, 1, 960, 960], "dtype": "float32"},
+    "opset": 14, "hw": "fixed 960x960"
+  }
+}

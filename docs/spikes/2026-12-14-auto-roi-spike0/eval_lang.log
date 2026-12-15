@@ -1,0 +1,27 @@
+ch_PP-OCRv4_det            640x384  frame1       gt=3 hit=3 meanCov=0.945 extra=1 missed=[]
+ch_PP-OCRv4_det            640x384  frame2       gt=3 hit=3 meanCov=0.980 extra=0 missed=[]
+ch_PP-OCRv4_det            640x384  frame3       gt=6 hit=5 meanCov=0.831 extra=1 missed=['handwriting 나 앉아']
+ch_PP-OCRv4_det            640x384  ja_en_synth  gt=3 hit=3 meanCov=0.852 extra=0 missed=[]
+ch_PP-OCRv4_det            960x544  frame1       gt=3 hit=3 meanCov=0.952 extra=1 missed=[]
+ch_PP-OCRv4_det            960x544  frame2       gt=3 hit=3 meanCov=0.963 extra=0 missed=[]
+ch_PP-OCRv4_det            960x544  frame3       gt=6 hit=6 meanCov=0.904 extra=1 missed=[]
+ch_PP-OCRv4_det            960x544  ja_en_synth  gt=3 hit=3 meanCov=0.783 extra=0 missed=[]
+Multilingual_PP-OCRv3_det  960x960  frame1       gt=3 hit=3 meanCov=0.914 extra=3 missed=[]
+Multilingual_PP-OCRv3_det  960x960  frame2       gt=3 hit=3 meanCov=0.937 extra=2 missed=[]
+Multilingual_PP-OCRv3_det  960x960  frame3       gt=6 hit=5 meanCov=0.802 extra=1 missed=['handwriting 괴물은 그 끝나']
+Multilingual_PP-OCRv3_det  960x960  ja_en_synth  gt=3 hit=3 meanCov=0.752 extra=0 missed=[]
+PP-OCRv5_mobile_det        640x384  frame1       gt=3 hit=3 meanCov=0.983 extra=4 missed=[]
+PP-OCRv5_mobile_det        640x384  frame2       gt=3 hit=3 meanCov=0.997 extra=8 missed=[]
+PP-OCRv5_mobile_det        640x384  frame3       gt=6 hit=6 meanCov=0.974 extra=0 missed=[]
+PP-OCRv5_mobile_det        640x384  ja_en_synth  gt=3 hit=3 meanCov=0.859 extra=0 missed=[]
+PP-OCRv5_mobile_det        960x544  frame1       gt=3 hit=3 meanCov=0.963 extra=6 missed=[]
+PP-OCRv5_mobile_det        960x544  frame2       gt=3 hit=3 meanCov=0.877 extra=7 missed=[]
+PP-OCRv5_mobile_det        960x544  frame3       gt=6 hit=6 meanCov=0.929 extra=0 missed=[]
+PP-OCRv5_mobile_det        960x544  ja_en_synth  gt=3 hit=3 meanCov=0.910 extra=0 missed=[]
+
+== per language (mean coverage of GT lines, hit/total) ==
+v4  640x384  hit=14/15 extras=2 | zh:7/7 cov=0.973 ko:4/5 cov=0.789 ja:2/2 cov=0.849 en:1/1 cov=0.860
+v4  960x544  hit=15/15 extras=2 | zh:7/7 cov=0.967 ko:5/5 cov=0.880 ja:2/2 cov=0.770 en:1/1 cov=0.811
+ml  960x960  hit=14/15 extras=6 | zh:7/7 cov=0.920 ko:4/5 cov=0.785 ja:2/2 cov=0.757 en:1/1 cov=0.742
+v5  640x384  hit=15/15 extras=12 | zh:7/7 cov=0.991 ko:5/5 cov=0.969 ja:2/2 cov=0.903 en:1/1 cov=0.772
+v5  960x544  hit=15/15 extras=13 | zh:7/7 cov=0.983 ko:5/5 cov=0.843 ja:2/2 cov=0.923 en:1/1 cov=0.885

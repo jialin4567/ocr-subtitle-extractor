@@ -1,0 +1,142 @@
+[
+ {
+  "name": "ch_PP-OCRv4_det",
+  "path": "models/ch_PP-OCRv4_det_infer.onnx",
+  "size_mb": 4.75,
+  "sha256": "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+  "ir": 8,
+  "opset": 12,
+  "inputs": [
+   [
+    "x",
+    [
+     "p2o.DynamicDimension.0",
+     3,
+     "p2o.DynamicDimension.1",
+     "p2o.DynamicDimension.2"
+    ]
+   ]
+  ],
+  "outputs": [
+   [
+    "sigmoid_0.tmp_0",
+    [
+     "p2o.DynamicDimension.3",
+     1,
+     "p2o.DynamicDimension.4",
+     "p2o.DynamicDimension.5"
+    ]
+   ]
+  ],
+  "nodes": 672,
+  "ops": {
+   "Constant": 342,
+   "Conv": 62,
+   "BatchNormalization": 3,
+   "Mul": 86,
+   "Add": 89,
+   "Clip": 24,
+   "Div": 24,
+   "GlobalAveragePool": 10,
+   "Relu": 12,
+   "HardSigmoid": 10,
+   "Resize": 6,
+   "Concat": 1,
+   "ConvTranspose": 2,
+   "Sigmoid": 1
+  }
+ },
+ {
+  "name": "Multilingual_PP-OCRv3_det",
+  "path": "models/Multilingual_PP-OCRv3_det_infer.onnx",
+  "size_mb": 2.42,
+  "sha256": "710f794f8920a3dc63537ad87060f0ad9997c50894d64c07fae7bd11eca61797",
+  "ir": 7,
+  "opset": 14,
+  "inputs": [
+   [
+    "x",
+    [
+     "DynamicDimension.0",
+     3,
+     960,
+     960
+    ]
+   ]
+  ],
+  "outputs": [
+   [
+    "sigmoid_0.tmp_0",
+    [
+     "DynamicDimension.1",
+     1,
+     960,
+     960
+    ]
+   ]
+  ],
+  "nodes": 520,
+  "ops": {
+   "Constant": 300,
+   "Conv": 72,
+   "BatchNormalization": 49,
+   "HardSwish": 20,
+   "Relu": 22,
+   "Add": 23,
+   "GlobalAveragePool": 8,
+   "HardSigmoid": 8,
+   "Mul": 8,
+   "Resize": 6,
+   "Concat": 1,
+   "ConvTranspose": 2,
+   "Sigmoid": 1
+  }
+ },
+ {
+  "name": "PP-OCRv5_mobile_det",
+  "path": "models/ppocrv5_mobile_det.onnx",
+  "size_mb": 4.75,
+  "sha256": "d7fe3ea74652890722c0f4d02458b7261d9f5ae6c92904d05707c9eb155c7924",
+  "ir": 7,
+  "opset": 14,
+  "inputs": [
+   [
+    "x",
+    [
+     "DynamicDimension.0",
+     3,
+     "DynamicDimension.1",
+     "DynamicDimension.2"
+    ]
+   ]
+  ],
+  "outputs": [
+   [
+    "fetch_name_0",
+    [
+     "DynamicDimension.3",
+     1,
+     "DynamicDimension.4",
+     "DynamicDimension.5"
+    ]
+   ]
+  ],
+  "nodes": 664,
+  "ops": {
+   "Constant": 300,
+   "Conv": 62,
+   "BatchNormalization": 3,
+   "Reshape": 54,
+   "Add": 117,
+   "Mul": 62,
+   "HardSwish": 24,
+   "GlobalAveragePool": 10,
+   "Relu": 12,
+   "HardSigmoid": 10,
+   "Resize": 6,
+   "Concat": 1,
+   "ConvTranspose": 2,
+   "Sigmoid": 1
+  }
+ }
+]
