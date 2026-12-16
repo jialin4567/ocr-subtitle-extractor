@@ -208,6 +208,21 @@ export function estimateComparisonHeight(text: string, fontSize: number): number
   return estimateComparisonLines(text) * size * 1.35 + size * 0.5;
 }
 
+/** 估算对照条单行内容所需宽度（px），用于在窄框体下也能按文本自适应扩展且不越界。 */
+export function estimateComparisonWidth(text: string, fontSize: number): number {
+  const size = Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 20;
+  if (!text) return size * 2;
+  const maxLineUnits = text.split("\n").reduce((max, line) => {
+    let units = 0;
+    for (const ch of line) {
+      units += (ch.codePointAt(0) ?? 0) <= 0xff ? 0.65 : 1.1;
+    }
+    return Math.max(max, units);
+  }, 0);
+  // 水平内边距 0.6em * 2 + 左侧色条与字距冗余。
+  return maxLineUnits * size + size * 1.5 + 8;
+}
+
 export interface ComparisonItem {
   id: string;
   /** 对应框体的像素矩形。 */

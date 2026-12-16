@@ -413,4 +413,66 @@ describe("PreviewCanvas 按框体就近字幕对照", () => {
     expect(overlay).toHaveAttribute("data-side", "above");
     expect(parseFloat(overlay.style.top)).toBeLessThan(90);
   });
+
+  it("窄居中框匹配 16 字 22px 字幕时可用宽度不被框宽锁死在 40%~50%", () => {
+    const narrowCenter = [
+      createRegion({ slot: 1, roi: { x: 0.35, y: 0.8, w: 0.3, h: 0.1 }, alignment: "an2" }),
+    ];
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={narrowCenter[0].roi}
+        onRoiChange={() => {}}
+        comparisonVisible
+        comparisonFontSize={22}
+        activeCues={[
+          { index: 1, start_ms: 0, end_ms: 1_000, text: "这是一条十六个汉字长度的测试字幕" },
+        ]}
+        regions={narrowCenter}
+        onRetry={() => {}}
+      />,
+    );
+
+    const overlay = screen.getByRole("note", { name: "框1 字幕对照" });
+    expect(parseFloat(overlay.style.left)).toBeCloseTo(50, 1);
+    expect(parseFloat(overlay.style.maxWidth)).toBeCloseTo(92, 1);
+  });
+
+  it("靠右窄框展示长字幕时向内夹紧中心点且左右不溢出画布", () => {
+    const rightEdge = [
+      createRegion({ slot: 1, roi: { x: 0.72, y: 0.88, w: 0.2, h: 0.08 }, alignment: "an3" }),
+    ];
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={rightEdge[0].roi}
+        onRoiChange={() => {}}
+        comparisonVisible
+        comparisonFontSize={36}
+        activeCues={[
+          {
+            index: 1,
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "这是一条用于验证靠右窄框时不会溢出画面边界的较长对照字幕",
+          },
+        ]}
+        regions={rightEdge}
+        onRetry={() => {}}
+      />,
+    );
+
+    const overlay = screen.getByRole("note", { name: "框1 字幕对照" });
+    const left = parseFloat(overlay.style.left);
+    const maxWidth = parseFloat(overlay.style.maxWidth);
+    expect(maxWidth).toBeGreaterThan(50);
+    expect(maxWidth).toBeLessThanOrEqual(92.001);
+    expect(left - maxWidth / 2).toBeGreaterThanOrEqual(0);
+    expect(left + maxWidth / 2).toBeLessThanOrEqual(100);
+    expect(overlay).toHaveAttribute("data-side", "above");
+  });
 });

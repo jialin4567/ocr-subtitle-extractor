@@ -25,6 +25,7 @@
   position: absolute;
   left: 50%;
   z-index: 3;
+  width: max-content;
   max-width: 92%;
   padding: 0.25em 0.6em;
   border-radius: 6px;

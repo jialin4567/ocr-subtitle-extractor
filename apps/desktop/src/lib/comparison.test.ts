@@ -6,6 +6,7 @@ import {
   alignmentToTextAlign,
   computeOverlayPlacement,
   estimateComparisonHeight,
+  estimateComparisonWidth,
   findActiveCues,
   layoutComparisons,
   parseAssAlignment,
@@ -233,5 +234,20 @@ describe("estimateComparisonHeight", () => {
     );
     // 非法字号回退 20px，不会产生 NaN。
     expect(Number.isNaN(estimateComparisonHeight("文本", Number.NaN))).toBe(false);
+  });
+});
+
+describe("estimateComparisonWidth", () => {
+  it("字号越大、单行字符越长，估算宽度越大，多行按最长行计算", () => {
+    const line16 = "这是一条十六个汉字长度的测试字幕";
+    expect(estimateComparisonWidth(line16, 22)).toBeGreaterThan(
+      estimateComparisonWidth(line16, 18),
+    );
+    expect(estimateComparisonWidth(`${line16}\n短`, 22)).toBe(
+      estimateComparisonWidth(line16, 22),
+    );
+    // 非法字号与空串回退安全值，不会产生 NaN。
+    expect(Number.isNaN(estimateComparisonWidth("", Number.NaN))).toBe(false);
+    expect(estimateComparisonWidth("", 20)).toBeGreaterThan(0);
   });
 });

@@ -4,8 +4,10 @@ import { ImageOff } from "lucide-react";
 import { useReducedMotion } from "../../hooks/useReducedMotion";
 import type { PreviewFrameDto, RoiDto, SubtitleCueDto, VideoMetaDto } from "../../ipc/types";
 import {
+  CMP_MARGIN,
   alignmentToTextAlign,
   estimateComparisonHeight,
+  estimateComparisonWidth,
   layoutComparisons,
   routeCuesToRegions,
 } from "../../lib/comparison";
@@ -152,11 +154,13 @@ export function PreviewCanvas({
     if (routed.length === 0) return [];
 
     const byId = new Map(drawable.map((region) => [region.id, region]));
+    const maxAllowedWidth = layoutWidth * 0.92;
     const items = routed.map((entry) => {
       const region = byId.get(entry.regionId);
       const rect = region
         ? roiToPixels(region.roi, layoutWidth, layoutHeight)
         : { x: 0, y: 0, w: 0, h: 0 };
+      const estimatedWidth = estimateComparisonWidth(entry.text, fontSize);
       return {
         id: entry.regionId,
         slot: entry.slot,
@@ -164,7 +168,7 @@ export function PreviewCanvas({
         alignment: entry.alignment,
         rect,
         height: estimateComparisonHeight(entry.text, fontSize),
-        width: Math.min(Math.max(rect.w, layoutWidth * 0.4), layoutWidth * 0.92),
+        width: Math.min(Math.max(rect.w, layoutWidth * 0.4, estimatedWidth), maxAllowedWidth),
       };
     });
     const placements = layoutComparisons(
@@ -181,11 +185,16 @@ export function PreviewCanvas({
     return items.map((item) => {
       const placement = placementById.get(item.id);
       const half = item.width / 2;
-      const minCenter = 4 + half;
-      const maxCenter = Math.max(minCenter, layoutWidth - 4 - half);
+      const minCenter = CMP_MARGIN + half;
+      const maxCenter = Math.max(minCenter, layoutWidth - CMP_MARGIN - half);
       const centerX = Math.min(
         Math.max(placement?.centerX ?? item.rect.x + item.rect.w / 2, minCenter),
         maxCenter,
+      );
+      // translateX(-50%) 居中后，左右对称可用上限保证不溢出画布安全边距。
+      const symmetricMaxWidth = Math.min(
+        maxAllowedWidth,
+        2 * Math.max(0, Math.min(centerX - CMP_MARGIN, layoutWidth - CMP_MARGIN - centerX)),
       );
       return {
         id: item.id,
@@ -196,7 +205,7 @@ export function PreviewCanvas({
         side: placement?.side ?? "below",
         topPercent: ((placement?.top ?? 0) / layoutHeight) * 100,
         leftPercent: (centerX / layoutWidth) * 100,
-        maxWidthPercent: (item.width / layoutWidth) * 100,
+        maxWidthPercent: (symmetricMaxWidth / layoutWidth) * 100,
         textAlign: alignmentToTextAlign(item.alignment),
       };
     });
