@@ -146,12 +146,42 @@ fn auto_thinking_field(api: &ApiConfig) -> Option<(&'static str, serde_json::Val
 /// 服务端 400/422 响应文本是否明确指向思考相关字段不兼容。
 pub fn thinking_related_rejection(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    if lower.contains("enable_thinking") || lower.contains("reasoning_effort") {
+        return true;
+    }
+    if !lower.contains("thinking") {
+        return false;
+    }
     [
-        "enable_thinking",
-        "reasoning_effort",
-        "thinking",
-        "unrecognized request argument",
         "extra_forbidden",
+        "unrecognized",
+        "unsupported",
+        "not supported",
+        "does not support",
+        "unknown",
+        "unexpected",
+        "not allowed",
+        "invalid",
+        "不支持",
+        "无效",
+        "未知",
+        "多余",
+        "不识别",
+        "参数",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// 服务端 400/422 响应文本是否明确指向 `response_format` / `json_object` 不兼容。
+pub fn json_object_related_rejection(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "response_format",
+        "json_object",
+        "json mode",
+        "json_mode",
+        "structured",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
@@ -934,8 +964,8 @@ impl VlmClient {
                             body = self.make_body(jpeg, n, mode, use_json, suppress_thinking);
                             continue;
                         }
-                        // 不支持 json_object 的服务端常用 400/422：去掉 response_format 立即重试一次。
-                        if use_json {
+                        // 不支持 json_object 的服务端常用 400/422：仅在明确与 response_format 相关时去掉重试。
+                        if use_json && json_object_related_rejection(&raw) {
                             tracing::warn!(%status, "服务端拒绝 response_format，自动降级重试");
                             use_json = false;
                             self.json_object.store(false, Ordering::SeqCst);
@@ -972,15 +1002,18 @@ impl VlmClient {
                                 )));
                             }
                             let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                            let content = value["choices"][0]["message"]["content"]
-                                .as_str()
-                                .map(ToString::to_string)
-                                .ok_or_else(|| {
-                                    ChunkError::Parse(format!(
-                                        "响应缺少 choices[0].message.content：{}",
-                                        truncate(&raw, 200)
-                                    ))
-                                })?;
+                            if response_has_error(&value) {
+                                return Err(ChunkError::Http(http_error_message(
+                                    status.as_u16(),
+                                    &raw,
+                                )));
+                            }
+                            let content = extract_message_content(&value).ok_or_else(|| {
+                                ChunkError::Parse(format!(
+                                    "响应缺少 choices[0].message.content：{}",
+                                    truncate(&raw, 200)
+                                ))
+                            })?;
                             let usage = usage_from(&value["usage"]);
                             return Ok((content, usage));
                         }
@@ -1078,7 +1111,7 @@ impl VlmClient {
                         body = self.make_body(&jpeg, n, mode, use_json, suppress_thinking);
                         continue;
                     }
-                    if use_json {
+                    if use_json && json_object_related_rejection(&raw) {
                         use_json = false;
                         self.json_object.store(false, Ordering::SeqCst);
                         body = self.make_body(&jpeg, n, mode, false, suppress_thinking);
@@ -1124,6 +1157,9 @@ impl VlmClient {
                     }
                     let value: Value = serde_json::from_str(&raw)
                         .map_err(|e| OcrError::Api(format!("响应不是 JSON：{e}")))?;
+                    if response_has_error(&value) {
+                        return Err(OcrError::Api(http_error_message(status.as_u16(), &raw)));
+                    }
                     break (extract_content(&value)?, usage_from(&value["usage"]));
                 }
                 Err(e) => {
@@ -1159,10 +1195,34 @@ impl VlmClient {
     }
 }
 
+fn response_has_error(value: &Value) -> bool {
+    value.get("error").is_some_and(|e| !e.is_null())
+}
+
+fn extract_message_content(value: &Value) -> Option<String> {
+    let content = value.pointer("/choices/0/message/content")?;
+    match content {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(parts) => {
+            let mut joined = String::new();
+            let mut found = false;
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    joined.push_str(text);
+                    found = true;
+                } else if let Some(text) = part.as_str() {
+                    joined.push_str(text);
+                    found = true;
+                }
+            }
+            found.then_some(joined)
+        }
+        _ => None,
+    }
+}
+
 fn extract_content(value: &Value) -> Result<String> {
-    value["choices"][0]["message"]["content"]
-        .as_str()
-        .map(ToString::to_string)
+    extract_message_content(value)
         .ok_or_else(|| OcrError::Api("响应缺少 choices[0].message.content".into()))
 }
 
@@ -1806,7 +1866,11 @@ mod tests {
                     body.contains("response_format"),
                     "首次应携带 response_format"
                 );
-                (400, vec![], "unsupported".into())
+                (
+                    400,
+                    vec![],
+                    r#"{"error":{"message":"response_format json_object is unsupported"}}"#.into(),
+                )
             } else {
                 assert!(!body.contains("response_format"), "降级后不得再携带");
                 let items = r#"[{"id":1,"zh":"降级","en":""}]"#;
@@ -2040,10 +2104,39 @@ mod tests {
             "Unrecognized request argument: enable_thinking",
             "reasoning_effort is not supported",
             "{\"code\":\"extra_forbidden\",\"message\":\"thinking\"}",
+            "不支持的参数：enable_thinking",
+            "不支持的参数：thinking",
         ] {
             assert!(thinking_related_rejection(text), "{text}");
         }
-        assert!(!thinking_related_rejection("unsupported image format"));
+        for unrelated in [
+            "unsupported image format",
+            "Unrecognized request argument: response_format",
+            "{\"code\":\"extra_forbidden\",\"message\":\"response_format\"}",
+            "不支持的参数：response_format",
+            "不支持的参数",
+            "content_filter triggered while thinking about policy",
+        ] {
+            assert!(!thinking_related_rejection(unrelated), "{unrelated}");
+        }
+    }
+
+    #[test]
+    fn json_object_rejection_markers_are_recognized() {
+        for text in [
+            "response_format is not supported",
+            "json_object is unsupported for this model",
+            "Structured output is not supported",
+        ] {
+            assert!(json_object_related_rejection(text), "{text}");
+        }
+        for unrelated in [
+            "content_filter triggered",
+            "invalid model: foo",
+            "Unrecognized request argument: enable_thinking",
+        ] {
+            assert!(!json_object_related_rejection(unrelated), "{unrelated}");
+        }
     }
 
     #[tokio::test]
@@ -2502,5 +2595,154 @@ mod tests {
             assert!(!err.contains("alice"), "错误不得泄漏用户名：{err}");
             assert!(!err.contains("supersecret"), "错误不得泄漏密码：{err}");
         }
+    }
+
+    fn sample_jpeg() -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(32, 32, image::Rgb([12, 34, 56]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Jpeg)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    #[tokio::test]
+    async fn unrelated_400_does_not_disable_json_object() {
+        let server = start_mock(|_, _| {
+            (
+                400,
+                vec![],
+                r#"{"error":{"code":"content_filter","message":"invalid model or content policy"}}"#
+                    .into(),
+            )
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(1, &dir);
+        let err = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OcrError::Api(_)), "实际：{err}");
+        assert_eq!(
+            server.hits.load(Ordering::SeqCst),
+            1,
+            "无关 400 不得降级重试"
+        );
+        assert!(
+            client.json_object.load(Ordering::SeqCst),
+            "无关 400 不得关闭 json_object"
+        );
+
+        let jpeg = sample_jpeg();
+        let smoke_err = client.smoke(&jpeg, 1, OcrMode::Zh).await;
+        assert!(matches!(smoke_err, Err(OcrError::Api(_))));
+        assert_eq!(
+            server.hits.load(Ordering::SeqCst),
+            2,
+            "smoke 也不得降级重试"
+        );
+        assert!(
+            client.json_object.load(Ordering::SeqCst),
+            "smoke 收到无关 400 也不得关闭 json_object"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn http_200_with_error_payload_fails_without_splitting() {
+        let server = start_mock(|_, _| {
+            (
+                200,
+                vec![],
+                r#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#.into(),
+            )
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(4, &dir);
+        let err = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OcrError::Api(_)), "实际：{err}");
+        assert_eq!(
+            server.hits.load(Ordering::SeqCst),
+            1,
+            "200 错误体不得触发二分拆批"
+        );
+
+        let jpeg = sample_jpeg();
+        let smoke_err = client.smoke(&jpeg, 1, OcrMode::Zh).await.unwrap_err();
+        assert!(matches!(smoke_err, OcrError::Api(_)));
+        assert_eq!(server.hits.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn array_content_parts_are_concatenated_in_order() {
+        let server = start_mock(|_, _| {
+            let body = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "ignored"},
+                            {"type": "text", "text": r#"{"items":[{"id":1,"#},
+                            {"type": "text", "text": r#""zh":"数组文本","en":"array"}]}"#}
+                        ]
+                    }
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            })
+            .to_string();
+            (200, vec![], body)
+        })
+        .await;
+        let dir = temp_dir();
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = rows(1, &dir);
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
+        assert_eq!(outcome.segments.len(), 1);
+        assert_eq!(outcome.segments[0].zh, "数组文本");
+        assert_eq!(outcome.segments[0].en, "array");
+
+        let jpeg = sample_jpeg();
+        let smoke = client.smoke(&jpeg, 1, OcrMode::Bilingual).await.unwrap();
+        assert_eq!(smoke.parsed.unwrap().items[0].zh, "数组文本");
+        assert_eq!(server.hits.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -286,6 +286,32 @@
   font-size: 11px;
 }
 
+.multiMatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.multiBadge {
+  display: inline-block;
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-sm);
+  background: var(--warn-weak);
+  color: var(--warn);
+  font-size: 11px;
+}
+
+.occSelect {
+  height: 20px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: 11px;
+}
+
 .reason {
   color: var(--text-2);
   font-size: 11px;

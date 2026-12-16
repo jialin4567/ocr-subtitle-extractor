@@ -103,24 +103,7 @@ pub fn parse_review_response(
 
     let mut out = Vec::new();
     for (position, suggestion) in envelope.suggestions.into_iter().enumerate() {
-        let matched = by_index
-            .get(&suggestion.cue_index)
-            .copied()
-            // 模型偶尔会返回批次内相对编号，作为兜底，同时写回真实的 cue.index。
-            .or_else(|| {
-                if suggestion.cue_index >= 1 && suggestion.cue_index <= cues.len() {
-                    let cue = &cues[suggestion.cue_index - 1];
-                    let real_index = if cue.index > 0 {
-                        cue.index
-                    } else {
-                        suggestion.cue_index
-                    };
-                    Some((real_index, cue.text.as_str()))
-                } else {
-                    None
-                }
-            });
-        let Some((cue_index, before)) = matched else {
+        let Some(&(cue_index, before)) = by_index.get(&suggestion.cue_index) else {
             continue;
         };
         let reason = suggestion
@@ -231,16 +214,29 @@ mod tests {
     }
 
     #[test]
-    fn unknown_cue_index_is_dropped_and_relative_index_maps_to_real_cue_index() {
-        let cues = vec![cue(41, "first"), cue(42, "second")];
+    fn unknown_or_cross_batch_relative_cue_index_is_dropped() {
+        let cues = (101..=105)
+            .map(|idx| cue(idx, &format!("line {idx}")))
+            .collect::<Vec<_>>();
         let raw = r#"{"suggestions":[
             {"cue_index":999,"category":"other","after":"x"},
-            {"cue_index":2,"category":"other","after":"second!"}
+            {"cue_index":1,"category":"spelling","after":"hallucinated"},
+            {"cue_index":103,"category":"other","after":"line 103!"}
         ]}"#;
         let suggestions = parse_review_response(raw, &cues, "r", 2).unwrap();
         assert_eq!(suggestions.len(), 1);
-        assert_eq!(suggestions[0].cue_index, 42);
-        assert_eq!(suggestions[0].before, "second");
+        assert_eq!(suggestions[0].cue_index, 103);
+        assert_eq!(suggestions[0].before, "line 103");
+    }
+
+    #[test]
+    fn first_batch_cue_index_one_matches_exact_index() {
+        let cues = vec![cue(1, "first"), cue(2, "second")];
+        let raw = r#"{"suggestions":[{"cue_index":1,"category":"other","after":"First"}]}"#;
+        let suggestions = parse_review_response(raw, &cues, "r", 0).unwrap();
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].cue_index, 1);
+        assert_eq!(suggestions[0].before, "first");
     }
 
     #[test]

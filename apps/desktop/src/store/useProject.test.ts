@@ -211,6 +211,46 @@ describe("useProject 批量导入", () => {
       { path: other.path, deviation_percent: 25 },
     ]);
   });
+
+  it("两次并发 addVideos 完成后两批视频全部保留且不互相覆盖", async () => {
+    useProject.setState({ videos: [], video: undefined, aspectWarnings: [], importing: false });
+    const firstProbe = deferred<VideoMetaDto>();
+    const secondProbe = deferred<VideoMetaDto>();
+    const thirdProbe = deferred<VideoMetaDto>();
+    const ep1: VideoMetaDto = { ...video, path: "/tmp/ep1.mkv" };
+    const ep2: VideoMetaDto = { ...other, path: "/tmp/ep2.mkv" };
+    const ep3: VideoMetaDto = { ...video, path: "/tmp/ep3.mkv" };
+
+    vi.mocked(ipc.probeVideo).mockImplementation(({ path }) => {
+      if (path === ep1.path) return firstProbe.promise;
+      if (path === ep2.path) return secondProbe.promise;
+      return thirdProbe.promise;
+    });
+
+    const p1 = useProject.getState().addVideos([ep1.path]);
+    const p2 = useProject.getState().addVideos([ep2.path, ep3.path]);
+    expect(useProject.getState().importing).toBe(true);
+
+    // 故意让后发起的第二批先探测完成，再让第一批探测完成。
+    secondProbe.resolve(ep2);
+    thirdProbe.resolve(ep3);
+    const r2 = await p2;
+    expect(useProject.getState().importing).toBe(true);
+    expect(useProject.getState().videos.map((v) => v.path)).toEqual([ep2.path, ep3.path]);
+
+    firstProbe.resolve(ep1);
+    const r1 = await p1;
+
+    expect(useProject.getState().importing).toBe(false);
+    expect(r1.added.map((v) => v.path)).toEqual([ep1.path]);
+    expect(r2.added.map((v) => v.path)).toEqual([ep2.path, ep3.path]);
+    expect(useProject.getState().videos.map((v) => v.path)).toEqual([
+      ep2.path,
+      ep3.path,
+      ep1.path,
+    ]);
+    expect(useProject.getState().video?.path).toBe(ep1.path);
+  });
 });
 
 describe("useProject 多字幕框", () => {

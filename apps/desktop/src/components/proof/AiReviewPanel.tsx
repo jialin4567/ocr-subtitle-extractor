@@ -6,6 +6,7 @@ import {
   REVIEW_CATEGORIES,
   REVIEW_CATEGORY_LABEL,
   countReviewCategories,
+  countReviewMatches,
   diffText,
   isReviewSuggestionStale,
   type ReviewCategoryFilter,
@@ -116,6 +117,7 @@ export function AiReviewPanel() {
   const [language, setLanguage] = useState<string>("");
   const [categoryFilter, setCategoryFilter] = useState<ReviewCategoryFilter>("all");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [occurrenceById, setOccurrenceById] = useState<Record<string, number>>({});
 
   // 用户未手动改过每批条数时，跟随设置中的 AI 审阅默认值。
   useEffect(() => {
@@ -195,6 +197,17 @@ export function AiReviewPanel() {
     }
     return map;
   }, [cues, review.baselineTexts, review.suggestions]);
+
+  const matchCountById = useMemo(() => {
+    const cueTextByIndex = new Map<number, string>();
+    for (const cue of cues) cueTextByIndex.set(cue.index, cue.text);
+    const map = new Map<string, number>();
+    for (const item of review.suggestions) {
+      const text = cueTextByIndex.get(item.cue_index) ?? "";
+      map.set(item.id, countReviewMatches(text, item.before));
+    }
+    return map;
+  }, [cues, review.suggestions]);
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
@@ -288,7 +301,15 @@ export function AiReviewPanel() {
 
   const applySelected = () => {
     if (selectedApplicable.length === 0) return;
-    const applied = applyReviewSuggestions(selectedApplicable);
+    const payload = selectedApplicable.map((item) => {
+      const count = matchCountById.get(item.id) ?? 0;
+      if (count > 1) {
+        const picked = occurrenceById[item.id] ?? item.occurrenceIndex ?? 0;
+        return { ...item, occurrenceIndex: picked };
+      }
+      return item;
+    });
+    const applied = applyReviewSuggestions(payload);
     if (applied > 0) {
       setSelectedIds([]);
       toast.success(`已应用 ${applied} 条修改`, "可在顶部工具栏点击「撤销」一键还原");
@@ -535,6 +556,8 @@ export function AiReviewPanel() {
               {filteredSuggestions.map((suggestion: ReviewSuggestionDto) => {
                 const stale = Boolean(staleById.get(suggestion.id));
                 const checked = !stale && selectedSet.has(suggestion.id);
+                const matchCount = matchCountById.get(suggestion.id) ?? 0;
+                const currentOcc = occurrenceById[suggestion.id] ?? suggestion.occurrenceIndex ?? 0;
                 return (
                   <tr
                     key={suggestion.id}
@@ -565,6 +588,34 @@ export function AiReviewPanel() {
                           before={suggestion.before}
                           after={suggestion.after}
                         />
+                        {!stale && matchCount > 1 && (
+                          <div className={styles.multiMatch}>
+                            <span
+                              className={styles.multiBadge}
+                              title={`该句包含 ${matchCount} 处匹配「${suggestion.before}」，请选择要替换的位置`}
+                            >
+                              同句 {matchCount} 处匹配
+                            </span>
+                            <select
+                              className={styles.occSelect}
+                              aria-label={`选择第 ${suggestion.cue_index} 条的匹配位置`}
+                              value={currentOcc}
+                              onChange={(event) => {
+                                const idx = Number(event.target.value);
+                                setOccurrenceById((prev) => ({
+                                  ...prev,
+                                  [suggestion.id]: idx,
+                                }));
+                              }}
+                            >
+                              {Array.from({ length: matchCount }, (_, idx) => (
+                                <option key={idx} value={idx}>
+                                  第 {idx + 1} 处
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
                         {stale && (
                           <span
                             className={styles.staleBadge}

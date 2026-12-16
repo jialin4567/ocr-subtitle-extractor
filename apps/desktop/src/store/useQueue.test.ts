@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../ipc/commands", () => ({
   startTask: vi.fn(),
+  removeTask: vi.fn(),
 }));
 
 import * as ipc from "../ipc/commands";
-import type { RoiDto } from "../ipc/types";
+import type { RoiDto, TaskDto, TaskStatus } from "../ipc/types";
 import { createRegion } from "../lib/regions";
 import { DEFAULT_SETTINGS, useSettings } from "./useSettings";
 import { useQueue } from "./useQueue";
@@ -15,7 +16,7 @@ const SECONDARY: RoiDto = { x: 0.05, y: 0.04, w: 0.9, h: 0.1 };
 
 describe("useQueue.start 双框区/对齐透传", () => {
   afterEach(() => {
-    useQueue.setState({ tasks: [], busy: false, error: undefined });
+    useQueue.setState({ tasks: [], dismissedIds: [], selectedId: undefined, busy: false, error: undefined });
     useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: false, error: undefined });
     vi.clearAllMocks();
   });
@@ -137,5 +138,57 @@ describe("useQueue.start 双框区/对齐透传", () => {
       { regions: [] },
     );
     expect(vi.mocked(ipc.startTask).mock.calls[0][0]).not.toHaveProperty("regions");
+  });
+
+  it("clearFinished 仅清理 done/partial/error，保留 paused 任务且不写入 dismissedIds", async () => {
+    const makeTask = (task_id: string, status: TaskStatus): TaskDto => ({
+      task_id,
+      path: `/v/${task_id}.mkv`,
+      name: `${task_id}.mkv`,
+      status,
+      task_dir: `/tasks/${task_id}`,
+      primary_alignment: "an2",
+      secondary_alignment: "an8",
+      primary_wrap: { prefix: "", suffix: "" },
+      secondary_wrap: { prefix: "", suffix: "" },
+      run: DEFAULT_SETTINGS.run,
+      export: DEFAULT_SETTINGS.export,
+      progress: {
+        frames_extracted: 0,
+        frames_kept: 0,
+        batches_done: 0,
+        batches_total: 10,
+        tokens: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+      },
+      resumable: status === "paused",
+    });
+
+    useQueue.setState({
+      tasks: [
+        makeTask("t-done", "done"),
+        makeTask("t-partial", "partial"),
+        makeTask("t-error", "error"),
+        makeTask("t-paused", "paused"),
+        makeTask("t-waiting", "waiting"),
+      ],
+      dismissedIds: [],
+      selectedId: "t-done",
+    });
+    vi.mocked(ipc.removeTask).mockResolvedValue(undefined);
+
+    const removed = await useQueue.getState().clearFinished();
+    expect(removed).toBe(3);
+    expect(ipc.removeTask).toHaveBeenCalledTimes(3);
+    expect(ipc.removeTask).not.toHaveBeenCalledWith(
+      expect.objectContaining({ task_id: "t-paused" }),
+    );
+    expect(useQueue.getState().tasks.map((t) => t.task_id)).toEqual([
+      "t-paused",
+      "t-waiting",
+    ]);
+    expect(useQueue.getState().dismissedIds).toEqual(["t-done", "t-partial", "t-error"]);
+    expect(useQueue.getState().selectedId).toBeUndefined();
   });
 });

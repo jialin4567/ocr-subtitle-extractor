@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, FolderSearch, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 
@@ -35,6 +36,8 @@ export function CacheSection({ info, loading, error, onRefresh }: CacheSectionPr
   const setCustomCacheDir = useSettings((s) => s.setCustomCacheDir);
   const setAutoCleanFrames = useSettings((s) => s.setAutoCleanFrames);
   const save = useSettings((s) => s.save);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
 
   const chooseDir = async () => {
     if (!isTauriRuntime()) {
@@ -73,6 +76,8 @@ export function CacheSection({ info, loading, error, onRefresh }: CacheSectionPr
   };
 
   const clearCompleted = async () => {
+    if (clearing) return;
+    setClearing(true);
     try {
       const result = await clearCompletedCache();
       await onRefresh();
@@ -82,6 +87,9 @@ export function CacheSection({ info, loading, error, onRefresh }: CacheSectionPr
       );
     } catch (err) {
       toast.error("清理缓存失败", errorText(err));
+    } finally {
+      setClearing(false);
+      setConfirmClear(false);
     }
   };
 
@@ -138,12 +146,39 @@ export function CacheSection({ info, loading, error, onRefresh }: CacheSectionPr
           size="sm"
           variant="ghost"
           icon={<Trash2 size={13} />}
-          disabled={!info || info.task_count === 0}
-          onClick={() => void clearCompleted()}
+          disabled={!info || info.task_count === 0 || clearing}
+          onClick={() => setConfirmClear(true)}
         >
           清理已完成缓存
         </Button>
       </div>
+
+      {confirmClear && info && info.task_count > 0 && (
+        <div className={styles.confirmBox} role="region" aria-label="确认清理已完成缓存">
+          <p className={styles.confirmText}>
+            确定清理已完成任务的中间缓存帧与记录吗？后端会自动保留任务目录内导出的{" "}
+            <code>.srt/.ass/.vtt</code> 字幕文件，但缓存清理本身不可逆。
+          </p>
+          <div className={styles.confirmActions}>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={clearing}
+              onClick={() => setConfirmClear(false)}
+            >
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              loading={clearing}
+              onClick={() => void clearCompleted()}
+            >
+              确认清理
+            </Button>
+          </div>
+        </div>
+      )}
 
       <p className={styles.note}>
         便携模式在应用目录旁保存任务；自定义目录适合把缓存放到空间更大的磁盘。

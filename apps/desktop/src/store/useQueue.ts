@@ -61,7 +61,7 @@ interface QueueState {
   pause: (taskId: string) => Promise<void>;
   resume: (taskId: string) => Promise<void>;
   remove: (taskId: string, deleteDir: boolean) => Promise<void>;
-  /** 清空已结束任务（done / partial / error / paused），返回成功移除的数量。 */
+  /** 清空已结束任务（done / partial / error），保留可续跑的 paused 任务，返回成功移除的数量。 */
   clearFinished: () => Promise<number>;
   patchProgress: (taskId: string, progress: TaskProgress) => void;
   setStatus: (taskId: string, status: TaskStatus) => void;

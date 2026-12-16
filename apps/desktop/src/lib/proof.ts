@@ -213,25 +213,93 @@ export function applyIssueReplacement(
 /** 别名：替换单条字幕中校验匹配的拼写问题词。 */
 export const replaceWordInCue = applyIssueReplacement;
 
+export interface ReviewSuggestionApplyResult {
+  cues: SubtitleCueDto[];
+  matched: boolean;
+  /** `before` 在目标字幕中出现的总次数（0 表示未命中）。 */
+  matchCount: number;
+  /** 实际替换的 0-based 出现序号；未替换时为 undefined。 */
+  appliedOccurrence?: number;
+  /** 目标出现多次且未指定 `occurrenceIndex` 时为 true，提示存在歧义。 */
+  ambiguous: boolean;
+}
+
+/** 收集 `needle` 在 `text` 中所有不重叠出现的起始字符下标。 */
+export function findReviewMatchPositions(text: string, needle: string): number[] {
+  if (!needle) return [];
+  const positions: number[] = [];
+  let cursor = 0;
+  while (cursor <= text.length - needle.length) {
+    const idx = text.indexOf(needle, cursor);
+    if (idx < 0) break;
+    positions.push(idx);
+    cursor = idx + needle.length;
+  }
+  return positions;
+}
+
+/** 统计 `needle` 在 `text` 中出现的次数。 */
+export function countReviewMatches(text: string, needle: string): number {
+  return findReviewMatchPositions(text, needle).length;
+}
+
 /**
- * 应用一条 AI 审阅建议（3B-2b 复用）：替换该条字幕中首次出现的 `before`。
- * 未命中时返回 `undefined`，由调用方提示用户。
+ * 应用一条 AI 审阅建议并返回匹配计数与歧义状态：
+ * - 若 `suggestion.occurrenceIndex` 已指定，仅当该序号合法（0 <= idx < matchCount）时替换对应位置；
+ * - 若未指定，按首次出现位置替换（保持向后兼容），并在 `matchCount > 1` 时标记 `ambiguous: true`。
+ */
+export function applyReviewSuggestionDetail(
+  cues: readonly SubtitleCueDto[],
+  suggestion: ReviewSuggestionDto,
+): ReviewSuggestionApplyResult {
+  const target = cues.find((cue) => cue.index === suggestion.cue_index);
+  if (!target || !suggestion.before) {
+    return { cues: [...cues], matched: false, matchCount: 0, ambiguous: false };
+  }
+  const positions = findReviewMatchPositions(target.text, suggestion.before);
+  const matchCount = positions.length;
+  if (matchCount === 0) {
+    return { cues: [...cues], matched: false, matchCount: 0, ambiguous: false };
+  }
+
+  const hasExplicitIndex = suggestion.occurrenceIndex !== undefined;
+  const occurrence = hasExplicitIndex ? suggestion.occurrenceIndex! : 0;
+  if (!Number.isInteger(occurrence) || occurrence < 0 || occurrence >= matchCount) {
+    return {
+      cues: [...cues],
+      matched: false,
+      matchCount,
+      ambiguous: matchCount > 1,
+    };
+  }
+
+  const position = positions[occurrence];
+  const nextText =
+    target.text.slice(0, position) +
+    suggestion.after +
+    target.text.slice(position + suggestion.before.length);
+  const nextCues = cues.map((cue) =>
+    cue.index === suggestion.cue_index ? { ...cue, text: nextText } : cue,
+  );
+  return {
+    cues: nextCues,
+    matched: true,
+    matchCount,
+    appliedOccurrence: occurrence,
+    ambiguous: !hasExplicitIndex && matchCount > 1,
+  };
+}
+
+/**
+ * 应用一条 AI 审阅建议（3B-2b 复用）：支持可选 `occurrenceIndex`，未指定时替换首次出现的 `before`。
+ * 未命中或 `occurrenceIndex` 越界时返回 `undefined`，由调用方提示用户。
  */
 export function applyReviewSuggestion(
   cues: readonly SubtitleCueDto[],
   suggestion: ReviewSuggestionDto,
 ): SubtitleCueDto[] | undefined {
-  const target = cues.find((cue) => cue.index === suggestion.cue_index);
-  if (!target || !suggestion.before) return undefined;
-  const position = target.text.indexOf(suggestion.before);
-  if (position < 0) return undefined;
-  const nextText =
-    target.text.slice(0, position) +
-    suggestion.after +
-    target.text.slice(position + suggestion.before.length);
-  return cues.map((cue) =>
-    cue.index === suggestion.cue_index ? { ...cue, text: nextText } : cue,
-  );
+  const result = applyReviewSuggestionDetail(cues, suggestion);
+  return result.matched ? result.cues : undefined;
 }
 
 export const REVIEW_CATEGORY_LABEL: Record<ReviewCategory, string> = {
@@ -402,7 +470,16 @@ export function isReviewSuggestionStale(
   if (baselineTexts && suggestion.cue_index in baselineTexts) {
     if (target.text !== baselineTexts[suggestion.cue_index]) return true;
   }
-  return !target.text.includes(suggestion.before);
+  const matchCount = countReviewMatches(target.text, suggestion.before);
+  if (matchCount === 0) return true;
+  if (suggestion.occurrenceIndex !== undefined) {
+    return (
+      !Number.isInteger(suggestion.occurrenceIndex) ||
+      suggestion.occurrenceIndex < 0 ||
+      suggestion.occurrenceIndex >= matchCount
+    );
+  }
+  return false;
 }
 
 export interface BatchReviewApplyResult {

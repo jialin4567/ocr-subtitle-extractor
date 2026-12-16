@@ -6,17 +6,38 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
   save: vi.fn(),
 }));
 
+const windowMocks = vi.hoisted(() => ({
+  onCloseRequested: vi.fn(),
+  close: vi.fn(),
+  destroy: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    onCloseRequested: windowMocks.onCloseRequested,
+    close: windowMocks.close,
+    destroy: windowMocks.destroy,
+  }),
+}));
+
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: vi.fn().mockResolvedValue(() => {}),
+  }),
+}));
+
 vi.mock("./ipc/commands", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./ipc/commands")>();
   return {
     ...actual,
-    isTauriRuntime: () => false,
+    isTauriRuntime: vi.fn(() => false),
     detectFfmpeg: vi.fn().mockResolvedValue({ ok: true, version: "7.0" }),
     listResumableTasks: vi.fn().mockResolvedValue([]),
     listLogs: vi.fn().mockResolvedValue([]),
     loadSettings: vi.fn().mockResolvedValue(undefined),
     saveSettings: vi.fn(async (s) => s),
     listTasks: vi.fn().mockResolvedValue([]),
+    startTask: vi.fn().mockResolvedValue([]),
     probeVideo: vi.fn(),
     probeSubtitleStreams: vi.fn().mockResolvedValue([]),
     extractPreview: vi.fn().mockResolvedValue({
@@ -81,6 +102,10 @@ function doneTask(patch: Partial<TaskDto> = {}): TaskDto {
 describe("App 队列校对未保存切换保护", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(ipc.isTauriRuntime).mockReturnValue(false);
+    windowMocks.onCloseRequested.mockResolvedValue(() => {});
+    windowMocks.close.mockResolvedValue(undefined);
+    windowMocks.destroy.mockResolvedValue(undefined);
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
       value: vi.fn().mockReturnValue({
@@ -94,7 +119,14 @@ describe("App 队列校对未保存切换保护", () => {
     useToastStore.setState({ items: [] });
     useProject.setState(useProject.getInitialState(), true);
     useProof.setState(useProof.getInitialState(), true);
-    useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: true, saving: false });
+    useSettings.setState({
+      settings: DEFAULT_SETTINGS,
+      loaded: true,
+      loadFailed: false,
+      saving: false,
+      error: undefined,
+    });
+    vi.mocked(ipc.loadSettings).mockImplementation(async () => useSettings.getState().settings);
     useQueue.setState({ tasks: [doneTask()], selectedId: undefined, busy: false });
   });
 
@@ -377,6 +409,10 @@ describe("App 区域设置栏与预估成本", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(ipc.isTauriRuntime).mockReturnValue(false);
+    windowMocks.onCloseRequested.mockResolvedValue(() => {});
+    windowMocks.close.mockResolvedValue(undefined);
+    windowMocks.destroy.mockResolvedValue(undefined);
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
       value: vi.fn().mockReturnValue({
@@ -402,8 +438,11 @@ describe("App 区域设置栏与预估成本", () => {
         output_cost_per_million: 8,
       },
       loaded: true,
+      loadFailed: false,
       saving: false,
+      error: undefined,
     });
+    vi.mocked(ipc.loadSettings).mockImplementation(async () => useSettings.getState().settings);
   });
 
   afterEach(cleanup);
@@ -498,7 +537,10 @@ describe("App 区域设置栏与预估成本", () => {
     fireEvent.click(screen.getByRole("button", { name: "全片自动框选" }));
 
     await waitFor(() =>
-      expect(ipc.autoDetectRoi).toHaveBeenCalledWith({ path: "/videos/ep1.mkv" }),
+      expect(ipc.autoDetectRoi).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        mode: "auto",
+      }),
     );
     await waitFor(() => expect(useProject.getState().regions).toHaveLength(2));
     expect(useProject.getState().regions.map((r) => r.id)).toEqual(["auto-1", "auto-2"]);
@@ -534,6 +576,134 @@ describe("App 区域设置栏与预估成本", () => {
       ).toBe(true),
     );
     expect(useProject.getState().regions).toEqual(before);
+  });
+
+  it("zh 模式下全片自动框选与补框当前帧透传 mode 并对 0 框给出明确提示", async () => {
+    useSettings.setState((state) => ({
+      ...state,
+      settings: {
+        ...state.settings,
+        run: {
+          ...state.settings.run,
+          mode: "zh",
+        },
+      },
+    }));
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 5_000 },
+      timeMs: 5_000,
+    });
+    const emptyResponse = {
+      regions: [],
+      bands: [],
+      samples: [],
+      sampled_frames: 4,
+      hit_frames: 0,
+      low_confidence: true,
+      backend: "tract",
+      elapsed_ms: 12,
+      fallback_hint: "未检测到字幕区，请手动框选",
+    };
+    vi.mocked(ipc.autoDetectRoi).mockResolvedValue(emptyResponse);
+    vi.mocked(ipc.detectFrameRois).mockResolvedValue(emptyResponse);
+    render(<App />);
+
+    fireEvent.click(screen.getByRole("button", { name: "全片自动框选" }));
+    await waitFor(() =>
+      expect(ipc.autoDetectRoi).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        mode: "zh",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        useToastStore
+          .getState()
+          .items.some(
+            (item) =>
+              item.message === "自动框选未检测到符合当前识别模式的字幕区" &&
+              item.details?.includes("仅中文") &&
+              item.details?.includes("切换识别模式") &&
+              item.details?.includes("手动框选"),
+          ),
+      ).toBe(true),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 补框当前帧" }));
+    await waitFor(() =>
+      expect(ipc.detectFrameRois).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        time_ms: 5_000,
+        mode: "zh",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        useToastStore
+          .getState()
+          .items.some(
+            (item) =>
+              item.message === "框选当前帧未检测到符合当前识别模式的字幕框" &&
+              item.details?.includes("仅中文") &&
+              item.details?.includes("切换识别模式") &&
+              item.details?.includes("手动框选"),
+          ),
+      ).toBe(true),
+    );
+  });
+
+  it("en 模式下成功框选会透传 mode 并在 toast 标出已按仅外文过滤", async () => {
+    useSettings.setState((state) => ({
+      ...state,
+      settings: {
+        ...state.settings,
+        run: {
+          ...state.settings.run,
+          mode: "en",
+        },
+      },
+    }));
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 8_000 },
+      timeMs: 8_000,
+    });
+    vi.mocked(ipc.autoDetectRoi).mockResolvedValue({
+      regions: [
+        createRegion({
+          slot: 1,
+          roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.1 },
+          language: "en",
+          detectedLanguage: "en",
+          alignment: "an2",
+          wrap: { prefix: "", suffix: "" },
+          origin: "auto",
+        }),
+      ],
+      bands: [],
+      samples: [],
+      sampled_frames: 4,
+      hit_frames: 4,
+      low_confidence: false,
+      backend: "tract",
+      elapsed_ms: 15,
+      fallback_hint: null,
+    });
+    render(<App />);
+
+    fireEvent.click(screen.getByRole("button", { name: "全片自动框选" }));
+    await waitFor(() =>
+      expect(ipc.autoDetectRoi).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        mode: "en",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        useToastStore
+          .getState()
+          .items.some((item) => item.message === "自动框选完成：1 个字幕框（已按「仅外文」过滤）"),
+      ).toBe(true),
+    );
   });
 
   it("预估成本药丸位于开始提取附近，并随添加第二个框实时刷新", () => {
@@ -603,6 +773,7 @@ describe("App 区域设置栏与预估成本", () => {
       expect(ipc.detectFrameRois).toHaveBeenCalledWith({
         path: "/videos/ep1.mkv",
         time_ms: 12_500,
+        mode: "auto",
       }),
     );
     await waitFor(() => expect(useProject.getState().regions).toHaveLength(3));
@@ -704,6 +875,134 @@ describe("App 区域设置栏与预估成本", () => {
     expect(useProject.getState().regions).toEqual(before);
   });
 
+  it("zh 模式下全片自动框选与补框当前帧透传 mode 并对 0 框给出明确提示", async () => {
+    useSettings.setState((state) => ({
+      ...state,
+      settings: {
+        ...state.settings,
+        run: {
+          ...state.settings.run,
+          mode: "zh",
+        },
+      },
+    }));
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 5_000 },
+      timeMs: 5_000,
+    });
+    const emptyResponse = {
+      regions: [],
+      bands: [],
+      samples: [],
+      sampled_frames: 4,
+      hit_frames: 0,
+      low_confidence: true,
+      backend: "tract",
+      elapsed_ms: 12,
+      fallback_hint: "未检测到字幕区，请手动框选",
+    };
+    vi.mocked(ipc.autoDetectRoi).mockResolvedValue(emptyResponse);
+    vi.mocked(ipc.detectFrameRois).mockResolvedValue(emptyResponse);
+    render(<App />);
+
+    fireEvent.click(screen.getByRole("button", { name: "全片自动框选" }));
+    await waitFor(() =>
+      expect(ipc.autoDetectRoi).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        mode: "zh",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        useToastStore
+          .getState()
+          .items.some(
+            (item) =>
+              item.message === "自动框选未检测到符合当前识别模式的字幕区" &&
+              item.details?.includes("仅中文") &&
+              item.details?.includes("切换识别模式") &&
+              item.details?.includes("手动框选"),
+          ),
+      ).toBe(true),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 补框当前帧" }));
+    await waitFor(() =>
+      expect(ipc.detectFrameRois).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        time_ms: 5_000,
+        mode: "zh",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        useToastStore
+          .getState()
+          .items.some(
+            (item) =>
+              item.message === "框选当前帧未检测到符合当前识别模式的字幕框" &&
+              item.details?.includes("仅中文") &&
+              item.details?.includes("切换识别模式") &&
+              item.details?.includes("手动框选"),
+          ),
+      ).toBe(true),
+    );
+  });
+
+  it("en 模式下成功框选会透传 mode 并在 toast 标出已按仅外文过滤", async () => {
+    useSettings.setState((state) => ({
+      ...state,
+      settings: {
+        ...state.settings,
+        run: {
+          ...state.settings.run,
+          mode: "en",
+        },
+      },
+    }));
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 8_000 },
+      timeMs: 8_000,
+    });
+    vi.mocked(ipc.autoDetectRoi).mockResolvedValue({
+      regions: [
+        createRegion({
+          slot: 1,
+          roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.1 },
+          language: "en",
+          detectedLanguage: "en",
+          alignment: "an2",
+          wrap: { prefix: "", suffix: "" },
+          origin: "auto",
+        }),
+      ],
+      bands: [],
+      samples: [],
+      sampled_frames: 4,
+      hit_frames: 4,
+      low_confidence: false,
+      backend: "tract",
+      elapsed_ms: 15,
+      fallback_hint: null,
+    });
+    render(<App />);
+
+    fireEvent.click(screen.getByRole("button", { name: "全片自动框选" }));
+    await waitFor(() =>
+      expect(ipc.autoDetectRoi).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        mode: "en",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        useToastStore
+          .getState()
+          .items.some((item) => item.message === "自动框选完成：1 个字幕框（已按「仅外文」过滤）"),
+      ).toBe(true),
+    );
+  });
+
   it("无队列任务但已手动导入字幕时仍显示字幕对照与字号控件，并叠加当前字幕", () => {
     useProject.setState({
       preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 1_200 },
@@ -799,5 +1098,329 @@ describe("App 区域设置栏与预估成本", () => {
     expect(useProof.getState().videoPath).toBeUndefined();
     expect(screen.queryByRole("switch", { name: "字幕对照" })).not.toBeInTheDocument();
     expect(screen.queryByRole("note", { name: "框1 字幕对照" })).not.toBeInTheDocument();
+  });
+
+  it("设置读取失败时顶部展示横幅，支持重试读取与二次确认重置", async () => {
+    vi.mocked(ipc.loadSettings).mockRejectedValueOnce(new Error("配置文件损坏"));
+    render(<App />);
+
+    expect(
+      await screen.findByText("设置文件读取失败，已阻止自动保存以保护原配置"),
+    ).toBeInTheDocument();
+    expect(useSettings.getState().loaded).toBe(false);
+    expect(useSettings.getState().loadFailed).toBe(true);
+
+    // 点击重置按钮先弹出二次确认，未确认前不得写入 defaults。
+    fireEvent.click(screen.getByRole("button", { name: "重置为默认（会先备份原文件）" }));
+    expect(await screen.findByText("确认重置为默认设置")).toBeInTheDocument();
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+
+    // 取消后尝试重试读取成功，横幅消失。
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    vi.mocked(ipc.loadSettings).mockResolvedValueOnce(DEFAULT_SETTINGS);
+    fireEvent.click(screen.getByRole("button", { name: "重试读取" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByText("设置文件读取失败，已阻止自动保存以保护原配置"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(useSettings.getState().loaded).toBe(true);
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("设置读取失败后点击确认重置，调用 saveSettings(DEFAULT_SETTINGS) 恢复可用", async () => {
+    vi.mocked(ipc.loadSettings).mockRejectedValueOnce(new Error("配置文件损坏"));
+    render(<App />);
+
+    expect(
+      await screen.findByText("设置文件读取失败，已阻止自动保存以保护原配置"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "重置为默认（会先备份原文件）" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认重置" }));
+
+    await waitFor(() => expect(ipc.saveSettings).toHaveBeenCalledWith(DEFAULT_SETTINGS));
+    await waitFor(() =>
+      expect(
+        screen.queryByText("设置文件读取失败，已阻止自动保存以保护原配置"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(useSettings.getState().loaded).toBe(true);
+    expect(useSettings.getState().loadFailed).toBe(false);
+  });
+
+  it("连续快速按 Ctrl+Enter 仅入队一次，且打开设置抽屉时屏蔽 Ctrl+Enter", async () => {
+    const origStart = useQueue.getState().start;
+    const startSpy = vi.fn().mockImplementation(
+      () => new Promise<void>((resolve) => setTimeout(resolve, 30)),
+    );
+    useQueue.setState({ start: startSpy });
+    try {
+      useSettings.setState({
+        settings: {
+          ...DEFAULT_SETTINGS,
+          api: {
+            ...DEFAULT_SETTINGS.api,
+            base_url: "https://api.example/v1",
+            model: "test-model",
+            api_key: "sk-test",
+          },
+        },
+        loaded: true,
+        loadFailed: false,
+        saving: false,
+        error: undefined,
+      });
+      vi.mocked(ipc.loadSettings).mockImplementation(async () => useSettings.getState().settings);
+
+      render(<App />);
+      await waitFor(() => expect(ipc.loadSettings).toHaveBeenCalled());
+
+      // 打开设置抽屉时按 Ctrl+Enter 不触发 start。
+      fireEvent.click(screen.getByRole("button", { name: "打开设置" }));
+      expect(await screen.findByRole("button", { name: "关闭设置" })).toBeInTheDocument();
+      fireEvent.keyDown(window, { key: "Enter", ctrlKey: true });
+      expect(startSpy).not.toHaveBeenCalled();
+
+      // 关闭设置抽屉后连续按两次 Ctrl+Enter，防重入守卫确保只入队一次。
+      fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "关闭设置" })).not.toBeInTheDocument());
+
+      fireEvent.keyDown(window, { key: "Enter", ctrlKey: true });
+      fireEvent.keyDown(window, { key: "Enter", ctrlKey: true });
+
+      await waitFor(() => expect(startSpy).toHaveBeenCalledTimes(1));
+    } finally {
+      useQueue.setState({ start: origStart });
+    }
+  });
+
+  it("3 框按实际有效框数估算批次，单边缺单价时提示按 0 计", () => {
+    const regions = [
+      createRegion({ slot: 1, roi: { x: 0.1, y: 0.1, w: 0.3, h: 0.1 } }),
+      createRegion({ slot: 2, roi: { x: 0.1, y: 0.4, w: 0.3, h: 0.1 } }),
+      createRegion({ slot: 3, roi: { x: 0.1, y: 0.7, w: 0.3, h: 0.1 } }),
+    ];
+    useProject.setState({
+      regions,
+      defaultRegions: regions,
+      activeRegionId: regions[0].id,
+      roi: regions[0].roi,
+    });
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        input_cost_per_million: 2,
+        output_cost_per_million: undefined,
+      },
+      loaded: true,
+      loadFailed: false,
+      saving: false,
+      error: undefined,
+    });
+
+    render(<App />);
+
+    // 600s @ 2fps × 75% / 12 行 = 75 批/框，3 框 = 225 批。
+    expect(screen.getByText(/本集预计约 225 批/)).toBeInTheDocument();
+    expect(
+      screen.getByRole("note", { name: /3 框区（3 套识别）.*未配置输出单价，按 0 计/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("start() 发送后端前过滤 0×0 占位框，仅剩 0×0 占位框时阻止开始", async () => {
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        api: {
+          ...DEFAULT_SETTINGS.api,
+          base_url: "https://api.example/v1",
+          model: "test-model",
+          api_key: "sk-test",
+        },
+      },
+      loaded: true,
+      loadFailed: false,
+      saving: false,
+      error: undefined,
+    });
+    vi.mocked(ipc.loadSettings).mockImplementation(async () => useSettings.getState().settings);
+
+    const valid = createRegion({ slot: 1, roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.1 } });
+    const placeholder = createRegion({ slot: 2, roi: { x: 0, y: 0, w: 0, h: 0 } });
+    useProject.setState({
+      regions: [valid, placeholder],
+      defaultRegions: [valid, placeholder],
+      activeRegionId: valid.id,
+      roi: valid.roi,
+      dualRoi: true,
+      secondaryRoi: placeholder.roi,
+    });
+
+    render(<App />);
+    await waitFor(() => expect(ipc.loadSettings).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: /开始提取/ }));
+    await waitFor(() => expect(ipc.startTask).toHaveBeenCalledTimes(1));
+
+    const req = vi.mocked(ipc.startTask).mock.calls[0][0];
+    expect(req.regions).toEqual([valid]);
+    expect(req.secondary_roi).toBeUndefined();
+
+    // 仅剩 0×0 占位框时，开始按钮禁用且不会调用 startTask。
+    vi.mocked(ipc.startTask).mockClear();
+    act(() => {
+      useProject.setState({
+        regions: [placeholder],
+        defaultRegions: [placeholder],
+        activeRegionId: placeholder.id,
+        roi: placeholder.roi,
+        dualRoi: false,
+      });
+    });
+    const startBtn = screen.getByRole("button", { name: /开始提取/ });
+    expect(startBtn).toBeDisabled();
+    fireEvent.click(startBtn);
+    expect(ipc.startTask).not.toHaveBeenCalled();
+  });
+});
+
+describe("App 窗口关闭未保存校对保护 (BUG-11)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(ipc.isTauriRuntime).mockReturnValue(true);
+    windowMocks.onCloseRequested.mockResolvedValue(() => {});
+    windowMocks.close.mockResolvedValue(undefined);
+    windowMocks.destroy.mockResolvedValue(undefined);
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+    vi.mocked(events.subscribeTaskEvents).mockResolvedValue(() => {});
+    vi.mocked(ipc.listTasks).mockResolvedValue([]);
+    vi.mocked(ipc.listResumableTasks).mockResolvedValue([]);
+    useToastStore.setState({ items: [] });
+    useProject.setState(useProject.getInitialState(), true);
+    useProof.setState(useProof.getInitialState(), true);
+    useQueue.setState({ tasks: [], selectedId: undefined, busy: false });
+    useSettings.setState({
+      settings: DEFAULT_SETTINGS,
+      loaded: true,
+      loadFailed: false,
+      saving: false,
+      error: undefined,
+    });
+    vi.mocked(ipc.loadSettings).mockImplementation(async () => useSettings.getState().settings);
+  });
+
+  afterEach(cleanup);
+
+  it("非 Tauri 运行环境跳过注册 onCloseRequested 且不报错", () => {
+    vi.mocked(ipc.isTauriRuntime).mockReturnValue(false);
+    render(<App />);
+    expect(windowMocks.onCloseRequested).not.toHaveBeenCalled();
+  });
+
+  it("非 dirty 状态关闭窗口直接放行且不弹窗", async () => {
+    let closeHandler!: (event: { preventDefault: () => void }) => Promise<void>;
+    windowMocks.onCloseRequested.mockImplementation(async (handler) => {
+      closeHandler = handler;
+      return () => {};
+    });
+
+    render(<App />);
+    await waitFor(() => expect(closeHandler).toBeDefined());
+
+    const preventDefault = vi.fn();
+    await act(async () => {
+      await closeHandler({ preventDefault });
+    });
+
+    expect(preventDefault).not.toHaveBeenCalled();
+    expect(screen.queryByText("有未保存的字幕修改")).not.toBeInTheDocument();
+  });
+
+  it("dirty 状态关闭窗口被拦截并弹窗，支持取消、放弃修改并关闭、保存并关闭", async () => {
+    let closeHandler!: (event: { preventDefault: () => void }) => Promise<void>;
+    windowMocks.onCloseRequested.mockImplementation(async (handler) => {
+      closeHandler = handler;
+      return () => {};
+    });
+
+    useProof.setState({
+      filePath: "/videos/ep1.srt",
+      cues: [{ index: 1, start_ms: 0, end_ms: 1000, text: "已修改" }],
+      dirty: true,
+      modified: [1],
+    });
+    vi.mocked(ipc.saveSubtitleFile).mockResolvedValue({
+      path: "/videos/ep1.srt",
+      cue_count: 1,
+    });
+
+    render(<App />);
+    await waitFor(() => expect(closeHandler).toBeDefined());
+
+    // 1. 首次关闭拦截并弹窗；点「取消」保持窗口打开。
+    const preventDefault1 = vi.fn();
+    await act(async () => {
+      await closeHandler({ preventDefault: preventDefault1 });
+    });
+    expect(preventDefault1).toHaveBeenCalledOnce();
+    expect(await screen.findByText("有未保存的字幕修改")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(screen.queryByText("有未保存的字幕修改")).not.toBeInTheDocument();
+    expect(windowMocks.close).not.toHaveBeenCalled();
+
+    // 2. 再次关闭并点击「保存并关闭」：保存成功后调用 close()，且后续放行不再拦截。
+    const preventDefault2 = vi.fn();
+    await act(async () => {
+      await closeHandler({ preventDefault: preventDefault2 });
+    });
+    expect(preventDefault2).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole("button", { name: "保存并关闭" }));
+    await waitFor(() => expect(ipc.saveSubtitleFile).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(windowMocks.close).toHaveBeenCalledTimes(1));
+
+    const preventDefault3 = vi.fn();
+    await act(async () => {
+      await closeHandler({ preventDefault: preventDefault3 });
+    });
+    expect(preventDefault3).not.toHaveBeenCalled();
+  });
+
+  it("dirty 状态点击「放弃修改并关闭」设置放行并调用 close()/destroy() 回退", async () => {
+    let closeHandler!: (event: { preventDefault: () => void }) => Promise<void>;
+    windowMocks.onCloseRequested.mockImplementation(async (handler) => {
+      closeHandler = handler;
+      return () => {};
+    });
+    windowMocks.close.mockRejectedValueOnce(new Error("close failed"));
+
+    useProof.setState({
+      filePath: "/videos/ep1.srt",
+      cues: [{ index: 1, start_ms: 0, end_ms: 1000, text: "未保存" }],
+      dirty: true,
+      modified: [1],
+    });
+
+    render(<App />);
+    await waitFor(() => expect(closeHandler).toBeDefined());
+
+    const preventDefault = vi.fn();
+    await act(async () => {
+      await closeHandler({ preventDefault });
+    });
+    expect(preventDefault).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole("button", { name: "放弃修改并关闭" }));
+    await waitFor(() => expect(windowMocks.close).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(windowMocks.destroy).toHaveBeenCalledTimes(1));
   });
 });

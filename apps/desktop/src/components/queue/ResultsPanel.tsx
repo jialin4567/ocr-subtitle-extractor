@@ -72,6 +72,41 @@ interface MenuState {
   cueIndex: number;
 }
 
+function commitPendingTextDraft(pending: EditingDraft | null) {
+  if (!pending) return;
+  const current = useProof.getState();
+  // 提交前再次核对当前文档标识，绝不把旧草稿串写到新文档同序号行。
+  if (current.docGen !== pending.docGen || current.filePath !== pending.filePath) {
+    return;
+  }
+  const target = current.cues.find((cue) => cue.index === pending.cueIndex);
+  if (target && target.text !== pending.text) {
+    current.setCueText(target.index, pending.text);
+  }
+}
+
+function commitPendingTimeDraft(
+  pending: TimeDraft | null,
+): { ok: true } | { ok: false; error: string } {
+  if (!pending) return { ok: true };
+  const startMs = parseTimecodeToMs(pending.start);
+  const endMs = parseTimecodeToMs(pending.end);
+  if (startMs === null || endMs === null) {
+    return { ok: false, error: "时间格式不正确，示例 00:00:01,000" };
+  }
+  if (!isValidCueRange(startMs, endMs)) {
+    return { ok: false, error: "结束时间必须晚于开始时间" };
+  }
+  const current = useProof.getState();
+  if (current.docGen !== pending.docGen || current.filePath !== pending.filePath) {
+    return { ok: true };
+  }
+  if (!current.updateCueTime(pending.cueIndex, startMs, endMs)) {
+    return { ok: false, error: "无法更新该条时间轴，请重试" };
+  }
+  return { ok: true };
+}
+
 /**
  * 右侧「识别结果」Tab：列出当前 useProof 文档的全部字幕条，
  * 单击跳帧、双击行内编辑，并与全宽字幕校对共享同一份文档状态。
@@ -90,7 +125,6 @@ export function ResultsPanel({
   const viewerIndex = useProof((s) => s.viewerIndex);
   const undo = useProof((s) => s.undo);
   const setViewerIndex = useProof((s) => s.setViewerIndex);
-  const setCueText = useProof((s) => s.setCueText);
   const setInlineEditing = useProof((s) => s.setInlineEditing);
 
   const [editingDraft, setEditingDraft] = useState<EditingDraft | null>(null);
@@ -147,8 +181,13 @@ export function ResultsPanel({
 
   useEffect(() => {
     return () => {
+      // 卸载前先提交未保存的行内文本/时间草稿（如切换队列 Tab），再清理状态。
+      const pendingText = editingDraftRef.current;
+      const pendingTime = timeDraftRef.current;
       editingDraftRef.current = null;
       timeDraftRef.current = null;
+      commitPendingTimeDraft(pendingTime);
+      commitPendingTextDraft(pendingText);
       setInlineEditing(false);
     };
   }, [setInlineEditing]);
@@ -175,13 +214,7 @@ export function ResultsPanel({
     if (!pending) return;
     editingDraftRef.current = null;
     setEditingDraft(null);
-    const current = useProof.getState();
-    // 提交前再次核对当前文档标识，绝不把旧草稿串写到新文档同序号行。
-    if (current.docGen !== pending.docGen || current.filePath !== pending.filePath) {
-      return;
-    }
-    const target = current.cues.find((cue) => cue.index === pending.cueIndex);
-    if (target && target.text !== pending.text) setCueText(target.index, pending.text);
+    commitPendingTextDraft(pending);
   };
 
   const cancel = () => {
@@ -191,24 +224,9 @@ export function ResultsPanel({
 
   const commitTimeEditor = (): boolean => {
     const pending = timeDraftRef.current;
-    if (!pending) return true;
-    const startMs = parseTimecodeToMs(pending.start);
-    const endMs = parseTimecodeToMs(pending.end);
-    if (startMs === null || endMs === null) {
-      setTimeError("时间格式不正确，示例 00:00:01,000");
-      return false;
-    }
-    if (!isValidCueRange(startMs, endMs)) {
-      setTimeError("结束时间必须晚于开始时间");
-      return false;
-    }
-    const current = useProof.getState();
-    if (current.docGen !== pending.docGen || current.filePath !== pending.filePath) {
-      closeTimeEditor();
-      return true;
-    }
-    if (!current.updateCueTime(pending.cueIndex, startMs, endMs)) {
-      setTimeError("无法更新该条时间轴，请重试");
+    const result = commitPendingTimeDraft(pending);
+    if (!result.ok) {
+      setTimeError(result.error);
       return false;
     }
     closeTimeEditor();

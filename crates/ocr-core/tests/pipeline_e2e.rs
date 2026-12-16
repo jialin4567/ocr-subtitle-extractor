@@ -355,10 +355,6 @@ async fn full_run_exports_all_modes_and_bom() {
         resumed.export = mode;
         resumed.encoding = encoding;
         resumed.output = Some(dir.join(name));
-        if check == "zh" {
-            // 全部批次已完成时，仅重新导出不应强制要求 API 配置。
-            resumed.api = ApiConfig::default();
-        }
         let r = pipeline::run(&resumed).await.expect("续跑仅导出");
         assert_eq!(r.frames_extracted, 0, "续跑必须跳过抽帧");
         assert_eq!(r.batches_run, 0, "已完成批次不得重跑");

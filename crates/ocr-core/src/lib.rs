@@ -26,6 +26,7 @@ pub mod types;
 pub mod vlm;
 
 pub mod auto_roi;
+pub mod lang_classifier;
 pub mod text_detector;
 
 pub use types::SubtitleWrap;

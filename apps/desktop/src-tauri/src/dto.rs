@@ -512,10 +512,15 @@ pub fn masked_key(key: &str) -> String {
 /// 把文本中出现的明文密钥替换为脱敏值，供日志/错误体出口统一使用。
 pub fn redact_secret(text: &str, key: &str) -> String {
     let key = key.trim();
-    if key.chars().count() < 6 || !text.contains(key) {
+    if key.is_empty() || !text.contains(key) {
         return text.to_string();
     }
-    text.replace(key, &masked_key(key))
+    let replacement = if key.chars().count() < 6 {
+        "***".to_string()
+    } else {
+        masked_key(key)
+    };
+    text.replace(key, &replacement)
 }
 
 /// 对 IPC 错误的消息与提示做脱敏，避免第三方 401 响应体回显密钥。
@@ -1180,6 +1185,9 @@ pub struct AutoDetectRoiRequest {
     /// 避开片头片尾的比例；缺省使用 core 默认 0.08。
     #[serde(default)]
     pub trim_edge_ratio: Option<f32>,
+    /// 识别模式；缺省时回退全局设置 `settings.run.mode`。
+    #[serde(default)]
+    pub mode: Option<OcrMode>,
     /// 覆盖全局设置中的 ffmpeg 路径。
     #[serde(default)]
     pub ffmpeg_path: Option<PathBuf>,
@@ -1193,6 +1201,9 @@ pub struct AutoDetectRoiRequest {
 pub struct DetectFrameRoisRequest {
     pub path: String,
     pub time_ms: u64,
+    /// 识别模式；缺省时回退全局设置 `settings.run.mode`。
+    #[serde(default)]
+    pub mode: Option<OcrMode>,
     #[serde(default)]
     pub ffmpeg_path: Option<String>,
     #[serde(default)]
@@ -1728,8 +1739,16 @@ mod tests {
 
         let err = redact_ipc_error(IpcError::new("api", text.clone()), key);
         assert!(!err.message.contains(key), "{err:?}");
-        // 空/过短密钥不参与替换，避免误伤普通文本。
-        assert_eq!(redact_secret("abc", "abc"), "abc");
+        // 空串 / 纯空白密钥不参与替换；1~5 位非空短密钥统一脱敏为 "***"。
+        assert_eq!(redact_secret("abc", ""), "abc");
+        assert_eq!(redact_secret("abc", "   "), "abc");
+        for short_key in ["k", "ab", "abc", "abcd", "12345"] {
+            let msg = format!("Authorization: Bearer {short_key} failed");
+            let masked = redact_secret(&msg, short_key);
+            assert!(!masked.contains(short_key), "{short_key} -> {masked}");
+            assert_eq!(masked, "Authorization: Bearer *** failed");
+        }
+        assert_eq!(redact_secret("key=123456", "123456"), "key=******");
     }
 
     #[test]
@@ -2185,5 +2204,46 @@ mod tests {
         assert_eq!(cfg.alignment, SubtitleAlignment::An8);
         assert_eq!(cfg.wrap.prefix, "<i>");
         assert_eq!(cfg.wrap.suffix, "</i>");
+    }
+
+    #[test]
+    fn auto_roi_requests_deserialize_optional_mode_and_fallback_to_settings() {
+        let mut settings = Settings::default();
+        settings.run.mode = OcrMode::En;
+
+        let auto_legacy: AutoDetectRoiRequest = serde_json::from_value(serde_json::json!({
+            "path": "/v/a.mp4"
+        }))
+        .unwrap();
+        assert_eq!(auto_legacy.mode, None);
+        assert_eq!(auto_legacy.mode.unwrap_or(settings.run.mode), OcrMode::En);
+
+        let auto_override: AutoDetectRoiRequest = serde_json::from_value(serde_json::json!({
+            "path": "/v/a.mp4",
+            "mode": "zh"
+        }))
+        .unwrap();
+        assert_eq!(auto_override.mode, Some(OcrMode::Zh));
+        assert_eq!(auto_override.mode.unwrap_or(settings.run.mode), OcrMode::Zh);
+
+        let frame_legacy: DetectFrameRoisRequest = serde_json::from_value(serde_json::json!({
+            "path": "/v/a.mp4",
+            "time_ms": 1500
+        }))
+        .unwrap();
+        assert_eq!(frame_legacy.mode, None);
+        assert_eq!(frame_legacy.mode.unwrap_or(settings.run.mode), OcrMode::En);
+
+        let frame_override: DetectFrameRoisRequest = serde_json::from_value(serde_json::json!({
+            "path": "/v/a.mp4",
+            "time_ms": 1500,
+            "mode": "bilingual"
+        }))
+        .unwrap();
+        assert_eq!(frame_override.mode, Some(OcrMode::Bilingual));
+        assert_eq!(
+            frame_override.mode.unwrap_or(settings.run.mode),
+            OcrMode::Bilingual
+        );
     }
 }

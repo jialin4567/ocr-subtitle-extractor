@@ -44,16 +44,24 @@ impl Roi {
 
     /// 换算为像素裁剪参数 `(x, y, w, h)`，保证宽高至少 2px（ffmpeg crop 需偶数）。
     pub fn to_pixels(&self, frame_w: u32, frame_h: u32) -> (u32, u32, u32, u32) {
-        let x = (self.x * frame_w as f32).round().clamp(0.0, frame_w as f32) as u32;
-        let y = (self.y * frame_h as f32).round().clamp(0.0, frame_h as f32) as u32;
-        let w = (self.w * frame_w as f32)
-            .round()
-            .clamp(2.0, (frame_w - x) as f32) as u32;
-        let h = (self.h * frame_h as f32)
-            .round()
-            .clamp(2.0, (frame_h - y) as f32) as u32;
-        (x, y, w & !1, h & !1)
+        let (x, w) = axis_to_pixels(self.x, self.w, frame_w);
+        let (y, h) = axis_to_pixels(self.y, self.h, frame_h);
+        (x, y, w, h)
     }
+}
+
+fn axis_to_pixels(pos: f32, span: f32, frame_len: u32) -> (u32, u32) {
+    if frame_len < 2 {
+        let len = (span * frame_len as f32)
+            .round()
+            .clamp(0.0, frame_len as f32) as u32;
+        return (0, len & !1);
+    }
+    let max_pos = frame_len.saturating_sub(2);
+    let p = ((pos * frame_len as f32).round().clamp(0.0, max_pos as f32) as u32).min(max_pos);
+    let avail = frame_len - p;
+    let len = ((span * frame_len as f32).round().clamp(2.0, avail as f32) as u32).min(avail);
+    (p, len & !1)
 }
 
 impl FromStr for Roi {
@@ -95,7 +103,7 @@ pub struct VideoMeta {
     pub width: u32,
     pub height: u32,
     pub duration_ms: u64,
-    /// 平均帧率（`r_frame_rate` 优先，退化到 `avg_frame_rate`）。
+    /// 平均帧率（`avg_frame_rate` 优先，退化到 `r_frame_rate`）。
     #[serde(default)]
     pub fps: f64,
     /// 位深，由 `pix_fmt` 推断；未知时为 `None`。
@@ -844,6 +852,26 @@ mod tests {
         assert!((roi.w - 0.84).abs() < 1e-6);
         assert!("0.1,0.1,0.95,0.1".parse::<Roi>().is_err());
         assert!("1,2,3".parse::<Roi>().is_err());
+    }
+
+    #[test]
+    fn roi_to_pixels_handles_edges_and_tiny_frames_without_panic() {
+        // 贴右/贴底合法 ROI 不得因 clamp(2.0, 1.0) panic。
+        let edge = Roi::new(0.9995, 0.9995, 0.0005, 0.0005);
+        edge.validate().unwrap();
+        let (x, y, w, h) = edge.to_pixels(1920, 1080);
+        assert_eq!((x, y, w, h), (1918, 1078, 2, 2));
+        assert!(x + w <= 1920 && y + h <= 1080);
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+
+        // 极小分辨率 frame_w < 2 / frame_h < 2 安全兜底不 panic。
+        let full = Roi::new(0.0, 0.0, 1.0, 1.0);
+        assert_eq!(full.to_pixels(1, 1080), (0, 0, 0, 1080));
+        assert_eq!(full.to_pixels(1920, 1), (0, 0, 1920, 0));
+        assert_eq!(edge.to_pixels(1, 1), (0, 0, 0, 0));
+        assert_eq!(edge.to_pixels(0, 0), (0, 0, 0, 0));
+        assert_eq!(edge.to_pixels(2, 2), (0, 0, 2, 2));
     }
 
     #[test]

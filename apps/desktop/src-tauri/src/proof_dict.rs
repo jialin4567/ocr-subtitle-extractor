@@ -74,6 +74,9 @@ pub fn builtin_dictionary(code: &str) -> Option<&'static BuiltinDictionary> {
         .find(|spec| spec.code.eq_ignore_ascii_case(code.trim()))
 }
 
+/// 词典单文件安全大小上限（20 MiB），防止异常响应导致 OOM。
+pub const MAX_DICTIONARY_BYTES: usize = 20 * 1024 * 1024;
+
 /// 词典下载地址。
 pub fn download_url(spec: &BuiltinDictionary) -> String {
     format!(
@@ -111,6 +114,19 @@ pub struct DictionaryData {
 }
 
 impl DictionaryData {
+    /// 解析 `.dic`：跳过首行词数，按 `/` 取词干，忽略空行/注释。
+    pub fn from_dic_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.is_empty() {
+            return Err("下载到的词典为空文件");
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| "下载到的词典不是 UTF-8 文本")?;
+        let data = Self::from_dic_text(text);
+        if data.word_count() == 0 {
+            return Err("下载到的词典内容为空或格式无效");
+        }
+        Ok(data)
+    }
+
     /// 解析 `.dic`：跳过首行词数，按 `/` 取词干，忽略空行/注释。
     pub fn from_dic_text(text: &str) -> Self {
         let mut data = Self::default();
@@ -273,9 +289,24 @@ fn is_word_char(c: char) -> bool {
     c.is_alphabetic() && !is_cjk_han(c)
 }
 
+fn has_closing_tag_on_line(rest: &str, open: char, close: char) -> bool {
+    for ch in rest.chars() {
+        if ch == '\n' || ch == '\r' {
+            return false;
+        }
+        if ch == open {
+            return false;
+        }
+        if ch == close {
+            return true;
+        }
+    }
+    false
+}
+
 /// 提取待检查单词及其字符偏移（`end_char` 不含）。
 ///
-/// 跳过 `{...}` / `<...>` 标签、反斜杠转义、数字与纯 CJK 汉字块；保留韩文/西里尔/拉丁词。
+/// 跳过同行闭合的 `{...}` / `<...>` 标签、反斜杠转义、数字与纯 CJK 汉字块；保留韩文/西里尔/拉丁词。
 pub fn extract_words(text: &str) -> Vec<(String, usize, usize)> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -293,7 +324,7 @@ pub fn extract_words(text: &str) -> Vec<(String, usize, usize)> {
             tokens.push((std::mem::take(current), start_char, end_char));
         };
 
-    while let Some((_, ch)) = iter.next() {
+    while let Some((byte_idx, ch)) = iter.next() {
         let current_index = char_index;
         char_index += 1;
 
@@ -306,7 +337,10 @@ pub fn extract_words(text: &str) -> Vec<(String, usize, usize)> {
         match ch {
             '{' | '<' => {
                 flush(&mut current, start_char, &mut tokens);
-                skip_until = Some(if ch == '{' { '}' } else { '>' });
+                let close = if ch == '{' { '}' } else { '>' };
+                if has_closing_tag_on_line(&text[byte_idx + ch.len_utf8()..], ch, close) {
+                    skip_until = Some(close);
+                }
             }
             '\\' => {
                 flush(&mut current, start_char, &mut tokens);
@@ -488,6 +522,35 @@ mod tests {
         // 字符偏移指向原文中的位置（`{\an8}` = 6 个字符）。
         let (_, start, end) = &words[0];
         assert_eq!((*start, *end), (9, 14));
+    }
+
+    #[test]
+    fn word_extraction_does_not_get_stuck_on_unclosed_openers() {
+        let words = extract_words("a < b word");
+        let collected: Vec<&str> = words.iter().map(|(w, _, _)| w.as_str()).collect();
+        assert_eq!(collected, vec!["a", "b", "word"]);
+
+        let words = extract_words("price { 100 typo");
+        let collected: Vec<&str> = words.iter().map(|(w, _, _)| w.as_str()).collect();
+        assert_eq!(collected, vec!["price", "typo"]);
+
+        // 换行后出现闭合符不应吞掉上一行与本行之间的文本；同种开符提前出现时同样视为普通分隔符。
+        let words = extract_words("a < b\n<i>hello</i>");
+        let collected: Vec<&str> = words.iter().map(|(w, _, _)| w.as_str()).collect();
+        assert_eq!(collected, vec!["a", "b", "hello"]);
+
+        let words = extract_words("{\\an8}a < b <i>hello</i> and { c {\\i1}world{\\i0}");
+        let collected: Vec<&str> = words.iter().map(|(w, _, _)| w.as_str()).collect();
+        assert_eq!(collected, vec!["a", "b", "hello", "and", "c", "world"]);
+    }
+
+    #[test]
+    fn dic_bytes_validation_rejects_empty_invalid_utf8_and_empty_words() {
+        assert!(DictionaryData::from_dic_bytes(b"").is_err());
+        assert!(DictionaryData::from_dic_bytes(&[0xFF, 0xFE]).is_err());
+        assert!(DictionaryData::from_dic_bytes(b"10\n# comment\n").is_err());
+        let ok = DictionaryData::from_dic_bytes(b"1\nhello\n").unwrap();
+        assert!(ok.contains("hello"));
     }
 
     #[test]

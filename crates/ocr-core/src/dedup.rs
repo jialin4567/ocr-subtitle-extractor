@@ -54,7 +54,7 @@ pub struct GrayFrame {
 
 impl GrayFrame {
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Self {
-        debug_assert_eq!(data.len(), (width as usize) * (height as usize));
+        assert_eq!(data.len(), (width as usize) * (height as usize));
         Self {
             width,
             height,
@@ -1041,10 +1041,7 @@ impl DedupStream {
             };
         }
 
-        let threshold = match self.cfg.mode {
-            DedupMode::Iou => self.cfg.similarity_threshold().max(0.85),
-            DedupMode::Mad => self.cfg.similarity_threshold().max(1.0 - 0.015),
-        };
+        let threshold = self.cfg.similarity_threshold();
         let otsu = self.median_otsu();
         let local_rect = anchor_rect.union(cur_rect).expand_clamped(0.03, 0.08);
         let (sim, forced_split) = {
@@ -2535,5 +2532,99 @@ mod tests {
             !frames_locally_static(&base, &changed),
             "单个局部小字块变化不得被判为静止"
         );
+    }
+
+    #[test]
+    fn push_with_text_boxes_respects_thresholds_below_previous_clamps() {
+        // 1) Iou 模式下配置 iou_threshold = 0.65（< 0.85）：当两帧局部相似度落在 [0.65, 0.85) 时，
+        //    移除 .max(0.85) 后应判重（Duplicate），而阈值 0.85 时会切新段。
+        let (width, height) = (320u32, 64u32);
+        let mut a_data = vec![20u8; (width * height) as usize];
+        // 绘制一个窄白条 x=[100, 140), y=[20, 44)（40x24 = 960 像素）
+        fill_rect(&mut a_data, (width, height), 100, 20, 40, 24, 240);
+        let mut b_data = vec![20u8; (width * height) as usize];
+        // 向右微移 6px：x=[106, 146), y=[20, 44)，IoU = 34 / 46 ≈ 0.739（介于 0.65 与 0.85 之间）
+        fill_rect(&mut b_data, (width, height), 106, 20, 40, 24, 240);
+
+        let a = GrayFrame::new(width, height, a_data);
+        let b = GrayFrame::new(width, height, b_data);
+        // 用单宽大框保证不会触发几何切段，也不会因水平分格 cell_threshold 触发强制切段。
+        let boxes = [TextBox::new(0.28, 0.25, 0.22, 0.50, 0.9)];
+
+        let loose_iou = DedupConfig {
+            mode: DedupMode::Iou,
+            iou_threshold: 0.65,
+            ..Default::default()
+        };
+        let mut stream_loose = DedupStream::new(loose_iou);
+        assert_eq!(
+            stream_loose
+                .push_with_text_boxes(a.clone(), 0, &boxes)
+                .verdict,
+            FrameVerdict::NewSegment
+        );
+        let verdict = stream_loose.push_with_text_boxes(b.clone(), 500, &boxes);
+        assert!(
+            (0.65..0.85).contains(&verdict.score),
+            "测试帧相似度应落在 [0.65, 0.85)，实际 {}",
+            verdict.score
+        );
+        assert_eq!(
+            verdict.verdict,
+            FrameVerdict::Duplicate,
+            "iou_threshold=0.65 不应被 0.85 静默覆盖"
+        );
+
+        let strict_iou = DedupConfig {
+            mode: DedupMode::Iou,
+            iou_threshold: 0.85,
+            ..Default::default()
+        };
+        let mut stream_strict = DedupStream::new(strict_iou);
+        assert_eq!(
+            stream_strict.push_with_text_boxes(a, 0, &boxes).verdict,
+            FrameVerdict::NewSegment
+        );
+        assert_eq!(
+            stream_strict.push_with_text_boxes(b, 500, &boxes).verdict,
+            FrameVerdict::NewSegment
+        );
+
+        // 2) Mad 模式下配置 mad_threshold = 0.05（similarity_threshold = 0.95 < 0.985）：
+        //    局部全像素偏移 +8 亮度（MAD = 8/255 ≈ 0.0314，相似度 ≈ 0.9686）应判 Duplicate。
+        let mut m1 = vec![40u8; (width * height) as usize];
+        fill_rect(&mut m1, (width, height), 100, 20, 40, 24, 200);
+        let mut m2 = vec![48u8; (width * height) as usize];
+        fill_rect(&mut m2, (width, height), 100, 20, 40, 24, 208);
+        let mf1 = GrayFrame::new(width, height, m1);
+        let mf2 = GrayFrame::new(width, height, m2);
+
+        let loose_mad = DedupConfig {
+            mode: DedupMode::Mad,
+            mad_threshold: 0.05,
+            ..Default::default()
+        };
+        let mut stream_mad = DedupStream::new(loose_mad);
+        assert_eq!(
+            stream_mad.push_with_text_boxes(mf1, 0, &boxes).verdict,
+            FrameVerdict::NewSegment
+        );
+        let mad_verdict = stream_mad.push_with_text_boxes(mf2, 500, &boxes);
+        assert!(
+            (0.95..0.985).contains(&mad_verdict.score),
+            "MAD 相似度应落在 [0.95, 0.985)，实际 {}",
+            mad_verdict.score
+        );
+        assert_eq!(
+            mad_verdict.verdict,
+            FrameVerdict::Duplicate,
+            "mad_threshold=0.05 不应被 0.985 静默覆盖"
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn gray_frame_new_panics_on_length_mismatch() {
+        let _ = GrayFrame::new(4, 4, vec![0u8; 15]);
     }
 }

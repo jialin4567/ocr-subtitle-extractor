@@ -23,6 +23,7 @@ import {
   computeActualUsage,
   formatActualUsage,
   formatMoney,
+  missingPriceHint,
   resolvePricing,
 } from "../../lib/cost";
 import { formatTokens } from "../../lib/format";
@@ -132,12 +133,15 @@ export function TaskRow({
     actualUsage && (actualUsage.batches > 0 || actualUsage.tokens > 0)
       ? formatActualUsage(actualUsage)
       : undefined;
-  const actualCost =
+  const actualCostResult =
     task.status !== "done" && spentTokens > 0
       ? calculateActualCost(prompt_tokens, completion_tokens, tokens, pricing)
       : undefined;
+  const actualCost = actualCostResult?.cost;
+  const actualCostHint = missingPriceHint(actualCostResult?.missingPriceSide);
   const estimatedCost =
     actualCost !== undefined ? formatMoney(actualCost, pricing.currency) : undefined;
+  const actualUsageHint = missingPriceHint(actualUsage?.missingPriceSide);
 
   const copySrt = async () => {
     try {
@@ -217,12 +221,15 @@ export function TaskRow({
           <span
             className={styles.cost}
             title={
-              task.status === "done"
-                ? "按当前单价与本次 Token 估算（未绑定历史计价快照）"
-                : "按当前单价与已消耗 Token 估算"
+              `${
+                task.status === "done"
+                  ? "按当前单价与本次 Token 估算（未绑定历史计价快照）"
+                  : "按当前单价与已消耗 Token 估算"
+              }${actualCostHint ? `（${actualCostHint}）` : ""}`
             }
           >
             约 {estimatedCost}
+            {actualCostHint ? `（${actualCostHint}）` : ""}
           </span>
         )}
         {resumed && <span className={styles.resumed}>已从第 {resumed_from} 批续接</span>}
@@ -234,7 +241,7 @@ export function TaskRow({
           data-testid="actual-usage"
           title={`${actualUsage?.frames ? `保留 ${actualUsage.frames} 帧 · ` : ""}${
             actualUsage?.model ? `模型 ${actualUsage.model} · ` : ""
-          }按当前单价与本次 Token 计算实际费用`}
+          }按当前单价与本次 Token 计算实际费用${actualUsageHint ? `（${actualUsageHint}）` : ""}`}
         >
           {actualUsageLabel}
         </p>

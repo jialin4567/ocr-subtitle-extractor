@@ -4,14 +4,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 
 use crate::dto::{
-    IpcError, LogPayload, PipelineReportDto, Settings, TaskDto, TaskProgress, TaskStatus,
+    IpcError, IpcResult, LogPayload, PipelineReportDto, Settings, TaskDto, TaskProgress, TaskStatus,
 };
 
 pub const LOG_CAPACITY: usize = 2000;
+pub const WAIT_INACTIVE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 便携模式标记文件（放在可执行文件同目录）。
 pub const PORTABLE_MARKER: &str = "portable";
@@ -282,14 +284,35 @@ impl AppState {
             .map(|(task_id, _)| task_id.clone())
     }
 
-    /// 等待指定任务从 `active` 中清除；调用方应已请求取消。
-    pub async fn wait_inactive(&self, task_id: &str) {
-        loop {
-            let notified = self.inactive.notified();
-            if self.active_task().as_deref() != Some(task_id) {
-                return;
+    /// 带超时等待指定任务从 `active` 中清除；返回 `true` 表示已退出，`false` 表示超时仍活跃。
+    pub async fn wait_inactive_timeout(&self, task_id: &str, timeout: Duration) -> bool {
+        let wait = async {
+            loop {
+                let notified = self.inactive.notified();
+                tokio::pin!(notified);
+                // 先注册 waiter 再读 active 状态，避免 clear_active 在两者之间触发导致丢唤醒。
+                notified.as_mut().enable();
+                if self.active_task().as_deref() != Some(task_id) {
+                    return;
+                }
+                notified.await;
             }
-            notified.await;
+        };
+        tokio::time::timeout(timeout, wait).await.is_ok()
+    }
+
+    /// 等待指定任务从 `active` 中清除（默认超时 15 秒）；调用方应已请求取消。
+    pub async fn wait_inactive(&self, task_id: &str) -> IpcResult<()> {
+        if self
+            .wait_inactive_timeout(task_id, WAIT_INACTIVE_TIMEOUT)
+            .await
+        {
+            Ok(())
+        } else {
+            Err(IpcError::new(
+                "timeout",
+                "等待后台任务退出超时（15 秒），已中止操作，请稍后重试",
+            ))
         }
     }
 
@@ -1082,5 +1105,29 @@ mod tests {
         assert!(st.try_resume_task("done").is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn wait_inactive_timeout_returns_false_when_stuck_and_true_after_clear() {
+        let st = Arc::new(state());
+        st.insert_task(task("t1"), Arc::new(AtomicBool::new(false)));
+        let (_, run_id) = st.claim_next_waiting().expect("应认领任务");
+        assert_eq!(st.active_task().as_deref(), Some("t1"));
+
+        // 后台任务卡死未清除 active：必须在超时后返回 false，不得永久挂起。
+        assert!(
+            !st.wait_inactive_timeout("t1", Duration::from_millis(40))
+                .await
+        );
+        assert_eq!(st.active_task().as_deref(), Some("t1"));
+
+        // 模拟后台任务在超时窗口内退出：wait_inactive_timeout 立即唤醒并返回 true。
+        let st2 = st.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert!(st2.clear_active_if("t1", run_id));
+        });
+        assert!(st.wait_inactive_timeout("t1", Duration::from_secs(2)).await);
+        assert!(st.active_task().is_none());
     }
 }

@@ -96,10 +96,26 @@ impl ApiConfig {
         cfg
     }
 
-    /// 规整 Base URL：去尾部 `/`，缺失 `/v1` 时补上（文档固定 `/v1/chat/completions`）。
+    /// 规整 Base URL：
+    /// - 去除首尾空白与末尾 `/`；
+    /// - 若以 `/chat/completions` 结尾，先去掉该尾段（调用方拼接 `/chat/completions` 后恰好还原完整地址）；
+    /// - 仅当路径部分为空（如纯主机 `https://api.openai.com`）时追加 `/v1`，已有路径/版本段时原样保留。
     pub fn normalized_base(&self) -> String {
         let mut base = self.base_url.trim().trim_end_matches('/').to_string();
-        if !base.is_empty() && !base.ends_with("/v1") {
+        if base.is_empty() {
+            return base;
+        }
+        let stripped_completions = if let Some(prefix) = base.strip_suffix("/chat/completions") {
+            base = prefix.trim_end_matches('/').to_string();
+            true
+        } else {
+            false
+        };
+        let has_path = match base.split_once("://") {
+            Some((_, rest)) => rest.split(['?', '#']).next().unwrap_or(rest).contains('/'),
+            None => base.split(['?', '#']).next().unwrap_or(&base).contains('/'),
+        };
+        if !stripped_completions && !has_path {
             base.push_str("/v1");
         }
         base
@@ -136,6 +152,12 @@ impl ApiConfig {
             return Err(OcrError::Config(format!(
                 "并发数应在 1~32，实际 {}",
                 self.concurrency
+            )));
+        }
+        if !(1..=3600).contains(&self.timeout_secs) {
+            return Err(OcrError::Config(format!(
+                "请求超时应在 1~3600 秒，实际 {}",
+                self.timeout_secs
             )));
         }
         Ok(())
@@ -348,11 +370,19 @@ impl RunConfig {
                 self.regions.len()
             )));
         }
+        let mut seen_slots = std::collections::HashSet::with_capacity(self.regions.len());
         for (index, region) in self.regions.iter().enumerate() {
             region.roi.validate()?;
-            if region.slot as usize > MAX_SUBTITLE_REGIONS {
+            if !(1..=MAX_SUBTITLE_REGIONS).contains(&(region.slot as usize)) {
                 return Err(OcrError::Config(format!(
                     "第 {} 个字幕区域 slot 应在 1~{MAX_SUBTITLE_REGIONS}，实际 {}",
+                    index + 1,
+                    region.slot
+                )));
+            }
+            if !seen_slots.insert(region.slot) {
+                return Err(OcrError::Config(format!(
+                    "第 {} 个字幕区域 slot={} 重复（每个字幕区域 slot 必须唯一）",
                     index + 1,
                     region.slot
                 )));
@@ -397,8 +427,8 @@ impl RunConfig {
                 self.api.concurrency
             )));
         }
-        if !self.dry_run && !self.resume_dir.is_some() {
-            // 真正执行时才要求 API 配置；dry-run / 计划展示不强制。
+        if !self.dry_run {
+            // 真正执行时（含续跑）必须校验 API 配置；dry-run / 计划展示不强制。
             self.api.validate()?;
         }
         Ok(())
@@ -703,5 +733,142 @@ mod tests {
         let restored: RunConfig = serde_json::from_value(value).unwrap();
         assert!(restored.primary_wrap.is_empty());
         assert!(restored.secondary_wrap.is_empty());
+    }
+
+    #[test]
+    fn normalized_base_preserves_non_v1_paths_and_strips_chat_completions() {
+        let cases = [
+            ("", "", "/chat/completions"),
+            (
+                "https://api.openai.com",
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                "https://api.openai.com/",
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                "http://127.0.0.1:8080",
+                "http://127.0.0.1:8080/v1",
+                "http://127.0.0.1:8080/v1/chat/completions",
+            ),
+            (
+                "https://api.openai.com/v1/",
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                "https://open.bigmodel.cn/api/paas/v4",
+                "https://open.bigmodel.cn/api/paas/v4",
+                "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+            ),
+            (
+                "https://ark.cn-beijing.volces.com/api/v3/",
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            ),
+            (
+                "https://api.openai.com/v1/chat/completions",
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                "https://open.bigmodel.cn/api/paas/v4/chat/completions/",
+                "https://open.bigmodel.cn/api/paas/v4",
+                "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+            ),
+            (
+                "https://custom.example.com/chat/completions",
+                "https://custom.example.com",
+                "https://custom.example.com/chat/completions",
+            ),
+        ];
+        for (raw, expected_base, expected_url) in cases {
+            let api = ApiConfig {
+                base_url: raw.into(),
+                ..Default::default()
+            };
+            assert_eq!(api.normalized_base(), expected_base, "raw={raw}");
+            assert_eq!(api.chat_completions_url(), expected_url, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn validate_checks_timeout_secs_bounds() {
+        let mut api = ApiConfig {
+            base_url: "https://example.com/v1".into(),
+            api_key: "k".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        for valid in [1, 5, 120, 3600] {
+            api.timeout_secs = valid;
+            assert!(api.validate().is_ok(), "timeout_secs={valid}");
+        }
+        for invalid in [0, 3601] {
+            api.timeout_secs = invalid;
+            assert!(api.validate().is_err(), "timeout_secs={invalid}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_zero_and_duplicate_region_slots() {
+        let dir = std::env::temp_dir();
+        let roi = Roi::new(0.1, 0.8, 0.8, 0.1);
+        let base_cfg = || RunConfig {
+            resume_dir: Some(dir.clone()),
+            api: ApiConfig {
+                base_url: "https://example.com/v1".into(),
+                api_key: "k".into(),
+                model: "m".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut zero_slot = base_cfg();
+        zero_slot.regions = vec![SubtitleRegionConfig::new(0, roi, SubtitleAlignment::An2)];
+        let err = zero_slot.validate().unwrap_err().to_string();
+        assert!(err.contains("slot"), "{err}");
+
+        let mut dup_slot = base_cfg();
+        dup_slot.regions = vec![
+            SubtitleRegionConfig::new(1, roi, SubtitleAlignment::An2),
+            SubtitleRegionConfig::new(1, roi, SubtitleAlignment::An8),
+        ];
+        let err = dup_slot.validate().unwrap_err().to_string();
+        assert!(err.contains("重复"), "{err}");
+
+        let mut valid_slots = base_cfg();
+        valid_slots.regions = vec![
+            SubtitleRegionConfig::new(1, roi, SubtitleAlignment::An2),
+            SubtitleRegionConfig::new(2, roi, SubtitleAlignment::An8),
+        ];
+        assert!(valid_slots.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_requires_api_when_resuming_unless_dry_run() {
+        let dir = std::env::temp_dir();
+        let mut cfg = RunConfig {
+            resume_dir: Some(dir),
+            ..Default::default()
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "续跑非 dry-run 时必须校验 API 配置"
+        );
+        cfg.dry_run = true;
+        assert!(
+            cfg.validate().is_ok(),
+            "dry-run 计划展示不应强制要求 API 配置"
+        );
     }
 }

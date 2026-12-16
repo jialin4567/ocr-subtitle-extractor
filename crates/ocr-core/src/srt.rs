@@ -1,3 +1,8 @@
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::error::{OcrError, Result};
 use crate::types::{
     Encoding, ExportMode, Segment, SubtitleAlignment, SubtitleWrap, OCR_FAILED_MARKER,
@@ -225,8 +230,19 @@ pub fn render_srt(segments: &[Segment], mode: ExportMode) -> String {
     render_srt_aligned(&entries, mode)
 }
 
-/// 渲染带位置标签的 SRT 文本；正文中的合法 `\n` 换行原样保留。
-pub fn render_srt_aligned(entries: &[AlignedSegment], mode: ExportMode) -> String {
+/// 统计实际会导出的 SRT 字幕段数（不依赖渲染文本中的 `" --> "` 匹配）。
+pub fn count_exported_segments(entries: &[AlignedSegment], mode: ExportMode) -> usize {
+    entries
+        .iter()
+        .filter(|entry| compose_body(&entry.segment, mode).is_some())
+        .count()
+}
+
+/// 渲染带位置标签的 SRT 文本并返回 `(SRT 文本, 实际导出段数)`；正文中的合法 `\n` 换行原样保留。
+pub fn render_srt_aligned_with_count(
+    entries: &[AlignedSegment],
+    mode: ExportMode,
+) -> (String, usize) {
     let mut out = String::new();
     let mut index = 0usize;
     for entry in entries {
@@ -234,7 +250,8 @@ pub fn render_srt_aligned(entries: &[AlignedSegment], mode: ExportMode) -> Strin
             continue;
         };
         index += 1;
-        let body = collapse_blank_lines(&body.replace("\r\n", "\n"));
+        let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+        let body = collapse_blank_lines(&normalized);
         out.push_str(&format!(
             "{index}\n{} --> {}\n{}\n\n",
             format_timestamp(entry.segment.start_ms),
@@ -242,7 +259,12 @@ pub fn render_srt_aligned(entries: &[AlignedSegment], mode: ExportMode) -> Strin
             apply_alignment(&body, entry.alignment)
         ));
     }
-    out
+    (out, index)
+}
+
+/// 渲染带位置标签的 SRT 文本；正文中的合法 `\n` 换行原样保留。
+pub fn render_srt_aligned(entries: &[AlignedSegment], mode: ExportMode) -> String {
+    render_srt_aligned_with_count(entries, mode).0
 }
 
 /// 移除正文内的空行，避免提前终止 SRT 块（块间空行仍由渲染统一添加）。
@@ -274,6 +296,24 @@ pub fn write_srt(
     write_srt_aligned(path, &entries, mode, encoding)
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 基于完整原文件名生成同目录唯一临时路径（`<orig_name>.tmp.<pid>.<seq>`），避免不同扩展名碰撞。
+fn temp_path_for(path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut tmp_name = path
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| OsString::from("output.srt"));
+    tmp_name.push(format!(".tmp.{pid}.{seq}"));
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
 /// 写入带位置标签的 SRT 文件（原子替换）。
 pub fn write_srt_aligned(
     path: &std::path::Path,
@@ -291,9 +331,24 @@ pub fn write_srt_aligned(
     }
     let text = render_srt_aligned(entries, mode);
     let bytes = encode_text(&text, encoding);
-    let tmp = path.with_extension("srt.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+    let tmp = temp_path_for(path);
+    let write_res: std::io::Result<()> = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -778,5 +833,61 @@ mod tests {
         assert_eq!((segs[3].start_ms, segs[3].end_ms), (5210, 6000));
         assert_eq!((segs[4].start_ms, segs[4].end_ms), (6000, 6500));
         assert_eq!((segs[5].start_ms, segs[5].end_ms), (6500, 7000));
+    }
+
+    #[test]
+    fn lone_cr_is_normalized_to_lf_and_blank_lines_collapsed() {
+        let segs = vec![Segment {
+            start_ms: 0,
+            end_ms: 1000,
+            zh: "第一行\r\r\n第二行\r第三行".into(),
+            en: String::new(),
+        }];
+        let text = render_srt(&segs, ExportMode::Zh);
+        assert!(
+            text.contains("1\n00:00:00,000 --> 00:00:01,000\n第一行\n第二行\n第三行\n\n"),
+            "{text:?}"
+        );
+        assert!(!text.contains('\r'), "{text:?}");
+    }
+
+    #[test]
+    fn temp_path_uses_full_filename_and_unique_sequence() {
+        let dir = std::path::Path::new("/tmp/srt-test-dir");
+        let a_txt = dir.join("a.txt");
+        let a_srt = dir.join("a.srt");
+        let tmp1 = temp_path_for(&a_txt);
+        let tmp2 = temp_path_for(&a_srt);
+        let tmp3 = temp_path_for(&a_srt);
+        assert_ne!(tmp1, tmp2);
+        assert_ne!(tmp2, tmp3);
+        let n1 = tmp1.file_name().unwrap().to_string_lossy();
+        let n2 = tmp2.file_name().unwrap().to_string_lossy();
+        assert!(n1.starts_with("a.txt.tmp."), "{n1}");
+        assert!(n2.starts_with("a.srt.tmp."), "{n2}");
+    }
+
+    #[test]
+    fn write_srt_aligned_writes_distinct_extensions_without_temp_residue() {
+        let dir = std::env::temp_dir().join(format!("ocr-srt-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entries = vec![AlignedSegment::from(Segment {
+            start_ms: 0,
+            end_ms: 500,
+            zh: "文本 --> 箭头".into(),
+            en: String::new(),
+        })];
+        let p1 = dir.join("a.txt");
+        let p2 = dir.join("a.srt");
+        write_srt_aligned(&p1, &entries, ExportMode::Zh, Encoding::Utf8).unwrap();
+        write_srt_aligned(&p2, &entries, ExportMode::Zh, Encoding::Utf8).unwrap();
+        assert_eq!(count_exported_segments(&entries, ExportMode::Zh), 1);
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.len(), 2, "不应残留临时文件：{files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

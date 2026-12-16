@@ -17,7 +17,10 @@ use std::time::Instant;
 use crate::dedup::GrayFrame;
 use crate::error::{OcrError, Result};
 use crate::ffmpeg::{self, FfmpegTools};
-use crate::types::{Roi, SubtitleAlignment, MAX_SUBTITLE_REGIONS};
+use crate::lang_classifier::{
+    aggregate_band_script, LineScript, TextLineClassifier, TractLineClassifier,
+};
+use crate::types::{OcrMode, Roi, SubtitleAlignment, MAX_SUBTITLE_REGIONS};
 
 // ---------------------------------------------------------------------------
 // Spike 0 实测默认参数
@@ -162,6 +165,8 @@ pub struct AutoRoiOptions {
     pub max_samples: usize,
     /// 避开片头片尾的比例，默认 0.02。
     pub trim_edge_ratio: f32,
+    /// 目标识别模式（用于按单行语种过滤候选带），默认 `OcrMode::Auto`。
+    pub mode: OcrMode,
 }
 
 impl Default for AutoRoiOptions {
@@ -171,6 +176,7 @@ impl Default for AutoRoiOptions {
             initial_samples: 24,
             max_samples: 36,
             trim_edge_ratio: 0.02,
+            mode: OcrMode::Auto,
         }
     }
 }
@@ -908,6 +914,22 @@ fn bands_should_merge(a: &DetectedBand, b: &DetectedBand) -> bool {
     overlap_ratio >= 0.35 || both_left_aligned || both_centered
 }
 
+/// 合并两个候选带的语种标签：相同则保留，单侧为 `None` 取另一侧，两侧冲突（中+外混合）则置 `None`。
+fn merge_detected_language(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(la), Some(lb)) => {
+            if la == lb {
+                Some(la)
+            } else {
+                None
+            }
+        }
+        (Some(la), None) => Some(la),
+        (None, Some(lb)) => Some(lb),
+        (None, None) => None,
+    }
+}
+
 /// 合并竖直紧贴的同区域相邻字幕带（如底部双语两行、左上角多行注释）。
 ///
 /// 遍历所有已合并候选而非仅比对最后一个，并反复扫描至不再发生合并，
@@ -944,9 +966,10 @@ pub fn merge_adjacent_bands(mut bands: Vec<DetectedBand>) -> Vec<DetectedBand> {
                 target.sample_count = target.sample_count.max(band.sample_count);
                 target.score = target.score.max(band.score);
                 target.alignment_hint = alignment_for_center(y1 + h * 0.5);
-                if target.detected_language.is_none() {
-                    target.detected_language = band.detected_language;
-                }
+                target.detected_language = merge_detected_language(
+                    target.detected_language.take(),
+                    band.detected_language,
+                );
                 changed = true;
             }
             i += 1;
@@ -1031,9 +1054,10 @@ fn merge_single_frame_bands(mut bands: Vec<DetectedBand>) -> Vec<DetectedBand> {
                 target.sample_count = target.sample_count.max(band.sample_count);
                 target.score = target.score.max(band.score);
                 target.alignment_hint = alignment_for_center(y1 + h * 0.5);
-                if target.detected_language.is_none() {
-                    target.detected_language = band.detected_language;
-                }
+                target.detected_language = merge_detected_language(
+                    target.detected_language.take(),
+                    band.detected_language,
+                );
                 changed = true;
             }
             i += 1;
@@ -1049,9 +1073,66 @@ fn merge_single_frame_bands(mut bands: Vec<DetectedBand>) -> Vec<DetectedBand> {
 ///
 /// 供后端「框选当前帧」直接复用，并优先返回底部主字幕带。
 pub fn detect_single_frame_bands(boxes: &[TextBox]) -> Vec<DetectedBand> {
+    detect_single_frame_bands_impl(boxes, None)
+}
+
+struct SingleFrameClassifyCtx<'a> {
+    rgb: &'a [u8],
+    width: u32,
+    height: u32,
+    mode: OcrMode,
+    classifier: &'a dyn TextLineClassifier,
+}
+
+/// 单帧文本框按识别模式过滤后生成候选带：
+/// 在同行合并/去噪（`filtered_single_frame_boxes`）之后、跨行合并（`merge_single_frame_bands`）之前
+/// 调用行级语种分类器按 `mode` 过滤单行并填充 `detected_language`。
+pub fn detect_single_frame_bands_with_mode(
+    boxes: &[TextBox],
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    mode: OcrMode,
+    classifier: &dyn TextLineClassifier,
+) -> Vec<DetectedBand> {
+    detect_single_frame_bands_impl(
+        boxes,
+        Some(SingleFrameClassifyCtx {
+            rgb,
+            width,
+            height,
+            mode,
+            classifier,
+        }),
+    )
+}
+
+fn detect_single_frame_bands_impl(
+    boxes: &[TextBox],
+    classify_ctx: Option<SingleFrameClassifyCtx<'_>>,
+) -> Vec<DetectedBand> {
     let merged = filtered_single_frame_boxes(boxes);
     let mut bands = Vec::new();
     for b in merged {
+        let (detected_language, keep) = if let Some(ctx) = classify_ctx.as_ref() {
+            match ctx
+                .classifier
+                .classify_line(ctx.rgb, ctx.width, ctx.height, &b)
+            {
+                Ok(res) => (
+                    res.script.as_detected_language().map(str::to_string),
+                    res.script.matches_mode(ctx.mode),
+                ),
+                // 单个 crop 分类异常时保守保留，避免误杀有效字幕。
+                Err(_) => (None, true),
+            }
+        } else {
+            (None, true)
+        };
+        if !keep {
+            continue;
+        }
+
         let vertical_pad = b.h * 0.20;
         let top = (b.y - vertical_pad).max(0.0);
         let bottom = (b.bottom() + vertical_pad).min(1.0);
@@ -1065,7 +1146,7 @@ pub fn detect_single_frame_bands(boxes: &[TextBox]) -> Vec<DetectedBand> {
             roi: Roi::new(band_x, top, band_w, band_h),
             score: b.confidence.clamp(0.0, 1.0),
             alignment_hint: alignment_for_center(b.cy()),
-            detected_language: None,
+            detected_language,
             sample_count: 1,
         });
     }
@@ -1103,11 +1184,100 @@ fn select_bands(mut bands: Vec<DetectedBand>, max_regions: usize) -> Vec<Detecte
     bands
 }
 
+const CLUSTER_CLASSIFY_MAX_K: usize = 5;
+
+fn box_classify_priority(b: &TextBox) -> f32 {
+    b.confidence.clamp(0.0, 1.0) * (0.35 + 0.65 * b.w.clamp(0.0, 1.0))
+}
+
+/// 从单行候选簇中挑选至多 `K = 5` 个代表框（优先不同采样帧、高置信度、较宽的同行合并后框）。
+fn select_representative_boxes<'a>(
+    cluster: &'a Cluster,
+    frames: &[AutoRoiFrame],
+    max_k: usize,
+) -> Vec<&'a BoxRef> {
+    if max_k == 0 || cluster.refs.is_empty() || frames.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<&BoxRef> = cluster
+        .refs
+        .iter()
+        .filter(|r| r.frame < frames.len())
+        .collect();
+    ranked.sort_by(|a, b| {
+        box_classify_priority(&b.b)
+            .total_cmp(&box_classify_priority(&a.b))
+            .then_with(|| b.b.confidence.total_cmp(&a.b.confidence))
+            .then_with(|| b.b.w.total_cmp(&a.b.w))
+    });
+
+    let mut selected = Vec::with_capacity(max_k.min(ranked.len()));
+    let mut used = vec![false; ranked.len()];
+    let mut seen_frames = HashSet::new();
+
+    for (idx, item) in ranked.iter().enumerate() {
+        if seen_frames.insert(item.frame) {
+            selected.push(*item);
+            used[idx] = true;
+            if selected.len() >= max_k {
+                return selected;
+            }
+        }
+    }
+
+    for (idx, item) in ranked.iter().enumerate() {
+        if !used[idx] {
+            selected.push(*item);
+            if selected.len() >= max_k {
+                break;
+            }
+        }
+    }
+    selected
+}
+
+/// 对单个未合并字幕带抽样至多 `K = 5` 帧进行行级语种分类与投票聚合。
+/// 若所有样本均分类失败则返回 `None`（调用方保守保留该 band）。
+fn classify_cluster_band(
+    cluster: &Cluster,
+    frames: &[AutoRoiFrame],
+    classifier: &dyn TextLineClassifier,
+) -> Option<LineScript> {
+    let reps = select_representative_boxes(cluster, frames, CLUSTER_CLASSIFY_MAX_K);
+    if reps.is_empty() {
+        return None;
+    }
+    let mut results = Vec::with_capacity(reps.len());
+    for rep in reps {
+        let frame = &frames[rep.frame];
+        if let Ok(res) = classifier.classify_line(&frame.rgb, frame.width, frame.height, &rep.b) {
+            results.push(res);
+        }
+    }
+    if results.is_empty() {
+        return None;
+    }
+    let (script, _conf) = aggregate_band_script(&results);
+    Some(script)
+}
+
 /// 望言同款时空聚类：多帧文本框 → 稳定字幕带 + 可直接叠加展示的样本框。
 pub fn cluster_text_boxes(
     samples: &[(u64, Vec<TextBox>)],
     opts: &AutoRoiOptions,
     padding_bias: f32,
+) -> (Vec<DetectedBand>, Vec<AutoRoiSample>) {
+    cluster_text_boxes_with_classifier(samples, None, opts, padding_bias, None)
+}
+
+/// 带行级语种分类器的时空聚类：
+/// 在 `cluster_to_band` 生成单行候选 band 之后、`merge_adjacent_bands` 之前执行语种投票与模式过滤。
+pub fn cluster_text_boxes_with_classifier(
+    samples: &[(u64, Vec<TextBox>)],
+    frames: Option<&[AutoRoiFrame]>,
+    opts: &AutoRoiOptions,
+    padding_bias: f32,
+    classifier: Option<&dyn TextLineClassifier>,
 ) -> (Vec<DetectedBand>, Vec<AutoRoiSample>) {
     let total_frames = samples.len();
     if total_frames == 0 {
@@ -1140,10 +1310,21 @@ pub fn cluster_text_boxes(
     let mut all_heights: Vec<f32> = nodes.iter().map(|n| n.b.h).collect();
     let global_median_h = median_f32(&mut all_heights).max(0.005);
     let clusters = build_clusters(&nodes, global_median_h);
-    let candidates: Vec<DetectedBand> = clusters
-        .iter()
-        .filter_map(|c| cluster_to_band(c, total_frames, padding_bias))
-        .collect();
+    let mut candidates: Vec<DetectedBand> = Vec::with_capacity(clusters.len());
+    for cluster in &clusters {
+        let Some(mut band) = cluster_to_band(cluster, total_frames, padding_bias) else {
+            continue;
+        };
+        if let (Some(clf), Some(frames)) = (classifier, frames) {
+            if let Some(script) = classify_cluster_band(cluster, frames, clf) {
+                band.detected_language = script.as_detected_language().map(str::to_string);
+                if !script.matches_mode(opts.mode) {
+                    continue;
+                }
+            }
+        }
+        candidates.push(band);
+    }
     let candidates = merge_adjacent_bands(candidates);
     let bands = select_bands(candidates, opts.region_limit());
 
@@ -1236,7 +1417,7 @@ fn frame_has_text(boxes: &[TextBox]) -> bool {
 
 fn detect_one(
     detector: &dyn TextDetector,
-    frame: AutoRoiFrame,
+    frame: &AutoRoiFrame,
 ) -> Result<(Vec<TextBox>, GrayFrame)> {
     let boxes = detector.detect(&frame.rgb, frame.width, frame.height)?;
     let gray = GrayFrame::from_rgb24(&frame.rgb, frame.width, frame.height)?;
@@ -1256,6 +1437,31 @@ pub fn run_auto_roi_with_detector<F, P>(
     duration_ms: u64,
     opts: &AutoRoiOptions,
     detector: &dyn TextDetector,
+    extract_frame: F,
+    progress: P,
+    cancel: &AtomicBool,
+) -> Result<AutoRoiResult>
+where
+    F: FnMut(u64) -> Result<AutoRoiFrame>,
+    P: FnMut(u32, u32),
+{
+    run_auto_roi_with_detector_and_classifier(
+        duration_ms,
+        opts,
+        detector,
+        None,
+        extract_frame,
+        progress,
+        cancel,
+    )
+}
+
+/// 可注入行级语种分类器的端到端自动框选入口。
+pub fn run_auto_roi_with_detector_and_classifier<F, P>(
+    duration_ms: u64,
+    opts: &AutoRoiOptions,
+    detector: &dyn TextDetector,
+    classifier: Option<&dyn TextLineClassifier>,
     mut extract_frame: F,
     mut progress: P,
     cancel: &AtomicBool,
@@ -1272,6 +1478,7 @@ where
     );
     let max_samples = opts.max_samples.max(initial.len()).max(1);
     let mut samples: Vec<(u64, Vec<TextBox>)> = Vec::new();
+    let mut frames: Vec<AutoRoiFrame> = Vec::new();
     let mut gray_frames: Vec<GrayFrame> = Vec::new();
     let mut valid_frames = 0usize;
 
@@ -1280,17 +1487,19 @@ where
             return Err(OcrError::Cancelled);
         }
         let frame = extract_frame(time)?;
-        let (boxes, gray) = detect_one(detector, frame)?;
+        let (boxes, gray) = detect_one(detector, &frame)?;
         if frame_has_text(&boxes) {
             valid_frames += 1;
         }
         gray_frames.push(gray);
+        frames.push(frame);
         samples.push((time, boxes));
         progress(samples.len() as u32, max_samples as u32);
     }
 
     let padding = detector.padding_bias();
-    let (mut bands, _) = cluster_text_boxes(&samples, opts, padding);
+    let (mut bands, _) =
+        cluster_text_boxes_with_classifier(&samples, Some(&frames), opts, padding, classifier);
     let converged = !bands.is_empty() && bands.first().map(|b| b.score >= 0.45).unwrap_or(false);
     let needs_refinement = valid_frames < EARLY_STOP_VALID_FRAMES || !converged;
     if needs_refinement && samples.len() < max_samples {
@@ -1304,19 +1513,32 @@ where
                 continue;
             }
             let frame = extract_frame(time)?;
-            let (boxes, gray) = detect_one(detector, frame)?;
+            let (boxes, gray) = detect_one(detector, &frame)?;
             if frame_has_text(&boxes) {
                 valid_frames += 1;
             }
             gray_frames.push(gray);
+            frames.push(frame);
             samples.push((time, boxes));
             progress(samples.len() as u32, max_samples as u32);
             if valid_frames >= EARLY_STOP_VALID_FRAMES {
                 break;
             }
         }
-        samples.sort_by_key(|(time, _)| *time);
-        let (refined, _) = cluster_text_boxes(&samples, opts, padding);
+        let mut combined: Vec<_> = samples
+            .drain(..)
+            .zip(frames.drain(..))
+            .zip(gray_frames.drain(..))
+            .map(|((s, f), g)| (s, f, g))
+            .collect();
+        combined.sort_by_key(|((time, _), _, _)| *time);
+        for (s, f, g) in combined {
+            samples.push(s);
+            frames.push(f);
+            gray_frames.push(g);
+        }
+        let (refined, _) =
+            cluster_text_boxes_with_classifier(&samples, Some(&frames), opts, padding, classifier);
         bands = refined;
     }
 
@@ -1367,8 +1589,8 @@ where
     })
 }
 
-/// 视频级高层入口：探测视频元数据，按 [`run_auto_roi_with_detector`] 的两阶段
-/// 时间点逐帧抽取整帧 `rgb24` 并送入检测器，完成聚类与静态水印过滤。
+/// 视频级高层入口：探测视频元数据，按 [`run_auto_roi_with_detector_and_classifier`] 的两阶段
+/// 时间点逐帧抽取整帧 `rgb24` 并送入检测器，默认接入 [`TractLineClassifier::global`] 完成单行语种过滤、聚类与静态水印过滤。
 ///
 /// 抽帧复用 [`ffmpeg::extract_frame_rgb24`]；`progress` 回调语义同
 /// [`run_auto_roi_with_detector`]，`cancel` 可在任意抽样帧间协作式取消。
@@ -1391,10 +1613,14 @@ where
         )));
     }
     let (width, height) = (meta.width, meta.height);
-    run_auto_roi_with_detector(
+    let classifier = TractLineClassifier::global()
+        .ok()
+        .map(|c| c as &dyn TextLineClassifier);
+    run_auto_roi_with_detector_and_classifier(
         meta.duration_ms,
         opts,
         detector,
+        classifier,
         |time_ms| {
             let rgb = ffmpeg::extract_frame_rgb24(tools, input, time_ms, width, height)?;
             Ok(AutoRoiFrame {
@@ -2335,5 +2561,421 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------------
+    // 语种分类过滤（全片 + 单帧 Mock + 真实剧集帧）
+    // -----------------------------------------------------------------------
+
+    type MockClassifierFn = Box<dyn Fn(&TextBox) -> Result<LineScript> + Send + Sync>;
+
+    struct MockLineClassifier {
+        handler: MockClassifierFn,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl MockLineClassifier {
+        fn new(handler: impl Fn(&TextBox) -> Result<LineScript> + Send + Sync + 'static) -> Self {
+            Self {
+                handler: Box::new(handler),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl TextLineClassifier for MockLineClassifier {
+        fn classify_line(
+            &self,
+            _rgb: &[u8],
+            _width: u32,
+            _height: u32,
+            box_norm: &TextBox,
+        ) -> Result<crate::lang_classifier::LineScriptResult> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let script = (self.handler)(box_norm)?;
+            Ok(crate::lang_classifier::LineScriptResult {
+                script,
+                confidence: 0.94,
+                decoded_text: String::new(),
+                zh_count: usize::from(script == LineScript::Zh) * 4,
+                zh_mean_conf: if script == LineScript::Zh { 0.94 } else { 0.0 },
+                en_count: usize::from(script == LineScript::En) * 4,
+                en_mean_conf: if script == LineScript::En { 0.94 } else { 0.0 },
+                digit_punct_count: 0,
+            })
+        }
+    }
+
+    fn bilingual_layout_boxes() -> Vec<TextBox> {
+        vec![
+            // 顶部韩文标题
+            TextBox::new(0.28, 0.06, 0.44, 0.05, 0.91),
+            // 底部中韩双语：上行中文 y=0.85..0.90，下行韩文 y=0.91..0.95
+            TextBox::new(0.22, 0.85, 0.56, 0.05, 0.95),
+            TextBox::new(0.24, 0.91, 0.52, 0.04, 0.93),
+        ]
+    }
+
+    fn classify_bilingual_layout(b: &TextBox) -> Result<LineScript> {
+        let cy = b.y + b.h * 0.5;
+        if cy < 0.20 {
+            Ok(LineScript::Foreign)
+        } else if cy < 0.905 {
+            Ok(LineScript::Zh)
+        } else {
+            Ok(LineScript::Foreign)
+        }
+    }
+
+    #[test]
+    fn merge_detected_language_keeps_same_takes_some_clears_mixed() {
+        let make = |y: f32, lang: Option<&str>| DetectedBand {
+            roi: Roi::new(0.20, y, 0.60, 0.05),
+            score: 0.90,
+            alignment_hint: SubtitleAlignment::An2,
+            detected_language: lang.map(str::to_string),
+            sample_count: 4,
+        };
+
+        let same = merge_adjacent_bands(vec![make(0.84, Some("zh")), make(0.90, Some("zh"))]);
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].detected_language.as_deref(), Some("zh"));
+
+        let one_none = merge_adjacent_bands(vec![make(0.84, None), make(0.90, Some("foreign"))]);
+        assert_eq!(one_none.len(), 1);
+        assert_eq!(one_none[0].detected_language.as_deref(), Some("foreign"));
+
+        let mixed = merge_adjacent_bands(vec![make(0.84, Some("zh")), make(0.90, Some("foreign"))]);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].detected_language, None);
+    }
+
+    #[test]
+    fn full_video_mode_filters_single_line_bands_before_merge() {
+        let detector = MockDetector::new(|_| bilingual_layout_boxes());
+        let classifier = MockLineClassifier::new(classify_bilingual_layout);
+        let cancel = AtomicBool::new(false);
+
+        let run_for_mode = |mode: OcrMode| {
+            let opts = AutoRoiOptions {
+                initial_samples: 10,
+                max_samples: 10,
+                mode,
+                ..Default::default()
+            };
+            run_auto_roi_with_detector_and_classifier(
+                20_000,
+                &opts,
+                &detector,
+                Some(&classifier),
+                |time| {
+                    let mut frame = dummy_frame(time);
+                    frame.rgb.fill(((time / 100) % 251) as u8);
+                    Ok(frame)
+                },
+                |_, _| {},
+                &cancel,
+            )
+            .unwrap()
+        };
+
+        // Auto & Bilingual：顶部韩文标题 + 底部双语合并整框（混合语种置 None）
+        for mode in [OcrMode::Auto, OcrMode::Bilingual] {
+            let res = run_for_mode(mode);
+            assert_eq!(
+                res.bands.len(),
+                2,
+                "{mode:?} 应保留顶+底两带：{:?}",
+                res.bands
+            );
+            let bottom = &res.bands[0];
+            assert!(
+                bottom.roi.y <= 0.85 && bottom.roi.y + bottom.roi.h >= 0.94,
+                "{mode:?} 底部双语应合并为完整框：{bottom:?}"
+            );
+            assert_eq!(
+                bottom.detected_language, None,
+                "{mode:?} 中+外混合合并框 detected_language 应为 None"
+            );
+            assert_eq!(
+                res.bands[1].detected_language.as_deref(),
+                Some("foreign"),
+                "{mode:?} 顶部韩文应标注 foreign"
+            );
+        }
+
+        // Zh：仅保留底部中文行（下沿不覆盖韩文 y=0.91..0.95），顶部韩文被过滤
+        let zh_res = run_for_mode(OcrMode::Zh);
+        assert_eq!(zh_res.bands.len(), 1, "Zh 仅保留中文带：{:?}", zh_res.bands);
+        let zh_band = &zh_res.bands[0];
+        assert_eq!(zh_band.detected_language.as_deref(), Some("zh"));
+        assert!(
+            zh_band.roi.y + zh_band.roi.h < 0.925,
+            "Zh 模式框底不应延伸覆盖韩文行：{:?}",
+            zh_band.roi
+        );
+        for sample in &zh_res.samples {
+            for b in &sample.boxes {
+                if let Some(idx) = b.band_index {
+                    assert!(idx < zh_res.bands.len());
+                }
+            }
+        }
+
+        // En：仅保留顶部韩文 + 底部韩文，中文行被过滤
+        let en_res = run_for_mode(OcrMode::En);
+        assert_eq!(
+            en_res.bands.len(),
+            2,
+            "En 应保留顶+底两条韩文带：{:?}",
+            en_res.bands
+        );
+        assert!(
+            en_res.bands[0].roi.y > 0.89,
+            "底部应仅剩韩文行：{:?}",
+            en_res.bands[0]
+        );
+        assert!(
+            en_res.bands[1].roi.y < 0.20,
+            "顶部应为韩文行：{:?}",
+            en_res.bands[1]
+        );
+        assert!(en_res
+            .bands
+            .iter()
+            .all(|b| b.detected_language.as_deref() == Some("foreign")));
+    }
+
+    #[test]
+    fn full_video_classifier_caps_k_and_falls_back_on_crop_errors() {
+        // 12 帧仅 1 条中文带：每带至多抽 K=5 帧（不同帧优先），且部分/全部报错不崩不误杀。
+        let samples: Vec<(u64, Vec<TextBox>)> = (0..12u64)
+            .map(|i| (i * 1000, vec![TextBox::new(0.20, 0.85, 0.60, 0.05, 0.92)]))
+            .collect();
+        let frames: Vec<AutoRoiFrame> = (0..12u64).map(|i| dummy_frame(i * 1000)).collect();
+        let opts = AutoRoiOptions {
+            mode: OcrMode::Zh,
+            ..Default::default()
+        };
+
+        let partial_fail_calls = Arc::new(AtomicUsize::new(0));
+        let partial_counter = partial_fail_calls.clone();
+        let partial_clf = MockLineClassifier::new(move |_| {
+            let n = partial_counter.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                Err(OcrError::Parse("mock crop fail".into()))
+            } else {
+                Ok(LineScript::Zh)
+            }
+        });
+        let (bands, _) = cluster_text_boxes_with_classifier(
+            &samples,
+            Some(&frames),
+            &opts,
+            0.0,
+            Some(&partial_clf),
+        );
+        assert_eq!(partial_fail_calls.load(Ordering::Relaxed), 5);
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].detected_language.as_deref(), Some("zh"));
+
+        let all_fail_clf = MockLineClassifier::new(|_| Err(OcrError::Parse("all fail".into())));
+        let (fallback_bands, _) = cluster_text_boxes_with_classifier(
+            &samples,
+            Some(&frames),
+            &opts,
+            0.0,
+            Some(&all_fail_clf),
+        );
+        assert_eq!(fallback_bands.len(), 1, "全部 crop 分类失败应保守保留");
+        assert_eq!(fallback_bands[0].detected_language, None);
+    }
+
+    #[test]
+    fn single_frame_mode_filters_before_merge_with_mock_classifier() {
+        let boxes = bilingual_layout_boxes();
+        let rgb = vec![0u8; 64 * 36 * 3];
+        let clf = MockLineClassifier::new(classify_bilingual_layout);
+
+        for mode in [OcrMode::Auto, OcrMode::Bilingual] {
+            let bands = detect_single_frame_bands_with_mode(&boxes, &rgb, 64, 36, mode, &clf);
+            assert_eq!(bands.len(), 2, "{mode:?} 应合并为底双语+顶标题：{bands:?}");
+            assert!(
+                bands[0].roi.y <= 0.85 && bands[0].roi.y + bands[0].roi.h >= 0.94,
+                "{mode:?} 底部应合并两行：{:?}",
+                bands[0].roi
+            );
+            assert_eq!(bands[0].detected_language, None);
+            assert_eq!(bands[1].detected_language.as_deref(), Some("foreign"));
+        }
+
+        let zh_bands = detect_single_frame_bands_with_mode(&boxes, &rgb, 64, 36, OcrMode::Zh, &clf);
+        assert_eq!(zh_bands.len(), 1, "Zh 仅保留中文行：{zh_bands:?}");
+        assert_eq!(zh_bands[0].detected_language.as_deref(), Some("zh"));
+        assert!(
+            zh_bands[0].roi.y + zh_bands[0].roi.h <= 0.915,
+            "Zh 框底不应覆盖韩文行：{:?}",
+            zh_bands[0].roi
+        );
+
+        let en_bands = detect_single_frame_bands_with_mode(&boxes, &rgb, 64, 36, OcrMode::En, &clf);
+        assert_eq!(en_bands.len(), 2, "En 仅保留韩文两行：{en_bands:?}");
+        assert!(
+            en_bands[0].roi.y > 0.89,
+            "底部应为韩文行：{:?}",
+            en_bands[0]
+        );
+        assert!(
+            en_bands[1].roi.y < 0.20,
+            "顶部应为韩文行：{:?}",
+            en_bands[1]
+        );
+        assert!(en_bands
+            .iter()
+            .all(|b| b.detected_language.as_deref() == Some("foreign")));
+    }
+
+    #[test]
+    fn real_samples_single_frame_mode_filtering() {
+        let samples_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/spikes/2026-12-14-auto-roi-spike0/samples");
+        if !samples_dir.exists() {
+            eprintln!("跳过真实样本单帧测试：目录不存在 {}", samples_dir.display());
+            return;
+        }
+
+        let detector = crate::text_detector::TractTextDetector::global();
+        let classifier = TractLineClassifier::global().expect("语种分类器应成功加载");
+
+        // 1. video3_ko2.png
+        let v3_img = image::open(samples_dir.join("video3_ko2.png"))
+            .expect("video3_ko2.png 解码")
+            .to_rgb8();
+        let (v3_w, v3_h) = (v3_img.width(), v3_img.height());
+        let v3_boxes = detector
+            .detect_high_res(v3_img.as_raw(), v3_w, v3_h)
+            .expect("video3_ko2 检测");
+
+        let v3_zh = detect_single_frame_bands_with_mode(
+            &v3_boxes,
+            v3_img.as_raw(),
+            v3_w,
+            v3_h,
+            OcrMode::Zh,
+            classifier,
+        );
+        eprintln!("=== video3_ko2 Zh bands={} ===", v3_zh.len());
+        for (i, b) in v3_zh.iter().enumerate() {
+            eprintln!(
+                "  [{i}] roi=({:.4},{:.4},{:.4},{:.4}) bottom={:.4} lang={:?}",
+                b.roi.x,
+                b.roi.y,
+                b.roi.w,
+                b.roi.h,
+                b.roi.y + b.roi.h,
+                b.detected_language
+            );
+        }
+        assert_eq!(
+            v3_zh.len(),
+            2,
+            "video3_ko2 Zh 应仅剩顶部与底部中文：{v3_zh:?}"
+        );
+        assert!(v3_zh
+            .iter()
+            .all(|b| b.detected_language.as_deref() == Some("zh")));
+        let v3_zh_bot = &v3_zh[0];
+        let v3_zh_top = &v3_zh[1];
+        assert!(v3_zh_bot.roi.y > 0.80, "底部中文框位置异常：{v3_zh_bot:?}");
+        assert!(
+            v3_zh_bot.roi.y + v3_zh_bot.roi.h < 0.96,
+            "底部中文框下沿不应包入韩文行：{v3_zh_bot:?}"
+        );
+        assert!(v3_zh_top.roi.y < 0.10, "顶部中文框位置异常：{v3_zh_top:?}");
+
+        let v3_en = detect_single_frame_bands_with_mode(
+            &v3_boxes,
+            v3_img.as_raw(),
+            v3_w,
+            v3_h,
+            OcrMode::En,
+            classifier,
+        );
+        eprintln!("=== video3_ko2 En bands={} ===", v3_en.len());
+        for (i, b) in v3_en.iter().enumerate() {
+            eprintln!(
+                "  [{i}] roi=({:.4},{:.4},{:.4},{:.4}) bottom={:.4} lang={:?}",
+                b.roi.x,
+                b.roi.y,
+                b.roi.w,
+                b.roi.h,
+                b.roi.y + b.roi.h,
+                b.detected_language
+            );
+        }
+        assert!(!v3_en.is_empty(), "video3_ko2 En 应保留韩文区域");
+        assert!(
+            v3_en
+                .iter()
+                .all(|b| b.detected_language.as_deref() == Some("foreign")),
+            "video3_ko2 En 应全为韩文/外文：{v3_en:?}"
+        );
+        assert!(
+            v3_en.iter().all(|b| b.roi.y > 0.15),
+            "video3_ko2 En 应过滤顶部中文：{v3_en:?}"
+        );
+        assert!(
+            v3_en.iter().any(|b| b.roi.y > 0.90),
+            "video3_ko2 En 应保留底部韩文：{v3_en:?}"
+        );
+
+        // 2. video2_ko.png
+        let v2_img = image::open(samples_dir.join("video2_ko.png"))
+            .expect("video2_ko.png 解码")
+            .to_rgb8();
+        let (v2_w, v2_h) = (v2_img.width(), v2_img.height());
+        let v2_boxes = detector
+            .detect_high_res(v2_img.as_raw(), v2_w, v2_h)
+            .expect("video2_ko 检测");
+
+        let v2_zh = detect_single_frame_bands_with_mode(
+            &v2_boxes,
+            v2_img.as_raw(),
+            v2_w,
+            v2_h,
+            OcrMode::Zh,
+            classifier,
+        );
+        eprintln!("=== video2_ko Zh bands={} ===", v2_zh.len());
+        for (i, b) in v2_zh.iter().enumerate() {
+            eprintln!(
+                "  [{i}] roi=({:.4},{:.4},{:.4},{:.4}) bottom={:.4} lang={:?}",
+                b.roi.x,
+                b.roi.y,
+                b.roi.w,
+                b.roi.h,
+                b.roi.y + b.roi.h,
+                b.detected_language
+            );
+        }
+        assert!(!v2_zh.is_empty(), "video2_ko Zh 应保留中文主字幕");
+        assert!(
+            v2_zh
+                .iter()
+                .all(|b| b.detected_language.as_deref() == Some("zh")),
+            "video2_ko Zh 应全为中文：{v2_zh:?}"
+        );
+        let v2_zh_bot = &v2_zh[0];
+        assert!(v2_zh_bot.roi.y > 0.82, "底部应为中文主字幕：{v2_zh_bot:?}");
+        assert!(
+            v2_zh_bot.roi.y + v2_zh_bot.roi.h < 0.96,
+            "底部中文框下沿不应包入韩文副字幕：{v2_zh_bot:?}"
+        );
+        assert!(
+            v2_zh
+                .iter()
+                .all(|b| !(b.roi.x > 0.80 && b.roi.y > 0.70 && b.roi.y < 0.85)),
+            "英文书脊 PHILOSOPHY 应被过滤：{v2_zh:?}"
+        );
     }
 }

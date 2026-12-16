@@ -25,6 +25,7 @@ use crate::dto::{
 use crate::proof_dict::{
     append_ignored_word, builtin_dictionary, declared_word_count, download_url, load_ignored_words,
     resolve_dictionary_dir, spellcheck_text, DictionaryData, BUILTIN_DICTIONARIES,
+    MAX_DICTIONARY_BYTES,
 };
 use crate::proof_review::{
     batch_range, build_user_prompt, parse_review_response, plan_batch_indices, total_batches,
@@ -208,6 +209,60 @@ pub async fn list_dictionaries(state: State<'_, Arc<AppState>>) -> IpcResult<Dic
     .map_err(|err| IpcError::new("io", format!("读取词典列表任务异常：{err}")))?
 }
 
+fn format_size_limit(max_bytes: usize) -> String {
+    if max_bytes >= 1024 * 1024 && max_bytes % (1024 * 1024) == 0 {
+        format!("{} MiB", max_bytes / (1024 * 1024))
+    } else {
+        format!("{max_bytes} 字节")
+    }
+}
+
+async fn fetch_dictionary_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> IpcResult<Vec<u8>> {
+    let mut response = client.get(url).send().await.map_err(|err| {
+        IpcError::new("api", format!("下载词典失败：{err}")).with_hint("检查网络或代理设置后重试")
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(
+            IpcError::new("api", format!("下载词典失败：HTTP {}", status.as_u16()))
+                .with_hint("稍后重试，或手动把 .dic 文件放入词典目录"),
+        );
+    }
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(IpcError::new(
+                "api",
+                format!(
+                    "词典文件过大（{len} 字节），超过 {} 安全上限",
+                    format_size_limit(max_bytes)
+                ),
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| IpcError::new("api", format!("读取词典响应失败：{err}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(IpcError::new(
+                "api",
+                format!(
+                    "词典响应超过 {} 安全上限，已中止下载",
+                    format_size_limit(max_bytes)
+                ),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 #[tauri::command]
 pub async fn download_dictionary(
     state: State<'_, Arc<AppState>>,
@@ -225,33 +280,11 @@ pub async fn download_dictionary(
     })?;
     let dir = dictionary_dir(&state);
     let url = download_url(spec);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|err| IpcError::new("io", format!("创建下载客户端失败：{err}")))?;
-    let response = client.get(&url).send().await.map_err(|err| {
-        IpcError::new("api", format!("下载词典失败：{err}")).with_hint("检查网络或代理设置后重试")
-    })?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(
-            IpcError::new("api", format!("下载词典失败：HTTP {}", status.as_u16()))
-                .with_hint("稍后重试，或手动把 .dic 文件放入词典目录"),
-        );
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|err| IpcError::new("api", format!("读取词典响应失败：{err}")))?;
-    if bytes.is_empty() {
-        return Err(IpcError::new("parse", "下载到的词典为空文件"));
-    }
-    let text = String::from_utf8(bytes.to_vec())
-        .map_err(|_| IpcError::new("parse", "下载到的词典不是 UTF-8 文本"))?;
-    let dictionary = DictionaryData::from_dic_text(&text);
-    if dictionary.word_count() == 0 {
-        return Err(IpcError::new("parse", "下载到的词典内容为空或格式无效"));
-    }
+    let proxy_url = state.settings_snapshot().effective_api().proxy_url_opt();
+    let client = build_http_client(120, proxy_url.as_deref()).map_err(IpcError::from)?;
+    let bytes = fetch_dictionary_bytes(&client, &url, MAX_DICTIONARY_BYTES).await?;
+    let dictionary =
+        DictionaryData::from_dic_bytes(&bytes).map_err(|msg| IpcError::new("parse", msg))?;
     let word_count = dictionary.word_count();
     let file_size_bytes = bytes.len() as u64;
     let path = dir.join(format!("{}.dic", spec.code));
@@ -755,6 +788,21 @@ async fn run_review_core<F>(
     });
 }
 
+fn empty_review_done_payload(review_id: String, total_batches: usize) -> ReviewProgressPayload {
+    ReviewProgressPayload {
+        review_id,
+        batch_index: 0,
+        total_batches,
+        suggestions: Vec::new(),
+        tokens: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        error: None,
+        done: true,
+        cancelled: false,
+    }
+}
+
 #[tauri::command]
 pub async fn start_ai_review(
     app: AppHandle,
@@ -780,6 +828,7 @@ pub async fn start_ai_review(
 
     let (review_id, cancel) = registry.register();
     if total == 0 || selected.is_empty() {
+        emit_progress(&app, &empty_review_done_payload(review_id.clone(), total));
         registry.finish(&review_id);
         return Ok(StartAiReviewResult {
             review_id,
@@ -1157,5 +1206,100 @@ mod tests {
             (2..=3).contains(&peak),
             "并发审阅应同时发出 2~3 个请求，实际峰值 {peak}"
         );
+    }
+
+    #[test]
+    fn empty_review_done_payload_matches_terminal_event_shape() {
+        let payload = empty_review_done_payload("review-empty".into(), 2);
+        assert_eq!(payload.review_id, "review-empty");
+        assert_eq!(payload.batch_index, 0);
+        assert_eq!(payload.total_batches, 2);
+        assert!(payload.suggestions.is_empty());
+        assert_eq!(payload.tokens, 0);
+        assert_eq!(payload.prompt_tokens, 0);
+        assert_eq!(payload.completion_tokens, 0);
+        assert!(payload.error.is_none());
+        assert!(payload.done);
+        assert!(!payload.cancelled);
+    }
+
+    #[tokio::test]
+    async fn fetch_dictionary_bytes_enforces_content_length_and_streaming_limits_and_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Content-Length 预检超限中止。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            let resp =
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n1\nhello\n";
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+        let client = build_http_client(5, None).unwrap();
+        let err = fetch_dictionary_bytes(&client, &format!("http://{addr}/index.dic"), 32)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "api");
+        assert!(err.message.contains("安全上限"), "{err:?}");
+        let _ = server.await;
+
+        // 2. 无 Content-Length 时流式分块累加超限中止。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            let chunk = "1234567890abcdef1234567890abcdef";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{chunk}\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+                chunk.len(),
+                chunk.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+        let err = fetch_dictionary_bytes(&client, &format!("http://{addr}/index.dic"), 40)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "api");
+        assert!(err.message.contains("安全上限"), "{err:?}");
+        let _ = server.await;
+
+        // 3. 复用用户代理配置完成词典下载与解析校验。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(
+                req.starts_with("GET http://dict.example.test/index.dic "),
+                "应通过代理转发请求：{req}"
+            );
+            let body = "2\nhello\nworld/S\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let proxy_url = format!("http://{proxy_addr}");
+        let proxied_client = build_http_client(5, Some(&proxy_url)).unwrap();
+        let bytes = fetch_dictionary_bytes(
+            &proxied_client,
+            "http://dict.example.test/index.dic",
+            MAX_DICTIONARY_BYTES,
+        )
+        .await
+        .unwrap();
+        let dict = DictionaryData::from_dic_bytes(&bytes).unwrap();
+        assert_eq!(dict.word_count(), 2);
+        assert!(dict.contains("hello"));
+        proxy_server.await.unwrap();
     }
 }

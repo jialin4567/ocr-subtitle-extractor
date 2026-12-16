@@ -405,7 +405,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     let started_export = Instant::now();
     srt::sort_aligned(&mut entries);
     let output = resolve_output_path(cfg, &task_dir);
-    let text = srt::render_srt_aligned(&entries, cfg.export);
+    let exported_count = srt::count_exported_segments(&entries, cfg.export);
     {
         let out = output.clone();
         let entries = entries.clone();
@@ -418,7 +418,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         .map_err(|e| OcrError::Store(format!("导出任务异常：{e}")))??;
     }
     report.stages.export += started_export.elapsed();
-    report.segments_exported = text.matches(" --> ").count();
+    report.segments_exported = exported_count;
     report.output = Some(output.clone());
     report.task_dir = task_dir.clone();
     report.total = started.elapsed();
@@ -830,10 +830,9 @@ async fn run_single(
         tracing::warn!(dropped, "results.jsonl 存在损坏行，已丢弃并重跑对应批次");
     }
     let mut records: BTreeMap<u32, BatchRecord> = BTreeMap::new();
-    let mut completed: HashSet<u32> = HashSet::new();
     for record in loaded {
         if record_in_manifest(&record, &frames, batch_size, mode) {
-            completed.insert(record.batch_index);
+            // 同一 batch_index 后写入的记录覆盖先前记录，确保导出与续跑按最新记录为准。
             records.insert(record.batch_index, record);
         } else {
             tracing::warn!(
@@ -842,17 +841,14 @@ async fn run_single(
             );
         }
     }
+    let completed: HashSet<u32> = records
+        .iter()
+        .filter(|(_, record)| !record_has_ocr_failed(record))
+        .map(|(batch_index, _)| *batch_index)
+        .collect();
     report.batches_skipped = completed.len();
-    // 续跑跳过的批次里已含解析失败标记时，也要计入识别总计的失败批次。
-    let initial_parse_failed = records
-        .values()
-        .filter(|record| {
-            record
-                .items
-                .iter()
-                .any(|item| item.zh.trim() == OCR_FAILED_MARKER)
-        })
-        .count();
+    // 含 `[OCR_FAILED]` 的批次不进入 `completed`，续跑时将重新识别，因此已跳过批次的失败数为 0。
+    let initial_parse_failed = 0usize;
     report.parse_failed_batches = initial_parse_failed;
     // 续跑进度必须从已完成批次恢复，而不是归零。
     hooks.emit(ProgressEvent {
@@ -872,6 +868,7 @@ async fn run_single(
     });
 
     let started_recognize = Instant::now();
+    let mut newly_completed = 0usize;
     if !frames.is_empty() {
         let pending: Vec<(u32, &[FrameEntry])> = frames
             .chunks(batch_size)
@@ -1131,6 +1128,7 @@ async fn run_single(
                 Ok((batch_index, Ok(record))) => {
                     if let Some(record) = record {
                         records.insert(batch_index, record);
+                        newly_completed += 1;
                     }
                 }
                 Ok((_, Err(_))) => {
@@ -1151,13 +1149,15 @@ async fn run_single(
         report.failed_batch_indices = state.failed_batch_indices.clone();
         report.parse_failed_batches = state.parse_failed_batches;
         report.batches_skipped = completed.len();
-        // 实际新完成的批次数（取消/整批失败时小于调度数）。
-        report.batches_run = records.len().saturating_sub(completed.len());
+        // 实际新完成的批次数（取消/整批失败时小于调度数；且不把旧失败占位记录误算作新完成）。
+        report.batches_run = newly_completed;
         if hooks.cancelled() {
             report.cancelled = true;
         }
     }
     stages.recognize = started_recognize.elapsed();
+
+    let batches_done = completed.len() + newly_completed;
 
     // 取消：保留已落盘批次，直接返回，等待 `--resume`。
     if report.cancelled || hooks.cancelled() {
@@ -1168,7 +1168,7 @@ async fn run_single(
             stage: PipelineStage::Recognize,
             frames_extracted: report.frames_extracted,
             frames_kept: frames.len(),
-            batches_done: records.len(),
+            batches_done,
             batches_total: total_batches,
             tokens: report.usage.total_tokens,
             prompt_tokens: report.usage.prompt_tokens,
@@ -1190,7 +1190,7 @@ async fn run_single(
         stage: PipelineStage::Recognize,
         frames_extracted: report.frames_extracted,
         frames_kept: frames.len(),
-        batches_done: records.len(),
+        batches_done,
         batches_total: total_batches,
         tokens: report.usage.total_tokens,
         prompt_tokens: report.usage.prompt_tokens,
@@ -1222,8 +1222,7 @@ async fn run_single(
     // 先按行套壳，再注入 `{\anN}`，保证最终形如 `{\an8}(文本)`。
     let segments = srt::apply_wrap(segments, &cfg.primary_wrap);
     let entries = srt::with_alignment(segments, alignment);
-    let body = srt::render_srt_aligned(&entries, cfg.export);
-    report.segments_exported = body.matches(" --> ").count();
+    report.segments_exported = srt::count_exported_segments(&entries, cfg.export);
 
     if final_export {
         let output = cfg
@@ -1246,7 +1245,7 @@ async fn run_single(
             stage: PipelineStage::Export,
             frames_extracted: report.frames_extracted,
             frames_kept: frames.len(),
-            batches_done: records.len(),
+            batches_done,
             batches_total: total_batches,
             tokens: report.usage.total_tokens,
             prompt_tokens: report.usage.prompt_tokens,
@@ -1263,7 +1262,7 @@ async fn run_single(
             stage: PipelineStage::Done,
             frames_extracted: report.frames_extracted,
             frames_kept: frames.len(),
-            batches_done: records.len(),
+            batches_done,
             batches_total: total_batches,
             tokens: report.usage.total_tokens,
             prompt_tokens: report.usage.prompt_tokens,
@@ -1633,18 +1632,29 @@ pub fn record_in_manifest(
     expected == actual
 }
 
-/// 统计 `results.jsonl` 中与 manifest 完全匹配的有效批次数（去重）。
+/// 判断批次记录中是否包含 `[OCR_FAILED]` 失败占位（续跑时需重新识别该批次）。
+pub fn record_has_ocr_failed(record: &BatchRecord) -> bool {
+    record
+        .items
+        .iter()
+        .any(|item| item.zh.contains(OCR_FAILED_MARKER) || item.en.contains(OCR_FAILED_MARKER))
+}
+
+/// 统计 `results.jsonl` 中与 manifest 完全匹配且不含失败占位的有效批次数（按最新记录去重）。
 ///
-/// 桌面端续跑进度必须复用同一套校验，避免模式不符/空 items/错位记录虚高效率。
+/// 桌面端续跑进度必须复用同一套校验，避免模式不符/空 items/错位或 `[OCR_FAILED]` 失败记录虚高进度。
 pub fn count_valid_batches(manifest: &Manifest, records: &[BatchRecord]) -> usize {
     let batch_size = manifest.batch_size.max(1) as usize;
-    let mut done: HashSet<u32> = HashSet::new();
+    let mut latest: BTreeMap<u32, &BatchRecord> = BTreeMap::new();
     for record in records {
         if record_in_manifest(record, &manifest.frames, batch_size, manifest.mode) {
-            done.insert(record.batch_index);
+            latest.insert(record.batch_index, record);
         }
     }
-    done.len()
+    latest
+        .into_values()
+        .filter(|record| !record_has_ocr_failed(record))
+        .count()
 }
 
 /// 由模型输出构造可续跑的一行记录；`items.id` 使用全局帧 id。
@@ -1707,7 +1717,7 @@ fn build_segments(
         let Some((zh, en)) = texts.remove(&frame.id) else {
             continue;
         };
-        if zh.trim() == OCR_FAILED_MARKER {
+        if zh.trim() == OCR_FAILED_MARKER || en.trim() == OCR_FAILED_MARKER {
             report.failed_rows += 1;
             segments.push(Segment {
                 start_ms: frame.start_ms,
@@ -1931,6 +1941,15 @@ mod tests {
         );
     }
 
+    fn test_api() -> crate::config::ApiConfig {
+        crate::config::ApiConfig {
+            base_url: "https://example.com/v1".into(),
+            api_key: "test-key".into(),
+            model: "mock-vl".into(),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
     async fn export_only_run_emits_picture_recognition_and_merge_logs() {
         let dir = std::env::temp_dir().join(format!(
@@ -2009,6 +2028,7 @@ mod tests {
         let cfg = RunConfig {
             resume_dir: Some(dir.clone()),
             output: Some(dir.join("out.srt")),
+            api: test_api(),
             ..Default::default()
         };
         let report = run_with(&cfg, hooks).await.expect("仅导出应成功");
@@ -2136,6 +2156,332 @@ mod tests {
         // 合法最后一批
         let tail = record(2, 37, 40, "c");
         assert!(record_in_manifest(&tail, &frames, 18, OcrMode::Bilingual));
+    }
+
+    #[test]
+    fn count_valid_batches_excludes_ocr_failed_and_uses_latest_record() {
+        let frames: Vec<FrameEntry> = (1..=4).map(frame).collect();
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: PathBuf::from("dummy.mp4"),
+                width: 320,
+                height: 240,
+                duration_ms: 4000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            2,
+            frames,
+        );
+        let failed_rec = BatchRecord {
+            batch_index: 0,
+            first_id: 1,
+            last_id: 2,
+            mode: OcrMode::Bilingual,
+            attempts: 1,
+            items: vec![
+                SubtitleItem {
+                    id: 1,
+                    zh: "第一句".into(),
+                    en: String::new(),
+                },
+                SubtitleItem {
+                    id: 2,
+                    zh: OCR_FAILED_MARKER.into(),
+                    en: String::new(),
+                },
+            ],
+        };
+        let ok_rec_0 = record(0, 1, 2, "重试");
+        let ok_rec_1 = record(1, 3, 4, "第二批");
+
+        assert!(record_has_ocr_failed(&failed_rec));
+        assert!(!record_has_ocr_failed(&ok_rec_0));
+        // 仅有失败记录时不计入已完成批次数。
+        assert_eq!(
+            count_valid_batches(&manifest, std::slice::from_ref(&failed_rec)),
+            0
+        );
+        // 失败后被成功记录覆盖则计入。
+        assert_eq!(
+            count_valid_batches(
+                &manifest,
+                &[failed_rec.clone(), ok_rec_0.clone(), ok_rec_1.clone()]
+            ),
+            2
+        );
+        // 若同批次最新记录再次失败，按最新记录为准不得计为完成。
+        assert_eq!(
+            count_valid_batches(&manifest, &[ok_rec_0, failed_rec, ok_rec_1]),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn ocr_failed_batch_is_retried_on_resume_and_replaces_old_record() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir =
+            std::env::temp_dir().join(format!("ocr-pipeline-retry-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("frames")).unwrap();
+
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        let mut frames = Vec::new();
+        for id in 1..=2u32 {
+            let rel = PathBuf::from(format!("frames/{id:06}.jpg"));
+            img.save(dir.join(&rel)).unwrap();
+            frames.push(FrameEntry {
+                id,
+                start_ms: id as u64 * 1000,
+                end_ms: id as u64 * 1000 + 500,
+                image: rel,
+            });
+        }
+        let store = TaskStore::open(&dir).unwrap();
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mp4"),
+                width: 320,
+                height: 240,
+                duration_ms: 3000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            1,
+            frames,
+        );
+        store.save_manifest(&manifest).unwrap();
+        // 批次 0 含 `[OCR_FAILED]`，批次 1 已成功；续跑应仅重跑批次 0。
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: OCR_FAILED_MARKER.into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 1,
+                first_id: 2,
+                last_id: 2,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 2,
+                    zh: "第二句".into(),
+                    en: "second".into(),
+                }],
+            })
+            .unwrap();
+
+        let (before_records, _) = store.load_results().unwrap();
+        assert_eq!(count_valid_batches(&manifest, &before_records), 1);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_srv = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let headers_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < headers_end + len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let content = serde_json::json!({
+                        "items": [{ "id": 1, "zh": "重试成功", "en": "retried" }]
+                    })
+                    .to_string();
+                    let payload = serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": content } }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let output = dir.join("out.srt");
+        let cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(output.clone()),
+            api: crate::config::ApiConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-vl".into(),
+                concurrency: 2,
+                timeout_secs: 5,
+                json_object: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("续跑重跑失败批次应成功");
+        server.abort();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "仅应重跑失败的批次 0");
+        assert_eq!(report.batches_skipped, 1);
+        assert_eq!(report.batches_run, 1);
+        assert_eq!(report.parse_failed_batches, 0);
+        assert_eq!(report.failed_rows, 0);
+        assert_eq!(report.items_parsed, 2);
+        assert_eq!(report.segments_exported, 2);
+
+        let srt = std::fs::read_to_string(&output).unwrap();
+        assert!(
+            !srt.contains(OCR_FAILED_MARKER),
+            "旧失败占位不应残留在 SRT：{srt}"
+        );
+        assert!(srt.contains("重试成功"), "{srt}");
+        assert!(srt.contains("第二句"), "{srt}");
+        assert_eq!(srt.matches(" --> ").count(), 2, "不应重复输出：{srt}");
+
+        let (after_records, _) = store.load_results().unwrap();
+        assert_eq!(count_valid_batches(&manifest, &after_records), 2);
+
+        // 再次续跑：此时全部批次均已成功，不再发 HTTP 请求（无需连通服务器）。
+        let report2 = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("二次续跑应直接跳过全部批次");
+        assert_eq!(report2.batches_skipped, 2);
+        assert_eq!(report2.batches_run, 0);
+        assert_eq!(report2.segments_exported, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn segments_exported_ignores_arrow_text_in_subtitle_body() {
+        let dir = std::env::temp_dir().join(format!("ocr-pipeline-arrow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("frames")).unwrap();
+        std::fs::write(dir.join("frames/000001.jpg"), b"img").unwrap();
+        let frames = vec![FrameEntry {
+            id: 1,
+            start_ms: 1000,
+            end_ms: 2000,
+            image: PathBuf::from("frames/000001.jpg"),
+        }];
+        let store = TaskStore::open(&dir).unwrap();
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mp4"),
+                width: 320,
+                height: 240,
+                duration_ms: 3000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            1,
+            frames,
+        );
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "A --> B".into(),
+                    en: "C --> D".into(),
+                }],
+            })
+            .unwrap();
+
+        let cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(dir.join("out.srt")),
+            api: test_api(),
+            ..Default::default()
+        };
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("导出应成功");
+        assert_eq!(
+            report.segments_exported, 1,
+            "正文中的 ' --> ' 不得计为字幕段数"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- PGS 直出：合成 .sup + 原生时间戳导出 ----
@@ -2295,6 +2641,7 @@ mod tests {
         let cfg = RunConfig {
             resume_dir: Some(task_dir.clone()),
             output: Some(dir.join("out.srt")),
+            api: test_api(),
             ..Default::default()
         };
         let report = run(&cfg).await.expect("PGS 续跑导出");
@@ -2408,6 +2755,7 @@ mod tests {
         let cfg = RunConfig {
             resume_dir: Some(task_dir.clone()),
             output: Some(dir.join("out.srt")),
+            api: test_api(),
             ..Default::default()
         };
         let report = run(&cfg).await.expect("PGS 导出兜底合并");

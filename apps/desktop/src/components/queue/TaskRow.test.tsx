@@ -128,7 +128,7 @@ describe("TaskRow", () => {
     );
 
     expect(screen.getByTestId("actual-usage")).toHaveTextContent(
-      "实耗 18 批 · 110万 tok · 实费 $2.00",
+      "实耗 18 批 · 110万 tok · 实费 $2.00（未配置输出单价，按 0 计）",
     );
   });
 

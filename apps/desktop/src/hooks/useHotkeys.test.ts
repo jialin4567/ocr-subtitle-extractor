@@ -60,4 +60,53 @@ describe("useHotkeys", () => {
     expect(handlers.onOpenFiles).not.toHaveBeenCalled();
     expect(handlers.onStart).not.toHaveBeenCalled();
   });
+
+  it("modalOpen 为 true 或存在打开的对话框时忽略 Ctrl/Cmd+Enter", () => {
+    const handlers = {
+      onOpenFiles: vi.fn(),
+      onOpenSettings: vi.fn(),
+      onOpenLogs: vi.fn(),
+      onStart: vi.fn(),
+      onEscape: vi.fn(),
+      modalOpen: true,
+    };
+    const { rerender } = renderHook((props) => useHotkeys(props), {
+      initialProps: handlers,
+    });
+
+    fire("Enter", { ctrlKey: true });
+    fire("Enter", { metaKey: true });
+    expect(handlers.onStart).not.toHaveBeenCalled();
+
+    // Esc 仍应可用，用于关闭抽屉/弹窗。
+    fire("Escape");
+    expect(handlers.onEscape).toHaveBeenCalledOnce();
+
+    // modalOpen 置 false 后，若 DOM 中仍有打开的 dialog / role="dialog" / aria-modal，同样拦截。
+    rerender({ ...handlers, modalOpen: false });
+    const roleDialog = document.createElement("div");
+    roleDialog.setAttribute("role", "dialog");
+    document.body.appendChild(roleDialog);
+    fire("Enter", { ctrlKey: true });
+    expect(handlers.onStart).not.toHaveBeenCalled();
+    roleDialog.remove();
+
+    const ariaModal = document.createElement("div");
+    ariaModal.setAttribute("aria-modal", "true");
+    document.body.appendChild(ariaModal);
+    fire("Enter", { metaKey: true });
+    expect(handlers.onStart).not.toHaveBeenCalled();
+    ariaModal.remove();
+
+    const nativeDialog = document.createElement("dialog");
+    nativeDialog.setAttribute("open", "");
+    document.body.appendChild(nativeDialog);
+    fire("Enter", { ctrlKey: true });
+    expect(handlers.onStart).not.toHaveBeenCalled();
+    nativeDialog.remove();
+
+    // 所有模态框关闭后恢复触发。
+    fire("Enter", { ctrlKey: true });
+    expect(handlers.onStart).toHaveBeenCalledOnce();
+  });
 });

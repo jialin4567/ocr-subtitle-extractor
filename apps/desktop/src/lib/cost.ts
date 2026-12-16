@@ -20,19 +20,44 @@ export interface CostPricing {
   currency: Currency;
 }
 
+export type MissingPriceSide = "input" | "output" | null;
+
 export interface EpisodeCostEstimate {
-  /** 预计识别批次数（含双框区翻倍）。 */
+  /** 预计识别批次数（按有效框数倍增）。 */
   batches: number;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
   /** 缺少任何可用单价时为 undefined。 */
   cost?: number;
+  /** 分项单价仅配置一侧时标明缺失侧，供 UI 提示「按 0 计」。 */
+  missingPriceSide: MissingPriceSide;
   currency: Currency;
+}
+
+export interface ActualCostResult {
+  cost?: number;
+  /** 分项单价仅配置一侧时标明缺失侧，供 UI 提示「按 0 计」。 */
+  missingPriceSide: MissingPriceSide;
 }
 
 function validPrice(value: number | undefined): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function splitMissingSide(
+  input: number | undefined,
+  output: number | undefined,
+): MissingPriceSide {
+  if (input !== undefined && output === undefined) return "output";
+  if (input === undefined && output !== undefined) return "input";
+  return null;
+}
+
+export function missingPriceHint(side?: MissingPriceSide): string | undefined {
+  if (side === "output") return "未配置输出单价，按 0 计";
+  if (side === "input") return "未配置输入单价，按 0 计";
+  return undefined;
 }
 
 export function currencySymbol(currency: Currency): string {
@@ -78,26 +103,53 @@ export function hasPricing(pricing: CostPricing): boolean {
 }
 
 /**
- * 单集预估费用：结合时长、采样率、经验去重率、每批行数与双框区，
+ * 单集预估费用：结合时长、采样率、经验去重率、每批行数与有效字幕框数，
  * 先估算批次数，再按每批经验 token 量换算金额。
  */
 export function estimateEpisodeCost(
   durationMs: number,
   fps: number,
   batchRows: number,
-  dualRoi: boolean,
+  dualRoiOrRegions: boolean | number,
   pricing: CostPricing,
+  regionCount?: number,
 ): EpisodeCostEstimate {
   const currency = pricing.currency;
-  if (!Number.isFinite(durationMs) || durationMs <= 0 || !Number.isFinite(fps) || fps <= 0) {
-    return { batches: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, currency };
+  const regions =
+    regionCount !== undefined
+      ? Number.isFinite(regionCount)
+        ? Math.max(0, Math.floor(regionCount))
+        : 0
+      : typeof dualRoiOrRegions === "number"
+        ? Number.isFinite(dualRoiOrRegions)
+          ? Math.max(0, Math.floor(dualRoiOrRegions))
+          : 0
+        : dualRoiOrRegions
+          ? 2
+          : 1;
+
+  if (
+    regions <= 0 ||
+    !Number.isFinite(durationMs) ||
+    durationMs <= 0 ||
+    !Number.isFinite(fps) ||
+    fps <= 0
+  ) {
+    return {
+      batches: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      missingPriceSide: null,
+      currency,
+    };
   }
   const rows = Number.isFinite(batchRows) && batchRows > 0 ? Math.floor(batchRows) : 18;
   const frames = Math.max(1, Math.ceil((durationMs / 1000) * fps));
   const keptFrames = Math.max(1, Math.ceil(frames * DEDUP_KEEP_RATE));
-  // 主/副框区各自独立抽帧去重并分批，批次数应为 2 * Math.ceil(keptFrames / rows)。
+  // 每个有效框区各自独立抽帧去重并分批，批次数按有效框数倍增。
   const batchesPerStream = Math.max(1, Math.ceil(keptFrames / rows));
-  const batches = dualRoi ? batchesPerStream * 2 : batchesPerStream;
+  const batches = batchesPerStream * regions;
   const inputTokens = batches * INPUT_TOKENS_PER_BATCH;
   const outputTokens = batches * OUTPUT_TOKENS_PER_BATCH;
   const totalTokens = inputTokens + outputTokens;
@@ -106,13 +158,15 @@ export function estimateEpisodeCost(
   const output = validPrice(pricing.output);
   const combined = validPrice(pricing.combined);
   let cost: number | undefined;
+  let missingPriceSide: MissingPriceSide = null;
   if (input !== undefined || output !== undefined) {
     cost = (inputTokens / 1_000_000) * (input ?? 0) + (outputTokens / 1_000_000) * (output ?? 0);
+    missingPriceSide = splitMissingSide(input, output);
   } else if (combined !== undefined) {
     cost = (totalTokens / 1_000_000) * combined;
   }
 
-  return { batches, inputTokens, outputTokens, totalTokens, cost, currency };
+  return { batches, inputTokens, outputTokens, totalTokens, cost, missingPriceSide, currency };
 }
 
 /**
@@ -124,7 +178,7 @@ export function calculateActualCost(
   completionTokens: number | undefined,
   totalTokens: number | undefined,
   pricing: CostPricing,
-): number | undefined {
+): ActualCostResult {
   const prompt = Number.isFinite(promptTokens) ? Math.max(0, promptTokens ?? 0) : 0;
   const completion = Number.isFinite(completionTokens) ? Math.max(0, completionTokens ?? 0) : 0;
   const total = Number.isFinite(totalTokens) ? Math.max(0, totalTokens ?? 0) : 0;
@@ -136,20 +190,24 @@ export function calculateActualCost(
   const effectiveTotal = hasBreakdown ? prompt + completion : total;
 
   // 没有任何 token 消耗时无法计算实际费用，优雅降级为 undefined。
-  if (effectiveTotal <= 0) return undefined;
+  if (effectiveTotal <= 0) return { cost: undefined, missingPriceSide: null };
 
   // 分项 token 与分项单价都齐全时优先精确计算。
   if (hasSplit && hasBreakdown) {
     const cost = (prompt / 1_000_000) * (input ?? 0) + (completion / 1_000_000) * (output ?? 0);
-    return Number.isFinite(cost) ? cost : undefined;
+    if (!Number.isFinite(cost)) return { cost: undefined, missingPriceSide: null };
+    return { cost, missingPriceSide: splitMissingSide(input, output) };
   }
   // 旧任务缺少分项 token 时回退综合单价；没有综合单价则隐藏费用而非显示 0。
   if (combined !== undefined) {
     const tokens = total > 0 ? total : prompt + completion;
     const cost = (tokens / 1_000_000) * combined;
-    return Number.isFinite(cost) ? cost : undefined;
+    return {
+      cost: Number.isFinite(cost) ? cost : undefined,
+      missingPriceSide: null,
+    };
   }
-  return undefined;
+  return { cost: undefined, missingPriceSide: null };
 }
 
 export interface ActualUsageInput {
@@ -169,6 +227,7 @@ export interface ActualUsage {
   model?: string;
   /** 缺少单价或 token 为 0 时为 undefined。 */
   cost?: number;
+  missingPriceSide: MissingPriceSide;
   currency: Currency;
 }
 
@@ -196,24 +255,32 @@ export function computeActualUsage(
     : 0;
   const frames = framesKept > 0 ? framesKept : framesExtracted;
   // 统一用分项 token 或总 token 走同一份模型单价表；无单价时返回 undefined。
-  const cost =
+  const costResult =
     tokens > 0
       ? calculateActualCost(prompt, completion, tokens, pricing)
-      : undefined;
+      : { cost: undefined, missingPriceSide: null as MissingPriceSide };
   return {
     batches,
     tokens,
     frames,
     model: progress.model,
-    cost,
+    cost: costResult.cost,
+    missingPriceSide: costResult.missingPriceSide,
     currency: pricing.currency,
   };
 }
 
-/** 紧凑展示：实耗 182 批 · 23.4万 tok · 实费 ¥0.128；无单价时省略费用。 */
+/** 紧凑展示：实耗 182 批 · 23.4万 tok · 实费 ¥0.128；单侧缺单价时标明按 0 计。 */
 export function formatActualUsage(usage: ActualUsage): string {
   const parts = [`实耗 ${usage.batches} 批`];
   if (usage.tokens > 0) parts.push(`${formatCompactTokens(usage.tokens)} tok`);
-  if (usage.cost !== undefined) parts.push(`实费 ${formatMoney(usage.cost, usage.currency)}`);
+  if (usage.cost !== undefined) {
+    const hint = missingPriceHint(usage.missingPriceSide);
+    parts.push(
+      hint
+        ? `实费 ${formatMoney(usage.cost, usage.currency)}（${hint}）`
+        : `实费 ${formatMoney(usage.cost, usage.currency)}`,
+    );
+  }
   return parts.join(" · ");
 }

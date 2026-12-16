@@ -493,11 +493,30 @@ pub fn probe_video(tools: &FfmpegTools, input: &Path) -> Result<VideoMeta> {
 
     let json: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| OcrError::Media(format!("ffprobe 输出不是合法 JSON：{e}")))?;
+    parse_probe_json(input, &json)
+}
 
-    let stream = json["streams"]
-        .as_array()
-        .and_then(|arr| arr.iter().find(|s| s["codec_type"] == "video"))
-        .ok_or_else(|| OcrError::Media("文件中未找到视频流".into()))?;
+fn is_attached_pic(stream: &serde_json::Value) -> bool {
+    stream["disposition"]["attached_pic"].as_i64() == Some(1)
+}
+
+fn select_video_stream(json: &serde_json::Value) -> Option<&serde_json::Value> {
+    let streams = json["streams"].as_array()?;
+    streams
+        .iter()
+        .find(|s| s["codec_type"] == "video" && !is_attached_pic(s))
+        .or_else(|| streams.iter().find(|s| s["codec_type"] == "video"))
+}
+
+fn parse_duration_secs(val: &serde_json::Value) -> Option<f64> {
+    val.as_str()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+}
+
+fn parse_probe_json(input: &Path, json: &serde_json::Value) -> Result<VideoMeta> {
+    let stream =
+        select_video_stream(json).ok_or_else(|| OcrError::Media("文件中未找到视频流".into()))?;
 
     let width = stream["width"].as_u64().unwrap_or(0) as u32;
     let height = stream["height"].as_u64().unwrap_or(0) as u32;
@@ -505,21 +524,15 @@ pub fn probe_video(tools: &FfmpegTools, input: &Path) -> Result<VideoMeta> {
         return Err(OcrError::Media("ffprobe 未返回有效分辨率".into()));
     }
 
-    let duration_ms = json["format"]["duration"]
-        .as_str()
-        .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| {
-            stream["duration"]
-                .as_str()
-                .and_then(|s| s.parse::<f64>().ok())
-        })
+    let duration_ms = parse_duration_secs(&json["format"]["duration"])
+        .or_else(|| parse_duration_secs(&stream["duration"]))
         .map(|secs| (secs * 1000.0).round() as u64)
         .unwrap_or(0);
 
     let fps = effective_fps(stream);
     let pix_fmt = stream["pix_fmt"].as_str().map(ToString::to_string);
     let bit_depth = pix_fmt.as_deref().and_then(bit_depth_from_pix_fmt);
-    let subtitle_streams = subtitle_streams_from_json(&json);
+    let subtitle_streams = subtitle_streams_from_json(json);
 
     Ok(VideoMeta {
         path: input.to_path_buf(),
@@ -538,15 +551,15 @@ fn effective_fps(stream: &serde_json::Value) -> f64 {
     ["avg_frame_rate", "r_frame_rate"]
         .iter()
         .filter_map(|key| stream[*key].as_str())
-        .find_map(parse_ratio)
-        .filter(|v| *v > 0.0)
+        .find_map(|raw| parse_ratio(raw).filter(|v| v.is_finite() && *v > 0.0 && *v <= 1000.0))
         .unwrap_or(0.0)
 }
 
 fn parse_ratio(text: &str) -> Option<f64> {
+    let text = text.trim();
     if let Some((num, den)) = text.split_once('/') {
-        let num: f64 = num.parse().ok()?;
-        let den: f64 = den.parse().ok()?;
+        let num: f64 = num.trim().parse().ok()?;
+        let den: f64 = den.trim().parse().ok()?;
         (den != 0.0).then(|| num / den)
     } else {
         text.parse().ok()
@@ -1417,5 +1430,135 @@ mod tests {
         assert!(!fresh.exists(), "失败后应清理空占位文件");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_prefers_non_attached_pic_video_stream_and_falls_back() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "format": {"duration": "12.5"},
+                "streams": [
+                    {
+                        "index": 0,
+                        "codec_type": "video",
+                        "codec_name": "mjpeg",
+                        "width": 600,
+                        "height": 600,
+                        "pix_fmt": "yuvj444p",
+                        "avg_frame_rate": "90000/1",
+                        "r_frame_rate": "90000/1",
+                        "disposition": {"attached_pic": 1}
+                    },
+                    {
+                        "index": 1,
+                        "codec_type": "video",
+                        "codec_name": "hevc",
+                        "width": 1920,
+                        "height": 1080,
+                        "pix_fmt": "yuv420p10le",
+                        "avg_frame_rate": "24000/1001",
+                        "r_frame_rate": "90000/1",
+                        "disposition": {"attached_pic": 0}
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let meta = parse_probe_json(Path::new("movie.mkv"), &json).unwrap();
+        assert_eq!((meta.width, meta.height), (1920, 1080));
+        assert_eq!(meta.codec.as_deref(), Some("hevc"));
+        assert_eq!(meta.bit_depth, Some(10));
+        assert_eq!(meta.duration_ms, 12_500);
+        assert!((meta.fps - 24000.0 / 1001.0).abs() < 1e-6);
+
+        // 仅存在封面流时回退到首个 video 流。
+        let only_cover: serde_json::Value = serde_json::from_str(
+            r#"{
+                "format": {"duration": "1.0"},
+                "streams": [
+                    {
+                        "index": 0,
+                        "codec_type": "video",
+                        "codec_name": "png",
+                        "width": 800,
+                        "height": 800,
+                        "avg_frame_rate": "0/0",
+                        "r_frame_rate": "25/1",
+                        "disposition": {"attached_pic": 1}
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let fallback_meta = parse_probe_json(Path::new("cover.mp4"), &only_cover).unwrap();
+        assert_eq!((fallback_meta.width, fallback_meta.height), (800, 800));
+        assert_eq!(fallback_meta.codec.as_deref(), Some("png"));
+        assert!((fallback_meta.fps - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn probe_filters_abnormal_fps_and_invalid_duration() {
+        // 1) avg_frame_rate=90000/1 异常，应跳过并退化到合法 r_frame_rate。
+        let s1 = serde_json::json!({
+            "avg_frame_rate": "90000/1",
+            "r_frame_rate": "30000/1001"
+        });
+        assert!((effective_fps(&s1) - 30000.0 / 1001.0).abs() < 1e-6);
+
+        // 2) avg_frame_rate=NaN / Infinity / 0/1，应跳过并退化；全部异常返回 0.0。
+        let s2 = serde_json::json!({
+            "avg_frame_rate": "NaN",
+            "r_frame_rate": "Infinity"
+        });
+        assert_eq!(effective_fps(&s2), 0.0);
+
+        let s3 = serde_json::json!({
+            "avg_frame_rate": "0/1",
+            "r_frame_rate": "90000/1"
+        });
+        assert_eq!(effective_fps(&s3), 0.0);
+
+        let s4 = serde_json::json!({
+            "avg_frame_rate": "-24/1",
+            "r_frame_rate": "24/1"
+        });
+        assert!((effective_fps(&s4) - 24.0).abs() < 1e-6);
+
+        // 3) 非法 duration（NaN / inf / 负数）不得污染结果，能回退到 stream.duration 或 0。
+        let json_fallback_dur: serde_json::Value = serde_json::from_str(
+            r#"{
+                "format": {"duration": "NaN"},
+                "streams": [{
+                    "codec_type": "video",
+                    "width": 1280,
+                    "height": 720,
+                    "duration": "4.25",
+                    "avg_frame_rate": "90000/1",
+                    "r_frame_rate": "90000/1"
+                }]
+            }"#,
+        )
+        .unwrap();
+        let meta = parse_probe_json(Path::new("v.mkv"), &json_fallback_dur).unwrap();
+        assert_eq!(meta.duration_ms, 4250);
+        assert_eq!(meta.fps, 0.0);
+
+        let json_all_bad_dur: serde_json::Value = serde_json::from_str(
+            r#"{
+                "format": {"duration": "-10.5"},
+                "streams": [{
+                    "codec_type": "video",
+                    "width": 1280,
+                    "height": 720,
+                    "duration": "inf",
+                    "avg_frame_rate": "24/1"
+                }]
+            }"#,
+        )
+        .unwrap();
+        let meta2 = parse_probe_json(Path::new("v2.mkv"), &json_all_bad_dur).unwrap();
+        assert_eq!(meta2.duration_ms, 0);
+        assert!((meta2.fps - 24.0).abs() < 1e-6);
     }
 }

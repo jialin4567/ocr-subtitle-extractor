@@ -51,15 +51,74 @@ pub fn load_from(config_dir: &Path) -> IpcResult<Settings> {
             ))
         }
     };
-    let text = String::from_utf8(raw)
+    parse_settings_bytes(&raw)
+}
+
+fn parse_settings_bytes(raw: &[u8]) -> IpcResult<Settings> {
+    let text = std::str::from_utf8(raw)
         .map_err(|_| IpcError::new("config", "settings.json 不是合法 UTF-8"))?;
-    let mut settings: Settings = serde_json::from_str(&text)
+    let mut settings: Settings = serde_json::from_str(text)
         .map_err(|e| IpcError::new("config", format!("settings.json 解析失败：{e}")))?;
     // 活跃 OCR 档命中时同步旧 `api` 字段，保证升级后的运行时与旧前端一致。
     settings.sync_active_ocr_profile();
     settings.clamp_preview_comparison_font_size();
     settings.validate()?;
     Ok(settings)
+}
+
+fn backup_broken_path(config_dir: &Path, unix_ts: u64) -> PathBuf {
+    let base = config_dir.join(format!("{SETTINGS_FILE}.broken-{unix_ts}"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 1..1000 {
+        let candidate = config_dir.join(format!("{SETTINGS_FILE}.broken-{unix_ts}-{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    config_dir.join(format!(
+        "{SETTINGS_FILE}.broken-{unix_ts}-{}",
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// 若磁盘上已有 `settings.json` 且无法反序列化为合法 `Settings`，覆盖前将其重命名为 `.broken-<unix_ts>` 备份。
+fn backup_corrupted_if_needed(config_dir: &Path, path: &Path) -> IpcResult<()> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(IpcError::new(
+                "io",
+                format!("检查现有设置文件失败（{}）：{err}", path.display()),
+            ));
+        }
+    };
+    if parse_settings_bytes(&raw).is_ok() {
+        return Ok(());
+    }
+    let unix_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = backup_broken_path(config_dir, unix_ts);
+    fs::rename(path, &backup).map_err(|e| {
+        IpcError::new(
+            "io",
+            format!(
+                "备份损坏设置文件失败（{} -> {}）：{e}",
+                path.display(),
+                backup.display()
+            ),
+        )
+    })?;
+    tracing::warn!(
+        from = %path.display(),
+        to = %backup.display(),
+        "检测到损坏的 settings.json，已在覆盖前自动备份"
+    );
+    Ok(())
 }
 
 /// 原子保存：先写同目录 tmp 并 fsync，再 rename 覆盖。
@@ -92,6 +151,10 @@ pub fn save_to(config_dir: &Path, settings: &Settings) -> IpcResult<()> {
         Ok(())
     })();
     if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = backup_corrupted_if_needed(config_dir, &path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -269,6 +332,63 @@ mod tests {
         assert_eq!(loaded.output_cost_per_million, Some(12.0));
         assert_eq!(loaded.currency, "USD");
         assert_eq!(loaded.active_review_profile_id.as_deref(), Some("p1"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_file_is_backed_up_before_save_to_overwrites() {
+        let dir = temp_dir("backup-broken");
+        let broken_content =
+            br#"{"api":{"base_url":"https://broken.example.com/v1","api_key":"sk-keep-me"},"#;
+        fs::write(settings_path(&dir), broken_content).unwrap();
+
+        let mut replacement = Settings::default();
+        replacement.api.base_url = "https://new.example.com/v1".into();
+        replacement.api.api_key = "sk-new-123456".into();
+        replacement.api.model = "new-model".into();
+        save_to(&dir, &replacement).unwrap();
+
+        // 原损坏内容必须被完整备份到 settings.json.broken-<unix_ts>。
+        let backups: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("settings.json.broken-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "应恰好生成 1 份损坏备份：{backups:?}");
+        let suffix = backups[0]
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("settings.json.broken-")
+            .unwrap();
+        assert!(
+            suffix.parse::<u64>().is_ok(),
+            "备份后缀应为 unix_ts：{suffix}"
+        );
+        assert_eq!(fs::read(&backups[0]).unwrap(), broken_content);
+
+        // 新的合法设置应已原子写入。
+        let loaded = load_from(&dir).unwrap();
+        assert_eq!(loaded.api.base_url, "https://new.example.com/v1");
+        assert_eq!(loaded.api.api_key, "sk-new-123456");
+
+        // 若原文件合法，再次 save_to 不得产生额外 .broken-* 备份。
+        save_to(&dir, &loaded).unwrap();
+        let backups_after: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("settings.json.broken-"))
+            })
+            .collect();
+        assert_eq!(backups_after.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -252,7 +252,7 @@ describe("QueuePanel", () => {
     );
   });
 
-  it("无运行 / 等待任务时点击「清空队列」移除全部已结束任务并保留断点目录", async () => {
+  it("无运行 / 等待任务时点击「清空队列」移除已结束任务并保留暂停任务与断点目录", async () => {
     seed([
       task({ status: "done", resumable: false, task_id: "a-1", srt_path: "/v/a.srt" }),
       task({ status: "partial", resumable: false, task_id: "c-3" }),
@@ -262,12 +262,15 @@ describe("QueuePanel", () => {
     render(<QueuePanel onSelectTask={noop} onSelectVideo={noop} onOpenLogs={noop} />);
     fireEvent.click(screen.getByRole("button", { name: /清空队列/ }));
 
-    await waitFor(() => expect(useQueue.getState().tasks).toHaveLength(0));
-    expect(ipc.removeTask).toHaveBeenCalledTimes(4);
+    await waitFor(() =>
+      expect(useQueue.getState().tasks.map((t) => t.task_id)).toEqual(["e-5"]),
+    );
+    expect(ipc.removeTask).toHaveBeenCalledTimes(3);
     expect(ipc.removeTask).toHaveBeenCalledWith({ task_id: "a-1", delete_dir: false });
     expect(useQueue.getState().dismissedIds).toEqual(
-      expect.arrayContaining(["a-1", "c-3", "d-4", "e-5"]),
+      expect.arrayContaining(["a-1", "c-3", "d-4"]),
     );
+    expect(useQueue.getState().dismissedIds).not.toContain("e-5");
   });
 
   it("有运行中任务时按钮明确为清空已结束，且不破坏运行态", async () => {

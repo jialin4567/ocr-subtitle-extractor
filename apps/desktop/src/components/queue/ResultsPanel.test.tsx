@@ -147,13 +147,33 @@ describe("ResultsPanel 识别结果对照", () => {
     expect(useProof.getState().inlineEditing).toBe(false);
   });
 
-  it("组件卸载时同步清理 inlineEditing 状态", () => {
+  it("组件卸载时同步清理 inlineEditing 状态，并自动提交未保存的文本/时间草稿", () => {
     const { unmount } = render(<ResultsPanel />);
     fireEvent.doubleClick(screen.getByRole("button", { name: "第 2 条字幕" }));
+    fireEvent.change(screen.getByLabelText("编辑第 2 条字幕"), {
+      target: { value: "卸载前未回车提交的文本" },
+    });
     expect(useProof.getState().inlineEditing).toBe(true);
+    expect(useProof.getState().dirty).toBe(false);
 
     unmount();
     expect(useProof.getState().inlineEditing).toBe(false);
+    expect(useProof.getState().cues[1].text).toBe("卸载前未回车提交的文本");
+    expect(useProof.getState().dirty).toBe(true);
+
+    // 时间轴编辑草稿在组件卸载时同样自动提交（非法时间不写入）。
+    seed();
+    const second = render(<ResultsPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "第 2 条时间轴" }));
+    fireEvent.change(screen.getByLabelText("编辑第 2 条开始时间"), {
+      target: { value: "00:00:03,800" },
+    });
+    expect(useProof.getState().inlineEditing).toBe(true);
+
+    second.unmount();
+    expect(useProof.getState().inlineEditing).toBe(false);
+    expect(useProof.getState().cues[1].start_ms).toBe(3_800);
+    expect(useProof.getState().dirty).toBe(true);
   });
 
   it("新增字幕后自动进入文本编辑并选中该条", () => {

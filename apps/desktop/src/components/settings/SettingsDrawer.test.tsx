@@ -38,7 +38,7 @@ describe("SettingsDrawer", () => {
     vi.clearAllMocks();
   });
 
-  it("API Key 默认脱敏，切换后显示明文", async () => {
+  it("API Key 默认密码框保护，切换后显示明文", async () => {
     setSettings({
       api: { ...DEFAULT_SETTINGS.api, api_key: "sk-1234567890abcdef" },
     });
@@ -46,13 +46,16 @@ describe("SettingsDrawer", () => {
     await screen.findByText("便携模式");
 
     const masked = screen.getByLabelText("API Key") as HTMLInputElement;
-    expect(masked.value).toBe("sk-1***cdef");
-    expect(masked).toHaveAttribute("readonly");
+    expect(masked).toHaveAttribute("type", "password");
+    expect(masked.value).toBe("sk-1234567890abcdef");
+
+    fireEvent.focus(masked);
+    expect(masked).toHaveAttribute("type", "password");
 
     fireEvent.click(screen.getByRole("button", { name: "显示 API Key" }));
     const plain = screen.getByLabelText("API Key") as HTMLInputElement;
+    expect(plain).toHaveAttribute("type", "text");
     expect(plain.value).toBe("sk-1234567890abcdef");
-    expect(plain).not.toHaveAttribute("readonly");
   });
 
   it("关闭后重新打开重置 API Key 明文态", async () => {
@@ -64,16 +67,13 @@ describe("SettingsDrawer", () => {
     expect(screen.getByRole("button", { name: "关闭设置" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "显示 API Key" }));
-    expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe(
-      "sk-1234567890abcdef",
-    );
+    expect(screen.getByLabelText("API Key")).toHaveAttribute("type", "text");
 
     rerender(<SettingsDrawer open={false} onClose={() => {}} />);
     rerender(<SettingsDrawer open onClose={() => {}} />);
     await screen.findByText("便携模式");
     const masked = screen.getByLabelText("API Key") as HTMLInputElement;
-    expect(masked.value).toBe("sk-1***cdef");
-    expect(masked).toHaveAttribute("readonly");
+    expect(masked).toHaveAttribute("type", "password");
   });
 
   it("高级参数越界时显示字段级错误", async () => {

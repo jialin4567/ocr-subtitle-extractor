@@ -56,9 +56,12 @@ export const DEFAULT_SETTINGS: Settings = {
 interface SettingsState {
   settings: Settings;
   loaded: boolean;
+  loadFailed: boolean;
   saving: boolean;
   error?: string;
   load: () => Promise<void>;
+  /** 读取失败后由用户手动确认重置为默认设置（后端会自动先备份损坏文件）。 */
+  resetToDefaultsAfterLoadFailure: () => Promise<void>;
   save: (next?: Settings) => Promise<void>;
   /** 立即清空防抖并等待最新设置落盘；开始/继续/关闭抽屉前调用。 */
   flushSave: () => Promise<void>;
@@ -180,8 +183,10 @@ export const useSettings = create<SettingsState>((set, get) => {
   };
 
   const enqueueSave = (snapshot: Settings): Promise<void> => {
+    if (!get().loaded) return saveChain;
     const seq = ++saveSeq;
     saveChain = saveChain.then(async () => {
+      if (!get().loaded) return;
       set({ saving: true });
       try {
         const saved = await ipc.saveSettings(snapshot);
@@ -212,6 +217,7 @@ export const useSettings = create<SettingsState>((set, get) => {
     clearDebounce();
     debounceTimer = setTimeout(() => {
       debounceTimer = undefined;
+      if (!get().loaded) return;
       const snapshot = get().settings;
       if (hasRunErrors(snapshot) || signature(snapshot) === lastSaved) return;
       void enqueueSave(snapshot);
@@ -221,6 +227,7 @@ export const useSettings = create<SettingsState>((set, get) => {
   return {
     settings: DEFAULT_SETTINGS,
     loaded: false,
+    loadFailed: false,
     saving: false,
     load: async () => {
       try {
@@ -263,20 +270,62 @@ export const useSettings = create<SettingsState>((set, get) => {
         );
         const finalSettings = activeProfile ? applyProfile(settings, activeProfile) : settings;
         lastSaved = signature(finalSettings);
-        set({ settings: finalSettings, loaded: true, error: undefined });
+        set({ settings: finalSettings, loaded: true, loadFailed: false, error: undefined });
       } catch (err) {
-        set({ loaded: true, error: String((err as { message?: string })?.message ?? err) });
+        set({
+          loaded: false,
+          loadFailed: true,
+          error: String((err as { message?: string })?.message ?? err),
+        });
       }
+    },
+    resetToDefaultsAfterLoadFailure: async () => {
+      clearDebounce();
+      const seq = ++saveSeq;
+      saveChain = saveChain.then(async () => {
+        set({ saving: true });
+        try {
+          const saved = (await ipc.saveSettings(DEFAULT_SETTINGS)) ?? DEFAULT_SETTINGS;
+          if (seq === saveSeq) {
+            lastSaved = signature(saved);
+            set({
+              settings: saved,
+              loaded: true,
+              loadFailed: false,
+              saving: false,
+              error: undefined,
+            });
+          }
+        } catch (err) {
+          if (seq === saveSeq) {
+            set({
+              saving: false,
+              loaded: false,
+              loadFailed: true,
+              error: String((err as { message?: string })?.message ?? err),
+            });
+          }
+        }
+      });
+      return saveChain;
     },
     save: async (next) => {
       clearDebounce();
+      if (!get().loaded) {
+        await saveChain;
+        return;
+      }
       const snapshot = next ?? get().settings;
       await enqueueSave(snapshot);
     },
     flushSave: async () => {
       clearDebounce();
+      if (!get().loaded) {
+        await saveChain;
+        return;
+      }
       const snapshot = get().settings;
-      if (!get().loaded || hasRunErrors(snapshot) || signature(snapshot) === lastSaved) {
+      if (hasRunErrors(snapshot) || signature(snapshot) === lastSaved) {
         await saveChain;
         return;
       }

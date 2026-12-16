@@ -404,6 +404,7 @@ export interface AutoDetectRoiRequest {
   initial_samples?: number;
   max_samples?: number;
   trim_edge_ratio?: number;
+  mode?: OcrMode;
 }
 
 /** 自动框选抽样帧中的单个检测框（归一化坐标 0..1）。 */
@@ -451,6 +452,7 @@ export interface AutoDetectRoiResponse {
 export interface DetectFrameRoisRequest {
   path: string;
   time_ms: number;
+  mode?: OcrMode;
   ffmpeg_path?: string;
   ffprobe_path?: string;
 }
@@ -636,6 +638,8 @@ export interface ReviewSuggestionDto {
   before: string;
   after: string;
   reason?: string;
+  /** 目标字幕存在多处 `before` 时指定的 0-based 出现序号；缺省时默认首处。 */
+  occurrenceIndex?: number;
 }
 
 /** `start_ai_review` 入参。 */

@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::error::{OcrError, Result};
 use crate::types::{BatchRecord, DedupDecision, Manifest};
@@ -10,6 +11,8 @@ use crate::{DECISIONS_FILE, MANIFEST_FILE, RESULTS_FILE};
 #[derive(Debug, Clone)]
 pub struct TaskStore {
     pub dir: PathBuf,
+    /// 进程内共享写锁：保证 `ensure_trailing_newline` + `append` 原子序列化，避免并发 TOCTOU 竞态。
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl TaskStore {
@@ -18,7 +21,10 @@ impl TaskStore {
         let dir = dir.into();
         fs::create_dir_all(&dir)
             .map_err(|e| OcrError::Store(format!("无法创建任务目录 {}：{e}", dir.display())))?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            write_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     pub fn manifest_path(&self) -> PathBuf {
@@ -84,6 +90,12 @@ impl TaskStore {
     }
 
     fn append_jsonl<T: serde::Serialize>(&self, path: &Path, value: &T) -> Result<()> {
+        let line = serde_json::to_string(value)
+            .map_err(|e| OcrError::Store(format!("序列化记录失败：{e}")))?;
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // 崩溃可能留下无换行的半截末行；先补一个换行，避免下一条记录被拼接破坏。
         ensure_trailing_newline(path)?;
         let mut f = OpenOptions::new()
@@ -91,8 +103,6 @@ impl TaskStore {
             .append(true)
             .open(path)
             .map_err(|e| OcrError::Store(format!("打开 {} 失败：{e}", path.display())))?;
-        let line = serde_json::to_string(value)
-            .map_err(|e| OcrError::Store(format!("序列化记录失败：{e}")))?;
         f.write_all(line.as_bytes())?;
         f.write_all(b"\n")?;
         f.sync_all()?;
@@ -328,6 +338,44 @@ mod tests {
         let (records, dropped) = store.load_results().unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(dropped, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloned_store_serializes_concurrent_appends_after_half_line() {
+        let dir = std::env::temp_dir().join(format!("ocr-store-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = TaskStore::open(&dir).unwrap();
+        // 先写入一条无结尾换行的半截行，触发 ensure_trailing_newline 补行分支。
+        fs::write(store.results_path(), b"{\"broken\":1").unwrap();
+
+        let workers: Vec<_> = (0..8u32)
+            .map(|idx| {
+                let s = store.clone();
+                std::thread::spawn(move || {
+                    s.append_result(&BatchRecord {
+                        batch_index: idx,
+                        first_id: idx + 1,
+                        last_id: idx + 1,
+                        mode: OcrMode::Bilingual,
+                        attempts: 1,
+                        items: vec![SubtitleItem {
+                            id: idx + 1,
+                            zh: format!("第{idx}"),
+                            en: String::new(),
+                        }],
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+
+        let (records, dropped) = store.load_results().unwrap();
+        assert_eq!(dropped, 1, "仅首行半截残片应被丢弃");
+        assert_eq!(records.len(), 8, "并发写入的 8 条记录不得互相拼接或丢失");
         let _ = fs::remove_dir_all(&dir);
     }
 }

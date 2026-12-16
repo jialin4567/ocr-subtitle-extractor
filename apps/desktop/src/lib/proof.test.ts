@@ -9,8 +9,10 @@ import type {
 import {
   applyIssueReplacement,
   applyReviewSuggestion,
+  applyReviewSuggestionDetail,
   applyReviewSuggestions,
   countReviewCategories,
+  countReviewMatches,
   cueSeekTargetMs,
   diffText,
   filterCues,
@@ -266,6 +268,40 @@ describe("AI 审阅建议", () => {
     const cues = [cue(1, "teh cat and teh dog")];
     const next = applyReviewSuggestion(cues, suggestion);
     expect(next?.[0].text).toBe("the cat and teh dog");
+  });
+
+  it("同句多次出现 before 时支持按 occurrenceIndex 精确替换并返回 matchCount / ambiguous", () => {
+    const cues = [cue(1, "teh cat and teh dog and teh bird")];
+    expect(countReviewMatches(cues[0].text, "teh")).toBe(3);
+
+    // 未指定 occurrenceIndex：兼容首次替换，并标记 matchCount=3 与 ambiguous=true。
+    const detailDefault = applyReviewSuggestionDetail(cues, suggestion);
+    expect(detailDefault.matched).toBe(true);
+    expect(detailDefault.matchCount).toBe(3);
+    expect(detailDefault.appliedOccurrence).toBe(0);
+    expect(detailDefault.ambiguous).toBe(true);
+    expect(detailDefault.cues[0].text).toBe("the cat and teh dog and teh bird");
+
+    // 指定 occurrenceIndex=1（第 2 处）与 occurrenceIndex=2（第 3 处）精确替换且无歧义。
+    const second = applyReviewSuggestionDetail(cues, { ...suggestion, occurrenceIndex: 1 });
+    expect(second.matched).toBe(true);
+    expect(second.matchCount).toBe(3);
+    expect(second.appliedOccurrence).toBe(1);
+    expect(second.ambiguous).toBe(false);
+    expect(second.cues[0].text).toBe("teh cat and the dog and teh bird");
+
+    const third = applyReviewSuggestion(cues, { ...suggestion, occurrenceIndex: 2 });
+    expect(third?.[0].text).toBe("teh cat and teh dog and the bird");
+
+    // 越界或负数 occurrenceIndex 返回 undefined / matched=false。
+    expect(applyReviewSuggestion(cues, { ...suggestion, occurrenceIndex: 3 })).toBeUndefined();
+    expect(applyReviewSuggestion(cues, { ...suggestion, occurrenceIndex: -1 })).toBeUndefined();
+    expect(
+      isReviewSuggestionStale(cues, { ...suggestion, occurrenceIndex: 3 }),
+    ).toBe(true);
+    expect(
+      isReviewSuggestionStale(cues, { ...suggestion, occurrenceIndex: 2 }),
+    ).toBe(false);
   });
 
   it("未命中时返回 undefined", () => {

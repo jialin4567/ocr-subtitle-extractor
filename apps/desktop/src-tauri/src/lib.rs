@@ -25,15 +25,41 @@ pub fn run() {
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
             let default_tasks_root = app.path().app_local_data_dir()?.join("tasks");
-            let settings = config_store::load_from(&config_dir).unwrap_or_else(|err| {
-                eprintln!("读取设置失败，使用默认值：{err}");
-                dto::Settings::default()
-            });
+            let mut startup_load_err: Option<dto::IpcError> = None;
+            let settings = match config_store::load_from(&config_dir) {
+                Ok(s) => s,
+                Err(err) => {
+                    let path = config_store::settings_path(&config_dir);
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "读取设置失败，回退默认设置（保留磁盘原文件不覆盖）"
+                    );
+                    eprintln!(
+                        "警告：读取设置失败（{}），回退默认设置（保留磁盘原文件不覆盖）：{err}",
+                        path.display()
+                    );
+                    startup_load_err = Some(err);
+                    dto::Settings::default()
+                }
+            };
             let exe_dir = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(|p| p.to_path_buf()))
                 .unwrap_or_else(|| config_dir.clone());
             let state = AppState::new(settings, config_dir, default_tasks_root, exe_dir);
+            if let Some(err) = startup_load_err {
+                state.push_log(dto::LogPayload {
+                    ts: runner::now_ms(),
+                    level: "warn".into(),
+                    task_id: None,
+                    stage: Some("config".into()),
+                    text: format!(
+                        "启动读取 settings.json 失败，已使用默认设置并保留原文件（{}）：{err}",
+                        config_store::settings_path(&state.config_path).display()
+                    ),
+                });
+            }
             std::fs::create_dir_all(state.tasks_root())?;
             app.manage(Arc::new(state));
             // AI 审阅取消表独立于任务状态，后台批次共享原子取消标记。

@@ -64,10 +64,16 @@ export function LogDrawer({ open, onClose }: LogDrawerProps) {
       if (!path) return;
       const saved = await exportTo(path);
       if (saved) toast.success("日志已导出", saved);
-      else toast.error("导出日志失败");
+      else toast.error("导出日志失败", useLog.getState().error);
     } catch (err) {
       toast.error("导出日志失败", String((err as { message?: string })?.message ?? err));
     }
+  };
+
+  const handleClearLogs = async () => {
+    await clear();
+    const err = useLog.getState().error;
+    if (err) toast.error("清空日志失败", err);
   };
 
   return (
@@ -107,7 +113,7 @@ export function LogDrawer({ open, onClose }: LogDrawerProps) {
             iconOnly
             aria-label="清空日志"
             title="清空日志"
-            onClick={() => void clear()}
+            onClick={() => void handleClearLogs()}
             icon={<Trash2 size={13} />}
           />
           <Button

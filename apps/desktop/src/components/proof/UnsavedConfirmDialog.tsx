@@ -5,8 +5,8 @@ export interface UnsavedConfirmDialogProps {
   open: boolean;
   fileName?: string;
   targetName?: string;
-  /** 切换文档（默认）或关闭 / 清空当前字幕。 */
-  intent?: "switch" | "close";
+  /** 切换文档（默认）、关闭 / 清空当前字幕，或关闭应用窗口。 */
+  intent?: "switch" | "close" | "app-close";
   busy?: boolean;
   onSaveAndContinue: () => void;
   onDiscard: () => void;
@@ -26,11 +26,15 @@ export function UnsavedConfirmDialog({
 }: UnsavedConfirmDialogProps) {
   if (!open) return null;
   const detail =
-    intent === "close"
-      ? `当前字幕${fileName ? `「${fileName}」` : ""}有未保存的修改，关闭并清空前是否保存？`
-      : `当前字幕${fileName ? `「${fileName}」` : ""}有未保存的修改${
-          targetName ? `，切换到「${targetName}」前是否保存？` : "，切换前是否保存？"
-        }`;
+    intent === "app-close"
+      ? `当前字幕${fileName ? `「${fileName}」` : ""}有未保存的修改，关闭窗口前是否保存？`
+      : intent === "close"
+        ? `当前字幕${fileName ? `「${fileName}」` : ""}有未保存的修改，关闭并清空前是否保存？`
+        : `当前字幕${fileName ? `「${fileName}」` : ""}有未保存的修改${
+            targetName ? `，切换到「${targetName}」前是否保存？` : "，切换前是否保存？"
+          }`;
+  const discardLabel = intent === "app-close" ? "放弃修改并关闭" : "不保存";
+  const saveLabel = intent === "app-close" ? "保存并关闭" : "保存并继续";
   return (
     <Dialog
       open={open}
@@ -42,10 +46,10 @@ export function UnsavedConfirmDialog({
             取消
           </Button>
           <Button variant="secondary" size="sm" disabled={busy} onClick={onDiscard}>
-            不保存
+            {discardLabel}
           </Button>
           <Button variant="primary" size="sm" loading={busy} onClick={onSaveAndContinue}>
-            保存并继续
+            {saveLabel}
           </Button>
         </>
       }

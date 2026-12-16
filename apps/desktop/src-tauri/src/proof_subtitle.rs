@@ -257,14 +257,65 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 ";
 
-/// 渲染 ASS：`\n` 转 `\N`，原样保留 `{\anN}` 标签。
+/// 判断从 `{` 之后开始的片段是否为合法 ASS 覆写标签（以 `\` 开头并在同行闭合 `}`，不含嵌套 `{`）。
+fn ass_override_tag_end(rest: &str) -> Option<usize> {
+    if !rest.starts_with('\\') {
+        return None;
+    }
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '}' => return Some(idx),
+            '{' | '\n' | '\r' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 转义 ASS 正文中的普通 `{` / `}` 为全角 `｛` / `｝`，同时保留合法 `{\...}` 覆写标签与 `\N` 换行。
+fn escape_ass_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let ch = rest.chars().next().unwrap();
+        match ch {
+            '{' => {
+                let after = &rest[1..];
+                if let Some(rel_end) = ass_override_tag_end(after) {
+                    let tag_len = 1 + rel_end + 1;
+                    out.push_str(&rest[..tag_len]);
+                    cursor += tag_len;
+                } else {
+                    out.push('｛');
+                    cursor += 1;
+                }
+            }
+            '}' => {
+                out.push('｝');
+                cursor += 1;
+            }
+            '\n' => {
+                out.push_str("\\N");
+                cursor += 1;
+            }
+            _ => {
+                out.push(ch);
+                cursor += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// 渲染 ASS：`\n` 转 `\N`，转义正文普通 `{`/`}` 避免被解析为样式标签，原样保留 `{\anN}` 等覆写标签。
 pub fn render_ass(cues: &[SubtitleCueDto]) -> String {
     let mut out = String::from(ASS_HEADER);
     for cue in cues {
         if is_blank(cue) {
             continue;
         }
-        let text = cue_text(cue).replace('\n', "\\N");
+        let text = escape_ass_text(&cue_text(cue));
         out.push_str(&format!(
             "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
             format_ass_timestamp(cue.start_ms),
@@ -275,7 +326,14 @@ pub fn render_ass(cues: &[SubtitleCueDto]) -> String {
     out
 }
 
-/// 渲染 VTT；保留多行文本。
+/// 转义 VTT 正文中的 `&` / `<` / `>`（先转义 `&` 避免二次转义）。
+fn escape_vtt_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// 渲染 VTT；保留多行文本并转义 HTML/Cue 特殊字符。
 pub fn render_vtt(cues: &[SubtitleCueDto]) -> String {
     let mut out = String::from("WEBVTT\n\n");
     for cue in cues {
@@ -286,7 +344,7 @@ pub fn render_vtt(cues: &[SubtitleCueDto]) -> String {
             "{} --> {}\n{}\n\n",
             format_vtt_timestamp(cue.start_ms),
             format_vtt_timestamp(cue.end_ms),
-            cue_text(cue),
+            escape_vtt_text(&cue_text(cue)),
         ));
     }
     out
@@ -399,5 +457,26 @@ mod tests {
         let vtt = render_vtt(&cues);
         let parsed_vtt = parse_subtitle(&vtt, Some(Path::new("out.vtt")));
         assert_eq!(parsed_vtt, cues);
+    }
+
+    #[test]
+    fn ass_escapes_plain_braces_while_preserving_override_tags_and_newlines() {
+        let cues = vec![cue(1, 0, 1_500, "{\\an8}Hello {note}\nLine {2")];
+        let ass = render_ass(&cues);
+        assert!(
+            ass.contains("Dialogue: 0,0:00:00.00,0:00:01.50,Default,,0,0,0,,{\\an8}Hello ｛note｝\\NLine ｛2\n"),
+            "{ass}"
+        );
+        assert!(!ass.contains("{note}"));
+    }
+
+    #[test]
+    fn vtt_escapes_ampersand_and_angle_brackets_in_order() {
+        let cues = vec![cue(1, 0, 1_000, "a < b & c > d")];
+        let vtt = render_vtt(&cues);
+        assert!(
+            vtt.contains("00:00:00.000 --> 00:00:01.000\na &lt; b &amp; c &gt; d\n\n"),
+            "{vtt}"
+        );
     }
 }

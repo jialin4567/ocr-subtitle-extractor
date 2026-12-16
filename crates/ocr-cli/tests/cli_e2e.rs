@@ -369,7 +369,17 @@ fn cli_exit_codes_are_stable() {
 
     // 续跑空目录（无 manifest）→ 7（存储/断点续跑）
     let dir = temp_dir("empty");
-    let out = run_cli(&["run", "--resume", &dir.display().to_string()]);
+    let out = run_cli(&[
+        "run",
+        "--resume",
+        &dir.display().to_string(),
+        "--api-base",
+        "http://127.0.0.1:9/v1",
+        "--api-key",
+        "k",
+        "--model",
+        "m",
+    ]);
     assert_eq!(out.status.code(), Some(7), "stderr={}", stderr(&out));
     let _ = std::fs::remove_dir_all(&dir);
 }

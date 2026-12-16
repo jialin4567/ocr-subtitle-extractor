@@ -10,6 +10,18 @@ export interface HotkeyHandlers {
   onViewExtract?: () => void;
   /** Ctrl/⌘ + 2：切到字幕校对。 */
   onViewProof?: () => void;
+  /** 存在打开的抽屉/对话框/模态框时阻止 Ctrl/⌘ + Enter 触发开始提取。 */
+  modalOpen?: boolean;
+  /** 禁用非 Escape 全局组合键。 */
+  disabled?: boolean;
+}
+
+/** 检测 DOM 中是否存在打开的模态框/对话框/抽屉。 */
+export function hasOpenModal(): boolean {
+  if (typeof document === "undefined") return false;
+  return Boolean(
+    document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"]'),
+  );
 }
 
 /** 输入框、文本域、下拉框与可编辑区域不触发全局组合键。 */
@@ -39,7 +51,7 @@ export function useHotkeys(handlers: HotkeyHandlers): void {
         ref.current.onEscape?.();
         return;
       }
-      if (isEditableTarget(event.target)) return;
+      if (ref.current.disabled || isEditableTarget(event.target)) return;
       const mod = event.metaKey || event.ctrlKey;
       if (!mod) return;
       const key = event.key.toLowerCase();
@@ -53,6 +65,7 @@ export function useHotkeys(handlers: HotkeyHandlers): void {
         event.preventDefault();
         ref.current.onOpenLogs();
       } else if (event.key === "Enter") {
+        if (ref.current.modalOpen || hasOpenModal()) return;
         event.preventDefault();
         ref.current.onStart();
       } else if (key === "1" || event.code === "Digit1") {

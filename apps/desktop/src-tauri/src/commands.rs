@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use ocr_core::ffmpeg::{self, FfmpegTools};
@@ -16,7 +17,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::config_store;
 use crate::dto::*;
 use crate::runner;
-use crate::state::AppState;
+use crate::state::{AppState, WAIT_INACTIVE_TIMEOUT};
 
 fn detect_tools(
     ffmpeg_path: Option<PathBuf>,
@@ -553,19 +554,31 @@ fn within_root(root: &Path, dir: &Path) -> bool {
     dir.starts_with(&root) && dir != root
 }
 
-#[tauri::command]
-pub async fn remove_task(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    req: RemoveTaskRequest,
-) -> IpcResult<()> {
+async fn remove_task_with_timeout(
+    state: &AppState,
+    req: &RemoveTaskRequest,
+    wait_timeout: Duration,
+) -> IpcResult<&'static str> {
     let task = state
         .task(&req.task_id)
         .ok_or_else(|| IpcError::new("config", "任务不存在"))?;
-    // 运行中任务先取消并等待执行器退出，避免边写边删/删除后仍有幽灵事件。
-    if task.status.is_running() {
+    // 只要任务仍在运行或仍是当前 active 执行者（含刚点暂停尚未完全退出的情况），
+    // 一律先请求取消并等待退出，避免后台落盘与删除目录并发冲突。
+    if task.status.is_running() || state.active_task().as_deref() == Some(req.task_id.as_str()) {
         state.request_cancel(&req.task_id);
-        state.wait_inactive(&req.task_id).await;
+        let exited = if wait_timeout == WAIT_INACTIVE_TIMEOUT {
+            state.wait_inactive(&req.task_id).await.is_ok()
+        } else {
+            state
+                .wait_inactive_timeout(&req.task_id, wait_timeout)
+                .await
+        };
+        if !exited {
+            return Err(IpcError::new(
+                "timeout",
+                "等待后台任务退出超时，为避免并发冲突已中止删除，请稍后重试",
+            ));
+        }
     }
     let dir = PathBuf::from(&task.task_dir);
     if req.delete_dir && dir.exists() && !within_root(&state.tasks_root(), &dir) {
@@ -580,38 +593,26 @@ pub async fn remove_task(
     if req.delete_dir {
         // 目录尚未创建（等待任务）视为无需删除，而不是报错导致前后端失步。
         if !dir.exists() {
-            runner::log(
-                &app,
-                &state,
-                "info",
-                None,
-                Some("task"),
-                "任务目录尚未创建，已从队列移除",
-            );
-            return Ok(());
+            return Ok("任务目录尚未创建，已从队列移除");
         }
         tauri::async_runtime::spawn_blocking(move || std::fs::remove_dir_all(&dir))
             .await
             .map_err(|e| IpcError::new("io", format!("删除任务目录异常：{e}")))?
             .map_err(|e| IpcError::new("io", format!("删除任务目录失败：{e}")))?;
-        runner::log(
-            &app,
-            &state,
-            "info",
-            None,
-            Some("task"),
-            "已删除任务及进度目录",
-        );
+        Ok("已删除任务及进度目录")
     } else {
-        runner::log(
-            &app,
-            &state,
-            "info",
-            None,
-            Some("task"),
-            "已从队列移除（保留任务目录）",
-        );
+        Ok("已从队列移除（保留任务目录）")
     }
+}
+
+#[tauri::command]
+pub async fn remove_task(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: RemoveTaskRequest,
+) -> IpcResult<()> {
+    let msg = remove_task_with_timeout(&state, &req, WAIT_INACTIVE_TIMEOUT).await?;
+    runner::log(&app, &state, "info", None, Some("task"), msg);
     Ok(())
 }
 
@@ -794,8 +795,72 @@ pub async fn open_cache_dir(app: AppHandle, state: State<'_, Arc<AppState>>) -> 
         .map_err(|e| IpcError::new("io", format!("打开缓存目录失败：{e}")))
 }
 
+fn is_subtitle_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("srt")
+                || ext.eq_ignore_ascii_case("ass")
+                || ext.eq_ignore_ascii_case("vtt")
+        })
+}
+
+/// 递归检查目录中是否存在用户导出的字幕文件（`.srt` / `.ass` / `.vtt`）。
+fn dir_contains_subtitle(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() && dir_contains_subtitle(&p) => return true,
+            Ok(t) if t.is_file() && is_subtitle_file(&p) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 保留字幕文件并清理缓存中间文件及无字幕的子目录；返回 `(释放字节数, 是否删除过缓存)`。
+fn clean_dir_preserving_subtitles(dir: &Path) -> (u64, bool) {
+    let mut freed = 0u64;
+    let mut removed_any = false;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, false);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => {
+                if !dir_contains_subtitle(&p) {
+                    let sub_size = dir_size(&p);
+                    if std::fs::remove_dir_all(&p).is_ok() {
+                        freed += sub_size;
+                        removed_any = true;
+                    }
+                } else {
+                    let (sub_freed, sub_removed) = clean_dir_preserving_subtitles(&p);
+                    freed += sub_freed;
+                    removed_any |= sub_removed;
+                }
+            }
+            Ok(_) if is_subtitle_file(&p) => {}
+            Ok(_) => {
+                let file_size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&p).is_ok() {
+                    freed += file_size;
+                    removed_any = true;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    (freed, removed_any)
+}
+
 /// 严格白名单清理已完成任务目录：仅清理存在 `.completed` 标记且不在活跃/等待/暂停任务中的目录；
-/// 删除期间通过 `cleaning_dirs` 阻止竞态启动/续跑/认领，且仅在 `remove_dir_all` 成功后才计入统计。
+/// 删除期间通过 `cleaning_dirs` 阻止竞态启动/续跑/认领，且仅在删除成功后才计入统计；
+/// 若目录内存在导出的字幕文件（`.srt`/`.ass`/`.vtt`），仅清理缓存中间文件而保留字幕输出。
 pub fn clear_completed_cache_sync(state: &AppState, root: &Path) -> ClearCacheResultDto {
     let mut candidates = Vec::new();
     if let Ok(entries) = std::fs::read_dir(root) {
@@ -814,10 +879,18 @@ pub fn clear_completed_cache_sync(state: &AppState, root: &Path) -> ClearCacheRe
         if !path.join(runner::COMPLETED_MARKER).is_file() {
             continue;
         }
-        let size = dir_size(path);
-        if std::fs::remove_dir_all(path).is_ok() {
-            freed_bytes += size;
-            removed_count += 1;
+        if dir_contains_subtitle(path) {
+            let (freed, removed_any) = clean_dir_preserving_subtitles(path);
+            if removed_any {
+                freed_bytes += freed;
+                removed_count += 1;
+            }
+        } else {
+            let size = dir_size(path);
+            if std::fs::remove_dir_all(path).is_ok() {
+                freed_bytes += size;
+                removed_count += 1;
+            }
         }
     }
     drop(guard);
@@ -901,6 +974,13 @@ fn apply_preview_wrap(
 /// 自动框选结果 DTO 组装（供命令与单测复用）。
 use ocr_core::auto_roi::AutoRoiResult;
 
+fn map_detected_language_to_region_language(detected: Option<&str>) -> String {
+    match detected {
+        Some(lang @ ("zh" | "zh-tw" | "en" | "ja" | "ko")) => lang.to_string(),
+        _ => "auto".into(),
+    }
+}
+
 pub(crate) fn map_auto_roi_result(result: AutoRoiResult, elapsed_ms: u64) -> AutoDetectRoiResult {
     const LOW_CONFIDENCE_SCORE: f32 = 0.45;
 
@@ -914,10 +994,8 @@ pub(crate) fn map_auto_roi_result(result: AutoRoiResult, elapsed_ms: u64) -> Aut
         .iter()
         .enumerate()
         .map(|(index, band)| {
-            let language = band
-                .detected_language
-                .clone()
-                .unwrap_or_else(|| "auto".into());
+            let language =
+                map_detected_language_to_region_language(band.detected_language.as_deref());
             SubtitleRegionDto {
                 id: format!("auto-{}", index + 1),
                 slot: (index + 1).min(ocr_core::types::MAX_SUBTITLE_REGIONS) as u8,
@@ -1002,9 +1080,13 @@ pub async fn auto_detect_roi(
         ));
     }
     let settings = state.settings_snapshot();
+    let effective_mode = req.mode.unwrap_or(settings.run.mode);
     let ffmpeg_path = req.ffmpeg_path.or_else(|| settings.ffmpeg_pathbuf());
     let ffprobe_path = req.ffprobe_path.or_else(|| settings.ffprobe_pathbuf());
-    let mut opts = ocr_core::auto_roi::AutoRoiOptions::default();
+    let mut opts = ocr_core::auto_roi::AutoRoiOptions {
+        mode: effective_mode,
+        ..Default::default()
+    };
     if let Some(max_regions) = req.max_regions {
         opts.max_regions = max_regions;
     }
@@ -1060,6 +1142,7 @@ pub async fn detect_frame_rois(
         ));
     }
     let settings = state.settings_snapshot();
+    let effective_mode = req.mode.unwrap_or(settings.run.mode);
     let ffmpeg_path = req
         .ffmpeg_path
         .as_deref()
@@ -1086,7 +1169,23 @@ pub async fn detect_frame_rois(
         let boxes = detector
             .detect_high_res(&rgb, meta.width, meta.height)
             .map_err(IpcError::from)?;
-        let bands = ocr_core::auto_roi::detect_single_frame_bands(&boxes);
+        let bands = match ocr_core::lang_classifier::TractLineClassifier::global() {
+            Ok(classifier) => ocr_core::auto_roi::detect_single_frame_bands_with_mode(
+                &boxes,
+                &rgb,
+                meta.width,
+                meta.height,
+                effective_mode,
+                classifier,
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "单帧框选初始化行级语种分类器失败，回退无语种过滤检测"
+                );
+                ocr_core::auto_roi::detect_single_frame_bands(&boxes)
+            }
+        };
         let sample_boxes = boxes
             .iter()
             .map(|b| {
@@ -1706,5 +1805,202 @@ mod tests {
         assert_eq!(out.hit_frames, 1);
         assert!(!out.low_confidence);
         assert!(out.fallback_hint.is_none());
+    }
+
+    #[test]
+    fn auto_roi_result_maps_detected_language_safely() {
+        use ocr_core::auto_roi::{AutoRoiResult, DetectedBand};
+        use ocr_core::types::{Roi, SubtitleAlignment};
+
+        let cases = [
+            (Some("zh"), "zh"),
+            (Some("zh-tw"), "zh-tw"),
+            (Some("en"), "en"),
+            (Some("ja"), "ja"),
+            (Some("ko"), "ko"),
+            (Some("foreign"), "auto"),
+            (Some("fr"), "auto"),
+            (None, "auto"),
+        ];
+        let bands = cases
+            .iter()
+            .enumerate()
+            .map(|(idx, (detected, _))| DetectedBand {
+                roi: Roi::new(0.1, 0.1 + idx as f32 * 0.08, 0.8, 0.06),
+                score: 0.9,
+                alignment_hint: SubtitleAlignment::An2,
+                detected_language: detected.map(str::to_string),
+                sample_count: 2,
+            })
+            .collect();
+
+        let out = map_auto_roi_result(
+            AutoRoiResult {
+                bands,
+                samples: Vec::new(),
+                backend: "tract".into(),
+                elapsed_ms: 15,
+            },
+            15,
+        );
+        assert_eq!(out.regions.len(), cases.len());
+        for (idx, (raw_detected, expected_lang)) in cases.iter().enumerate() {
+            assert_eq!(out.regions[idx].language, *expected_lang);
+            assert_eq!(out.regions[idx].detected_language.as_deref(), *raw_detected);
+            assert_eq!(out.bands[idx].detected_language.as_deref(), *raw_detected);
+        }
+    }
+
+    #[test]
+    fn clear_completed_cache_preserves_exported_subtitles_in_task_dir() {
+        let root = temp_dir("clear-cache-keep-srt");
+        let st = make_state(&root);
+
+        let task_dir = root.join("task-dir-output");
+        let frames_dir = task_dir.join("frames");
+        let region_dir = task_dir.join("region_2").join("frames");
+        let extra_sub_dir = task_dir.join("exports");
+        let empty_dir = task_dir.join("empty_cache");
+        std::fs::create_dir_all(&frames_dir).unwrap();
+        std::fs::create_dir_all(&region_dir).unwrap();
+        std::fs::create_dir_all(&extra_sub_dir).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        let srt_content = b"1\n00:00:01,000 --> 00:00:02,000\nhello\n";
+        let ass_content = b"[Script Info]\nTitle: test\n";
+        let vtt_content = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhi\n";
+        std::fs::write(task_dir.join("output.srt"), srt_content).unwrap();
+        std::fs::write(task_dir.join("custom.ass"), ass_content).unwrap();
+        std::fs::write(extra_sub_dir.join("nested.vtt"), vtt_content).unwrap();
+
+        // 中间缓存文件：frames / region_* / manifest / results / decisions / .completed / 子目录杂项。
+        std::fs::write(frames_dir.join("000001.jpg"), vec![1u8; 200]).unwrap();
+        std::fs::write(region_dir.join("000002.jpg"), vec![2u8; 150]).unwrap();
+        std::fs::write(
+            task_dir.join("region_2").join(ocr_core::MANIFEST_FILE),
+            vec![3u8; 40],
+        )
+        .unwrap();
+        std::fs::write(task_dir.join(ocr_core::MANIFEST_FILE), vec![4u8; 64]).unwrap();
+        std::fs::write(task_dir.join("results.jsonl"), vec![5u8; 80]).unwrap();
+        std::fs::write(task_dir.join("decisions.jsonl"), vec![6u8; 32]).unwrap();
+        std::fs::write(extra_sub_dir.join("temp.log"), vec![7u8; 16]).unwrap();
+        std::fs::write(task_dir.join(runner::COMPLETED_MARKER), b"completed\n").unwrap();
+
+        let expected_freed = 200 + 150 + 40 + 64 + 80 + 32 + 16 + b"completed\n".len() as u64;
+        st.insert_task(
+            task_with_status("done-task", &task_dir, TaskStatus::Done),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let res = clear_completed_cache_sync(&st, &root);
+        assert_eq!(res.removed_count, 1);
+        assert_eq!(res.freed_bytes, expected_freed);
+
+        // 字幕文件必须完好保留。
+        assert_eq!(
+            std::fs::read(task_dir.join("output.srt")).unwrap(),
+            srt_content
+        );
+        assert_eq!(
+            std::fs::read(task_dir.join("custom.ass")).unwrap(),
+            ass_content
+        );
+        assert_eq!(
+            std::fs::read(extra_sub_dir.join("nested.vtt")).unwrap(),
+            vtt_content
+        );
+
+        // 缓存中间文件与无字幕子目录应已清除。
+        assert!(!frames_dir.exists());
+        assert!(!task_dir.join("region_2").exists());
+        assert!(!empty_dir.exists());
+        assert!(!task_dir.join(ocr_core::MANIFEST_FILE).exists());
+        assert!(!task_dir.join("results.jsonl").exists());
+        assert!(!task_dir.join("decisions.jsonl").exists());
+        assert!(!extra_sub_dir.join("temp.log").exists());
+        assert!(!task_dir.join(runner::COMPLETED_MARKER).exists());
+
+        // 再次清理不应重复计数，也不得破坏已保留的字幕。
+        let res2 = clear_completed_cache_sync(&st, &root);
+        assert_eq!(res2.removed_count, 0);
+        assert_eq!(res2.freed_bytes, 0);
+        assert!(task_dir.join("output.srt").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn remove_task_waits_for_active_paused_task_before_deleting_dir() {
+        let root = temp_dir("remove-paused-active");
+        let st = Arc::new(make_state(&root));
+        let task_dir = root.join("paused-active-task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut dto = task_with_status("t1", &task_dir, TaskStatus::Waiting);
+        dto.task_dir = task_dir.display().to_string();
+        st.insert_task(dto, cancel.clone());
+        let (_, run_id) = st.claim_next_waiting().expect("应认领任务");
+        // 模拟用户点击暂停：状态立即切为 Paused，但后台执行器仍在收尾落盘。
+        st.set_status("t1", TaskStatus::Paused);
+        assert_eq!(st.active_task().as_deref(), Some("t1"));
+
+        let st_bg = st.clone();
+        let dir_bg = task_dir.clone();
+        let finished_write = Arc::new(AtomicBool::new(false));
+        let finished_bg = finished_write.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            // 验证在后台退出前，目录仍存在，未发生并发删除。
+            assert!(dir_bg.is_dir(), "等待退出前不得提前删目录");
+            std::fs::write(dir_bg.join("results.jsonl"), b"flushed\n").unwrap();
+            finished_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(st_bg.clear_active_if("t1", run_id));
+        });
+
+        let req = RemoveTaskRequest {
+            task_id: "t1".into(),
+            delete_dir: true,
+        };
+        remove_task_with_timeout(&st, &req, Duration::from_secs(2))
+            .await
+            .expect("等待后台退出后应成功移除");
+        assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(finished_write.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(st.task("t1").is_none());
+        assert!(!task_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn remove_task_aborts_when_active_task_wait_times_out() {
+        let root = temp_dir("remove-timeout");
+        let st = Arc::new(make_state(&root));
+        let task_dir = root.join("stuck-task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join("keep.txt"), b"busy").unwrap();
+
+        let mut dto = task_with_status("t1", &task_dir, TaskStatus::Waiting);
+        dto.task_dir = task_dir.display().to_string();
+        st.insert_task(dto, Arc::new(AtomicBool::new(false)));
+        let _ = st.claim_next_waiting().expect("应认领任务");
+        st.set_status("t1", TaskStatus::Paused);
+
+        let req = RemoveTaskRequest {
+            task_id: "t1".into(),
+            delete_dir: true,
+        };
+        let err = remove_task_with_timeout(&st, &req, Duration::from_millis(40))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "timeout");
+        assert!(err.message.contains("超时"));
+        // 超时中止时不得移除任务或删除目录，防止并发冲突。
+        assert!(st.task("t1").is_some());
+        assert!(task_dir.join("keep.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

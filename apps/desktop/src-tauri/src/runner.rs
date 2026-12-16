@@ -1009,6 +1009,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn settings_with_valid_api() -> Settings {
+        let mut settings = Settings::default();
+        settings.api.base_url = "https://example.com/v1".into();
+        settings.api.api_key = "sk-test-123456".into();
+        settings.api.model = "test-model".into();
+        settings
+    }
+
     #[test]
     fn queued_task_uses_manifest_to_decide_resume() {
         let root = temp_dir("resume-config");
@@ -1016,10 +1024,11 @@ mod tests {
         let store = TaskStore::open(&dir).unwrap();
         let manifest = manifest_with(18, 40);
         store.save_manifest(&manifest).unwrap();
+        let settings = settings_with_valid_api();
 
         // 重启恢复任务没有 ROI：有 manifest 时必须走续跑，否则 validate 必败。
         let task = task_for(&dir, None);
-        let cfg = cfg_for_queued_task(&task, &Settings::default());
+        let cfg = cfg_for_queued_task(&task, &settings);
         assert_eq!(cfg.resume_dir.as_deref(), Some(dir.as_path()));
         assert!(cfg.input.is_none());
         assert!(cfg.roi.is_none());
@@ -1035,7 +1044,7 @@ mod tests {
                 h: 0.1,
             }),
         );
-        let cfg = cfg_for_queued_task(&task_with_roi, &Settings::default());
+        let cfg = cfg_for_queued_task(&task_with_roi, &settings);
         assert_eq!(cfg.resume_dir.as_deref(), Some(dir.as_path()));
         assert!(cfg.roi.is_none());
 
@@ -1050,7 +1059,7 @@ mod tests {
                 h: 0.1,
             }),
         );
-        let cfg = cfg_for_queued_task(&task, &Settings::default());
+        let cfg = cfg_for_queued_task(&task, &settings);
         assert!(cfg.resume_dir.is_none());
         assert!(cfg.input.is_some());
         assert!(cfg.roi.is_some());
@@ -1108,9 +1117,10 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].pgs_subtitle_index, Some(3));
 
+        let settings = settings_with_valid_api();
         let mut task = task_for(&dir, None);
         task.pgs_subtitle_index = Some(3);
-        let cfg = cfg_for_queued_task(&task, &Settings::default());
+        let cfg = cfg_for_queued_task(&task, &settings);
         assert_eq!(cfg.resume_dir.as_deref(), Some(dir.as_path()));
         assert_eq!(cfg.pgs_subtitle_index, Some(3));
         cfg.validate().expect("PGS 续跑配置应通过校验");
@@ -1119,7 +1129,7 @@ mod tests {
         let fresh = task_for(&root.join("pgs-fresh"), None);
         let mut fresh = fresh;
         fresh.pgs_subtitle_index = Some(2);
-        let cfg = cfg_from_task(&fresh, &Settings::default(), false);
+        let cfg = cfg_from_task(&fresh, &settings, false);
         assert_eq!(cfg.pgs_subtitle_index, Some(2));
 
         let _ = std::fs::remove_dir_all(&root);

@@ -57,15 +57,39 @@ describe("LogDrawer", () => {
     render(<LogDrawer open onClose={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "清空日志" }));
     await waitFor(() => expect(mocks.clearLogs).toHaveBeenCalledOnce());
-    expect(screen.getByText("暂无日志")).toBeInTheDocument();
+    expect(await screen.findByText("暂无日志")).toBeInTheDocument();
   });
 
-  it("通过保存对话框导出日志文件", async () => {
+  it("清空日志失败时保留日志并弹出错误提示", async () => {
+    mocks.clearLogs.mockRejectedValueOnce({ message: "后端清理失败" });
+    render(<LogDrawer open onClose={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "清空日志" }));
+    await waitFor(() =>
+      expect(
+        useToastStore
+          .getState()
+          .items.some((item) => item.message === "清空日志失败" && item.details === "后端清理失败"),
+      ).toBe(true),
+    );
+    expect(screen.getByText("开始执行")).toBeInTheDocument();
+  });
+
+  it("通过保存对话框导出日志文件，失败时附带错误详情提示", async () => {
     render(<LogDrawer open onClose={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "导出日志" }));
     await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
     await waitFor(() =>
       expect(mocks.exportLogs).toHaveBeenCalledWith({ path: "/tmp/ocr-logs.txt" }),
+    );
+
+    mocks.exportLogs.mockRejectedValueOnce({ message: "没有写入权限" });
+    fireEvent.click(screen.getByRole("button", { name: "导出日志" }));
+    await waitFor(() =>
+      expect(
+        useToastStore
+          .getState()
+          .items.some((item) => item.message === "导出日志失败" && item.details === "没有写入权限"),
+      ).toBe(true),
     );
   });
 });

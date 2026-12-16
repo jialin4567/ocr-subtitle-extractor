@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { TaskDto, TaskStatus } from "../ipc/types";
 import { DEFAULT_SETTINGS } from "../store/useSettings";
-import { nextWaitingTask, sortQueue } from "./queue";
+import { isEndedTask, nextWaitingTask, sortQueue } from "./queue";
 
 function task(id: string, status: TaskStatus): TaskDto {
   return {
@@ -59,5 +59,14 @@ describe("队列自动推进", () => {
     const tasks = [task("a-1", "paused"), task("b-2", "waiting")];
     expect(nextWaitingTask(tasks)?.task_id).toBe("b-2");
     expect(nextWaitingTask(tasks, true)).toBeUndefined();
+  });
+
+  it("isEndedTask 仅匹配 done/partial/error，排除可续跑的 paused", () => {
+    expect(isEndedTask(task("1", "done"))).toBe(true);
+    expect(isEndedTask(task("2", "partial"))).toBe(true);
+    expect(isEndedTask(task("3", "error"))).toBe(true);
+    expect(isEndedTask(task("4", "paused"))).toBe(false);
+    expect(isEndedTask(task("5", "waiting"))).toBe(false);
+    expect(isEndedTask(task("6", "recognizing"))).toBe(false);
   });
 });

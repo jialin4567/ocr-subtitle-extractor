@@ -1,9 +1,9 @@
-# 内置文本检测模型（Auto-ROI）
+# 内置模型资产（Auto-ROI 检测与行级语种分类）
 
-本目录存放 Auto-ROI 自动框选使用的 PaddleOCR 文本检测（DBNet）ONNX 模型。
-模型只做**文本检测**（输出概率图/文本框），不做文字识别；识别仍走现有 OCR/VLM 管线。
+本目录存放 Auto-ROI 自动框选使用的 PaddleOCR 文本检测（DBNet）ONNX 模型，以及行级语种分类使用的 PaddleOCR 轻量文本识别（SVTR/CTC）ONNX 模型与词表。
+两套模型均通过 `include_bytes!` / `include_str!` 内嵌进 `ocr-core`，供文本检测与轻量语种判定使用；完整高精度字幕识别仍走现有 VLM 管线。
 
-## 默认模型
+## 默认文本检测模型（Auto-ROI）
 
 | 项 | 值 |
 | :--- | :--- |
@@ -16,6 +16,44 @@
 | 输入 | `x`，float32，`[N, 3, H, W]`，H/W 动态（按 32 的倍数） |
 | 输出 | `fetch_name_0`，float32，`[N, 1, H, W]` 概率图 |
 | 许可证 | Apache-2.0（官方 HF 模型卡标注） |
+
+## 默认文本识别模型（行级语种分类）
+
+| 项 | 值 |
+| :--- | :--- |
+| 模型文件 | `ppocrv6_tiny_rec.onnx` |
+| 词表文件 | `ppocrv6_tiny_rec_dict.txt`（6,904 个字符，每行 1 个字符） |
+| 模型 | `PP-OCRv6_tiny_rec`（PP-OCRv6 tiny rec ONNX） |
+| 大小 | `4,462,639` bytes / 4.26 MiB（模型）；`27,156` bytes（词表） |
+| 模型 SHA256 | `9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6` |
+| 词表 SHA256 | `c5cbe34ef40c29c4df07ed012bf96569cb69a2d2a01a07027e9f13cb832bd9cd` |
+| 来源 | <https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.onnx>（词表提取自同仓 `inference.yml` 的 `PostProcess.character_dict`） |
+| 格式 | ONNX FP32（CTCLabelDecode，总类别数 `6906` = `blank(0)` + `6904` 词表 + 末尾空格 `' '(6905)`） |
+| 输入 | `x`，float32，`[N, 3, 48, W]`，固定高 `48`，宽 `W` 动态 |
+| 输出 | `fetch_name_0`，float32，`[N, T, 6906]` softmax 概率序列 |
+| 许可证 | Apache-2.0（官方 HF 模型卡标注） |
+
+### 识别模型动态宽度预处理与 `tract-onnx` 加载说明
+
+- **裁剪与缩放**：将归一化文本框映射到像素坐标并外扩约框高 8%（至少 2 px，夹紧在图像边界内），按固定高度 `48` 等比缩放（不压扁长行；缩放后宽上限 `960`）。
+- **动态宽度对齐**：`target_w = ceil_to_8(scaled_w).clamp(32, 960)`（向上对齐到 8 的倍数，最小 `32`、最大 `960`），右侧超出 `scaled_w` 部分在归一化前/后保持清零（与 PaddleOCR `RecResizeImg` 右侧补 0 一致）。
+- **通道与归一化**：按 OpenCV **BGR** 通道顺序、`(x / 255.0 - 0.5) / 0.5` 归一化为 `[1, 3, 48, target_w]` CHW float32。
+- **单计划符号宽度加载**：与检测模型相同，该模型由 PaddleOCR 导出，必须显式开启 `.with_ignore_value_info(true)`；使用 `m.symbols.sym("W")` 构造单个符号维度输入 `[1, 3, 48, TDim::Sym(w_sym)]`，即可编译一份 `RunnableModel` 复用任意动态宽度，无需按宽度缓存多份优化计划：
+
+```rust
+let mut model = tract_onnx::onnx()
+    .with_ignore_value_info(true)
+    .model_for_read(&mut cursor)?;
+let w_sym = model.symbols.sym("W");
+model.set_input_fact(
+    0,
+    InferenceFact::dt_shape(
+        f32::datum_type(),
+        tvec![1.into(), 3.into(), 48.into(), TDim::Sym(w_sym)],
+    ),
+)?;
+let plan = model.into_optimized()?.into_runnable()?;
+```
 
 ### 预处理 / 后处理约定（Spike 0 实测口径）
 
@@ -69,7 +107,7 @@ tract_onnx::onnx()
 
 ## 许可证
 
-模型权重来自 PaddleOCR 官方体系（`PaddlePaddle/PP-OCRv6_tiny_det_onnx`，Apache-2.0）；
+模型权重来自 PaddleOCR 官方体系（`PaddlePaddle/PP-OCRv6_tiny_det_onnx` 与 `PaddlePaddle/PP-OCRv6_tiny_rec_onnx`，Apache-2.0）；
 随应用分发前请复核上游仓库的许可证与署名要求。
 
 ## 校验

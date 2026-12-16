@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 import { EmptyDropzone } from "./components/EmptyDropzone";
 import { FfmpegBanner } from "./components/FfmpegBanner";
 import { LogDrawer } from "./components/LogDrawer";
+import { SettingsLoadBanner } from "./components/SettingsLoadBanner";
 import { ProofWorkbench } from "./components/proof/ProofWorkbench";
 import { UnsavedConfirmDialog } from "./components/proof/UnsavedConfirmDialog";
 import { QueuePanel, type QueuePanelTab } from "./components/queue/QueuePanel";
@@ -19,12 +21,13 @@ import { ToastViewport } from "./components/ui/Toast";
 import { useHotkeys } from "./hooks/useHotkeys";
 import { autoDetectRoi, detectFrameRois, isTauriRuntime } from "./ipc/commands";
 import { subscribeTaskEvents } from "./ipc/events";
-import type { Appearance, SubtitleCueDto, TaskDto, TaskStatus } from "./ipc/types";
+import type { Appearance, OcrMode, SubtitleCueDto, TaskDto, TaskStatus } from "./ipc/types";
 import {
   computeActualUsage,
   estimateEpisodeCost,
   formatActualUsage,
   formatMoney,
+  missingPriceHint,
   resolvePricing,
 } from "./lib/cost";
 import { findActiveCues } from "./lib/comparison";
@@ -77,6 +80,24 @@ function stateAnnouncement(status: TaskStatus): string {
     default:
       return "状态已更新";
   }
+}
+
+function roiModeFilterLabel(mode: OcrMode): string | undefined {
+  if (mode === "zh") return "仅中文";
+  if (mode === "en") return "仅外文";
+  return undefined;
+}
+
+function formatModeEmptyDetails(
+  mode: OcrMode,
+  fallbackHint: string | null,
+  defaultDetail: string,
+): string {
+  const label = roiModeFilterLabel(mode);
+  if (label) {
+    return `当前为「${label}」模式，未检测到符合该识别模式的字幕区域，可在设置中切换识别模式或手动框选`;
+  }
+  return fallbackHint ?? defaultDetail;
 }
 
 export default function App() {
@@ -147,6 +168,8 @@ export default function App() {
   const [pendingProofTask, setPendingProofTask] = useState<TaskDto | null>(null);
   // 未保存确认后：true 切到全宽校对，false 留在右侧识别结果对照。
   const [pendingProofOpenView, setPendingProofOpenView] = useState(false);
+  const [pendingWindowClose, setPendingWindowClose] = useState(false);
+  const allowWindowCloseRef = useRef(false);
 
   /** 把任务 SRT 载入共享 useProof 文档；`openView` 决定是否切到全宽校对。 */
   const loadProofDocument = useCallback(
@@ -204,6 +227,7 @@ export default function App() {
   const [logsOpen, setLogsOpen] = useState(false);
   const [focusField, setFocusField] = useState<FocusField | undefined>();
   const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
   const [announcement, setAnnouncement] = useState("");
   // 每个待开始视频各自选择的 PGS 直出字幕轨，避免把 A 的轨道传给没有该轨道的 B。
   const [pgsTracks, setPgsTracks] = useState<Record<string, number>>({});
@@ -312,6 +336,30 @@ export default function App() {
   }, [patchProgress, setStatus, appendLog, loadTasks, loadComparisonTask]);
 
   useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWindow()
+      .onCloseRequested(async (event) => {
+        if (allowWindowCloseRef.current) return;
+        if (!useProof.getState().dirty) return;
+        event.preventDefault();
+        setPendingWindowClose(true);
+      })
+      .then((off) => {
+        if (disposed) off();
+        else unlisten = off;
+      })
+      .catch(() => {
+        // 非 Tauri 或窗口监听不可用时忽略，不阻断主界面。
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
     const root = document.documentElement;
     if (settings.appearance === "system") delete root.dataset.theme;
     else root.dataset.theme = settings.appearance;
@@ -336,8 +384,12 @@ export default function App() {
     () => regions.find((region) => region.id === activeRegionId) ?? regions[0],
     [activeRegionId, regions],
   );
+  const validRegions = useMemo(
+    () => regions.filter((region) => hasRoi(region.roi)),
+    [regions],
+  );
   const ffmpegReady = Boolean(ffmpeg?.ok);
-  const roiReady = hasRoi(roi);
+  const roiReady = validRegions.length > 0 || (regions.length === 0 && hasRoi(roi));
   const pgsSubtitleIndex = video ? pgsTracks[video.path] : undefined;
   // 仅对未选择 PGS 轨的视频需要 ROI；全部走 PGS 直出时可直接开始。
   const roiNeeded = videos.some((v) => pgsTracks[v.path] === undefined);
@@ -443,6 +495,7 @@ export default function App() {
         settings.run.batch_size,
         dualRoi,
         pricing,
+        validRegions.length,
       )
     : undefined;
 
@@ -452,20 +505,35 @@ export default function App() {
     video && episodeEstimate && estimateCost !== undefined
       ? `本集预计约 ${episodeEstimate.batches} 批 · 约 ${formatMoney(estimateCost, pricing.currency)}`
       : undefined;
+  const missingPriceNote = missingPriceHint(episodeEstimate?.missingPriceSide);
   const priceSummary =
     pricing.input !== undefined || pricing.output !== undefined
-      ? `输入 ${formatMoney(pricing.input ?? 0, pricing.currency)}/M · 输出 ${formatMoney(
-          pricing.output ?? 0,
-          pricing.currency,
-        )}/M`
+      ? [
+          pricing.input !== undefined
+            ? `输入 ${formatMoney(pricing.input, pricing.currency)}/M`
+            : "未配置输入单价，按 0 计",
+          pricing.output !== undefined
+            ? `输出 ${formatMoney(pricing.output, pricing.currency)}/M`
+            : "未配置输出单价，按 0 计",
+        ].join(" · ")
       : pricing.combined !== undefined
         ? `综合 ${formatMoney(pricing.combined, pricing.currency)}/M`
         : "未配置单价";
+  const regionSummary =
+    validRegions.length === 2
+      ? "双框区（两套识别）"
+      : validRegions.length > 2
+        ? `${validRegions.length} 框区（${validRegions.length} 套识别）`
+        : "单框区";
   const estimateDetail =
     estimateLabel && video
       ? `按 ${formatDuration(video.duration_ms)}、${settings.run.fps} fps 采样、每批 ${
           settings.run.batch_size
-        } 行、${dualRoi ? "双框区（两套识别）" : "单框区"}与当前单价估算（${priceSummary}），实际以任务统计为准`
+        } 行、${regionSummary}与当前单价估算（${priceSummary}${
+          missingPriceNote && pricing.input === undefined && pricing.output === undefined
+            ? ` · ${missingPriceNote}`
+            : ""
+        }），实际以任务统计为准`
       : undefined;
 
   // 画面字幕对照：当前播放头命中的全部字幕（可多条）；选中行优先，允许同屏并行。
@@ -502,19 +570,27 @@ export default function App() {
 
   const handleAutoDetect = useCallback(async () => {
     if (!video || autoDetecting) return;
+    const mode = settings.run.mode;
+    const modeLabel = roiModeFilterLabel(mode);
     setAutoDetecting(true);
     try {
-      const result = await autoDetectRoi({ path: video.path });
+      const result = await autoDetectRoi({ path: video.path, mode });
       const current = useProject.getState();
       if (current.video?.path === video.path && result.regions.length > 0) {
         current.replaceRegions(result.regions);
         const first = useProject.getState().regions[0];
         if (first) current.selectRegion(first.id);
       }
-      if (result.fallback_hint || result.regions.length === 0) {
-        toast.info("自动框选未完成", result.fallback_hint ?? "未检测到字幕区，请手动框选");
+      if (result.regions.length === 0) {
+        toast.info(
+          modeLabel ? "自动框选未检测到符合当前识别模式的字幕区" : "自动框选未完成",
+          formatModeEmptyDetails(mode, result.fallback_hint, "未检测到字幕区，请手动框选"),
+        );
+      } else if (result.fallback_hint) {
+        toast.info("自动框选未完成", result.fallback_hint);
       } else {
-        toast.success(`自动框选完成：${result.regions.length} 个字幕框`);
+        const modeSuffix = modeLabel ? `（已按「${modeLabel}」过滤）` : "";
+        toast.success(`自动框选完成：${result.regions.length} 个字幕框${modeSuffix}`);
       }
     } catch (err) {
       const e = err as { message?: string; hint?: string };
@@ -525,15 +601,19 @@ export default function App() {
     } finally {
       setAutoDetecting(false);
     }
-  }, [autoDetecting, video]);
+  }, [autoDetecting, settings.run.mode, video]);
 
   const handleDetectFrame = useCallback(async () => {
     if (!video || frameDetecting) return;
+    const mode = settings.run.mode;
+    const modeLabel = roiModeFilterLabel(mode);
+    const modeSuffix = modeLabel ? `（已按「${modeLabel}」过滤）` : "";
     setFrameDetecting(true);
     try {
       const result = await detectFrameRois({
         path: video.path,
         time_ms: Math.round(timeMs),
+        mode,
       });
       const current = useProject.getState();
       if (current.video?.path !== video.path) return;
@@ -556,11 +636,13 @@ export default function App() {
           );
           current.replaceRegions(created);
           current.selectRegion(created[0].id);
-          toast.success(`框选当前帧完成：新增 ${created.length} 个字幕框`);
+          toast.success(`框选当前帧完成：新增 ${created.length} 个字幕框${modeSuffix}`);
         } else if (result.regions.length === 0) {
           toast.info(
-            "框选当前帧未检测到字幕框",
-            result.fallback_hint ?? "未检测到文字框，请手动框选",
+            modeLabel
+              ? "框选当前帧未检测到符合当前识别模式的字幕框"
+              : "框选当前帧未检测到字幕框",
+            formatModeEmptyDetails(mode, result.fallback_hint, "未检测到文字框，请手动框选"),
           );
         } else {
           toast.info("框选当前帧无新增字幕框", "检测到的框与现有框重复或已达 6 框上限");
@@ -593,7 +675,7 @@ export default function App() {
       if (added.length > 0) {
         current.replaceRegions(next);
         current.selectRegion(added[0].id);
-        toast.success(`框选当前帧完成：新增 ${added.length} 个字幕框`);
+        toast.success(`框选当前帧完成：新增 ${added.length} 个字幕框${modeSuffix}`);
       } else if (removedPlaceholders) {
         // 即使没有新增，也不保留任何 0×0 幽灵占位框。
         current.replaceRegions(next);
@@ -601,8 +683,10 @@ export default function App() {
         toast.info("框选当前帧无新增字幕框", "检测到的框与现有框重复或已达 6 框上限");
       } else if (result.regions.length === 0) {
         toast.info(
-          "框选当前帧未检测到字幕框",
-          result.fallback_hint ?? "未检测到文字框，请手动框选",
+          modeLabel
+            ? "框选当前帧未检测到符合当前识别模式的字幕框"
+            : "框选当前帧未检测到字幕框",
+          formatModeEmptyDetails(mode, result.fallback_hint, "未检测到文字框，请手动框选"),
         );
       } else {
         toast.info("框选当前帧无新增字幕框", "检测到的框与现有框重复或已达 6 框上限");
@@ -616,9 +700,10 @@ export default function App() {
     } finally {
       setFrameDetecting(false);
     }
-  }, [frameDetecting, timeMs, video]);
+  }, [frameDetecting, settings.run.mode, timeMs, video]);
 
   const start = useCallback(async () => {
+    if (startingRef.current || starting || busy || useQueue.getState().busy) return;
     if (!ffmpegReady || videos.length === 0 || (roiNeeded && !roiReady)) {
       toast.error("还缺少开始条件", startHint);
       return;
@@ -636,50 +721,60 @@ export default function App() {
       toast.error("高级参数不合法", Object.values(runErrors).join("；"));
       return;
     }
+    startingRef.current = true;
     setStarting(true);
-    // 确保 300ms 防抖内的最新设置已落盘，后端流水线读取到的是新值。
-    await flushSave();
-    // 按各自的提取模式分组入队：PGS 轨随所属视频传入，绝不跨视频串用。
-    const groups = new Map<number | undefined, string[]>();
-    for (const item of videos) {
-      const key = pgsTracks[item.path];
-      const list = groups.get(key) ?? [];
-      list.push(item.path);
-      groups.set(key, list);
-    }
-    let failed = false;
-    for (const [pgsIndex, paths] of groups) {
-      await startQueue(
-        paths,
-        pgsIndex === undefined ? roi : undefined,
-        settings.run,
-        settings.export,
-        {
-          pgsSubtitleIndex: pgsIndex,
-          primaryAlignment,
-          secondaryAlignment,
-          primaryWrap,
-          secondaryWrap: dualRoi ? secondaryWrap : undefined,
-          secondaryRoi: dualRoi ? secondaryRoi : undefined,
-          regions: pgsIndex === undefined ? regions : undefined,
-        },
-      );
-      if (useQueue.getState().error) {
-        failed = true;
-        break;
+    try {
+      // 确保 300ms 防抖内的最新设置已落盘，后端流水线读取到的是新值。
+      await flushSave();
+      // 按各自的提取模式分组入队：PGS 轨随所属视频传入，绝不跨视频串用。
+      const groups = new Map<number | undefined, string[]>();
+      for (const item of videos) {
+        const key = pgsTracks[item.path];
+        const list = groups.get(key) ?? [];
+        list.push(item.path);
+        groups.set(key, list);
       }
+      const primaryRoi = validRegions[0]?.roi ?? roi;
+      const hasMultipleValid = validRegions.length >= 2;
+      let failed = false;
+      for (const [pgsIndex, paths] of groups) {
+        await startQueue(
+          paths,
+          pgsIndex === undefined ? primaryRoi : undefined,
+          settings.run,
+          settings.export,
+          {
+            pgsSubtitleIndex: pgsIndex,
+            primaryAlignment: validRegions[0]?.alignment ?? primaryAlignment,
+            secondaryAlignment: validRegions[1]?.alignment ?? secondaryAlignment,
+            primaryWrap: validRegions[0]?.wrap ?? primaryWrap,
+            secondaryWrap: hasMultipleValid
+              ? (validRegions[1]?.wrap ?? secondaryWrap)
+              : undefined,
+            secondaryRoi: hasMultipleValid
+              ? (validRegions[1]?.roi ?? secondaryRoi)
+              : undefined,
+            regions: pgsIndex === undefined ? validRegions : undefined,
+          },
+        );
+        if (useQueue.getState().error) {
+          failed = true;
+          break;
+        }
+      }
+      if (failed) toast.error("开始提取失败", useQueue.getState().error);
+      else toast.success(`已加入队列：${videos.length} 个视频`);
+    } finally {
+      startingRef.current = false;
+      setStarting(false);
     }
-    setStarting(false);
-    if (failed) toast.error("开始提取失败", useQueue.getState().error);
-    else toast.success(`已加入队列：${videos.length} 个视频`);
   }, [
-    dualRoi,
+    busy,
     ffmpegReady,
     flushSave,
     pgsTracks,
     primaryAlignment,
     primaryWrap,
-    regions,
     roi,
     roiNeeded,
     roiReady,
@@ -691,6 +786,8 @@ export default function App() {
     settings.run,
     startHint,
     startQueue,
+    starting,
+    validRegions,
     videos,
   ]);
 
@@ -819,6 +916,32 @@ export default function App() {
     }
   }, [loadProofDocument, loadProofreadTask, pendingProofOpenView, pendingProofTask]);
 
+  const forceCloseWindow = useCallback(async () => {
+    allowWindowCloseRef.current = true;
+    setPendingWindowClose(false);
+    if (!isTauriRuntime()) return;
+    const win = getCurrentWindow();
+    try {
+      await win.close();
+    } catch {
+      try {
+        await win.destroy();
+      } catch {
+        allowWindowCloseRef.current = false;
+      }
+    }
+  }, []);
+
+  const confirmWindowSaveAndClose = useCallback(async () => {
+    const ok = await saveProofWithGuard();
+    if (!ok) return;
+    await forceCloseWindow();
+  }, [forceCloseWindow]);
+
+  const confirmWindowDiscardAndClose = useCallback(async () => {
+    await forceCloseWindow();
+  }, [forceCloseWindow]);
+
   useHotkeys({
     onOpenFiles: () => void browseVideos(),
     onOpenSettings: () => {
@@ -829,6 +952,7 @@ export default function App() {
     onStart: () => void start(),
     onViewExtract: () => setView("extract"),
     onViewProof: () => setView("proof"),
+    modalOpen: settingsOpen || logsOpen || pendingProofTask !== null || pendingWindowClose,
     onEscape: () => {
       if (logsOpen) setLogsOpen(false);
       else if (settingsOpen) {
@@ -872,6 +996,7 @@ export default function App() {
         onViewChange={setView}
       />
 
+      <SettingsLoadBanner />
       <FfmpegBanner />
 
       <div className={styles.panes}>
@@ -941,7 +1066,7 @@ export default function App() {
                     <PreviewOcrBar
                       path={video.path}
                       timeMs={timeMs}
-                      roi={roi}
+                      roi={validRegions[0]?.roi ?? roi}
                       mode={settings.run.mode}
                       targetLanguage={settings.run.target_language}
                       hasRoi={roiReady}
@@ -949,8 +1074,8 @@ export default function App() {
                       stitchWidth={settings.run.stitch_width}
                       ffmpegPath={settings.ffmpeg_path}
                       ffprobePath={settings.ffprobe_path}
-                      primaryWrap={primaryWrap}
-                      regions={regions}
+                      primaryWrap={validRegions[0]?.wrap ?? primaryWrap}
+                      regions={validRegions}
                       onFlushSettings={flushSave}
                       comparisonAvailable={comparisonAvailable}
                       comparisonEnabled={comparisonEnabled}
@@ -1007,6 +1132,15 @@ export default function App() {
         onSaveAndContinue={() => void confirmProofSaveAndSwitch()}
         onDiscard={() => void confirmProofDiscardAndSwitch()}
         onCancel={() => setPendingProofTask(null)}
+      />
+      <UnsavedConfirmDialog
+        open={pendingWindowClose}
+        intent="app-close"
+        fileName={proofFilePath ? baseFileName(proofFilePath) : undefined}
+        busy={proofSaving}
+        onSaveAndContinue={() => void confirmWindowSaveAndClose()}
+        onDiscard={() => void confirmWindowDiscardAndClose()}
+        onCancel={() => setPendingWindowClose(false)}
       />
       <ToastViewport />
       <div className="sr-only" aria-live="polite">

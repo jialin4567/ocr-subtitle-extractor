@@ -24,7 +24,7 @@ function withKey(api_key: string): Settings {
 describe("useSettings 防抖与 flush", () => {  beforeEach(async () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
-    useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: false, saving: false, error: undefined });
+    useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: false, loadFailed: false, saving: false, error: undefined });
     vi.mocked(ipc.loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
     await useSettings.getState().load();
   });
@@ -145,12 +145,39 @@ describe("useSettings 防抖与 flush", () => {  beforeEach(async () => {
     await flushB;
     expect(useSettings.getState().settings.api.api_key).toBe("sk-BBBBBBBBBBBB");
   });
+
+  it("load() 抛错后保持 loaded=false、loadFailed=true，flushSave/save 绝不覆盖原配置", async () => {
+    vi.mocked(ipc.loadSettings).mockRejectedValueOnce(new Error("JSON 语法错误"));
+    vi.mocked(ipc.saveSettings).mockImplementation(async (s) => s);
+
+    await useSettings.getState().load();
+    const afterFail = useSettings.getState();
+    expect(afterFail.loaded).toBe(false);
+    expect(afterFail.loadFailed).toBe(true);
+    expect(afterFail.error).toContain("JSON 语法错误");
+
+    // 读取失败后修改设置并尝试防抖/flushSave/save，均不得调用 ipc.saveSettings。
+    useSettings.getState().setApi({ api_key: "sk-new" });
+    await vi.advanceTimersByTimeAsync(500);
+    await useSettings.getState().flushSave();
+    await useSettings.getState().save();
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+
+    // 显式确认重置后才将 loaded 置 true 并调用 saveSettings(DEFAULT_SETTINGS)。
+    await useSettings.getState().resetToDefaultsAfterLoadFailure();
+    const afterReset = useSettings.getState();
+    expect(afterReset.loaded).toBe(true);
+    expect(afterReset.loadFailed).toBe(false);
+    expect(afterReset.error).toBeUndefined();
+    expect(ipc.saveSettings).toHaveBeenCalledTimes(1);
+    expect(ipc.saveSettings).toHaveBeenCalledWith(DEFAULT_SETTINGS);
+  });
 });
 
 describe("useSettings 多语种自动识别默认值与兼容", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
-    useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: false, saving: false, error: undefined });
+    useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: false, loadFailed: false, saving: false, error: undefined });
   });
 
   afterEach(() => {

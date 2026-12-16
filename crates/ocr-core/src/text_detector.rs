@@ -356,7 +356,7 @@ impl TextDetector for TractTextDetector {
     }
 }
 
-fn validate_rgb(rgb: &[u8], width: u32, height: u32) -> Result<()> {
+pub(crate) fn validate_rgb(rgb: &[u8], width: u32, height: u32) -> Result<()> {
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(3))

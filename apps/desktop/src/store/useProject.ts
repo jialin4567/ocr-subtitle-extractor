@@ -237,6 +237,8 @@ function activateRegions(state: ProjectState, path: string): Partial<ProjectStat
 }
 
 export const useProject = create<ProjectState>((set, get) => {
+  let activeImports = 0;
+
   const requestPreview = async (video: VideoMetaDto, timeMs: number): Promise<void> => {
     const requestId = get().requestId + 1;
     set({ timeMs, requestId, previewLoading: true });
@@ -317,30 +319,40 @@ export const useProject = create<ProjectState>((set, get) => {
       // 同一次导入内的重复路径先按原顺序去重。
       const unique = [...new Set(paths)];
       if (unique.length === 0) return { added: [], failed: [] };
+      activeImports += 1;
       set({ importing: true });
-      const existing = get().videos;
       const added: VideoMetaDto[] = [];
       const failed: ImportFailure[] = [];
-      for (const path of unique) {
-        try {
-          const meta = await ipc.probeVideo({ path });
-          if (
-            !existing.some((v) => v.path === meta.path) &&
-            !added.some((v) => v.path === meta.path)
-          ) {
-            added.push(meta);
+      try {
+        for (const path of unique) {
+          try {
+            const meta = await ipc.probeVideo({ path });
+            if (!added.some((v) => v.path === meta.path)) {
+              added.push(meta);
+            }
+          } catch (err) {
+            failed.push({ path, message: errorText(err) });
           }
-        } catch (err) {
-          failed.push({ path, message: errorText(err) });
         }
+      } finally {
+        activeImports = Math.max(0, activeImports - 1);
       }
-      const newOnes = added.filter((a) => !existing.some((v) => v.path === a.path));
-      set({ importing: false, videos: [...existing, ...newOnes] });
+      let newOnes: VideoMetaDto[] = [];
+      let reference: VideoMetaDto | undefined;
+      // 基于最新 state 函数式合并去重，防止并发 addVideos 互相覆盖。
+      set((s) => {
+        const seen = new Set(s.videos.map((v) => v.path));
+        newOnes = added.filter((a) => {
+          if (seen.has(a.path)) return false;
+          seen.add(a.path);
+          return true;
+        });
+        const videos = [...s.videos, ...newOnes];
+        reference = videos[0];
+        return { importing: activeImports > 0, videos };
+      });
       // 分批导入也必须以队列中第一个（基准）视频比较；只提示、不阻断。
-      const reference = existing[0] ?? newOnes[0];
-      const batch = (existing.length > 0 ? newOnes : newOnes.slice(1)).filter(
-        (v) => v.path !== reference?.path,
-      );
+      const batch = newOnes.filter((v) => v.path !== reference?.path);
       if (reference && batch.length > 0) {
         try {
           const warnings = await ipc.checkAspectRatios({ reference, batch });
@@ -353,7 +365,9 @@ export const useProject = create<ProjectState>((set, get) => {
           // 宽高比检查失败不影响导入。
         }
       }
-      if (newOnes.length > 0) await loadVideo(newOnes[0]);
+      if (newOnes.length > 0 && get().videos.some((v) => v.path === newOnes[0].path)) {
+        await loadVideo(newOnes[0]);
+      }
       return { added: newOnes, failed };
     },
     openVideo: async (path) => {

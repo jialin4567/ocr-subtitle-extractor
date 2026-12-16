@@ -364,4 +364,31 @@ describe("ApiSection 配置档与计价", () => {
     expect(req.api.proxy_enabled).toBe(false);
     expect(req.api.proxy_url).toBe("http://127.0.0.1:7890");
   });
+
+  it("API Key 默认为 password 框，聚焦不自动暴露明文，仅通过显式按钮切换显示与隐藏", () => {
+    seed({
+      api: { ...DEFAULT_SETTINGS.api, api_key: "sk-secret-123456" },
+    });
+    render(<ApiSection />);
+
+    const input = screen.getByLabelText("API Key") as HTMLInputElement;
+    expect(input).toHaveAttribute("type", "password");
+    expect(input).not.toHaveAttribute("readonly");
+    expect(input.value).toBe("sk-secret-123456");
+
+    // 聚焦输入框不得自动切换为明文 text。
+    fireEvent.focus(input);
+    expect(input).toHaveAttribute("type", "password");
+
+    // 在密文态下仍可直接输入/修改 Key。
+    fireEvent.change(input, { target: { value: "sk-updated-key" } });
+    expect(useSettings.getState().settings.api.api_key).toBe("sk-updated-key");
+    expect(input).toHaveAttribute("type", "password");
+
+    // 显式点击「显示 API Key」后切换为 type="text"，再次点击「隐藏 API Key」恢复密码框。
+    fireEvent.click(screen.getByRole("button", { name: "显示 API Key" }));
+    expect(input).toHaveAttribute("type", "text");
+    fireEvent.click(screen.getByRole("button", { name: "隐藏 API Key" }));
+    expect(input).toHaveAttribute("type", "password");
+  });
 });

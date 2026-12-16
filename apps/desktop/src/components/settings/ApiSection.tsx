@@ -2,7 +2,6 @@ import { useEffect, useState, type ChangeEvent } from "react";
 import { Copy, Eye, EyeOff } from "lucide-react";
 
 import { copyText } from "../../lib/clipboard";
-import { maskKey } from "../../lib/mask";
 import { formatExtraBody, firstMissingApiField, parseExtraBody, validateApi, validateReviewSettings } from "../../lib/settings";
 import { testConnection } from "../../ipc/commands";
 import type { Currency, IpcError } from "../../ipc/types";
@@ -304,28 +303,17 @@ export function ApiSection() {
 
       <Field label="API Key" htmlFor="settings-api_key" hint="日志与导出中仅出现脱敏值">
         <div className={styles.inline} style={{ flex: 1 }}>
-          {showKey ? (
-            <input
-              id="settings-api_key"
-              data-settings-field="api_key"
-              type="text"
-              value={api.api_key}
-              placeholder="sk-…"
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(event) => setApi({ api_key: event.target.value })}
-            />
-          ) : (
-            <input
-              id="settings-api_key"
-              data-settings-field="api_key"
-              type="text"
-              readOnly
-              value={maskKey(api.api_key)}
-              className={styles.mono}
-              onFocus={() => setShowKey(true)}
-            />
-          )}
+          <input
+            id="settings-api_key"
+            data-settings-field="api_key"
+            type={showKey ? "text" : "password"}
+            value={api.api_key}
+            placeholder="sk-…"
+            autoComplete="off"
+            spellCheck={false}
+            className={showKey ? undefined : styles.mono}
+            onChange={(event) => setApi({ api_key: event.target.value })}
+          />
           <Button
             size="sm"
             variant="ghost"
