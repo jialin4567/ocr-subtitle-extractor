@@ -19,6 +19,26 @@
 - **发版归档**：已同步升级工作区版本号至 `1.0.8`（`Cargo.toml`、`Cargo.lock`、`apps/desktop/package.json`、`apps/desktop/package-lock.json`、`apps/desktop/src-tauri/tauri.conf.json`），整理 `CHANGELOG.md` `## [v1.0.8] - 2026-12-16` 段并打标 `v1.0.8` 推送至 GitHub。
 - **工作日志**：详见 `docs/worklog/2026-12-16.md`。
 
+## 2026-12-16 17:00 收工交接
+
+### 今日发版状态
+- 已发布并推送 **`v1.0.8`**（`fcb4367`，`origin/main` 与标签 `v1.0.8` 均已推送至 GitHub），涵盖 27 项代码审查 Bug 修复、字幕对照框宽修复、极轻量本地行级语种分类（`PP-OCRv6_tiny_rec` + `tract-onnx`）与识别模式联动自动框选。
+
+### 当前全仓基线
+- **Rust**：`cargo fmt` / `cargo clippy --workspace --all-targets -- -D warnings` **0 警告**；`cargo test --workspace` **342 passed / 0 failed**。
+- **前端**：`npx tsc --noEmit` 通过；`npx vitest run` **43 个测试文件 / 434 passed**；`npm run build` 通过。
+- **模型资产**：`SHA256SUMS`（det / rec / dict）全部 `OK`。
+
+### 明日优先待办清单
+1. **实机复测 `v1.0.8`**：重点验证「仅中文」模式自动框选/补框当前帧双语只框中文行与过滤韩文道具、字幕对照大字号框宽、缓存清理二次确认与字幕保留、API Key 密码框与未保存关闭拦截，按实测反馈快速闭环。
+2. **下个版本（`v1.0.9`）新增 UI**：主窗口原生标题栏显示当前版本号（`OCR 字幕提取 vX.Y.Z`，Rust 侧通过 `app.package_info().version` 动态拼接）。
+3. **下个版本核心能力**：MCP Server 接口、带标准 SRT 标注的真实视频量化回归基准。
+4. **下下个版本规划**：内置音画同步视频播放器（MP4 原生 + MKV `ffmpeg` 轻量换壳/转流兜底）、应用内自动更新（`tauri-plugin-updater` + GitHub Releases `latest.json`）。
+
+### 环境备忘
+- NFS4 `.git/objects` 偶发 `000` 权限用 `chmod u+r` 恢复。
+- Rust 构建使用 `CARGO_TARGET_DIR=/home/wxkk/.cache/ocr-cargo-target`。
+
 ## 2026-12-15 17:30 收工交接
 
 ### 今日发版汇总
@@ -179,7 +199,8 @@
 
 ## 版本状态（最新）
 
-- **`v1.0.7`（2026-12-15，最新，`ea01bfe`，标签已推送）**：DBNet 连通域后处理新增 PCA 倾角过滤与极稀疏大空框填充率过滤；修复「+ 补框当前帧」巨框挤掉底部主字幕、误框右下角极小水印以及设置页识别模式说明文字写死问题；微调高清单帧检测阈值 `box_thresh = 0.42`；基线 Rust **298 passed** / 前端 **42 文件 402 passed**。
+- **`v1.0.8`（2026-12-16，最新，`fcb4367`，标签已推送）**：极轻量本地行级语种分类（`PP-OCRv6_tiny_rec` + `tract-onnx`）与识别模式联动自动框选、字幕对照框宽修复、27 项全仓代码审查 Bug 修复；基线 Rust **342 passed** / 前端 **43 文件 434 passed**。
+- **`v1.0.7`（2026-12-15，`ea01bfe`，标签已推送）**：DBNet 连通域后处理新增 PCA 倾角过滤与极稀疏大空框填充率过滤；修复「+ 补框当前帧」巨框挤掉底部主字幕、误框右下角极小水印以及设置页识别模式说明文字写死问题；微调高清单帧检测阈值 `box_thresh = 0.42`；基线 Rust **298 passed** / 前端 **42 文件 402 passed**。
 - **`v1.0.6`（2026-12-15，已交付并推送，`4d976a7`，标签已推送）**：修复 `text_detector` 整帧 letterbox 换算、全片自动框选底部主字幕截断与画面中央误框/左上角混聚、单帧补框漏检、空白状态幽灵 `框1` 与区域工具栏「重置」不彻底；优化按钮文案与单帧非居中框右侧边距；基线 Rust **295 passed** / 前端 **42 文件 401 passed**。
 - **`v1.0.5`（2026-12-15，已交付并推送，`8056831`，标签已推送）**：1～6 框完整多框管理与「框选当前帧」、自动框选双语/多行合并与左上角歌词注释识别、试识别当前帧全部多框分组展示、代理地址一键开关、右侧识别结果栏排版挤压修复、任务完成展示实际批数/Token/实费、一键繁体转简体支持撤销；新增 `CHANGELOG.md` 与 CI 自动填充 Release Notes；基线 Rust **291 passed** / 前端 **42 文件 397 passed**。
 - **`v1.0.4`（2026-12-15，已发布并推送，`4c4fdf9`，标签已推送）**：Auto-ROI 自动框选全链路、内置 `PP-OCRv6_tiny_det`、前置检测驱动防漏去重、HTTP/HTTPS/SOCKS5 代理设置、清空当前字幕与已结束任务队列。
@@ -410,16 +431,22 @@
 
 ---
 
-## 当前全量测试基线（2026-12-15 v1.0.7 基线）
+## 当前全量测试基线（2026-12-16 v1.0.8 基线）
 
-- **Rust 工作区**：`cargo fmt` / `cargo clippy --workspace --all-targets -- -D warnings` **0 警告**；`cargo test --workspace` **298 passed / 0 failed**。
-- **前端工作区**：`npx tsc --noEmit` 通过；`npx vitest run` **42 个测试文件 / 402 passed**；`npm run build` 通过。
-- 历史基线：`v1.0.6` 为 Rust 295 passed / 前端 42 文件 401 passed；`v1.0.5` 为 Rust 291 passed / 前端 42 文件 397 passed；`v1.0.3` 为 Rust 253 passed / 前端 37 文件 308 passed；发版前为 Rust 252 passed / 前端 37 文件 305 passed。
-- 说明：今日 4 个版本（`v1.0.4`～`v1.0.7`）均已完成并推送标签；收工交接仅修改文档文件，未修改业务代码。
+- **Rust 工作区**：`cargo fmt` / `cargo clippy --workspace --all-targets -- -D warnings` **0 警告**；`cargo test --workspace` **342 passed / 0 failed**。
+- **前端工作区**：`npx tsc --noEmit` 通过；`npx vitest run` **43 个测试文件 / 434 passed**；`npm run build` 通过。
+- **模型资产**：`crates/ocr-core/assets/models/SHA256SUMS`（det / rec / dict）全部 `OK`。
+- 历史基线：`v1.0.7` 为 Rust 298 passed / 前端 42 文件 402 passed；`v1.0.6` 为 Rust 295 passed / 前端 42 文件 401 passed；`v1.0.5` 为 Rust 291 passed / 前端 42 文件 397 passed；`v1.0.3` 为 Rust 253 passed / 前端 37 文件 308 passed；发版前为 Rust 252 passed / 前端 37 文件 305 passed。
+- 说明：`v1.0.8` 已完成并推送标签；收工交接仅修改文档文件，未修改业务代码。
 
 ---
 
 ## 后续规划 / 待办
+
+### 下个版本新增 UI 需求
+
+- **窗口标题栏显示版本号（UI）**：在桌面端主窗口原生标题栏左侧应用名称后显示当前版本号（格式如 `OCR 字幕提取 v1.0.9`）。
+  - 要求：在 Rust 侧 `lib.rs` / `tauri.conf.json` 通过 `app.package_info().version`（或构建期版本常量）动态拼接设置窗口标题，确保后续发版升版本号时自动同步，避免手动改写遗漏。
 
 ### 已完成（v1.0.5）
 
@@ -453,3 +480,10 @@
   - 基于 **Tauri 2 `tauri-plugin-updater` + GitHub Releases `latest.json` 签名校验**；
   - 无需手动打开浏览器去 GitHub，应用内自动检测并同步更新；
   - 天然复用已内置的 **HTTP / SOCKS5 代理**设置。
+
+### 5. 内置音画同步视频播放器（MP4 / MKV）（下下个版本）
+
+- **状态**：已立项记录，待细化设计
+- **方向要点**：
+  - 支持正常播放/暂停、声音、进度拖动、点字幕跳转播放及画面字幕实时对照；
+  - MP4 优先原生 `<video>` 播放，MKV 采用 `ffmpeg` 轻量换壳/音频转码（极少数编码自动实时转流兜底）。
