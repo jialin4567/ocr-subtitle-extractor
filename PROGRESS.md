@@ -1,8 +1,8 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-16（完成行级语种分类联动自动框选、字幕对照框宽修复与 27 项全仓审查问题修复；最新全仓测试基线：Rust **342 passed / 0 failed** / 前端 **43 个测试文件 434 passed**）
+> 更新时间：2026-12-16（发布 **`v1.0.8`**：完成行级语种分类联动自动框选、字幕对照框宽修复与 27 项全仓审查问题修复；最新全仓测试基线：Rust **342 passed / 0 failed** / 前端 **43 个测试文件 434 passed**）
 
-## 2026-12-16 交付与全仓代码审查收口
+## 2026-12-16 v1.0.8 发版与全仓代码审查收口
 
 ### 今日已完成交付
 1. **极轻量本地行级语种分类与识别模式联动自动框选**：
@@ -13,9 +13,10 @@
 3. **修复全仓代码审查确认的 27 项高/中/低危问题**：
    - 涵盖设置损坏防覆盖与自动备份（`settings.json.broken-*`）、缓存清理保留导出字幕与二次确认、暂停态删除等待超时防竞态、关闭窗口未保存保护、`Roi::to_pixels` 防 panic、兼容非 `/v1` API Base URL、VLM 400/422 误关 `json_object` 与 HTTP 200 错误体/数组 `content` 解析、`[OCR_FAILED]` 续跑重试、多区域 `slot` 与 `timeout_secs` 校验、`attached_pic` 封面流与异常 FPS 过滤、审阅 `cue_index` 防串台、词典裸符号/代理/20 MiB 上限、ASS/VTT 转义、短密钥脱敏、前端快捷键重入/模态屏蔽、清空队列保留暂停任务、并发导入防覆盖、行内编辑卸载提交、多框与单边费用提示、日志竞态/报错、过滤 `0×0` 占位框、审阅多处匹配提示与 API Key 默认密码框等。
 
-### 最新全仓测试基线（2026-12-16）
-- **Rust**：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` **0 警告**；`cargo test --workspace` **342 passed / 0 failed**（`ocr-core` 225 + `ffmpeg_media` 4 + `pipeline_e2e` 5 + `ocr-cli` e2e 2 + `ocr-desktop` lib 106）。
+### 最新全仓测试基线（2026-12-16 · v1.0.8）
+- **Rust**：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` **0 警告**；`cargo test --workspace` **342 passed / 0 failed**（`ocr-core` 225 + `ffmpeg_media` 4 + `pipeline_e2e` 5 + `ocr-cli` e2e 2 + `ocr-desktop` lib 106）；发版前 `cargo check --workspace` 一致性校验通过。
 - **前端**：`npx tsc --noEmit` 通过；`npx vitest run` **43 个测试文件 / 434 passed**；`npm run build` 全部通过。
+- **发版归档**：已同步升级工作区版本号至 `1.0.8`（`Cargo.toml`、`Cargo.lock`、`apps/desktop/package.json`、`apps/desktop/package-lock.json`、`apps/desktop/src-tauri/tauri.conf.json`），整理 `CHANGELOG.md` `## [v1.0.8] - 2026-12-16` 段并打标 `v1.0.8` 推送至 GitHub。
 - **工作日志**：详见 `docs/worklog/2026-12-16.md`。
 
 ## 2026-12-15 17:30 收工交接
