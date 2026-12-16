@@ -1,6 +1,22 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-15（`v1.0.7` 交付完成；最新全仓测试基线：Rust **298 passed** / 前端 **42 个测试文件 402 passed**）
+> 更新时间：2026-12-16（完成行级语种分类联动自动框选、字幕对照框宽修复与 27 项全仓审查问题修复；最新全仓测试基线：Rust **342 passed / 0 failed** / 前端 **43 个测试文件 434 passed**）
+
+## 2026-12-16 交付与全仓代码审查收口
+
+### 今日已完成交付
+1. **极轻量本地行级语种分类与识别模式联动自动框选**：
+   - 内嵌 `PP-OCRv6_tiny_rec`（约 4.26 MiB / 4,462,639 bytes，Apache-2.0）与 6,904 字符词表，通过 `tract-onnx` 单符号动态宽度 `[1, 3, 48, W]` 计划与 `OnceLock` 懒加载实现纯 Rust 本地推理。
+   - 在「同行合并之后、多行合并之前」完成单行语种判定（`Zh` / `En` / `Foreign` / `Neutral`）及多帧带级投票聚合（`aggregate_band_script`），并与 `settings.run.mode` 全链路联动（「全片自动框选」与「+ 补框当前帧」均生效）：「仅中文」仅框中文行、双语底部字幕跳过下方外文行并过滤纯外文道具/标题；「仅外文」仅框外文行；「自动/双语」全部保留并标注语种。
+2. **修复字幕对照文本框宽度受限提前折行**：
+   - 修复 `.comparison` 绝对定位缺少 `width: max-content` 及窄框体下对照条宽受框宽限制的问题；新增 `estimateComparisonWidth` 与左右对称安全边距夹紧逻辑，确保长字幕不提前折行且不越出画布。
+3. **修复全仓代码审查确认的 27 项高/中/低危问题**：
+   - 涵盖设置损坏防覆盖与自动备份（`settings.json.broken-*`）、缓存清理保留导出字幕与二次确认、暂停态删除等待超时防竞态、关闭窗口未保存保护、`Roi::to_pixels` 防 panic、兼容非 `/v1` API Base URL、VLM 400/422 误关 `json_object` 与 HTTP 200 错误体/数组 `content` 解析、`[OCR_FAILED]` 续跑重试、多区域 `slot` 与 `timeout_secs` 校验、`attached_pic` 封面流与异常 FPS 过滤、审阅 `cue_index` 防串台、词典裸符号/代理/20 MiB 上限、ASS/VTT 转义、短密钥脱敏、前端快捷键重入/模态屏蔽、清空队列保留暂停任务、并发导入防覆盖、行内编辑卸载提交、多框与单边费用提示、日志竞态/报错、过滤 `0×0` 占位框、审阅多处匹配提示与 API Key 默认密码框等。
+
+### 最新全仓测试基线（2026-12-16）
+- **Rust**：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` **0 警告**；`cargo test --workspace` **342 passed / 0 failed**（`ocr-core` 225 + `ffmpeg_media` 4 + `pipeline_e2e` 5 + `ocr-cli` e2e 2 + `ocr-desktop` lib 106）。
+- **前端**：`npx tsc --noEmit` 通过；`npx vitest run` **43 个测试文件 / 434 passed**；`npm run build` 全部通过。
+- **工作日志**：详见 `docs/worklog/2026-12-16.md`。
 
 ## 2026-12-15 17:30 收工交接
 
