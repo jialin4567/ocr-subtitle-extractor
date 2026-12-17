@@ -8,7 +8,13 @@ vi.mock("../ipc/commands", () => ({
 }));
 
 import * as ipc from "../ipc/commands";
-import type { PreviewFrameDto, SubtitleWrap, VideoMetaDto } from "../ipc/types";
+import type {
+  FrameAnchorProbeItemDto,
+  PreviewFrameDto,
+  SubtitleAnchorLineDto,
+  SubtitleWrap,
+  VideoMetaDto,
+} from "../ipc/types";
 import { createRegion } from "../lib/regions";
 import { hasRoi } from "../lib/roi";
 import { useProject } from "./useProject";
@@ -431,5 +437,624 @@ describe("useProject 多字幕框", () => {
 
     await useProject.getState().selectVideo(wide.path);
     expect(useProject.getState().regions).toHaveLength(2);
+  });
+});
+
+describe("useProject 工字锚点", () => {
+  const wide: VideoMetaDto = {
+    path: "/tmp/anchor-ep01.mkv",
+    width: 1920,
+    height: 1080,
+    duration_ms: 120_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
+  const narrow: VideoMetaDto = {
+    path: "/tmp/anchor-ep02.mkv",
+    width: 1440,
+    height: 1080,
+    duration_ms: 120_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
+
+  const makeLine = (id: number): SubtitleAnchorLineDto => ({
+    id,
+    cx: 0.5,
+    cy: 0.9,
+    height: 0.06,
+    dedup_expand_x: 0.1,
+    dedup_expand_y: 0,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(ipc.extractPreview).mockResolvedValue(preview("anchor-frame"));
+    useProject.setState({
+      videos: [wide, narrow],
+      video: wide,
+      selectionMode: "box",
+      anchorLines: [],
+      anchorLinesByVideo: {},
+      activeAnchorId: null,
+      frameAnchorProbes: [],
+      anchorProbeGeneration: 0,
+      hideAnchorDetections: false,
+      timeMs: 0,
+      requestId: 0,
+    });
+  });
+
+  it("默认保持自由框模式，并可在 box / anchor 间切换", () => {
+    const initial = useProject.getState();
+    expect(initial.selectionMode).toBe("box");
+    expect(initial.anchorLines).toEqual([]);
+    expect(initial.activeAnchorId).toBeNull();
+    expect(initial.frameAnchorProbes).toEqual([]);
+    expect(initial.hideAnchorDetections).toBe(false);
+
+    initial.setSelectionMode("anchor");
+    expect(useProject.getState().selectionMode).toBe("anchor");
+    useProject.getState().setSelectionMode("box");
+    expect(useProject.getState().selectionMode).toBe("box");
+  });
+
+  it("addAnchorLine 递增分配唯一正整数 ID、默认底部居中并自动上移，满 6 条返回 null", () => {
+    const state = useProject.getState();
+    const first = state.addAnchorLine();
+    expect(first).toBe(1);
+    let current = useProject.getState();
+    expect(current.anchorLines).toHaveLength(1);
+    expect(current.activeAnchorId).toBe(1);
+    expect(current.anchorLines[0]).toMatchObject({
+      id: 1,
+      cx: 0.5,
+      cy: 0.9,
+      height: 0.06,
+      dedup_expand_x: 0.1,
+      dedup_expand_y: 0,
+    });
+    expect(current.anchorLines[0].language).toBeUndefined();
+
+    const second = state.addAnchorLine();
+    expect(second).toBe(2);
+    current = useProject.getState();
+    expect(current.activeAnchorId).toBe(2);
+    expect(current.anchorLines[1].cy).toBeLessThan(current.anchorLines[0].cy);
+    expect(current.anchorLines[1].cy).toBeGreaterThanOrEqual(0);
+
+    useProject.getState().removeAnchorLine(1);
+    const third = state.addAnchorLine();
+    expect(third).toBe(3);
+    expect(useProject.getState().anchorLines.map((line) => line.id)).toEqual([2, 3]);
+
+    while (useProject.getState().anchorLines.length < 6) {
+      expect(state.addAnchorLine()).not.toBeNull();
+    }
+    expect(useProject.getState().anchorLines).toHaveLength(6);
+    expect(state.addAnchorLine()).toBeNull();
+    expect(useProject.getState().anchorLines).toHaveLength(6);
+  });
+
+  it("addAnchorLine 支持局部字段并对越界值做 clamp", () => {
+    const safe = { x: 0.1, y: 0.76, w: 0.9, h: 0.08 };
+    const id = useProject.getState().addAnchorLine({
+      cx: 2,
+      cy: -1,
+      height: 0,
+      dedup_expand_x: 9,
+      dedup_expand_y: -3,
+      language: "zh",
+      vlm_safe_roi: safe,
+    });
+    expect(id).toBe(1);
+    expect(useProject.getState().anchorLines[0]).toEqual({
+      id: 1,
+      cx: 1,
+      cy: 0,
+      height: 0.01,
+      dedup_expand_x: 5,
+      dedup_expand_y: 0,
+      language: "zh",
+      vlm_safe_roi: safe,
+    });
+  });
+
+  it("updateAnchorLine 夹紧边界、忽略非有限数并支持语种/安全宽带", () => {
+    const id = useProject.getState().addAnchorLine()!;
+    useProject.getState().updateAnchorLine(id, {
+      cx: -2,
+      cy: 5,
+      height: 0,
+      dedup_expand_x: 99,
+      dedup_expand_y: -1,
+    });
+    let line = useProject.getState().anchorLines[0];
+    expect(line).toMatchObject({
+      id,
+      cx: 0,
+      cy: 1,
+      height: 0.01,
+      dedup_expand_x: 5,
+      dedup_expand_y: 0,
+    });
+
+    const safe = { x: 0.1, y: 0.7, w: 0.8, h: 0.1 };
+    useProject.getState().updateAnchorLine(id, {
+      cx: Number.NaN,
+      cy: Number.POSITIVE_INFINITY,
+      height: Number.NaN,
+      dedup_expand_x: Number.NEGATIVE_INFINITY,
+      dedup_expand_y: Number.NaN,
+      language: "en",
+      vlm_safe_roi: safe,
+    });
+    line = useProject.getState().anchorLines[0];
+    expect(line).toMatchObject({
+      id,
+      cx: 0,
+      cy: 1,
+      height: 0.01,
+      dedup_expand_x: 5,
+      dedup_expand_y: 0,
+      language: "en",
+      vlm_safe_roi: safe,
+    });
+
+    // 更新不存在的 ID 不影响现有锚点。
+    useProject.getState().updateAnchorLine(999, { cx: 0.2 });
+    expect(useProject.getState().anchorLines[0]).toEqual(line);
+  });
+
+  it("removeAnchorLine 同步清理该 ID 的探针并维持合法选中态", () => {
+    const first = useProject.getState().addAnchorLine()!;
+    const second = useProject.getState().addAnchorLine()!;
+    const third = useProject.getState().addAnchorLine()!;
+    const probes: FrameAnchorProbeItemDto[] = [
+      { anchor_id: first, matched: true, matched_boxes: [] },
+      { anchor_id: second, matched: false, matched_boxes: [] },
+      { anchor_id: third, matched: true, matched_boxes: [] },
+    ];
+    useProject.getState().setFrameAnchorProbes(
+      probes,
+      useProject.getState().anchorProbeGeneration,
+    );
+
+    // 删除非当前选中项：选中态不变，仅清理对应探针。
+    useProject.getState().removeAnchorLine(first);
+    let state = useProject.getState();
+    expect(state.activeAnchorId).toBe(third);
+    expect(state.frameAnchorProbes.map((probe) => probe.anchor_id)).toEqual([second, third]);
+
+    // 删除当前选中项：回落到剩余首项。
+    useProject.getState().removeAnchorLine(third);
+    state = useProject.getState();
+    expect(state.anchorLines.map((line) => line.id)).toEqual([second]);
+    expect(state.activeAnchorId).toBe(second);
+    expect(state.frameAnchorProbes.map((probe) => probe.anchor_id)).toEqual([second]);
+
+    // 删除最后一项：选中态归 null。
+    useProject.getState().removeAnchorLine(second);
+    state = useProject.getState();
+    expect(state.anchorLines).toEqual([]);
+    expect(state.activeAnchorId).toBeNull();
+    expect(state.frameAnchorProbes).toEqual([]);
+  });
+
+  it("replaceAnchorLines 按 ID 去重保序、截断 6 条、维持选中并清理全部旧探针", () => {
+    useProject.getState().replaceAnchorLines([
+      makeLine(1),
+      makeLine(2),
+      makeLine(1),
+      makeLine(3),
+      makeLine(4),
+      makeLine(5),
+      makeLine(6),
+      makeLine(7),
+    ]);
+    let state = useProject.getState();
+    expect(state.anchorLines.map((line) => line.id)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(state.activeAnchorId).toBe(1);
+
+    useProject.getState().selectAnchorLine(2);
+    useProject.getState().setFrameAnchorProbes(
+      [
+        { anchor_id: 1, matched: true, matched_boxes: [] },
+        { anchor_id: 2, matched: true, matched_boxes: [] },
+        { anchor_id: 9, matched: false, matched_boxes: [] },
+      ],
+      useProject.getState().anchorProbeGeneration,
+    );
+    useProject.getState().replaceAnchorLines([makeLine(2), makeLine(1), makeLine(9)]);
+    state = useProject.getState();
+    expect(state.anchorLines.map((line) => line.id)).toEqual([2, 1, 9]);
+    expect(state.activeAnchorId).toBe(2);
+    expect(state.frameAnchorProbes).toEqual([]);
+
+    // 原选中项被移除时回落首项。
+    useProject.getState().replaceAnchorLines([makeLine(4)]);
+    state = useProject.getState();
+    expect(state.anchorLines.map((line) => line.id)).toEqual([4]);
+    expect(state.activeAnchorId).toBe(4);
+    expect(state.frameAnchorProbes).toEqual([]);
+
+    useProject.getState().replaceAnchorLines([]);
+    state = useProject.getState();
+    expect(state.anchorLines).toEqual([]);
+    expect(state.activeAnchorId).toBeNull();
+  });
+
+  it("selectAnchorLine 仅接受 null 或已存在的 ID", () => {
+    const first = useProject.getState().addAnchorLine()!;
+    const second = useProject.getState().addAnchorLine()!;
+
+    useProject.getState().selectAnchorLine(first);
+    expect(useProject.getState().activeAnchorId).toBe(first);
+
+    useProject.getState().selectAnchorLine(999);
+    expect(useProject.getState().activeAnchorId).toBe(first);
+
+    useProject.getState().selectAnchorLine(null);
+    expect(useProject.getState().activeAnchorId).toBeNull();
+
+    useProject.getState().selectAnchorLine(second);
+    expect(useProject.getState().activeAnchorId).toBe(second);
+  });
+
+  it("setFrameAnchorProbes / setHideAnchorDetections 更新实时探测框与隐藏开关", () => {
+    const id = useProject.getState().addAnchorLine()!;
+    const probes: FrameAnchorProbeItemDto[] = [
+      {
+        anchor_id: id,
+        matched: true,
+        dedup_roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.08 },
+        ocr_roi: { x: 0.05, y: 0.79, w: 0.9, h: 0.1 },
+        matched_boxes: [],
+      },
+    ];
+    useProject
+      .getState()
+      .setFrameAnchorProbes(probes, useProject.getState().anchorProbeGeneration);
+    expect(useProject.getState().frameAnchorProbes).toEqual(probes);
+    expect(useProject.getState().frameAnchorProbes).not.toBe(probes);
+
+    useProject.getState().setHideAnchorDetections(true);
+    expect(useProject.getState().hideAnchorDetections).toBe(true);
+    useProject.getState().setHideAnchorDetections(false);
+    expect(useProject.getState().hideAnchorDetections).toBe(false);
+  });
+
+  it("切换视频按视频隔离锚点快照与探针，切回恢复锚点但重置选中与探针", async () => {
+    useProject.getState().setSelectionMode("anchor");
+    const safe = { x: 0.1, y: 0.76, w: 0.9, h: 0.08 };
+    const id = useProject.getState().addAnchorLine({ vlm_safe_roi: safe })!;
+    useProject.getState().setHideAnchorDetections(true);
+    useProject.getState().setFrameAnchorProbes(
+      [{ anchor_id: id, matched: true, matched_boxes: [] }],
+      useProject.getState().anchorProbeGeneration,
+    );
+    const genBefore = useProject.getState().anchorProbeGeneration;
+
+    await useProject.getState().selectVideo(narrow.path);
+    let state = useProject.getState();
+    expect(state.video?.path).toBe(narrow.path);
+    expect(state.anchorLines).toEqual([]);
+    expect(state.activeAnchorId).toBeNull();
+    expect(state.frameAnchorProbes).toEqual([]);
+    expect(state.anchorProbeGeneration).toBeGreaterThan(genBefore);
+
+    // 切回 A：恢复 A 的锚点快照，但选中态与实时探针重置。
+    await useProject.getState().selectVideo(wide.path);
+    state = useProject.getState();
+    expect(state.anchorLines).toEqual([
+      expect.objectContaining({ id, vlm_safe_roi: safe }),
+    ]);
+    expect(state.activeAnchorId).toBeNull();
+    expect(state.frameAnchorProbes).toEqual([]);
+
+    useProject.getState().setFrameAnchorProbes(
+      [{ anchor_id: id, matched: true, matched_boxes: [] }],
+      useProject.getState().anchorProbeGeneration,
+    );
+    useProject.getState().clear();
+    state = useProject.getState();
+    expect(state.video).toBeUndefined();
+    expect(state.selectionMode).toBe("box");
+    expect(state.anchorLines).toEqual([]);
+    expect(state.activeAnchorId).toBeNull();
+    expect(state.frameAnchorProbes).toEqual([]);
+    expect(state.hideAnchorDetections).toBe(false);
+  });
+
+  it("删除 A 自动切到未配置的 B 时 B 锚点为空，删除唯一当前视频清空锚点，删除非当前视频不影响当前编辑", async () => {
+    const safe = { x: 0.1, y: 0.76, w: 0.9, h: 0.08 };
+    useProject.getState().addAnchorLine({ vlm_safe_roi: safe });
+    useProject.getState().setFrameAnchorProbes(
+      [{ anchor_id: useProject.getState().activeAnchorId!, matched: true, matched_boxes: [] }],
+      useProject.getState().anchorProbeGeneration,
+    );
+
+    // 删除非当前视频 B：当前视频 A 的锚点编辑与探针不受影响。
+    await useProject.getState().removeVideos([narrow.path]);
+    let state = useProject.getState();
+    expect(state.video?.path).toBe(wide.path);
+    expect(state.anchorLines).toHaveLength(1);
+    expect(state.anchorLines[0].vlm_safe_roi).toEqual(safe);
+    expect(state.activeAnchorId).toBe(1);
+    expect(state.frameAnchorProbes).toHaveLength(1);
+    expect(state.videos.map((video) => video.path)).toEqual([wide.path]);
+
+    // 删除当前视频 A 并自动切到 B：B 从未配置，锚点/选中/探针均为空。
+    useProject.setState({ videos: [wide, narrow], video: wide });
+    await useProject.getState().removeVideos([wide.path]);
+    state = useProject.getState();
+    expect(state.video?.path).toBe(narrow.path);
+    expect(state.anchorLines).toEqual([]);
+    expect(state.activeAnchorId).toBeNull();
+    expect(state.frameAnchorProbes).toEqual([]);
+
+    // 删除唯一当前视频：无当前视频时清空锚点/选中/探针。
+    useProject.setState({
+      videos: [narrow],
+      video: narrow,
+      anchorLines: [makeLine(1)],
+      anchorLinesByVideo: { [narrow.path]: [makeLine(1)] },
+      activeAnchorId: 1,
+      frameAnchorProbes: [{ anchor_id: 1, matched: true, matched_boxes: [] }],
+    });
+    await useProject.getState().removeVideos([narrow.path]);
+    state = useProject.getState();
+    expect(state.video).toBeUndefined();
+    expect(state.anchorLines).toEqual([]);
+    expect(state.activeAnchorId).toBeNull();
+    expect(state.frameAnchorProbes).toEqual([]);
+  });
+
+  it("replaceAnchorLines 过滤非法 ID、去重并按上限 6 条规范化夹紧数值", () => {
+    useProject.getState().replaceAnchorLines([
+      makeLine(0),
+      makeLine(-1),
+      { ...makeLine(1), id: Number.NaN },
+      { ...makeLine(1), id: Number.POSITIVE_INFINITY },
+      { ...makeLine(1), id: 1.5 },
+      makeLine(4294967296),
+      { ...makeLine(1), cx: 2, cy: -1, height: 0, dedup_expand_x: 99, dedup_expand_y: -3 },
+      makeLine(1),
+      makeLine(2),
+      makeLine(3),
+      makeLine(4),
+      makeLine(5),
+      makeLine(6),
+      makeLine(7),
+    ]);
+    let state = useProject.getState();
+    expect(state.anchorLines.map((line) => line.id)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(state.anchorLines[0]).toMatchObject({
+      id: 1,
+      cx: 1,
+      cy: 0,
+      height: 0.01,
+      dedup_expand_x: 5,
+      dedup_expand_y: 0,
+    });
+
+    // 非有限数值不得原样入库，回退到合法默认值。
+    useProject.getState().replaceAnchorLines([
+      {
+        id: 1,
+        cx: Number.NaN,
+        cy: Number.POSITIVE_INFINITY,
+        height: Number.NaN,
+        dedup_expand_x: Number.NEGATIVE_INFINITY,
+        dedup_expand_y: Number.NaN,
+      },
+    ]);
+    state = useProject.getState();
+    expect(state.anchorLines).toEqual([makeLine(1)]);
+  });
+
+  it("addAnchorLine 在最大 u32 已占用时扫描分配未占用的正 u32 ID", () => {
+    useProject.getState().replaceAnchorLines([makeLine(0xffffffff)]);
+    const added = useProject.getState().addAnchorLine();
+    expect(added).toBe(1);
+    let ids = useProject.getState().anchorLines.map((line) => line.id);
+    expect(ids).toEqual([0xffffffff, 1]);
+    expect(new Set(ids).size).toBe(ids.length);
+
+    useProject.getState().replaceAnchorLines([makeLine(1), makeLine(0xffffffff)]);
+    const next = useProject.getState().addAnchorLine();
+    expect(next).toBe(2);
+    ids = useProject.getState().anchorLines.map((line) => line.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("vlm_safe_roi 更新时拒绝非有限与退化框、支持 null 清除并按画布裁剪", () => {
+    const original = { x: 0.1, y: 0.7, w: 0.8, h: 0.1 };
+    const id = useProject.getState().addAnchorLine({ vlm_safe_roi: original })!;
+    expect(useProject.getState().anchorLines[0].vlm_safe_roi).toEqual(original);
+
+    useProject
+      .getState()
+      .updateAnchorLine(id, { vlm_safe_roi: { ...original, x: Number.NaN } });
+    expect(useProject.getState().anchorLines[0].vlm_safe_roi).toEqual(original);
+
+    useProject
+      .getState()
+      .updateAnchorLine(id, { vlm_safe_roi: { ...original, w: Number.POSITIVE_INFINITY } });
+    expect(useProject.getState().anchorLines[0].vlm_safe_roi).toEqual(original);
+
+    useProject.getState().updateAnchorLine(id, {
+      vlm_safe_roi: { x: 0.75, y: 0.75, w: 0.5, h: 0.5 },
+    });
+    expect(useProject.getState().anchorLines[0].vlm_safe_roi).toEqual({
+      x: 0.75,
+      y: 0.75,
+      w: 0.25,
+      h: 0.25,
+    });
+
+    // 裁剪后退化的输入不覆盖旧合法值。
+    useProject.getState().updateAnchorLine(id, {
+      vlm_safe_roi: { x: 1, y: 0.5, w: 0.2, h: 0.2 },
+    });
+    expect(useProject.getState().anchorLines[0].vlm_safe_roi).toEqual({
+      x: 0.75,
+      y: 0.75,
+      w: 0.25,
+      h: 0.25,
+    });
+
+    useProject.getState().updateAnchorLine(id, { vlm_safe_roi: null });
+    expect(useProject.getState().anchorLines[0].vlm_safe_roi).toBeNull();
+
+    // 新增/替换遇到退化输入时丢弃。
+    const added = useProject.getState().addAnchorLine({
+      vlm_safe_roi: { x: 1, y: 0.5, w: 0.2, h: 0.2 },
+    });
+    expect(
+      useProject.getState().anchorLines.find((line) => line.id === added)?.vlm_safe_roi ?? null,
+    ).toBeNull();
+    useProject
+      .getState()
+      .replaceAnchorLines([{ ...makeLine(1), vlm_safe_roi: { x: Number.NaN, y: 0, w: 1, h: 1 } }]);
+    expect(useProject.getState().anchorLines[0].vlm_safe_roi ?? null).toBeNull();
+  });
+
+  it("更新锚点几何时只清理对应 ID 探针，replace 清空旧探针并过滤未知锚点", () => {
+    const first = useProject.getState().addAnchorLine()!;
+    const second = useProject.getState().addAnchorLine()!;
+    useProject.getState().setFrameAnchorProbes(
+      [
+        { anchor_id: first, matched: true, matched_boxes: [] },
+        { anchor_id: second, matched: true, matched_boxes: [] },
+      ],
+      useProject.getState().anchorProbeGeneration,
+    );
+    expect(useProject.getState().frameAnchorProbes.map((probe) => probe.anchor_id)).toEqual([
+      first,
+      second,
+    ]);
+
+    const genBefore = useProject.getState().anchorProbeGeneration;
+    useProject.getState().updateAnchorLine(first, { cy: 0.5 });
+    let state = useProject.getState();
+    expect(state.frameAnchorProbes.map((probe) => probe.anchor_id)).toEqual([second]);
+    expect(state.anchorProbeGeneration).toBeGreaterThan(genBefore);
+
+    useProject.getState().setFrameAnchorProbes(
+      [
+        { anchor_id: first, matched: true, matched_boxes: [] },
+        { anchor_id: second, matched: true, matched_boxes: [] },
+      ],
+      state.anchorProbeGeneration,
+    );
+    expect(useProject.getState().frameAnchorProbes).toHaveLength(2);
+
+    // 同 ID、不同 height 整组替换后旧探针必须清空。
+    useProject.getState().replaceAnchorLines(
+      useProject
+        .getState()
+        .anchorLines.map((line) => (line.id === first ? { ...line, height: 0.2 } : line)),
+    );
+    state = useProject.getState();
+    expect(state.frameAnchorProbes).toEqual([]);
+
+    // 未知锚点 ID 的探针不会滞留入库。
+    useProject.getState().setFrameAnchorProbes(
+      [{ anchor_id: 999, matched: true, matched_boxes: [] }],
+      useProject.getState().anchorProbeGeneration,
+    );
+    expect(useProject.getState().frameAnchorProbes).toEqual([]);
+  });
+
+  it("探针写入缺少代次时拒绝，旧代次不覆盖当前结果", () => {
+    const id = useProject.getState().addAnchorLine()!;
+    const genBefore = useProject.getState().anchorProbeGeneration;
+    useProject.getState().updateAnchorLine(id, { cy: 0.5 });
+    expect(useProject.getState().anchorProbeGeneration).toBeGreaterThan(genBefore);
+
+    // 模拟旧请求结果在运行时缺失 expectedGeneration 写回。
+    // @ts-expect-error expectedGeneration 为必填参数
+    useProject.getState().setFrameAnchorProbes([
+      { anchor_id: id, matched: true, matched_boxes: [] },
+    ]);
+    expect(useProject.getState().frameAnchorProbes).toEqual([]);
+
+    const currentGen = useProject.getState().anchorProbeGeneration;
+    useProject.getState().setFrameAnchorProbes(
+      [
+        { anchor_id: id, matched: true, matched_boxes: [] },
+        { anchor_id: 999, matched: true, matched_boxes: [] },
+      ],
+      currentGen,
+    );
+    let state = useProject.getState();
+    expect(state.frameAnchorProbes).toHaveLength(1);
+    expect(state.frameAnchorProbes[0]).toMatchObject({ anchor_id: id, matched: true });
+
+    // 修改前旧代次提交的 matched:false 不得覆盖当前 matched:true。
+    useProject.getState().setFrameAnchorProbes(
+      [{ anchor_id: id, matched: false, matched_boxes: [] }],
+      genBefore,
+    );
+    state = useProject.getState();
+    expect(state.frameAnchorProbes).toHaveLength(1);
+    expect(state.frameAnchorProbes[0]).toMatchObject({ anchor_id: id, matched: true });
+  });
+
+  it("探针过期代次响应在切视频、seek 与 clear 后均被拒绝，当前代次可写回", async () => {
+    const id = useProject.getState().addAnchorLine()!;
+    const makeProbes = (): FrameAnchorProbeItemDto[] => [
+      { anchor_id: id, matched: true, matched_boxes: [] },
+    ];
+
+    // 1) A 发起请求后切 B 再切回 A：旧代次响应都必须被拒绝。
+    const staleSwitch = deferred<FrameAnchorProbeItemDto[]>();
+    const genOnA = useProject.getState().anchorProbeGeneration;
+    await useProject.getState().selectVideo(narrow.path);
+    expect(useProject.getState().anchorProbeGeneration).toBeGreaterThan(genOnA);
+    staleSwitch.resolve(makeProbes());
+    useProject.getState().setFrameAnchorProbes(await staleSwitch.promise, genOnA);
+    expect(useProject.getState().frameAnchorProbes).toEqual([]);
+
+    await useProject.getState().selectVideo(wide.path);
+    expect(useProject.getState().anchorLines.map((line) => line.id)).toEqual([id]);
+    const genBackA = useProject.getState().anchorProbeGeneration;
+    expect(genBackA).toBeGreaterThan(genOnA);
+    useProject.getState().setFrameAnchorProbes(makeProbes(), genOnA);
+    expect(useProject.getState().frameAnchorProbes).toEqual([]);
+    useProject.getState().setFrameAnchorProbes(makeProbes(), genBackA);
+    expect(useProject.getState().frameAnchorProbes.map((probe) => probe.anchor_id)).toEqual([
+      id,
+    ]);
+
+    // 2) seek 跳到新时间：清空探针并递增代次，旧代次拒绝、当前代次可提交。
+    const staleSeek = deferred<FrameAnchorProbeItemDto[]>();
+    const genBeforeSeek = useProject.getState().anchorProbeGeneration;
+    await useProject.getState().seek(5_000);
+    let state = useProject.getState();
+    expect(state.timeMs).toBe(5_000);
+    expect(state.frameAnchorProbes).toEqual([]);
+    expect(state.anchorProbeGeneration).toBeGreaterThan(genBeforeSeek);
+    staleSeek.resolve(makeProbes());
+    useProject.getState().setFrameAnchorProbes(await staleSeek.promise, genBeforeSeek);
+    expect(useProject.getState().frameAnchorProbes).toEqual([]);
+    useProject
+      .getState()
+      .setFrameAnchorProbes(makeProbes(), useProject.getState().anchorProbeGeneration);
+    expect(useProject.getState().frameAnchorProbes.map((probe) => probe.anchor_id)).toEqual([
+      id,
+    ]);
+
+    // 3) clear 后旧代次响应被拒绝且恢复初始锚点状态。
+    const staleClear = deferred<FrameAnchorProbeItemDto[]>();
+    const genBeforeClear = useProject.getState().anchorProbeGeneration;
+    useProject.getState().clear();
+    state = useProject.getState();
+    expect(state.anchorProbeGeneration).toBeGreaterThan(genBeforeClear);
+    staleClear.resolve(makeProbes());
+    useProject.getState().setFrameAnchorProbes(await staleClear.promise, genBeforeClear);
+    expect(useProject.getState().frameAnchorProbes).toEqual([]);
+    expect(useProject.getState().anchorLines).toEqual([]);
   });
 });

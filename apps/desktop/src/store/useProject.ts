@@ -5,9 +5,11 @@ import type {
   AspectWarningDto,
   DetectFfmpegRequest,
   DetectFfmpegResult,
+  FrameAnchorProbeItemDto,
   PreviewFrameDto,
   RoiDto,
   SubtitleAlignment,
+  SubtitleAnchorLineDto,
   SubtitleWrap,
   VideoMetaDto,
 } from "../ipc/types";
@@ -39,6 +41,148 @@ export const DEFAULT_SECONDARY_WRAP: SubtitleWrap = { ...EMPTY_SUBTITLE_WRAP };
 
 /** 旧版字段的初值：仅在没有任何框时作为兜底。 */
 const DEFAULT_PRIMARY_ROI: RoiDto = { x: 0.05, y: 0.8, w: 0.9, h: 0.12 };
+
+/** 编辑模式：存量自由矩形框 / 工字字幕锚点行。 */
+export type SelectionMode = "box" | "anchor";
+
+const MAX_ANCHOR_EXPAND_RATIO = 5;
+const MAX_ANCHOR_ID = 0xffffffff;
+const MIN_ANCHOR_HEIGHT = 0.01;
+const DEFAULT_ANCHOR_CX = 0.5;
+const DEFAULT_ANCHOR_CY = 0.9;
+const DEFAULT_ANCHOR_HEIGHT = 0.06;
+const DEFAULT_ANCHOR_EXPAND_X = 0.10;
+const DEFAULT_ANCHOR_EXPAND_Y = 0.0;
+/** 新增加的锚点行按此步长上移，避免完全重叠。 */
+const ANCHOR_VERTICAL_STEP = 0.10;
+
+/** 后端锚点 ID 为正 u32。 */
+function isValidAnchorId(id: number): boolean {
+  return Number.isInteger(id) && id >= 1 && id <= MAX_ANCHOR_ID;
+}
+
+/** 仅接受有限数值并夹紧到 [min, max]；非有限值保留 fallback。 */
+function clampFinite(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * 校验并裁剪安全宽带 ROI 到画布 [0, 1]。
+ * 非有限分量或裁剪后退化的矩形返回 null。
+ */
+function sanitizeSafeRoi(roi: RoiDto | null | undefined): RoiDto | null {
+  if (!roi) return null;
+  const { x, y, w, h } = roi;
+  if (![x, y, w, h].every((value) => typeof value === "number" && Number.isFinite(value))) {
+    return null;
+  }
+  if (x >= 0 && y >= 0 && x + w <= 1 && y + h <= 1) {
+    if (w <= 0 || h <= 0) return null;
+    return { x, y, w, h };
+  }
+  const clamp = (value: number) => Math.min(1, Math.max(0, value));
+  const x0 = clamp(x);
+  const y0 = clamp(y);
+  const x1 = clamp(x + w);
+  const y1 = clamp(y + h);
+  const width = x1 - x0;
+  const height = y1 - y0;
+  if (width <= 0 || height <= 0) return null;
+  return { x: x0, y: y0, w: width, h: height };
+}
+
+/**
+ * 解析局部补丁中的 vlm_safe_roi：
+ * undefined 保留旧值；null 显式清除；非法/退化输入不覆盖旧合法值。
+ */
+function applySafeRoi(
+  current: RoiDto | null | undefined,
+  patch: RoiDto | null | undefined,
+): RoiDto | null | undefined {
+  if (patch === undefined) return current;
+  if (patch === null) return null;
+  const sanitized = sanitizeSafeRoi(patch);
+  return sanitized ?? current;
+}
+
+/** 合并局部补丁：数值做边界夹紧、忽略非有限数；不可变字段忽略。 */
+function patchAnchorLine(
+  line: SubtitleAnchorLineDto,
+  patch: Partial<Omit<SubtitleAnchorLineDto, "id">>,
+): SubtitleAnchorLineDto {
+  const next: SubtitleAnchorLineDto = {
+    id: line.id,
+    cx: clampFinite(patch.cx, line.cx, 0, 1),
+    cy: clampFinite(patch.cy, line.cy, 0, 1),
+    height: clampFinite(patch.height, line.height, MIN_ANCHOR_HEIGHT, 1),
+    dedup_expand_x: clampFinite(
+      patch.dedup_expand_x,
+      line.dedup_expand_x,
+      0,
+      MAX_ANCHOR_EXPAND_RATIO,
+    ),
+    dedup_expand_y: clampFinite(
+      patch.dedup_expand_y,
+      line.dedup_expand_y,
+      0,
+      MAX_ANCHOR_EXPAND_RATIO,
+    ),
+  };
+  const language = patch.language !== undefined ? patch.language : line.language;
+  if (language !== undefined) next.language = language;
+  const safeRoi = applySafeRoi(line.vlm_safe_roi, patch.vlm_safe_roi);
+  if (safeRoi !== undefined) next.vlm_safe_roi = safeRoi;
+  return next;
+}
+
+/** 规范化外部传入的锚点行：非有限数值回退合法默认值，越界值夹紧。 */
+function sanitizeAnchorLine(input: SubtitleAnchorLineDto): SubtitleAnchorLineDto {
+  const base: SubtitleAnchorLineDto = {
+    id: input.id,
+    cx: DEFAULT_ANCHOR_CX,
+    cy: DEFAULT_ANCHOR_CY,
+    height: DEFAULT_ANCHOR_HEIGHT,
+    dedup_expand_x: DEFAULT_ANCHOR_EXPAND_X,
+    dedup_expand_y: DEFAULT_ANCHOR_EXPAND_Y,
+  };
+  return patchAnchorLine(base, {
+    cx: input.cx,
+    cy: input.cy,
+    height: input.height,
+    language: input.language,
+    dedup_expand_x: input.dedup_expand_x,
+    dedup_expand_y: input.dedup_expand_y,
+    vlm_safe_roi: input.vlm_safe_roi,
+  });
+}
+
+function safeRoiEqual(
+  a: RoiDto | null | undefined,
+  b: RoiDto | null | undefined,
+): boolean {
+  const left = a ?? null;
+  const right = b ?? null;
+  if (left === null || right === null) return left === right;
+  return left.x === right.x && left.y === right.y && left.w === right.w && left.h === right.h;
+}
+
+/** 判断影响当前帧探测结果的参数是否变化（语种不影响探测框）。 */
+function probeParamsEqual(a: SubtitleAnchorLineDto, b: SubtitleAnchorLineDto): boolean {
+  return (
+    a.cx === b.cx &&
+    a.cy === b.cy &&
+    a.height === b.height &&
+    a.dedup_expand_x === b.dedup_expand_x &&
+    a.dedup_expand_y === b.dedup_expand_y &&
+    safeRoiEqual(a.vlm_safe_roi, b.vlm_safe_roi)
+  );
+}
 
 export interface ImportFailure {
   path: string;
@@ -96,6 +240,20 @@ interface ProjectState extends LegacySnapshot {
   /** 自动框选检测结果（预留）。 */
   detectedBoxesByVideo: Record<string, DetectedBox[]>;
   hideDetections: boolean;
+  /** 编辑模式：默认保持存量自由框模式。 */
+  selectionMode: SelectionMode;
+  /** 多行工字字幕锚点（最多 MAX_REGIONS 条）。 */
+  anchorLines: SubtitleAnchorLineDto[];
+  /** 按视频路径隔离的锚点快照。 */
+  anchorLinesByVideo: Record<string, SubtitleAnchorLineDto[]>;
+  /** 当前选中的锚点 ID；无选中为 null。 */
+  activeAnchorId: number | null;
+  /** 当前帧多锚点实时探测框。 */
+  frameAnchorProbes: FrameAnchorProbeItemDto[];
+  /** 探测请求代次：切帧/锚点变化时递增，用于拒绝过期响应。 */
+  anchorProbeGeneration: number;
+  /** 是否隐藏当前帧锚点检测框叠加。 */
+  hideAnchorDetections: boolean;
   timeMs: number;
   ffmpeg?: DetectFfmpegResult;
   detecting: boolean;
@@ -131,6 +289,23 @@ interface ProjectState extends LegacySnapshot {
   applyRegionsToVideos: (targetVideoPaths: string[]) => ApplyRegionsResult;
   setDetectedBoxes: (path: string, boxes: DetectedBox[]) => void;
   setHideDetections: (hidden: boolean) => void;
+  /** 切换自由框 / 工字锚点编辑模式。 */
+  setSelectionMode: (mode: SelectionMode) => void;
+  /** 整组替换锚点行：按 ID 去重保序、截断到上限、维持合法选中态并清理过期探针。 */
+  replaceAnchorLines: (lines: SubtitleAnchorLineDto[]) => void;
+  /** 新增一条锚点行；满 6 条返回 null。 */
+  addAnchorLine: (partial?: Partial<Omit<SubtitleAnchorLineDto, "id">>) => number | null;
+  /** 局部更新锚点行；数值做边界夹紧并忽略非有限数。 */
+  updateAnchorLine: (id: number, patch: Partial<Omit<SubtitleAnchorLineDto, "id">>) => void;
+  /** 删除指定锚点并清理其当前帧探针。 */
+  removeAnchorLine: (id: number) => void;
+  /** 选中锚点；传 null 取消选中，不存在的 ID 忽略。 */
+  selectAnchorLine: (id: number | null) => void;
+  setFrameAnchorProbes: (
+    probes: FrameAnchorProbeItemDto[],
+    expectedGeneration: number,
+  ) => void;
+  setHideAnchorDetections: (hide: boolean) => void;
   clear: () => void;
 }
 
@@ -226,12 +401,18 @@ function updateSecondaryDefaults(
   };
 }
 
-/** 切换视频时重新装载它的框组（没配置过则回到项目默认）。 */
+/** 切换视频时重新装载它的框组与锚点快照（没配置过则回到项目默认/空锚点）。 */
 function activateRegions(state: ProjectState, path: string): Partial<ProjectState> {
   const regions = state.regionsByVideo[path] ?? state.defaultRegions;
+  const anchorLines = path ? (state.anchorLinesByVideo[path] ?? []) : [];
   return {
     regions,
     activeRegionId: undefined,
+    anchorLines,
+    activeAnchorId: null,
+    // 切换/清空视频时丢弃上一视频的实时探测框，避免跨视频串帧。
+    frameAnchorProbes: [],
+    anchorProbeGeneration: state.anchorProbeGeneration + 1,
     ...legacyOf(regions, legacyOfState(state)),
   };
 }
@@ -290,6 +471,13 @@ export const useProject = create<ProjectState>((set, get) => {
     },
     detectedBoxesByVideo: {},
     hideDetections: false,
+    selectionMode: "box",
+    anchorLines: [],
+    anchorLinesByVideo: {},
+    activeAnchorId: null,
+    frameAnchorProbes: [],
+    anchorProbeGeneration: 0,
+    hideAnchorDetections: false,
     roi: { ...DEFAULT_PRIMARY_ROI },
     dualRoi: false,
     secondaryRoi: { ...DEFAULT_SECONDARY_ROI },
@@ -390,16 +578,32 @@ export const useProject = create<ProjectState>((set, get) => {
       for (const [path, boxes] of Object.entries(state.detectedBoxesByVideo)) {
         if (!removing.has(path)) detectedBoxesByVideo[path] = boxes;
       }
+      const anchorLinesByVideo: Record<string, SubtitleAnchorLineDto[]> = {};
+      for (const [path, lines] of Object.entries(state.anchorLinesByVideo)) {
+        if (!removing.has(path)) anchorLinesByVideo[path] = lines;
+      }
       const current = state.video;
       if (!current || !removing.has(current.path)) {
-        set({ videos: remaining, aspectWarnings, regionsByVideo, detectedBoxesByVideo });
+        set({
+          videos: remaining,
+          aspectWarnings,
+          regionsByVideo,
+          detectedBoxesByVideo,
+          anchorLinesByVideo,
+        });
         return;
       }
       // 删除当前预览视频：优先选原顺序中的下一个，末尾删除则回到剩余第一项。
       const index = state.videos.findIndex((v) => v.path === current.path);
       const next =
         state.videos.slice(index + 1).find((v) => !removing.has(v.path)) ?? remaining[0];
-      set({ videos: remaining, aspectWarnings, regionsByVideo, detectedBoxesByVideo });
+      set({
+        videos: remaining,
+        aspectWarnings,
+        regionsByVideo,
+        detectedBoxesByVideo,
+        anchorLinesByVideo,
+      });
       if (!next) {
         if (pending !== undefined) {
           window.clearTimeout(pending);
@@ -412,7 +616,7 @@ export const useProject = create<ProjectState>((set, get) => {
           previewLoading: false,
           timeMs: 0,
           requestId: s.requestId + 1,
-          ...activateRegions({ ...s, regionsByVideo }, ""),
+          ...activateRegions({ ...s, regionsByVideo, anchorLinesByVideo }, ""),
         }));
         return;
       }
@@ -427,7 +631,16 @@ export const useProject = create<ProjectState>((set, get) => {
       if (!video) return;
       const target = Math.max(0, Math.min(video.duration_ms, Math.round(timeMs)));
       const requestId = get().requestId + 1;
-      set({ timeMs: target, requestId });
+      set((s) => ({
+        timeMs: target,
+        requestId,
+        ...(s.timeMs !== target
+          ? {
+              frameAnchorProbes: [],
+              anchorProbeGeneration: s.anchorProbeGeneration + 1,
+            }
+          : {}),
+      }));
       if (pending !== undefined) window.clearTimeout(pending);
       // 150ms 防抖；真正的请求在防抖结束后发出，过期响应由 requestId 丢弃。
       pending = window.setTimeout(() => {
@@ -669,6 +882,141 @@ export const useProject = create<ProjectState>((set, get) => {
         },
       })),
     setHideDetections: (hideDetections) => set({ hideDetections }),
+    setSelectionMode: (selectionMode) => set({ selectionMode }),
+    replaceAnchorLines: (lines) =>
+      set((s) => {
+        const seen = new Set<number>();
+        const next: SubtitleAnchorLineDto[] = [];
+        for (const line of lines) {
+          if (!isValidAnchorId(line.id) || seen.has(line.id)) continue;
+          seen.add(line.id);
+          next.push(sanitizeAnchorLine(line));
+          if (next.length >= MAX_REGIONS) break;
+        }
+        const ids = new Set(next.map((line) => line.id));
+        const activeAnchorId =
+          s.activeAnchorId !== null && ids.has(s.activeAnchorId)
+            ? s.activeAnchorId
+            : (next[0]?.id ?? null);
+        const path = s.video?.path;
+        return {
+          anchorLines: next,
+          anchorLinesByVideo: path
+            ? { ...s.anchorLinesByVideo, [path]: next }
+            : s.anchorLinesByVideo,
+          activeAnchorId,
+          frameAnchorProbes: [],
+          anchorProbeGeneration: s.anchorProbeGeneration + 1,
+        };
+      }),
+    addAnchorLine: (partial) => {
+      const s = get();
+      if (s.anchorLines.length >= MAX_REGIONS) return null;
+      const used = new Set<number>();
+      let maxUsed = 0;
+      for (const line of s.anchorLines) {
+        if (!isValidAnchorId(line.id)) continue;
+        used.add(line.id);
+        if (line.id > maxUsed) maxUsed = line.id;
+      }
+      let id: number;
+      if (maxUsed < MAX_ANCHOR_ID) {
+        id = maxUsed + 1;
+      } else {
+        id = 1;
+        while (used.has(id)) id += 1;
+      }
+      const index = s.anchorLines.length;
+      const base: SubtitleAnchorLineDto = {
+        id,
+        cx: DEFAULT_ANCHOR_CX,
+        cy: clampFinite(
+          0.9 - index * ANCHOR_VERTICAL_STEP,
+          DEFAULT_ANCHOR_CY,
+          0,
+          1,
+        ),
+        height: DEFAULT_ANCHOR_HEIGHT,
+        dedup_expand_x: DEFAULT_ANCHOR_EXPAND_X,
+        dedup_expand_y: DEFAULT_ANCHOR_EXPAND_Y,
+      };
+      const line = patchAnchorLine(base, partial ?? {});
+      const anchorLines = [...s.anchorLines, line];
+      const path = s.video?.path;
+      set({
+        anchorLines,
+        anchorLinesByVideo: path
+          ? { ...s.anchorLinesByVideo, [path]: anchorLines }
+          : s.anchorLinesByVideo,
+        activeAnchorId: id,
+        anchorProbeGeneration: s.anchorProbeGeneration + 1,
+      });
+      return id;
+    },
+    updateAnchorLine: (id, patch) =>
+      set((s) => {
+        let matched = false;
+        let probeParamsChanged = false;
+        const anchorLines = s.anchorLines.map((line) => {
+          if (line.id !== id) return line;
+          matched = true;
+          const next = patchAnchorLine(line, patch);
+          if (!probeParamsEqual(line, next)) probeParamsChanged = true;
+          return next;
+        });
+        if (!matched) return {};
+        const path = s.video?.path;
+        return {
+          anchorLines,
+          anchorLinesByVideo: path
+            ? { ...s.anchorLinesByVideo, [path]: anchorLines }
+            : s.anchorLinesByVideo,
+          ...(probeParamsChanged
+            ? {
+                frameAnchorProbes: s.frameAnchorProbes.filter(
+                  (probe) => probe.anchor_id !== id,
+                ),
+                anchorProbeGeneration: s.anchorProbeGeneration + 1,
+              }
+            : {}),
+        };
+      }),
+    removeAnchorLine: (id) =>
+      set((s) => {
+        const anchorLines = s.anchorLines.filter((line) => line.id !== id);
+        if (anchorLines.length === s.anchorLines.length) return {};
+        const path = s.video?.path;
+        return {
+          anchorLines,
+          anchorLinesByVideo: path
+            ? { ...s.anchorLinesByVideo, [path]: anchorLines }
+            : s.anchorLinesByVideo,
+          activeAnchorId:
+            s.activeAnchorId === id ? (anchorLines[0]?.id ?? null) : s.activeAnchorId,
+          frameAnchorProbes: s.frameAnchorProbes.filter((probe) => probe.anchor_id !== id),
+          anchorProbeGeneration: s.anchorProbeGeneration + 1,
+        };
+      }),
+    selectAnchorLine: (id) =>
+      set((s) => {
+        if (id === null) return { activeAnchorId: null };
+        if (!s.anchorLines.some((line) => line.id === id)) return {};
+        return { activeAnchorId: id };
+      }),
+    setFrameAnchorProbes: (probes, expectedGeneration) =>
+      set((s) => {
+        if (
+          typeof expectedGeneration !== "number" ||
+          expectedGeneration !== s.anchorProbeGeneration
+        ) {
+          return {};
+        }
+        const validIds = new Set(s.anchorLines.map((line) => line.id));
+        return {
+          frameAnchorProbes: probes.filter((probe) => validIds.has(probe.anchor_id)),
+        };
+      }),
+    setHideAnchorDetections: (hide) => set({ hideAnchorDetections: hide }),
     clear: () => {
       if (pending !== undefined) {
         window.clearTimeout(pending);
@@ -682,6 +1030,13 @@ export const useProject = create<ProjectState>((set, get) => {
         timeMs: 0,
         requestId: s.requestId + 1,
         ...activateRegions(s, ""),
+        // 重置项目时恢复初始锚点状态，避免跨视频串帧。
+        selectionMode: "box",
+        anchorLines: [],
+        anchorLinesByVideo: {},
+        activeAnchorId: null,
+        frameAnchorProbes: [],
+        hideAnchorDetections: false,
       }));
     },
   };

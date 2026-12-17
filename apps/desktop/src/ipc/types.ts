@@ -448,6 +448,101 @@ export interface AutoDetectRoiResponse {
   fallback_hint: string | null;
 }
 
+/** 工字字幕锚点行 DTO（`SubtitleAnchorLineDto`，字段名对应 Rust snake_case）。 */
+export interface SubtitleAnchorLineDto {
+  /** 1-based 锚点序号。 */
+  id: number;
+  /** 归一化水平中心点 `[0.0, 1.0]`。 */
+  cx: number;
+  /** 归一化行中心纵坐标 `[0.0, 1.0]`。 */
+  cy: number;
+  /** 归一化字幕行高 `(0.0, 1.0]`。 */
+  height: number;
+  /** 可选语种标签（如 `"zh"` / `"en"` / `"ja"` / `"ko"`）。 */
+  language?: string | null;
+  /** 去重紧贴横向拓展系数（相对行高）。 */
+  dedup_expand_x: number;
+  /** 去重纵向拓展系数（相对行高）。 */
+  dedup_expand_y: number;
+  /** 可选整行安全宽带（全片多帧并集产出）。 */
+  vlm_safe_roi?: RoiDto | null;
+}
+
+/** VAD 配置 DTO（`VadConfigDto`）。 */
+export interface VadConfigDto {
+  /** 显式开关；`null`/缺省表示由上层优先级决定。 */
+  enabled?: boolean | null;
+  threshold: number;
+  hysteresis: number;
+  min_speech_ms: number;
+  min_silence_ms: number;
+  pad_ms: number;
+}
+
+/** VAD 引导一键分析字幕行锚点请求（`analyze_subtitle_anchors`）。 */
+export interface AnalyzeSubtitleAnchorsRequest {
+  /** 目标视频路径。 */
+  path: string;
+  /** 识别模式；缺省时回退全局设置。 */
+  mode?: OcrMode;
+  /** 是否尝试使用 VAD 引导抽样；缺省回退 `vad.enabled`，再缺省为 true。 */
+  use_vad?: boolean;
+  /** VAD 参数；缺省使用默认配置。 */
+  vad?: VadConfigDto;
+  /** 第一阶段抽样帧数；缺省使用 core 默认值。 */
+  initial_samples?: number;
+  /** 两阶段抽样总上限；缺省使用 core 默认值。 */
+  max_samples?: number;
+  /** 避开片头片尾的比例；缺省使用 core 默认值。 */
+  trim_edge_ratio?: number;
+  ffmpeg_path?: string;
+  ffprobe_path?: string;
+}
+
+/** VAD 引导一键分析字幕行锚点结果（`analyze_subtitle_anchors`）。 */
+export interface AnalyzeSubtitleAnchorsResult {
+  lines: SubtitleAnchorLineDto[];
+  /** 按 `lines` 同步映射出的兼容区域列表。 */
+  regions: SubtitleRegion[];
+  /** 超过 `MAX_SUBTITLE_REGIONS` 被截断的锚点行数量。 */
+  truncated_line_count: number;
+  sampled_frames: number;
+  used_vad_guidance: boolean;
+  used_high_recall_fallback: boolean;
+  low_confidence: boolean;
+  elapsed_ms: number;
+  /** 低置信时给前端的回退提示文案。 */
+  fallback_hint?: string | null;
+}
+
+/** 当前帧多锚点实时探测请求（`probe_frame_anchors`）。 */
+export interface ProbeFrameAnchorsRequest {
+  /** 目标视频路径。 */
+  path: string;
+  time_ms: number;
+  anchors: SubtitleAnchorLineDto[];
+  ffmpeg_path?: string;
+  ffprobe_path?: string;
+}
+
+/** 单个锚点在当前帧的探测结果。 */
+export interface FrameAnchorProbeItemDto {
+  anchor_id: number;
+  matched: boolean;
+  /** 当前帧紧贴文字的去重框。 */
+  dedup_roi?: RoiDto | null;
+  /** 当前帧送 VLM 的安全保宽框。 */
+  ocr_roi?: RoiDto | null;
+  matched_boxes: AutoRoiBoxDto[];
+}
+
+/** 当前帧多锚点实时探测结果（`probe_frame_anchors`）。 */
+export interface ProbeFrameAnchorsResult {
+  time_ms: number;
+  items: FrameAnchorProbeItemDto[];
+  elapsed_ms: number;
+}
+
 /** 单帧快速框选入参（`detect_frame_rois`）：抽取指定时间点单帧检测字幕带。 */
 export interface DetectFrameRoisRequest {
   path: string;

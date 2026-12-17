@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import type {
+  AnalyzeSubtitleAnchorsRequest,
+  AnalyzeSubtitleAnchorsResult,
   AspectRequest,
   AspectWarningDto,
   AutoDetectRoiRequest,
@@ -23,6 +25,8 @@ import type {
   PreviewFrameRequest,
   PreviewOcrFrameRequest,
   PreviewOcrResultDto,
+  ProbeFrameAnchorsRequest,
+  ProbeFrameAnchorsResult,
   ProbeVideoRequest,
   RemoveTaskRequest,
   ResumableTaskDto,
@@ -155,6 +159,14 @@ export const autoDetectRoi = (req: AutoDetectRoiRequest) =>
 /** 单帧快速框选：抽取指定时间点的单帧并检测字幕带。 */
 export const detectFrameRois = (req: DetectFrameRoisRequest) =>
   call<AutoDetectRoiResponse>("detect_frame_rois", { req });
+
+/** VAD 引导一键分析多行字幕锚点。 */
+export const analyzeSubtitleAnchors = (req: AnalyzeSubtitleAnchorsRequest) =>
+  call<AnalyzeSubtitleAnchorsResult>("analyze_subtitle_anchors", { req });
+
+/** 当前帧多锚点实时探测：按锚点返回紧贴去重框与安全保宽框。 */
+export const probeFrameAnchors = (req: ProbeFrameAnchorsRequest) =>
+  call<ProbeFrameAnchorsResult>("probe_frame_anchors", { req });
 
 // ---------------------------------------------------------------------------
 // 字幕校对工作台（Milestone 3B-1 后端命令）
