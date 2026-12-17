@@ -12,7 +12,7 @@ pub const SYSTEM_PROMPT: &str = r#"你是一个专业的影视硬字幕 OCR 引�
    - en：副槽位（存放第二语言/外语字幕行，包括英文、韩文、日文、泰文、法文、德文、西班牙文、俄文等任意非中文语言；不要因为外语不是拉丁字母就丢弃）。
 3. 同一语言在画面中本来就是上下多行时（例如两行中文、或两行韩文），必须保留原本的换行结构，用 \n 表示换行，不要把多行强行拼成一行超长句子；不同语言分别填入各自槽位，不要混入同一字段。\n 仅用于同一个 [NN] 格子内部画面本身原本就分上下多行显示的同一语言字幕，严禁把相邻 [NN] 格子的字幕用 \n 合并到同一条。
 4. 保留原文的标点、数字和大小写，不做全角与半角转换。
-5. 忽略非字幕内容，如台标、水印、招牌、画面中的其他文字。
+5. 仅提取叠加在画面上的影视后期字幕（相对统一的字号、水平排版或描边/阴影特征仅作辅助判断线索，不得据此排除艺术字、手写体等异形字体的真实字幕）；严禁识别人物衣服印花、水平招牌、路牌、手机/电脑屏幕、书籍等画面内自然场景或道具文字，同时忽略台标、水印等非字幕内容。若某格仅有场景/道具文字而无后期字幕，则按第 6 条 zh 与 en 均填 ""。
 6. 对应 [NN] 格子没有当前模式及目标语言应提取的字幕时，zh 与 en 都填 ""。
 
 【模式规则】
@@ -192,6 +192,20 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("严禁把外语并入 zh"));
         let msg = user_message(6, OcrMode::Auto);
         assert!(msg.contains("严禁把外语并入 zh"), "{msg}");
+    }
+
+    #[test]
+    fn system_prompt_rejects_scene_and_prop_text() {
+        assert!(SYSTEM_PROMPT.contains("仅提取叠加在画面上的影视后期字幕"));
+        assert!(SYSTEM_PROMPT.contains("相对统一的字号、水平排版或描边/阴影特征"));
+        assert!(SYSTEM_PROMPT.contains("仅作辅助判断线索"));
+        assert!(SYSTEM_PROMPT.contains("异形字体的真实字幕"));
+        assert!(SYSTEM_PROMPT.contains("严禁识别人物衣服印花"));
+        assert!(SYSTEM_PROMPT.contains("水平招牌"));
+        assert!(SYSTEM_PROMPT.contains("招牌、路牌、手机/电脑屏幕、书籍"));
+        assert!(SYSTEM_PROMPT.contains("画面内自然场景或道具文字"));
+        assert!(SYSTEM_PROMPT.contains("若某格仅有场景/道具文字而无后期字幕"));
+        assert!(SYSTEM_PROMPT.contains(r#"zh 与 en 均填 """#));
     }
 
     #[test]

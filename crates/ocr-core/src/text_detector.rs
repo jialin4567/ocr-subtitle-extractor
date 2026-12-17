@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tract_onnx::prelude::*;
 
 use crate::auto_roi::{
-    dbnet_postprocess, DbPostProcessParams, TextBox, TextDetector, DB_MIN_AREA, DB_MIN_SIDE,
+    dbnet_postprocess_exact, DbPostProcessParams, TextBox, TextDetector, DB_MIN_AREA, DB_MIN_SIDE,
 };
 use crate::error::{OcrError, Result};
 
@@ -121,11 +121,9 @@ impl TractTextDetector {
             min_area: 4.0,
             min_side: 2.0,
         };
-        // 有效缩放区域在概率图上的范围（排除右侧/底部补零）。
-        let valid_map_w =
-            ((nw as f32 * map_w as f32 / canvas_w as f32).ceil() as usize).clamp(1, map_w);
-        let valid_map_h =
-            ((nh as f32 * map_h as f32 / canvas_h as f32).ceil() as usize).clamp(1, map_h);
+        // 有效缩放区域：整数扫描上界排除右侧/底部补零，精确浮点长度用于坐标回映射。
+        let (valid_map_w, valid_map_h, valid_exact_w, valid_exact_h) =
+            compute_valid_map_bounds(nw, nh, canvas_w, canvas_h, map_w, map_h);
         let mut max_prob = 0.0f32;
         for y in 0..valid_map_h {
             let row = &prob[y * map_w..y * map_w + valid_map_w];
@@ -137,25 +135,23 @@ impl TractTextDetector {
         }
         max_prob = max_prob.clamp(0.0, 1.0);
 
-        // 先按完整画布归一化得到框，再按补零比例还原到原始 ROI 归一化坐标。
-        let raw_boxes = dbnet_postprocess(
+        // 仅在有效缩放区域内扫描并直接映射回原始 ROI 归一化坐标。
+        let raw_boxes = dbnet_postprocess_exact(
             &prob,
             map_w,
             map_h,
-            map_w,
-            map_h,
-            canvas_w as u32,
-            canvas_h as u32,
+            valid_map_w,
+            valid_map_h,
+            valid_exact_w,
+            valid_exact_h,
             &params,
         );
-        let scale_x = canvas_w as f32 / nw as f32;
-        let scale_y = canvas_h as f32 / nh as f32;
         let mut boxes = Vec::with_capacity(raw_boxes.len());
         for b in raw_boxes {
-            let x0 = (b.x * scale_x).clamp(0.0, 1.0);
-            let y0 = (b.y * scale_y).clamp(0.0, 1.0);
-            let x1 = ((b.x + b.w) * scale_x).clamp(0.0, 1.0);
-            let y1 = ((b.y + b.h) * scale_y).clamp(0.0, 1.0);
+            let x0 = b.x.clamp(0.0, 1.0);
+            let y0 = b.y.clamp(0.0, 1.0);
+            let x1 = (b.x + b.w).clamp(0.0, 1.0);
+            let y1 = (b.y + b.h).clamp(0.0, 1.0);
             let bw = x1 - x0;
             let bh = y1 - y0;
             if bw <= 0.0 || bh <= 0.0 {
@@ -218,25 +214,26 @@ impl TractTextDetector {
 
         let input = resize_to_chw(rgb, src_w, src_h, nw, nh, canvas_w, canvas_h);
         let (prob, map_w, map_h) = self.run_plan(canvas_h, canvas_w, input)?;
-        // 先按完整画布归一化，再按补零比例精确回映射到原始帧归一化坐标。
-        let raw_boxes = dbnet_postprocess(
+        // 有效缩放区域：整数扫描上界排除右侧/底部补零，精确浮点长度用于坐标回映射。
+        let (valid_map_w, valid_map_h, valid_exact_w, valid_exact_h) =
+            compute_valid_map_bounds(nw, nh, canvas_w, canvas_h, map_w, map_h);
+        // 仅在有效缩放区域内扫描并直接映射回原始帧归一化坐标。
+        let raw_boxes = dbnet_postprocess_exact(
             &prob,
             map_w,
             map_h,
-            map_w,
-            map_h,
-            canvas_w as u32,
-            canvas_h as u32,
+            valid_map_w,
+            valid_map_h,
+            valid_exact_w,
+            valid_exact_h,
             params,
         );
-        let scale_x = canvas_w as f32 / nw as f32;
-        let scale_y = canvas_h as f32 / nh as f32;
         let mut boxes = Vec::with_capacity(raw_boxes.len());
         for b in raw_boxes {
-            let x0 = (b.x * scale_x).clamp(0.0, 1.0);
-            let y0 = (b.y * scale_y).clamp(0.0, 1.0);
-            let x1 = ((b.x + b.w) * scale_x).clamp(0.0, 1.0);
-            let y1 = ((b.y + b.h) * scale_y).clamp(0.0, 1.0);
+            let x0 = b.x.clamp(0.0, 1.0);
+            let y0 = b.y.clamp(0.0, 1.0);
+            let x1 = (b.x + b.w).clamp(0.0, 1.0);
+            let y1 = (b.y + b.h).clamp(0.0, 1.0);
             let bw = x1 - x0;
             let bh = y1 - y0;
             if bw <= 0.0 || bh <= 0.0 {
@@ -354,6 +351,32 @@ impl TextDetector for TractTextDetector {
             &params,
         )
     }
+}
+
+/// 计算概率图上的有效区域边界，返回 `(scan_w, scan_h, exact_w, exact_h)`：
+/// - `exact_w` / `exact_h`：缩放后有效区域在概率图上的精确浮点长度，用于坐标回映射；
+/// - `scan_w` / `scan_h`：连通域扫描上界，对精确长度向上取整并限制在概率图尺寸内。
+fn compute_valid_map_bounds(
+    resized_w: usize,
+    resized_h: usize,
+    canvas_w: usize,
+    canvas_h: usize,
+    map_w: usize,
+    map_h: usize,
+) -> (usize, usize, f32, f32) {
+    let exact_w = if canvas_w == 0 || map_w == 0 {
+        1e-6
+    } else {
+        (resized_w as f32 * map_w as f32 / canvas_w as f32).clamp(1e-6, map_w as f32)
+    };
+    let exact_h = if canvas_h == 0 || map_h == 0 {
+        1e-6
+    } else {
+        (resized_h as f32 * map_h as f32 / canvas_h as f32).clamp(1e-6, map_h as f32)
+    };
+    let scan_w = (exact_w.ceil() as usize).clamp(1, map_w.max(1));
+    let scan_h = (exact_h.ceil() as usize).clamp(1, map_h.max(1));
+    (scan_w, scan_h, exact_w, exact_h)
 }
 
 pub(crate) fn validate_rgb(rgb: &[u8], width: u32, height: u32) -> Result<()> {
@@ -602,6 +625,195 @@ mod tests {
             detail.boxes.is_empty(),
             "无字幕 ROI 不应检出文本框：{:?}",
             detail.boxes
+        );
+    }
+
+    #[test]
+    fn dbnet_postprocess_excludes_letterbox_padding_and_maps_valid_region() {
+        let map_w = 32usize;
+        let map_h = 24usize;
+        let valid_map_w = 24usize;
+        let valid_map_h = 16usize;
+        let orig_w = 240u32;
+        let orig_h = 160u32;
+        let mut prob = vec![0.0f32; map_w * map_h];
+
+        // 有效区内的横向文字响应块：列 4..12、行 6..9（8×3）。
+        for y in 6..9 {
+            for x in 4..12 {
+                prob[y * map_w + x] = 0.90;
+            }
+        }
+        // 右侧补零区伪高概率块（列 26..30，位于 valid_map_w=24 之外）。
+        for y in 4..8 {
+            for x in 26..30 {
+                prob[y * map_w + x] = 0.99;
+            }
+        }
+        // 底部补零区伪高概率块（行 18..22，位于 valid_map_h=16 之外）。
+        for y in 18..22 {
+            for x in 6..14 {
+                prob[y * map_w + x] = 0.99;
+            }
+        }
+
+        let params = DbPostProcessParams {
+            thresh: 0.20,
+            box_thresh: 0.30,
+            unclip_ratio: 1.6,
+            min_area: 4.0,
+            min_side: 2.0,
+        };
+        let boxes = crate::auto_roi::dbnet_postprocess(
+            &prob,
+            map_w,
+            map_h,
+            valid_map_w,
+            valid_map_h,
+            orig_w,
+            orig_h,
+            &params,
+        );
+
+        assert_eq!(boxes.len(), 1, "补零区伪框应被排除：{boxes:?}");
+        let b = boxes[0];
+        // 有效区块中心（格子中心坐标）：x=(4+12)/2=8，y=(6+9)/2=7.5。
+        let expected_cx = 8.0 / valid_map_w as f32;
+        let expected_cy = 7.5 / valid_map_h as f32;
+        let actual_cx = b.x + b.w * 0.5;
+        let actual_cy = b.y + b.h * 0.5;
+        assert!(
+            (actual_cx - expected_cx).abs() < 1e-4,
+            "横向中心应精确映射：actual={actual_cx}, expected={expected_cx}, box={b:?}"
+        );
+        assert!(
+            (actual_cy - expected_cy).abs() < 1e-4,
+            "纵向中心应精确映射：actual={actual_cy}, expected={expected_cy}, box={b:?}"
+        );
+        assert!(
+            b.x >= 0.0
+                && b.y >= 0.0
+                && b.w > 0.0
+                && b.h > 0.0
+                && b.x + b.w <= 1.0 + 1e-5
+                && b.y + b.h <= 1.0 + 1e-5,
+            "框应归一化且不越界：{b:?}"
+        );
+    }
+
+    #[test]
+    fn compute_valid_map_bounds_same_size_and_fractional_downsample() {
+        // 同尺寸概率图：扫描上界与精确长度均等于概率图尺寸。
+        let (scan_w, scan_h, exact_w, exact_h) =
+            compute_valid_map_bounds(640, 64, 640, 64, 160, 16);
+        assert_eq!((scan_w, scan_h), (160, 16));
+        assert!((exact_w - 160.0).abs() < 1e-5, "{exact_w}");
+        assert!((exact_h - 16.0).abs() < 1e-5, "{exact_h}");
+
+        // 1600×68 缩到 640×27 放入 640×64 画布，概率图 160×16：
+        // L_y = 27 * 16 / 64 = 6.75，V_y = ceil(6.75) = 7。
+        let (scan_w, scan_h, exact_w, exact_h) =
+            compute_valid_map_bounds(640, 27, 640, 64, 160, 16);
+        assert_eq!(scan_w, 160);
+        assert_eq!(scan_h, 7);
+        assert!((exact_w - 160.0).abs() < 1e-5, "{exact_w}");
+        assert!((exact_h - 6.75).abs() < 1e-5, "{exact_h}");
+    }
+
+    #[test]
+    fn dbnet_postprocess_exact_same_size_map_maps_to_fractional_truth() {
+        let (map_w, map_h) = (32usize, 8usize);
+        let mut prob = vec![0.0f32; map_w * map_h];
+        for y in 2..4 {
+            for x in 4..12 {
+                prob[y * map_w + x] = 0.90;
+            }
+        }
+        let (scan_w, scan_h, exact_w, exact_h) =
+            compute_valid_map_bounds(32, 8, 32, 8, map_w, map_h);
+        assert_eq!((scan_w, scan_h), (map_w, map_h));
+        let params = DbPostProcessParams {
+            thresh: 0.20,
+            box_thresh: 0.30,
+            unclip_ratio: 0.0,
+            min_area: 1.0,
+            min_side: 1.0,
+        };
+        let boxes = dbnet_postprocess_exact(
+            &prob, map_w, map_h, scan_w, scan_h, exact_w, exact_h, &params,
+        );
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        let b = boxes[0];
+        assert!((b.x - 4.0 / 32.0).abs() < 1e-5, "{b:?}");
+        assert!((b.y - 2.0 / 8.0).abs() < 1e-5, "{b:?}");
+        assert!((b.w - 8.0 / 32.0).abs() < 1e-5, "{b:?}");
+        assert!((b.h - 2.0 / 8.0).abs() < 1e-5, "{b:?}");
+    }
+
+    #[test]
+    fn dbnet_postprocess_exact_fractional_height_avoids_scale_skew_and_rejects_padding() {
+        // 1600×68 缩到 640×27，画布 640×64，概率图 160×16：
+        // 精确有效高 6.75，整数扫描上界 7。
+        let (map_w, map_h) = (160usize, 16usize);
+        let (scan_w, scan_h, exact_w, exact_h) =
+            compute_valid_map_bounds(640, 27, 640, 64, map_w, map_h);
+        assert_eq!((scan_w, scan_h), (160, 7));
+        assert!((exact_h - 6.75).abs() < 1e-5, "{exact_h}");
+
+        let mut prob = vec![0.0f32; map_w * map_h];
+        // 有效区内文本块：列 20..36、行 2..4（16×2）。
+        for y in 2..4 {
+            for x in 20..36 {
+                prob[y * map_w + x] = 0.90;
+            }
+        }
+        // 底部补零区伪高概率块：位于扫描上界 7 之外，应被排除。
+        for y in 7..12 {
+            for x in 20..36 {
+                prob[y * map_w + x] = 0.99;
+            }
+        }
+        let params = DbPostProcessParams {
+            thresh: 0.20,
+            box_thresh: 0.30,
+            unclip_ratio: 1.6,
+            min_area: 4.0,
+            min_side: 2.0,
+        };
+        let boxes = dbnet_postprocess_exact(
+            &prob, map_w, map_h, scan_w, scan_h, exact_w, exact_h, &params,
+        );
+        assert_eq!(boxes.len(), 1, "补零区伪框应被排除：{boxes:?}");
+
+        // 独立计算真值：bw=16, bh=2, d=32*1.6/(2*(16+2))。
+        let d = 32.0f64 * 1.6 / (2.0 * (16.0 + 2.0));
+        let expected_x = (20.0 - d) / 160.0;
+        let expected_y = (2.0 - d) / 6.75;
+        let expected_w = (16.0 + 2.0 * d) / 160.0;
+        let expected_h = (2.0 + 2.0 * d) / 6.75;
+        let b = boxes[0];
+        assert!(
+            (b.x as f64 - expected_x).abs() < 1e-4,
+            "{b:?} vs {expected_x}"
+        );
+        assert!(
+            (b.y as f64 - expected_y).abs() < 1e-4,
+            "{b:?} vs {expected_y}"
+        );
+        assert!(
+            (b.w as f64 - expected_w).abs() < 1e-4,
+            "{b:?} vs {expected_w}"
+        );
+        assert!(
+            (b.h as f64 - expected_h).abs() < 1e-4,
+            "{b:?} vs {expected_h}"
+        );
+        // 若误用整数上界 7 作分母，高度会偏小约 3.57%，此处必须贴合精确真值。
+        let skewed_h = (2.0 + 2.0 * d) / 7.0;
+        assert!(
+            (b.h as f64 - skewed_h).abs() > 1e-2,
+            "不应出现整数上界缩放偏差：actual={}, skewed={skewed_h}",
+            b.h
         );
     }
 

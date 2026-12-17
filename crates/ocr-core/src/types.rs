@@ -94,6 +94,204 @@ impl fmt::Display for Roi {
 }
 
 // ---------------------------------------------------------------------------
+// 工字字幕锚点行（Phase 2 自动 ROI / 去重底座）
+// ---------------------------------------------------------------------------
+
+/// 默认去重横向拓展系数（相对字幕行高）。
+pub const DEFAULT_ANCHOR_EXPAND_X: f64 = 0.10;
+/// 默认去重纵向拓展系数（相对字幕行高）。
+pub const DEFAULT_ANCHOR_EXPAND_Y: f64 = 0.0;
+/// 去重拓展系数上限（相对字幕行高），防止异常配置吞并整帧。
+pub const MAX_ANCHOR_EXPAND_RATIO: f64 = 5.0;
+
+/// 工字锚点行：以字幕行中心 `(cx, cy)` 与归一化行高定位一条字幕行，
+/// 并携带去重紧贴拓展参数与可选整行安全宽带。
+///
+/// 中心点/行高与像素分辨率解耦；`vlm_safe_roi` 保存全片多帧并集产出的
+/// 整行安全宽带，供 VLM 拼图保宽防切字。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleAnchorLine {
+    /// 1-based 锚点序号。
+    pub id: u32,
+    /// 归一化水平中心点 `[0.0, 1.0]`。
+    pub cx: f64,
+    /// 归一化行中心纵坐标 `[0.0, 1.0]`。
+    pub cy: f64,
+    /// 归一化字幕行高 `(0.0, 1.0]`。
+    pub height: f64,
+    /// 可选语种标签（如 `"zh"`, `"ko"`, `"en"`, `"ja"`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// 去重紧贴横向拓展系数（相对行高）。
+    pub dedup_expand_x: f64,
+    /// 去重纵向拓展系数（相对行高）。
+    pub dedup_expand_y: f64,
+    /// 可选整行安全宽带（全片多帧并集产出）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vlm_safe_roi: Option<Roi>,
+}
+
+impl Default for SubtitleAnchorLine {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            cx: 0.5,
+            cy: 0.90,
+            height: 0.06,
+            language: None,
+            dedup_expand_x: DEFAULT_ANCHOR_EXPAND_X,
+            dedup_expand_y: DEFAULT_ANCHOR_EXPAND_Y,
+            vlm_safe_roi: None,
+        }
+    }
+}
+
+impl SubtitleAnchorLine {
+    /// 校验锚点字段范围与可选安全宽带合法性。
+    pub fn validate(&self) -> Result<()> {
+        if self.id == 0 {
+            return Err(OcrError::Config(format!(
+                "工字字幕锚点非法：id 必须 >= 1，实际 {}",
+                self.id
+            )));
+        }
+        let norm_ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+        if !norm_ok(self.cx) || !norm_ok(self.cy) {
+            return Err(OcrError::Config(format!(
+                "工字字幕锚点非法：cx/cy 需为 [0.0, 1.0] 内有限值，实际 cx={}, cy={}",
+                self.cx, self.cy
+            )));
+        }
+        if !self.height.is_finite() || self.height <= 0.0 || self.height > 1.0 {
+            return Err(OcrError::Config(format!(
+                "工字字幕锚点非法：height 需在 (0.0, 1.0] 内，实际 {}",
+                self.height
+            )));
+        }
+        let expand_ok = |v: f64| v.is_finite() && (0.0..=MAX_ANCHOR_EXPAND_RATIO).contains(&v);
+        if !expand_ok(self.dedup_expand_x) || !expand_ok(self.dedup_expand_y) {
+            return Err(OcrError::Config(format!(
+                "工字字幕锚点非法：去重拓展系数需为 [0.0, {}] 内有限值，实际 x={}, y={}",
+                MAX_ANCHOR_EXPAND_RATIO, self.dedup_expand_x, self.dedup_expand_y
+            )));
+        }
+        if let Some(ref roi) = self.vlm_safe_roi {
+            roi.validate()?;
+        }
+        Ok(())
+    }
+
+    /// 生成全宽窄水平条带 ROI（`x = 0.0, w = 1.0`）。
+    ///
+    /// 纵坐标以 `cy ± height * (0.5 + vertical_padding_ratio)` 计算并严格
+    /// clamp 到 `[0.0, 1.0]`，保证贴顶/贴底安全且结果通过 [`Roi::validate`]。
+    pub fn to_horizontal_band_roi(&self, vertical_padding_ratio: f64) -> Result<Roi> {
+        self.validate()?;
+        if !vertical_padding_ratio.is_finite() || vertical_padding_ratio < 0.0 {
+            return Err(OcrError::Config(format!(
+                "工字字幕锚点非法：vertical_padding_ratio 需为有限非负数，实际 {}",
+                vertical_padding_ratio
+            )));
+        }
+        let half_span = self.height * (0.5 + vertical_padding_ratio);
+        let y0 = (self.cy - half_span).clamp(0.0, 1.0);
+        let y1 = (self.cy + half_span).clamp(0.0, 1.0);
+
+        // f64 -> f32 必须向外舍入：下界向下、上界向上，确保
+        // `y_f32 <= cy <= y_end_f32` 且退化区间也保持正高度。
+        let floor_f32 = |v: f64| -> f32 {
+            let cast = v as f32;
+            if cast.is_finite() && cast as f64 <= v {
+                cast
+            } else {
+                f32::from_bits(cast.to_bits().saturating_sub(1))
+            }
+        };
+        let ceil_f32 = |v: f64| -> f32 {
+            let cast = v as f32;
+            if cast.is_finite() && cast as f64 >= v {
+                cast
+            } else {
+                f32::from_bits(cast.to_bits().saturating_add(1))
+            }
+        };
+        let mut y = floor_f32(y0).clamp(0.0, 1.0);
+        if f64::from(y) >= 1.0 {
+            // 仅当 cy == 1.0 时才可能落到 1.0；需保留正高度并严格不越界。
+            y = f32::from_bits(1.0f32.to_bits() - 1);
+        }
+        if f64::from(y) < 0.5 {
+            // 将下界对齐到 2^-24 网格（仍 <= y0），使 `1.0 - y` 可被 f32
+            // 精确表示，避免贴底时 f32 端点加法舍入越界或覆盖不足。
+            const GRID: f64 = 1.0 / 16_777_216.0;
+            y = ((f64::from(y) / GRID).floor() * GRID) as f32;
+        }
+        let mut guard = 0usize;
+        while (f64::from(y) > self.cy || f64::from(y) > y0) && y > 0.0 && guard < 64 {
+            y = f32::from_bits(y.to_bits().saturating_sub(1));
+            guard += 1;
+        }
+
+        let target_top = y1.max(self.cy).min(1.0);
+        let span = (target_top - f64::from(y)).max(0.0);
+        let mut h = ceil_f32(span);
+        if h <= 0.0 {
+            h = f32::from_bits(1);
+        }
+        guard = 0;
+        while f64::from(y) + f64::from(h) < self.cy && guard < 64 {
+            let next = f32::from_bits(h.to_bits().saturating_add(1));
+            if !next.is_finite() {
+                break;
+            }
+            h = next;
+            guard += 1;
+        }
+        guard = 0;
+        while f64::from(y) + f64::from(h) > 1.0 && h > 0.0 && guard < 64 {
+            h = f32::from_bits(h.to_bits().saturating_sub(1));
+            guard += 1;
+        }
+
+        let y_f = f64::from(y);
+        let h_f = f64::from(h);
+        if !y.is_finite()
+            || !h.is_finite()
+            || !h.is_sign_positive()
+            || h <= 0.0
+            || !(0.0 <= y_f && y_f <= self.cy)
+            || !(self.cy <= y_f + h_f && y_f + h_f <= 1.0)
+        {
+            return Err(OcrError::Config(format!(
+                "工字字幕锚点生成水平条带非法：cy={}, height={}, vertical_padding_ratio={}",
+                self.cy, self.height, vertical_padding_ratio
+            )));
+        }
+        let roi = Roi::new(0.0, y, 1.0, h);
+        roi.validate()?;
+        Ok(roi)
+    }
+
+    /// 由已有字典型 ROI 反推锚点行，并保留 `vlm_safe_roi = Some(roi)`。
+    pub fn from_roi(id: u32, roi: &Roi, language: Option<String>) -> Result<Self> {
+        roi.validate()?;
+        let anchor = Self {
+            id,
+            cx: (roi.x as f64 + roi.w as f64 * 0.5).clamp(0.0, 1.0),
+            cy: (roi.y as f64 + roi.h as f64 * 0.5).clamp(0.0, 1.0),
+            height: roi.h as f64,
+            language,
+            dedup_expand_x: DEFAULT_ANCHOR_EXPAND_X,
+            dedup_expand_y: DEFAULT_ANCHOR_EXPAND_Y,
+            vlm_safe_roi: Some(*roi),
+        };
+        anchor.validate()?;
+        Ok(anchor)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 视频元数据
 // ---------------------------------------------------------------------------
 
@@ -872,6 +1070,296 @@ mod tests {
         assert_eq!(edge.to_pixels(1, 1), (0, 0, 0, 0));
         assert_eq!(edge.to_pixels(0, 0), (0, 0, 0, 0));
         assert_eq!(edge.to_pixels(2, 2), (0, 0, 2, 2));
+    }
+
+    #[test]
+    fn subtitle_anchor_line_defaults_and_serde_defaults() {
+        assert_eq!(DEFAULT_ANCHOR_EXPAND_X, 0.10);
+        assert_eq!(DEFAULT_ANCHOR_EXPAND_Y, 0.0);
+        assert_eq!(MAX_ANCHOR_EXPAND_RATIO, 5.0);
+
+        let def = SubtitleAnchorLine::default();
+        assert_eq!(def.id, 1);
+        assert_eq!(def.cx, 0.5);
+        assert_eq!(def.cy, 0.90);
+        assert_eq!(def.height, 0.06);
+        assert_eq!(def.language, None);
+        assert_eq!(def.dedup_expand_x, DEFAULT_ANCHOR_EXPAND_X);
+        assert_eq!(def.dedup_expand_y, DEFAULT_ANCHOR_EXPAND_Y);
+        assert_eq!(def.vlm_safe_roi, None);
+        def.validate().unwrap();
+
+        let empty: SubtitleAnchorLine = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, def);
+
+        let partial: SubtitleAnchorLine =
+            serde_json::from_str(r#"{"id": 3, "cx": 0.25, "language": "ko"}"#).unwrap();
+        assert_eq!(partial.id, 3);
+        assert_eq!(partial.cx, 0.25);
+        assert_eq!(partial.cy, 0.90);
+        assert_eq!(partial.height, 0.06);
+        assert_eq!(partial.language.as_deref(), Some("ko"));
+        assert_eq!(partial.dedup_expand_x, DEFAULT_ANCHOR_EXPAND_X);
+        assert_eq!(partial.dedup_expand_y, DEFAULT_ANCHOR_EXPAND_Y);
+        assert_eq!(partial.vlm_safe_roi, None);
+        partial.validate().unwrap();
+
+        let full = SubtitleAnchorLine {
+            id: 2,
+            cx: 0.4,
+            cy: 0.8,
+            height: 0.08,
+            language: Some("zh".into()),
+            dedup_expand_x: 0.2,
+            dedup_expand_y: 0.0,
+            vlm_safe_roi: Some(Roi::new(0.05, 0.76, 0.9, 0.08)),
+        };
+        let roundtrip: SubtitleAnchorLine =
+            serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
+        assert_eq!(roundtrip, full);
+    }
+
+    #[test]
+    fn subtitle_anchor_line_validate_rejects_invalid_inputs() {
+        let base = SubtitleAnchorLine::default();
+        base.validate().unwrap();
+
+        let mut bad = base.clone();
+        bad.id = 0;
+        assert!(bad.validate().is_err());
+
+        for (cx, cy) in [
+            (f64::NAN, 0.9),
+            (f64::INFINITY, 0.9),
+            (-0.01, 0.9),
+            (1.01, 0.9),
+            (0.5, -0.01),
+            (0.5, 1.01),
+            (0.5, f64::NEG_INFINITY),
+        ] {
+            let a = SubtitleAnchorLine {
+                cx,
+                cy,
+                ..base.clone()
+            };
+            assert!(a.validate().is_err(), "cx={cx}, cy={cy} 应被拒绝");
+        }
+
+        for height in [0.0, -0.1, 1.01, f64::NAN, f64::INFINITY] {
+            let a = SubtitleAnchorLine {
+                height,
+                ..base.clone()
+            };
+            assert!(a.validate().is_err(), "height={height} 应被拒绝");
+        }
+
+        for (x, y) in [
+            (-0.01, 0.0),
+            (MAX_ANCHOR_EXPAND_RATIO + 0.01, 0.0),
+            (0.0, -0.01),
+            (0.0, MAX_ANCHOR_EXPAND_RATIO + 0.01),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+        ] {
+            let a = SubtitleAnchorLine {
+                dedup_expand_x: x,
+                dedup_expand_y: y,
+                ..base.clone()
+            };
+            assert!(a.validate().is_err(), "expand=({x},{y}) 应被拒绝");
+        }
+
+        let bad_safe = SubtitleAnchorLine {
+            vlm_safe_roi: Some(Roi::new(0.5, 0.5, 0.6, 0.2)),
+            ..base.clone()
+        };
+        assert!(bad_safe.validate().is_err());
+
+        let edge = SubtitleAnchorLine {
+            id: 1,
+            cx: 0.0,
+            cy: 0.0,
+            height: 1.0,
+            dedup_expand_x: MAX_ANCHOR_EXPAND_RATIO,
+            dedup_expand_y: 0.0,
+            ..base
+        };
+        edge.validate().unwrap();
+    }
+
+    #[test]
+    fn subtitle_anchor_line_horizontal_band_clamps_edges() {
+        let anchor = SubtitleAnchorLine::default();
+        let band = anchor.to_horizontal_band_roi(0.0).unwrap();
+        assert_eq!((band.x, band.w), (0.0, 1.0));
+        assert!((band.y - 0.87).abs() < 1e-5, "{band:?}");
+        assert!((band.h - 0.06).abs() < 1e-5, "{band:?}");
+        band.validate().unwrap();
+
+        let padded = anchor.to_horizontal_band_roi(0.5).unwrap();
+        assert!((padded.y - 0.84).abs() < 1e-5, "{padded:?}");
+        assert!((padded.h - 0.12).abs() < 1e-5, "{padded:?}");
+        padded.validate().unwrap();
+
+        // 贴顶：y0 被 clamp 到 0，仍保持正高度。
+        let top = SubtitleAnchorLine {
+            cy: 0.01,
+            height: 0.06,
+            ..Default::default()
+        }
+        .to_horizontal_band_roi(1.0)
+        .unwrap();
+        assert_eq!(top.y, 0.0);
+        assert!((top.h - 0.10).abs() < 1e-5, "{top:?}");
+        assert!(top.y + top.h <= 1.0);
+        top.validate().unwrap();
+
+        // 贴底：y1 被 clamp 到 1.0，y + h 严格不越界。
+        let bottom = SubtitleAnchorLine {
+            cy: 0.99,
+            height: 0.06,
+            ..Default::default()
+        }
+        .to_horizontal_band_roi(1.0)
+        .unwrap();
+        assert!((bottom.y - 0.90).abs() < 1e-5, "{bottom:?}");
+        assert!((bottom.h - 0.10).abs() < 1e-5, "{bottom:?}");
+        assert!(bottom.y + bottom.h <= 1.0, "{bottom:?}");
+        bottom.validate().unwrap();
+
+        let at_baseline = SubtitleAnchorLine {
+            cy: 1.0,
+            height: 0.06,
+            ..Default::default()
+        }
+        .to_horizontal_band_roi(0.0)
+        .unwrap();
+        assert!((at_baseline.h - 0.03).abs() < 1e-5, "{at_baseline:?}");
+        assert!(at_baseline.y + at_baseline.h <= 1.0);
+        at_baseline.validate().unwrap();
+
+        for bad_pad in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                anchor.to_horizontal_band_roi(bad_pad).is_err(),
+                "padding={bad_pad} 应被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn subtitle_anchor_line_from_roi_roundtrip_and_validation() {
+        let roi = Roi::new(0.1, 0.8, 0.8, 0.1);
+        let anchor = SubtitleAnchorLine::from_roi(2, &roi, Some("zh".into())).unwrap();
+        assert_eq!(anchor.id, 2);
+        assert!((anchor.cx - 0.5).abs() < 1e-6, "{anchor:?}");
+        assert!((anchor.cy - 0.85).abs() < 1e-6, "{anchor:?}");
+        assert!((anchor.height - 0.1).abs() < 1e-6, "{anchor:?}");
+        assert_eq!(anchor.language.as_deref(), Some("zh"));
+        assert_eq!(anchor.dedup_expand_x, DEFAULT_ANCHOR_EXPAND_X);
+        assert_eq!(anchor.dedup_expand_y, DEFAULT_ANCHOR_EXPAND_Y);
+        assert_eq!(anchor.vlm_safe_roi, Some(roi));
+        anchor.validate().unwrap();
+
+        let band = anchor.to_horizontal_band_roi(0.0).unwrap();
+        assert!((band.y - roi.y).abs() < 1e-6, "{band:?}");
+        assert!((band.h - roi.h).abs() < 1e-6, "{band:?}");
+        assert_eq!((band.x, band.w), (0.0, 1.0));
+        band.validate().unwrap();
+
+        // 贴底 ROI 反推再生成条带也不越界。
+        let bottom_roi = Roi::new(0.1, 0.9, 0.8, 0.1);
+        let bottom = SubtitleAnchorLine::from_roi(3, &bottom_roi, None).unwrap();
+        let bottom_band = bottom.to_horizontal_band_roi(0.0).unwrap();
+        assert!(bottom_band.y + bottom_band.h <= 1.0);
+        bottom_band.validate().unwrap();
+
+        let invalid = Roi::new(0.5, 0.5, 0.6, 0.2);
+        assert!(SubtitleAnchorLine::from_roi(1, &invalid, None).is_err());
+    }
+
+    #[test]
+    fn subtitle_anchor_line_from_roi_rejects_id_zero_and_clamps_tolerant_roi() {
+        assert!(
+            SubtitleAnchorLine::from_roi(0, &Roi::new(0.1, 0.8, 0.8, 0.1), None).is_err(),
+            "id == 0 必须被拒绝"
+        );
+
+        // Roi::validate 容忍 f32::EPSILON 越界；反推锚点后 cx 需 clamp 回 [0, 1] 且自身合法。
+        let edge_roi = Roi::new(1.0, 0.2, f32::EPSILON, 0.1);
+        edge_roi.validate().unwrap();
+        let anchor = SubtitleAnchorLine::from_roi(1, &edge_roi, None).unwrap();
+        anchor.validate().unwrap();
+        assert_eq!(anchor.cx, 1.0);
+        assert!((anchor.cy - 0.25).abs() < 1e-6, "{anchor:?}");
+    }
+
+    #[test]
+    fn subtitle_anchor_line_horizontal_band_handles_tiny_height_and_huge_padding() {
+        for (cy, height, pad) in [
+            (0.0, 1e-10, 0.0),
+            (0.0, 1e-300, 0.0),
+            (1.0, 1e-10, 0.0),
+            (1.0, 1e-300, 0.0),
+            (0.0, 1e-10, f64::MAX),
+            (1.0, 1e-10, f64::MAX),
+            (0.5, 0.06, f64::MAX),
+        ] {
+            let anchor = SubtitleAnchorLine {
+                cy,
+                height,
+                ..Default::default()
+            };
+            let band = anchor.to_horizontal_band_roi(pad).unwrap_or_else(|e| {
+                panic!("cy={cy}, height={height}, pad={pad} 应返回合法条带：{e}")
+            });
+            band.validate().unwrap_or_else(|e| {
+                panic!("cy={cy}, height={height}, pad={pad} 条带应合法：{band:?} / {e}")
+            });
+            assert!(
+                band.h > 0.0 && band.y >= 0.0 && band.y + band.h <= 1.0,
+                "cy={cy}, height={height}, pad={pad}: {band:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn subtitle_anchor_line_horizontal_band_outward_rounds_tiny_height() {
+        let anchor = SubtitleAnchorLine {
+            cy: 0.6,
+            height: 1e-300,
+            ..Default::default()
+        };
+        let roi = anchor.to_horizontal_band_roi(0.0).unwrap();
+        roi.validate().unwrap();
+        assert!((roi.y as f64) <= 0.6, "{roi:?}");
+        assert!(0.6 <= ((roi.y + roi.h) as f64), "{roi:?}");
+        assert!(roi.y >= 0.0 && roi.y + roi.h <= 1.0, "{roi:?}");
+    }
+
+    #[test]
+    fn subtitle_anchor_line_horizontal_band_strict_f64_endpoints() {
+        // f32 舍入后端点不得越过 1.0 或漏盖 cy（含 2^-26 ULP 级别的贴底反例）。
+        for raw_height in [1.0 - (2.0_f64).powi(-26), 1.0 - 3.0 * (2.0_f64).powi(-26)] {
+            let anchor = SubtitleAnchorLine {
+                cy: 1.0,
+                height: raw_height,
+                ..Default::default()
+            };
+            let roi = anchor
+                .to_horizontal_band_roi(0.5)
+                .unwrap_or_else(|e| panic!("height={raw_height} 应生成合法条带：{e}"));
+            let y = f64::from(roi.y);
+            let end = y + f64::from(roi.h);
+            assert!((0.0..=1.0).contains(&y), "height={raw_height}: {roi:?}");
+            assert!(
+                y <= anchor.cy && anchor.cy <= end,
+                "height={raw_height} 未严格覆盖 cy：y={y}, end={end}, cy={}",
+                anchor.cy
+            );
+            assert!(end <= 1.0, "height={raw_height} 越界：end={end}");
+            assert!(roi.h > 0.0, "height={raw_height}: {roi:?}");
+            roi.validate().unwrap();
+        }
     }
 
     #[test]

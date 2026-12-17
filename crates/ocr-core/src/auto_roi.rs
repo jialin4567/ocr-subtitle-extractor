@@ -9,10 +9,12 @@
 //! （左上原点）；[`dbnet_postprocess`] 负责把 DBNet 概率图（含 letterbox）
 //! 还原为同一套归一化坐标。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
 
 use crate::dedup::GrayFrame;
 use crate::error::{OcrError, Result};
@@ -20,7 +22,11 @@ use crate::ffmpeg::{self, FfmpegTools};
 use crate::lang_classifier::{
     aggregate_band_script, LineScript, TextLineClassifier, TractLineClassifier,
 };
-use crate::types::{OcrMode, Roi, SubtitleAlignment, MAX_SUBTITLE_REGIONS};
+use crate::types::{
+    OcrMode, Roi, SubtitleAlignment, SubtitleAnchorLine, VideoMeta, DEFAULT_ANCHOR_EXPAND_X,
+    DEFAULT_ANCHOR_EXPAND_Y, MAX_SUBTITLE_REGIONS,
+};
+use crate::vad::{sample_timestamps_in_speech, SpeechSegment};
 
 // ---------------------------------------------------------------------------
 // Spike 0 实测默认参数
@@ -60,7 +66,7 @@ pub const EARLY_STOP_VALID_FRAMES: usize = 8;
 // ---------------------------------------------------------------------------
 
 /// 单帧文本行框（归一化坐标，左上原点）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TextBox {
     pub x: f32,
     pub y: f32,
@@ -199,6 +205,14 @@ pub trait TextDetector: Send + Sync {
 
     /// 输入 RGB24 裸数据，输出归一化文本框。
     fn detect(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextBox>>;
+
+    /// 高召回检测路径；默认复用常规 [`TextDetector::detect`]。
+    ///
+    /// 支持高分辨率/更宽松阈值的后端（如 `TractTextDetector`）可覆写此方法，
+    /// 供锚点分析第一轮命中不足时二次复扫。
+    fn detect_high_res(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextBox>> {
+        self.detect(rgb, width, height)
+    }
 }
 
 /// 抽帧回调返回的单帧数据。
@@ -236,11 +250,11 @@ impl Default for DbPostProcessParams {
     }
 }
 
-/// DBNet 概率图后处理：4 邻域连通域 → 平均概率过滤 → Vatti 近似外扩 → 归一化。
+/// DBNet 概率图后处理（兼容入口）：以有效尺寸同时作为扫描边界与精确映射分母。
 ///
 /// - `prob_map`：`map_w * map_h` 的概率图（行优先）；
 /// - `valid_w` / `valid_h`：letterbox 左上对齐后的有效区域尺寸；
-/// - `orig_w` / `orig_h`：原视频帧尺寸，仅用于把外扩距离换算回原图比例。
+/// - `orig_w` / `orig_h`：原视频帧尺寸，仅用于保持参数兼容。
 #[allow(clippy::too_many_arguments)]
 pub fn dbnet_postprocess(
     prob_map: &[f32],
@@ -252,26 +266,63 @@ pub fn dbnet_postprocess(
     orig_h: u32,
     params: &DbPostProcessParams,
 ) -> Vec<TextBox> {
-    if map_w == 0 || map_h == 0 || orig_w == 0 || orig_h == 0 {
+    if orig_w == 0 || orig_h == 0 {
+        return Vec::new();
+    }
+    let scan_w = valid_w.min(map_w);
+    let scan_h = valid_h.min(map_h);
+    dbnet_postprocess_exact(
+        prob_map,
+        map_w,
+        map_h,
+        scan_w,
+        scan_h,
+        scan_w as f32,
+        scan_h as f32,
+        params,
+    )
+}
+
+/// DBNet 概率图后处理：4 邻域连通域 → 平均概率过滤 → Vatti 近似外扩 → 归一化。
+///
+/// - `valid_scan_w` / `valid_scan_h`：整数扫描上界，限制连通域扫描与邻域范围（排除右侧/底部补零）；
+/// - `valid_exact_w` / `valid_exact_h`：浮点有效长度，用于把外扩框边缘精确回映射为
+///   归一化坐标 `edge / valid_exact_*` 并 clamp 到 `[0.0, 1.0]`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dbnet_postprocess_exact(
+    prob_map: &[f32],
+    map_w: usize,
+    map_h: usize,
+    valid_scan_w: usize,
+    valid_scan_h: usize,
+    valid_exact_w: f32,
+    valid_exact_h: f32,
+    params: &DbPostProcessParams,
+) -> Vec<TextBox> {
+    if map_w == 0 || map_h == 0 {
         return Vec::new();
     }
     if prob_map.len() < map_w * map_h {
         return Vec::new();
     }
-    let valid_w = valid_w.min(map_w);
-    let valid_h = valid_h.min(map_h);
-    if valid_w == 0 || valid_h == 0 {
+    let valid_scan_w = valid_scan_w.min(map_w);
+    let valid_scan_h = valid_scan_h.min(map_h);
+    if valid_scan_w == 0
+        || valid_scan_h == 0
+        || !valid_exact_w.is_finite()
+        || !valid_exact_h.is_finite()
+        || valid_exact_w <= 0.0
+        || valid_exact_h <= 0.0
+    {
         return Vec::new();
     }
 
     let thresh = params.thresh.clamp(0.0, 1.0);
     let mut visited = vec![false; map_w * map_h];
     let mut boxes = Vec::new();
-    let scale_x = orig_w as f32 / valid_w as f32;
-    let scale_y = orig_h as f32 / valid_h as f32;
 
-    for start_y in 0..valid_h {
-        for start_x in 0..valid_w {
+    for start_y in 0..valid_scan_h {
+        for start_x in 0..valid_scan_w {
             let start = start_y * map_w + start_x;
             if visited[start] || prob_map[start] < thresh {
                 continue;
@@ -306,7 +357,7 @@ pub fn dbnet_postprocess(
                     (x, y + 1),
                 ];
                 for (nx, ny) in neighbors {
-                    if nx >= valid_w || ny >= valid_h {
+                    if nx >= valid_scan_w || ny >= valid_scan_h {
                         continue;
                     }
                     let idx = ny * map_w + nx;
@@ -368,23 +419,19 @@ pub fn dbnet_postprocess(
             // Vatti 近似：d = area * unclip_ratio / perimeter。
             let perimeter = (2.0 * (bw + bh)).max(1.0);
             let d_map = area * params.unclip_ratio.max(0.0) / perimeter;
-            let d_x = d_map * scale_x;
-            let d_y = d_map * scale_y;
-            let x0 = (min_x as f32 * scale_x - d_x).max(0.0);
-            let y0 = (min_y as f32 * scale_y - d_y).max(0.0);
-            let x1 = ((max_x + 1) as f32 * scale_x + d_x).min(orig_w as f32);
-            let y1 = ((max_y + 1) as f32 * scale_y + d_y).min(orig_h as f32);
+            let nx0 = ((min_x as f32 - d_map) / valid_exact_w).clamp(0.0, 1.0);
+            let ny0 = ((min_y as f32 - d_map) / valid_exact_h).clamp(0.0, 1.0);
+            let nx1 = (((max_x + 1) as f32 + d_map) / valid_exact_w).clamp(0.0, 1.0);
+            let ny1 = (((max_y + 1) as f32 + d_map) / valid_exact_h).clamp(0.0, 1.0);
 
-            let nx = (x0 / orig_w as f32).clamp(0.0, 1.0);
-            let ny = (y0 / orig_h as f32).clamp(0.0, 1.0);
-            let nw = ((x1 - x0) / orig_w as f32).clamp(0.0, 1.0 - nx);
-            let nh = ((y1 - y0) / orig_h as f32).clamp(0.0, 1.0 - ny);
+            let nw = (nx1 - nx0).clamp(0.0, 1.0 - nx0);
+            let nh = (ny1 - ny0).clamp(0.0, 1.0 - ny0);
             if nw <= 0.0 || nh <= 0.0 {
                 continue;
             }
             boxes.push(TextBox {
-                x: nx,
-                y: ny,
+                x: nx0,
+                y: ny0,
                 w: nw,
                 h: nh,
                 confidence: avg_prob.clamp(0.0, 1.0),
@@ -1238,10 +1285,10 @@ fn select_representative_boxes<'a>(
 
 /// 对单个未合并字幕带抽样至多 `K = 5` 帧进行行级语种分类与投票聚合。
 /// 若所有样本均分类失败则返回 `None`（调用方保守保留该 band）。
-fn classify_cluster_band(
+fn classify_cluster_band<C: TextLineClassifier + ?Sized>(
     cluster: &Cluster,
     frames: &[AutoRoiFrame],
-    classifier: &dyn TextLineClassifier,
+    classifier: &C,
 ) -> Option<LineScript> {
     let reps = select_representative_boxes(cluster, frames, CLUSTER_CLASSIFY_MAX_K);
     if reps.is_empty() {
@@ -1632,6 +1679,1416 @@ where
         },
         progress,
         cancel,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 工字锚点行探测 / 双轨防切字 / VAD 引导一键分析
+// ---------------------------------------------------------------------------
+
+/// 锚点行探测结果：去重紧贴框 + 送 VLM 防切字安全框 + 命中的同行文本框。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnchorProbeResult {
+    pub dedup_roi: Roi,
+    pub ocr_roi: Roi,
+    pub matched_boxes: Vec<TextBox>,
+}
+
+/// 一键分析结果：独立字幕行锚点 + 抽样/回退诊断标记。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnchorAnalysisResult {
+    pub lines: Vec<SubtitleAnchorLine>,
+    pub sampled_frames: usize,
+    pub used_vad_guidance: bool,
+    pub used_high_recall_fallback: bool,
+    pub low_confidence: bool,
+}
+
+/// 以 f64 端点向外取整构造 ROI：保证 f32 写回后
+/// `x <= x0`、`x + w >= x1`（y 轴同理）且严格 `<= 1.0`、通过 [`Roi::validate`]。
+fn roi_from_f64_bounds_covering(x0: f64, y0: f64, x1: f64, y1: f64) -> Option<Roi> {
+    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let x0 = x0.clamp(0.0, 1.0);
+    let y0 = y0.clamp(0.0, 1.0);
+    let x1 = x1.clamp(0.0, 1.0);
+    let y1 = y1.clamp(0.0, 1.0);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+
+    let cover_axis = |lo: f64, hi: f64| -> Option<(f32, f32)> {
+        let floor_f32 = |v: f64| -> f32 {
+            let cast = v as f32;
+            if cast.is_finite() && cast as f64 <= v {
+                cast
+            } else {
+                f32::from_bits(cast.to_bits().saturating_sub(1))
+            }
+        };
+        let ceil_f32 = |v: f64| -> f32 {
+            let cast = v as f32;
+            if cast.is_finite() && cast as f64 >= v {
+                cast
+            } else {
+                f32::from_bits(cast.to_bits().saturating_add(1))
+            }
+        };
+        let mut pos = floor_f32(lo);
+        if !pos.is_finite() || f64::from(pos) > lo || pos < 0.0 {
+            return None;
+        }
+        if f64::from(pos) < 0.5 {
+            // 对齐到 2^-24 网格，保证 `1.0 - pos` 是精确可表示的 f32，
+            // 从而上界向外取整时不会越过 1.0 或漏盖 hi。
+            const GRID: f64 = 1.0 / 16_777_216.0;
+            pos = ((f64::from(pos) / GRID).floor() * GRID) as f32;
+        }
+        let span = hi - f64::from(pos);
+        if span <= 0.0 {
+            return None;
+        }
+        let mut len = ceil_f32(span);
+        if len <= 0.0 {
+            len = f32::from_bits(1);
+        }
+        let mut guard = 0usize;
+        while f64::from(pos) + f64::from(len) < hi && guard < 64 {
+            let next = f32::from_bits(len.to_bits().saturating_add(1));
+            if !next.is_finite() {
+                return None;
+            }
+            len = next;
+            guard += 1;
+        }
+        guard = 0;
+        while f64::from(pos) + f64::from(len) > 1.0 && guard < 64 {
+            if len <= 0.0 {
+                break;
+            }
+            let prev = f32::from_bits(len.to_bits().saturating_sub(1));
+            if f64::from(pos) + f64::from(prev) < hi {
+                return None;
+            }
+            len = prev;
+            guard += 1;
+        }
+        let end = f64::from(pos) + f64::from(len);
+        if !len.is_finite() || len <= 0.0 || end < hi || end > 1.0 {
+            return None;
+        }
+        Some((pos, len))
+    };
+
+    let (x, w) = cover_axis(x0, x1)?;
+    let (y, h) = cover_axis(y0, y1)?;
+    let roi = Roi::new(x, y, w, h);
+    roi.validate().ok()?;
+    Some(roi)
+}
+
+/// 判断文本框是否与锚点行在垂直方向候选兼容（高度比例、中心范围与行带重叠）。
+fn candidate_box_matches_anchor_row(b: &TextBox, cy: f64, h: f64) -> bool {
+    let b_h = f64::from(b.h);
+    if b_h < 0.30 * h || b_h > 2.4 * h {
+        return false;
+    }
+    let b_top = f64::from(b.y);
+    let b_bottom = b_top + b_h;
+    let b_cy = b_top + b_h * 0.5;
+    if b_cy < cy - 0.75 * h || b_cy > cy + 0.75 * h {
+        return false;
+    }
+    let band_top = cy - h * 0.65;
+    let band_bottom = cy + h * 0.65;
+    let overlap = (b_bottom.min(band_bottom) - b_top.max(band_top)).max(0.0);
+    let denom = b_h.min(h).max(1e-12);
+    overlap / denom >= 0.35
+}
+
+/// 围绕工字锚点行做左右链式探测，产出双轨框（去重紧贴 + 送 VLM 防切字）。
+///
+/// - 仅保留垂直显著重叠、中心落在锚点带内、行高在 `[0.30h, 2.4h]` 的框；
+/// - 按 `x0` 升序构造区间连通分量（最大间隙 `2.8h`），优先选择直接覆盖
+///   `anchor.cx` 的分量，否则选择距 `anchor.cx` 不超过 `3.0h` 的最近分量；
+/// - 配置了 `vlm_safe_roi` 时，先将安全带端点 clamp 到合法画面 `[0.0, 1.0]`
+///   得到有效安全带，再与当前检测框（`dedup_roi`）求并集；`ocr_roi` 完整覆盖
+///   “裁剪到 `[0.0, 1.0]` 内的有效安全带 ∪ 当前检测框”，且严格不越界。
+pub fn probe_anchor_line_box(
+    anchor: &SubtitleAnchorLine,
+    frame_boxes: &[TextBox],
+) -> Option<AnchorProbeResult> {
+    if anchor.validate().is_err() {
+        return None;
+    }
+    let cx = anchor.cx;
+    let cy = anchor.cy;
+    let h = anchor.height;
+
+    let mut candidates: Vec<TextBox> = frame_boxes
+        .iter()
+        .filter_map(|raw| {
+            let b = sanitize_box(raw)?;
+            if is_edge_noise(&b) || !candidate_box_matches_anchor_row(&b, cy, h) {
+                return None;
+            }
+            Some(b)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| {
+        a.x.total_cmp(&b.x)
+            .then_with(|| (a.x + a.w).total_cmp(&(b.x + b.w)))
+            .then_with(|| a.cy().total_cmp(&b.cy()))
+    });
+
+    // 对称区间连通分量：按 x0 升序扫描，若下一框左缘不超过当前分量最远右缘
+    // 加 max_gap 则并入并更新最远右缘，否则开启新分量。避免单侧扫描漏掉
+    // 包住种子左侧的嵌套/重叠框。
+    let max_gap = 2.8 * h;
+    let mut components: Vec<(Vec<TextBox>, f64, f64)> = Vec::new();
+    for cand in candidates {
+        let x0 = f64::from(cand.x);
+        let x1 = f64::from(cand.x) + f64::from(cand.w);
+        if let Some((boxes, _, max_x1)) = components.last_mut() {
+            if x0 <= *max_x1 + max_gap {
+                boxes.push(cand);
+                *max_x1 = (*max_x1).max(x1);
+                continue;
+            }
+        }
+        components.push((vec![cand], x0, x1));
+    }
+
+    let selected_idx = if let Some((index, _)) = components
+        .iter()
+        .enumerate()
+        .find(|(_, (_, min_x0, max_x1))| *min_x0 <= cx && cx <= *max_x1)
+    {
+        index
+    } else {
+        let nearest = components
+            .iter()
+            .enumerate()
+            .map(|(index, (_, min_x0, max_x1))| {
+                let dist = if cx < *min_x0 {
+                    *min_x0 - cx
+                } else {
+                    cx - *max_x1
+                };
+                (index, dist)
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        if nearest.1 > 3.0 * h {
+            return None;
+        }
+        nearest.0
+    };
+
+    let mut matched = components.swap_remove(selected_idx).0;
+    matched.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.cy().total_cmp(&b.cy())));
+
+    let min_x = matched
+        .iter()
+        .map(|b| f64::from(b.x))
+        .fold(f64::INFINITY, f64::min);
+    let max_x = matched
+        .iter()
+        .map(|b| f64::from(b.x) + f64::from(b.w))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = matched
+        .iter()
+        .map(|b| f64::from(b.y))
+        .fold(f64::INFINITY, f64::min);
+    let max_y = matched
+        .iter()
+        .map(|b| f64::from(b.y) + f64::from(b.h))
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    let expand_x = anchor.dedup_expand_x * h;
+    let expand_y = anchor.dedup_expand_y * h;
+    let dedup_roi = roi_from_f64_bounds_covering(
+        min_x - expand_x,
+        min_y - expand_y,
+        max_x + expand_x,
+        max_y + expand_y,
+    )?;
+
+    let ocr_roi = if let Some(safe) = anchor.vlm_safe_roi {
+        let dx0 = f64::from(dedup_roi.x);
+        let dy0 = f64::from(dedup_roi.y);
+        let dx1 = f64::from(dedup_roi.x) + f64::from(dedup_roi.w);
+        let dy1 = f64::from(dedup_roi.y) + f64::from(dedup_roi.h);
+        // 有效安全带契约：先把端点裁剪到合法画面 [0.0, 1.0]，再与当前检测框求并集。
+        let sx0 = f64::from(safe.x).clamp(0.0, 1.0);
+        let sy0 = f64::from(safe.y).clamp(0.0, 1.0);
+        let sx1 = (f64::from(safe.x) + f64::from(safe.w)).clamp(0.0, 1.0);
+        let sy1 = (f64::from(safe.y) + f64::from(safe.h)).clamp(0.0, 1.0);
+        roi_from_f64_bounds_covering(sx0.min(dx0), sy0.min(dy0), sx1.max(dx1), sy1.max(dy1))?
+    } else {
+        let centered = (cx - 0.5).abs() <= 0.12;
+        let (mut bx0, mut bx1) = (min_x, max_x);
+        if centered {
+            let half_w = (cx - min_x).max(max_x - cx).max(0.0);
+            bx0 = cx - half_w;
+            bx1 = cx + half_w;
+        }
+        let ocr_expand_x = 1.5f64.max(anchor.dedup_expand_x) * h;
+        let ocr_expand_y = 0.15f64.max(anchor.dedup_expand_y) * h;
+        roi_from_f64_bounds_covering(
+            bx0 - ocr_expand_x,
+            min_y - ocr_expand_y,
+            bx1 + ocr_expand_x,
+            max_y + ocr_expand_y,
+        )?
+    };
+
+    dedup_roi.validate().ok()?;
+    ocr_roi.validate().ok()?;
+    Some(AnchorProbeResult {
+        dedup_roi,
+        ocr_roi,
+        matched_boxes: matched,
+    })
+}
+
+/// 帧内多锚点独占探测：先仅做 `sanitize_box` 清洗与基础噪声过滤（`is_edge_noise`），
+/// 不做同行预合并；再按垂直中心最近原则把每个原始候选框独占分配给合法且垂直候选兼容的
+/// 唯一锚点（相邻双语行按中分线归属），最后对每个锚点仅用其归属框调用
+/// [`probe_anchor_line_box`] 由区间连通分量完成行内合并，防止上下行互相吸框串行。
+pub fn probe_anchor_lines_in_frame(
+    anchors: &[SubtitleAnchorLine],
+    frame_boxes: &[TextBox],
+) -> Vec<Option<AnchorProbeResult>> {
+    let cleaned: Vec<TextBox> = frame_boxes
+        .iter()
+        .filter_map(sanitize_box)
+        .filter(|b| !is_edge_noise(b))
+        .collect();
+    let mut owned: Vec<Vec<TextBox>> = vec![Vec::new(); anchors.len()];
+    let valid: Vec<bool> = anchors.iter().map(|a| a.validate().is_ok()).collect();
+    for b in cleaned {
+        let b_cy = f64::from(b.y) + f64::from(b.h) * 0.5;
+        let mut best: Option<(usize, f64)> = None;
+        for (index, anchor) in anchors.iter().enumerate() {
+            if !valid[index] || !candidate_box_matches_anchor_row(&b, anchor.cy, anchor.height) {
+                continue;
+            }
+            let dist = (b_cy - anchor.cy).abs();
+            match best {
+                Some((_, best_dist)) if best_dist <= dist => {}
+                _ => best = Some((index, dist)),
+            }
+        }
+        if let Some((index, _)) = best {
+            owned[index].push(b);
+        }
+    }
+    owned
+        .into_iter()
+        .enumerate()
+        .map(|(index, boxes)| {
+            if boxes.is_empty() {
+                None
+            } else {
+                probe_anchor_line_box(&anchors[index], &boxes)
+            }
+        })
+        .collect()
+}
+
+struct AnchorDraft {
+    anchor: SubtitleAnchorLine,
+    frame_indices: Vec<usize>,
+    score: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NormalizedLanguage {
+    Zh,
+    Foreign,
+    Neutral,
+    Unknown,
+}
+
+/// 将外部/分类器语种标签归一化：中文、外语（含 ko/ja/en/foreign 等）、中性、未知。
+///
+/// 容错大小写、空白及 `zh-CN` / `en_US` 等区域后缀，统一按主语言标签归类。
+fn normalize_language(language: &str) -> NormalizedLanguage {
+    let normalized = language.trim().to_ascii_lowercase();
+    let primary = normalized
+        .split(['-', '_', '.', '/', ' '])
+        .next()
+        .unwrap_or(normalized.as_str());
+    match primary {
+        "zh" | "cn" | "chs" | "cht" | "chi" | "zho" | "cmn" | "chinese" => NormalizedLanguage::Zh,
+        "en" | "eng" | "english" | "ko" | "kor" | "korean" | "ja" | "jp" | "jpn" | "japanese"
+        | "foreign" | "fr" | "fra" | "french" | "de" | "deu" | "german" | "es" | "spa"
+        | "spanish" | "ru" | "rus" | "russian" | "th" | "tha" | "thai" | "vi" | "vie"
+        | "vietnamese" => NormalizedLanguage::Foreign,
+        "neutral" | "digit" | "digits" | "punct" | "punctuation" | "number" | "numeric" => {
+            NormalizedLanguage::Neutral
+        }
+        _ => NormalizedLanguage::Unknown,
+    }
+}
+
+/// 将逐帧语种提示票归一化为规范语种标签：先按 [`normalize_language`] 分类，
+/// 再忽略大小写与 `_US` / `-GB` 等区域后缀，保留可区分的主语种标签。
+fn normalize_language_vote(language: &str) -> Option<String> {
+    let trimmed = language.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let primary = normalized
+        .split(['-', '_', '.', '/', ' '])
+        .next()
+        .filter(|value| !value.is_empty())?;
+    let canonical = match normalize_language(trimmed) {
+        NormalizedLanguage::Zh => "zh",
+        NormalizedLanguage::Foreign => match primary {
+            "eng" | "english" | "en" => "en",
+            "kor" | "korean" | "ko" => "ko",
+            "jpn" | "japanese" | "jp" | "ja" => "ja",
+            "fra" | "french" | "fr" => "fr",
+            "deu" | "german" | "de" => "de",
+            "spa" | "spanish" | "es" => "es",
+            "rus" | "russian" | "ru" => "ru",
+            "tha" | "thai" | "th" => "th",
+            "vie" | "vietnamese" | "vi" => "vi",
+            _ => primary,
+        },
+        NormalizedLanguage::Neutral => "neutral",
+        NormalizedLanguage::Unknown => primary,
+    };
+    Some(canonical.to_string())
+}
+
+fn language_matches_mode(language: Option<&str>, mode: OcrMode) -> bool {
+    let Some(language) = language else {
+        return true;
+    };
+    match mode {
+        OcrMode::Auto | OcrMode::Bilingual => true,
+        OcrMode::Zh => !matches!(
+            normalize_language(language),
+            NormalizedLanguage::Foreign | NormalizedLanguage::Neutral
+        ),
+        // 单语外语模式下明确的中性行剔除；未知/None 保守保留。
+        OcrMode::En => !matches!(
+            normalize_language(language),
+            NormalizedLanguage::Zh | NormalizedLanguage::Neutral
+        ),
+    }
+}
+
+/// 显式区分逐行与逐帧语种提示，避免按长度猜测产生歧义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorLanguageHints<'a> {
+    None,
+    PerLine(&'a [Option<String>]),
+    PerFrame(&'a [Vec<Option<String>>]),
+}
+
+/// 建锚专用同行合并：局部行高相近、垂直重叠充分且中心差受控才并入同一水平行。
+fn merge_anchor_same_line_boxes(mut boxes: Vec<TextBox>) -> Vec<TextBox> {
+    if boxes.len() < 2 {
+        return boxes;
+    }
+    boxes.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.cy().total_cmp(&b.cy())));
+    let compatible = |a: &TextBox, b: &TextBox| -> bool {
+        let max_h = a.h.max(b.h);
+        let min_h = a.h.min(b.h);
+        if max_h <= 0.0 || min_h <= 0.0 || min_h / max_h < 0.55 {
+            return false;
+        }
+        let overlap = (a.bottom().min(b.bottom()) - a.y.max(b.y)).max(0.0);
+        if overlap / min_h < 0.50 {
+            return false;
+        }
+        let a_cy = f64::from(a.y) + f64::from(a.h) * 0.5;
+        let b_cy = f64::from(b.y) + f64::from(b.h) * 0.5;
+        if (a_cy - b_cy).abs() > 0.35 * f64::from(min_h) {
+            return false;
+        }
+        let gap = f64::from(b.x.max(a.x)) - f64::from(a.right().min(b.right()));
+        gap <= f64::from(max_h) * 3.2
+    };
+    let unite = |a: TextBox, b: TextBox| -> TextBox {
+        let x0 = a.x.min(b.x);
+        let y0 = a.y.min(b.y);
+        let x1 = a.right().max(b.right());
+        let y1 = a.bottom().max(b.bottom());
+        TextBox {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0.0),
+            h: (y1 - y0).max(0.0),
+            confidence: a.confidence.max(b.confidence),
+        }
+    };
+    loop {
+        let mut merged_any = false;
+        let mut i = 0;
+        while i < boxes.len() {
+            let mut j = i + 1;
+            while j < boxes.len() {
+                if compatible(&boxes[i], &boxes[j]) {
+                    let b = boxes.remove(j);
+                    let a = boxes.remove(i);
+                    let united = unite(a, b);
+                    boxes.insert(i, united);
+                    merged_any = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if !merged_any {
+            break;
+        }
+        boxes.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.cy().total_cmp(&b.cy())));
+    }
+    boxes
+}
+
+fn filtered_anchor_frame_boxes(boxes: &[TextBox]) -> Vec<TextBox> {
+    let filtered: Vec<TextBox> = boxes
+        .iter()
+        .filter_map(sanitize_box)
+        .filter(|b| !is_edge_noise(b) && b.h <= 0.16 && !is_small_corner_watermark(b))
+        .collect();
+    merge_anchor_same_line_boxes(filtered)
+}
+
+impl Cluster {
+    fn median_cy(&self) -> f32 {
+        if self.refs.is_empty() {
+            return 0.0;
+        }
+        let mut centers: Vec<f32> = self.refs.iter().map(|r| r.b.cy()).collect();
+        median_f32(&mut centers)
+    }
+}
+
+/// 建锚专用跨帧聚类：按簇自身局部中位行高匹配，且严禁同帧不同纵行并入同簇。
+fn build_anchor_clusters(nodes: &[BoxRef]) -> Vec<Cluster> {
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for node in nodes {
+        let h = f64::from(node.b.h);
+        let cy = f64::from(node.b.y) + h * 0.5;
+        let mut best: Option<(usize, f64)> = None;
+        for (index, cluster) in clusters.iter().enumerate() {
+            // 同一帧内已按水平行合并，残留的其它框属于不同纵行，绝不并轨。
+            if cluster.refs.iter().any(|r| r.frame == node.frame) {
+                continue;
+            }
+            if cluster.refs.iter().any(|r| top_side_split(&node.b, &r.b)) {
+                continue;
+            }
+            let cluster_h = f64::from(cluster.median_h());
+            if cluster_h <= 0.0 {
+                continue;
+            }
+            let max_h = h.max(cluster_h);
+            let min_h = h.min(cluster_h);
+            if min_h / max_h < 0.55 {
+                continue;
+            }
+            let cluster_cy = f64::from(cluster.median_cy());
+            let dist = (cy - cluster_cy).abs();
+            if dist <= 0.45 * min_h && best.map(|(_, best_dist)| dist < best_dist).unwrap_or(true) {
+                best = Some((index, dist));
+            }
+        }
+        match best {
+            Some((index, _)) => clusters[index].refs.push(node.clone()),
+            None => clusters.push(Cluster {
+                refs: vec![node.clone()],
+            }),
+        }
+    }
+    clusters
+}
+
+/// 先硬排除四角台标/水印框；若硬排除后样本为空，直接返回 `None` 放弃该纯角标簇
+/// （绝不回退放回原角标簇）。仅在后续中心/宽度统计离群过滤把非角标样本全滤空时，
+/// 才回退到已通过硬排除的非角标样本，再取其全包络。
+fn anchor_safe_roi(cluster: &Cluster, height: f64) -> Option<Roi> {
+    let source: Vec<&BoxRef> = cluster
+        .refs
+        .iter()
+        .filter(|r| {
+            !is_small_corner_watermark(&r.b) && !is_corner_logo_rect(r.b.x, r.b.y, r.b.w, r.b.h)
+        })
+        .collect();
+    if source.is_empty() {
+        return None;
+    }
+    let mut centers_x: Vec<f32> = source.iter().map(|r| r.b.cx()).collect();
+    let mut widths: Vec<f32> = source.iter().map(|r| r.b.w).collect();
+    let median_cx = f64::from(median_f32(&mut centers_x));
+    let median_w = f64::from(median_f32(&mut widths)).max(1e-4);
+    let mut cx_devs: Vec<f32> = source
+        .iter()
+        .map(|r| (f64::from(r.b.cx()) - median_cx).abs() as f32)
+        .collect();
+    let mut w_devs: Vec<f32> = source
+        .iter()
+        .map(|r| (f64::from(r.b.w) - median_w).abs() as f32)
+        .collect();
+    let cx_mad = f64::from(median_f32(&mut cx_devs));
+    let w_mad = f64::from(median_f32(&mut w_devs));
+    let cx_limit = (cx_mad * 6.0).max(0.30);
+    let min_w = median_w * 0.20;
+    let max_w = (w_mad * 8.0).max(median_w * 3.0);
+
+    let credible: Vec<&BoxRef> = source
+        .iter()
+        .copied()
+        .filter(|r| {
+            let cx = f64::from(r.b.x) + f64::from(r.b.w) * 0.5;
+            let w = f64::from(r.b.w);
+            (cx - median_cx).abs() <= cx_limit && w >= min_w && w <= max_w
+        })
+        .collect();
+    let samples: Vec<&BoxRef> = if credible.is_empty() {
+        source
+    } else {
+        credible
+    };
+    let min_x = samples
+        .iter()
+        .map(|r| f64::from(r.b.x))
+        .fold(f64::INFINITY, f64::min);
+    let max_x = samples
+        .iter()
+        .map(|r| f64::from(r.b.x) + f64::from(r.b.w))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = samples
+        .iter()
+        .map(|r| f64::from(r.b.y))
+        .fold(f64::INFINITY, f64::min);
+    let max_y = samples
+        .iter()
+        .map(|r| f64::from(r.b.y) + f64::from(r.b.h))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let pad_x = height;
+    let pad_y = height * 0.15;
+    roi_from_f64_bounds_covering(min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y)
+}
+
+/// 逐帧提示：每帧按上到下顺序给出该帧各行语种（单行帧允许只给 1 个标签），
+/// 每票先经 [`normalize_language_vote`] 归一化（忽略大小写与区域后缀），
+/// 再按归一化结果对各锚点自身帧支持计票。
+fn apply_per_frame_language_hints(
+    drafts: &mut [AnchorDraft],
+    frame_languages: &[Vec<Option<String>>],
+) {
+    if drafts.is_empty() {
+        return;
+    }
+    let mut frame_drafts: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, draft) in drafts.iter().enumerate() {
+        for &frame in &draft.frame_indices {
+            frame_drafts.entry(frame).or_default().push(index);
+        }
+    }
+    for members in frame_drafts.values_mut() {
+        members.sort_by(|&a, &b| {
+            drafts[a]
+                .anchor
+                .cy
+                .total_cmp(&drafts[b].anchor.cy)
+                .then_with(|| drafts[a].anchor.cx.total_cmp(&drafts[b].anchor.cx))
+                .then_with(|| drafts[a].anchor.height.total_cmp(&drafts[b].anchor.height))
+                .then_with(|| a.cmp(&b))
+        });
+    }
+    let mut counts: Vec<HashMap<String, usize>> = vec![HashMap::new(); drafts.len()];
+    for (frame, members) in &frame_drafts {
+        let Some(labels) = frame_languages.get(*frame) else {
+            continue;
+        };
+        for (rank, &draft_index) in members.iter().enumerate() {
+            let label = if labels.len() == members.len() {
+                labels.get(rank).and_then(Option::as_deref)
+            } else {
+                None
+            };
+            if let Some(label) = label {
+                if let Some(language) = normalize_language_vote(label) {
+                    *counts[draft_index].entry(language).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for (draft, labels) in drafts.iter_mut().zip(counts) {
+        if let Some((language, _)) = labels
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        {
+            draft.anchor.language = Some(language);
+        }
+    }
+}
+
+fn build_anchor_drafts<C: TextLineClassifier + ?Sized>(
+    samples: &[Vec<TextBox>],
+    frames: Option<&[AutoRoiFrame]>,
+    ocr_mode: OcrMode,
+    classifier: Option<&C>,
+) -> Vec<AnchorDraft> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let total_frames = samples.len();
+    let merged_frames: Vec<Vec<TextBox>> = samples
+        .iter()
+        .map(|boxes| filtered_anchor_frame_boxes(boxes))
+        .collect();
+    let mut nodes: Vec<BoxRef> = Vec::new();
+    for (frame, boxes) in merged_frames.iter().enumerate() {
+        for b in boxes {
+            nodes.push(BoxRef { frame, b: *b });
+        }
+    }
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let clusters = build_anchor_clusters(&nodes);
+    let mut drafts = Vec::new();
+    for cluster in &clusters {
+        if cluster.refs.is_empty() {
+            continue;
+        }
+        let Some(band) = cluster_to_band(cluster, total_frames, 0.0) else {
+            continue;
+        };
+        let mut language = None;
+        if let (Some(clf), Some(frames)) = (classifier, frames) {
+            if let Some(script) = classify_cluster_band(cluster, frames, clf) {
+                if !script.matches_mode(ocr_mode) {
+                    continue;
+                }
+                language = script.as_detected_language().map(str::to_string);
+            }
+        }
+
+        let mut heights: Vec<f32> = cluster.refs.iter().map(|r| r.b.h).collect();
+        let mut centers_x: Vec<f32> = cluster.refs.iter().map(|r| r.b.cx()).collect();
+        let mut centers_y: Vec<f32> = cluster.refs.iter().map(|r| r.b.cy()).collect();
+
+        let median_h = median_f32(&mut heights);
+        if !median_h.is_finite() || median_h <= 0.0 || median_h > 1.0 {
+            continue;
+        }
+        let median_cx = median_f32(&mut centers_x).clamp(0.0, 1.0) as f64;
+        let median_cy = median_f32(&mut centers_y).clamp(0.0, 1.0) as f64;
+
+        let height = median_h as f64;
+        let Some(safe) = anchor_safe_roi(cluster, height) else {
+            continue;
+        };
+
+        let anchor = SubtitleAnchorLine {
+            id: 1,
+            cx: median_cx,
+            cy: median_cy,
+            height,
+            language,
+            dedup_expand_x: DEFAULT_ANCHOR_EXPAND_X,
+            dedup_expand_y: DEFAULT_ANCHOR_EXPAND_Y,
+            vlm_safe_roi: Some(safe),
+        };
+        if anchor.validate().is_err() {
+            continue;
+        }
+        let mut frame_indices: Vec<usize> = cluster.refs.iter().map(|r| r.frame).collect();
+        frame_indices.sort_unstable();
+        frame_indices.dedup();
+        drafts.push(AnchorDraft {
+            anchor,
+            frame_indices,
+            score: band.score,
+        });
+    }
+    drafts.sort_by(|a, b| {
+        a.anchor
+            .cy
+            .total_cmp(&b.anchor.cy)
+            .then_with(|| a.anchor.cx.total_cmp(&b.anchor.cx))
+            .then_with(|| a.anchor.height.total_cmp(&b.anchor.height))
+    });
+    drafts
+}
+
+fn finalize_anchor_drafts(
+    mut drafts: Vec<AnchorDraft>,
+    ocr_mode: OcrMode,
+    language_hints: AnchorLanguageHints<'_>,
+) -> (Vec<SubtitleAnchorLine>, Option<f32>, Vec<usize>) {
+    match language_hints {
+        AnchorLanguageHints::None => {}
+        AnchorLanguageHints::PerLine(line_languages) => {
+            if !drafts.is_empty() && line_languages.len() == drafts.len() {
+                for (index, draft) in drafts.iter_mut().enumerate() {
+                    if let Some(language) = line_languages.get(index).cloned().flatten() {
+                        draft.anchor.language = Some(language);
+                    }
+                }
+            }
+        }
+        AnchorLanguageHints::PerFrame(frame_languages) => {
+            apply_per_frame_language_hints(&mut drafts, frame_languages);
+        }
+    }
+    drafts.retain(|draft| language_matches_mode(draft.anchor.language.as_deref(), ocr_mode));
+    let max_score = drafts
+        .iter()
+        .map(|draft| draft.score)
+        .fold(None, |acc: Option<f32>, score| {
+            Some(acc.map_or(score, |prev| prev.max(score)))
+        });
+    let frame_supports: Vec<usize> = drafts
+        .iter()
+        .map(|draft| draft.frame_indices.len())
+        .collect();
+    for (index, draft) in drafts.iter_mut().enumerate() {
+        draft.anchor.id = index as u32 + 1;
+    }
+    (
+        drafts.into_iter().map(|draft| draft.anchor).collect(),
+        max_score,
+        frame_supports,
+    )
+}
+
+/// 从多帧文本框样本构建独立字幕行锚点。
+///
+/// 复用单帧清洗、台标过滤与同行碎片合并，但使用建锚专用局部行高同行合并与
+/// 跨帧聚类（按簇自身局部中位行高匹配、同帧不同纵行严禁并轨），并跳过跨行合并
+/// `merge_adjacent_bands`，因此底部双语两行会保留为两条独立锚点行；
+/// 结果按 `cy` 从上到下排序并分配 `id = 1, 2, ...`，每行附带 `vlm_safe_roi`
+/// （过滤离群框后的全部可信样本全包络 + 安全留白）。
+///
+/// `language_hints` 显式区分逐行或逐帧提示（不再按长度猜测），用于按
+/// `ocr_mode` 过滤（未知/`None` 保守保留，`Neutral` 在单语模式下剔除）。
+pub fn build_anchor_lines_from_samples(
+    samples: &[Vec<TextBox>],
+    ocr_mode: OcrMode,
+    language_hints: AnchorLanguageHints<'_>,
+) -> Vec<SubtitleAnchorLine> {
+    let drafts = build_anchor_drafts::<dyn TextLineClassifier>(samples, None, ocr_mode, None);
+    finalize_anchor_drafts(drafts, ocr_mode, language_hints).0
+}
+
+struct BuiltAnchorLines {
+    lines: Vec<SubtitleAnchorLine>,
+    max_score: Option<f32>,
+    frame_supports: Vec<usize>,
+}
+
+fn build_anchor_lines_with_classifier<C: TextLineClassifier + ?Sized>(
+    samples: &[Vec<TextBox>],
+    frames: &[AutoRoiFrame],
+    ocr_mode: OcrMode,
+    classifier: Option<&C>,
+) -> BuiltAnchorLines {
+    let drafts = build_anchor_drafts::<C>(samples, Some(frames), ocr_mode, classifier);
+    let (lines, max_score, frame_supports) =
+        finalize_anchor_drafts(drafts, ocr_mode, AnchorLanguageHints::None);
+    BuiltAnchorLines {
+        lines,
+        max_score,
+        frame_supports,
+    }
+}
+
+/// 在手动粗框内保留中心落入框内的检测框，收紧并拆分为独立工字锚点行。
+///
+/// 手动框语义为**选行范围**：仅保留中心点落在闭区间 `[x0, x1] × [y0, y1]`
+/// 内的检测框；框体本身即使与手动框相交，只要中心在框外也会被排除。
+pub fn tighten_roi_to_anchor_lines(
+    manual_roi: &Roi,
+    frame_samples: &[Vec<TextBox>],
+) -> Result<Vec<SubtitleAnchorLine>> {
+    manual_roi.validate()?;
+    let x0 = f64::from(manual_roi.x);
+    let y0 = f64::from(manual_roi.y);
+    let x1_raw = x0 + f64::from(manual_roi.w);
+    let y1_raw = y0 + f64::from(manual_roi.h);
+    let f32_eps = f64::from(f32::EPSILON);
+    if ![x0, y0, x1_raw, y1_raw].iter().all(|v| v.is_finite())
+        || x0 < 0.0
+        || y0 < 0.0
+        || x1_raw > 1.0 + f32_eps
+        || y1_raw > 1.0 + f32_eps
+        || x1_raw <= x0
+        || y1_raw <= y0
+    {
+        return Err(OcrError::Config(format!(
+            "手动 ROI 非法：需在 [0.0, 1.0] 内，实际 bounds=({x0},{y0})-({x1_raw},{y1_raw})"
+        )));
+    }
+    let x1 = x1_raw.min(1.0);
+    let y1 = y1_raw.min(1.0);
+    let filtered: Vec<Vec<TextBox>> = frame_samples
+        .iter()
+        .map(|boxes| {
+            boxes
+                .iter()
+                .filter_map(sanitize_box)
+                .filter(|b| {
+                    let cx = f64::from(b.x) + f64::from(b.w) * 0.5;
+                    let cy = f64::from(b.y) + f64::from(b.h) * 0.5;
+                    cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1
+                })
+                .collect()
+        })
+        .collect();
+    Ok(build_anchor_lines_from_samples(
+        &filtered,
+        OcrMode::Auto,
+        AnchorLanguageHints::None,
+    ))
+}
+
+/// 建锚目标行的最小有效帧支持度；任一保留目标行低于此值即判低置信并触发高召回复扫。
+const ANCHOR_MIN_LINE_FRAME_SUPPORT: usize = 4;
+
+/// 清洗人声区间：裁剪到片长、剔除空段并合并重叠/相邻区间。
+fn clean_speech_segments(
+    segments: Option<&[SpeechSegment]>,
+    duration_ms: u64,
+) -> Vec<SpeechSegment> {
+    if duration_ms == 0 {
+        return Vec::new();
+    }
+    let mut clipped: Vec<SpeechSegment> = segments
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|seg| {
+            let start = seg.start_ms;
+            let end = seg.end_ms.min(duration_ms);
+            (end > start && start < duration_ms).then_some(SpeechSegment {
+                start_ms: start,
+                end_ms: end,
+            })
+        })
+        .collect();
+    clipped.sort_by_key(|seg| seg.start_ms);
+    let mut merged: Vec<SpeechSegment> = Vec::with_capacity(clipped.len());
+    for seg in clipped {
+        if let Some(last) = merged.last_mut() {
+            if seg.start_ms <= last.end_ms {
+                last.end_ms = last.end_ms.max(seg.end_ms);
+                continue;
+            }
+        }
+        merged.push(seg);
+    }
+    merged
+}
+
+/// 判断是否满足 VAD 引导抽样前置条件：片长非零、清洗后人声段非空且覆盖率达标。
+///
+/// 与 `sample_timestamps_in_speech` 的最小覆盖率门槛保持一致；不满足时（含 `None`、
+/// `Some(&[])`、清洗后全空与覆盖不足）统一走 `plan_sample_timestamps` 并共用同一
+/// `trim_edge_ratio`，同时置 `used_vad_guidance = false`。
+fn vad_guidance_is_eligible(segments: &[SpeechSegment], duration_ms: u64) -> bool {
+    if duration_ms == 0 || segments.is_empty() {
+        return false;
+    }
+    let speech_total: u64 = segments
+        .iter()
+        .map(|seg| seg.end_ms.saturating_sub(seg.start_ms))
+        .sum();
+    (speech_total as f64) >= duration_ms as f64 * 0.10
+}
+
+fn boxes_intersection_over_union(a: &TextBox, b: &TextBox) -> f32 {
+    let ix0 = a.x.max(b.x);
+    let iy0 = a.y.max(b.y);
+    let ix1 = a.right().min(b.right());
+    let iy1 = a.bottom().min(b.bottom());
+    let iw = (ix1 - ix0).max(0.0);
+    let ih = (iy1 - iy0).max(0.0);
+    let inter = iw * ih;
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let union = a.w * a.h + b.w * b.h - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+/// 按帧合并首轮检测框与高召回检测框并去重，保留首轮几何（仅提升置信度），
+/// 确保高召回退化为空或更弱时不会丢掉首轮有效结果。
+fn merge_anchor_detection_boxes(primary: &[TextBox], high_recall: &[TextBox]) -> Vec<TextBox> {
+    let mut merged: Vec<TextBox> = Vec::with_capacity(primary.len() + high_recall.len());
+    for raw in primary.iter().chain(high_recall.iter()) {
+        let Some(b) = sanitize_box(raw) else {
+            continue;
+        };
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|existing| boxes_intersection_over_union(existing, &b) >= 0.75)
+        {
+            existing.confidence = existing.confidence.max(b.confidence);
+            continue;
+        }
+        merged.push(b);
+    }
+    merged
+}
+
+/// 基于最终保留目标行各自有效帧支持度的低置信判定。
+fn anchor_lines_low_confidence(built: &BuiltAnchorLines, ocr_mode: OcrMode) -> bool {
+    built.lines.is_empty()
+        || built.frame_supports.len() != built.lines.len()
+        || built
+            .frame_supports
+            .iter()
+            .any(|&support| support < ANCHOR_MIN_LINE_FRAME_SUPPORT)
+        || (ocr_mode == OcrMode::Bilingual && built.lines.len() < 2)
+}
+
+/// 判断首轮与复扫锚点行是否对应同一目标行：尺度相近、中心位置相邻且已知语种不冲突。
+fn anchor_lines_correspond(a: &SubtitleAnchorLine, b: &SubtitleAnchorLine) -> Option<f64> {
+    let a_h = a.height;
+    let b_h = b.height;
+    if !a_h.is_finite() || !b_h.is_finite() || a_h <= 0.0 || b_h <= 0.0 {
+        return None;
+    }
+    let max_h = a_h.max(b_h);
+    let min_h = a_h.min(b_h);
+    if min_h / max_h < 0.55 {
+        return None;
+    }
+    let cy_dist = (a.cy - b.cy).abs();
+    if !cy_dist.is_finite() || cy_dist > 0.45 * max_h {
+        return None;
+    }
+    if let (Some(a_lang), Some(b_lang)) = (a.language.as_deref(), b.language.as_deref()) {
+        let a_norm = normalize_language(a_lang);
+        let b_norm = normalize_language(b_lang);
+        if a_norm != NormalizedLanguage::Unknown
+            && b_norm != NormalizedLanguage::Unknown
+            && a_norm != b_norm
+        {
+            return None;
+        }
+    }
+    Some(cy_dist)
+}
+
+fn anchor_line_has_known_language(line: &SubtitleAnchorLine) -> bool {
+    matches!(
+        line.language.as_deref().map(normalize_language),
+        Some(lang) if lang != NormalizedLanguage::Unknown
+    )
+}
+
+/// 将首轮锚点结果与高召回复扫结果按 `cy` 排序后做保序一对一最优匹配
+/// （先最大化配对数，再最小化累计中心几何偏差），每对逐行择优保留
+/// （更高帧支持度，其次更完整的已知语种）；未匹配上的首轮有效目标行与复扫
+/// 新行全部保留，最后按 `cy` 排序并重编号 `1..=N`。
+fn merge_anchor_line_results(
+    baseline: &BuiltAnchorLines,
+    fallback: &BuiltAnchorLines,
+) -> BuiltAnchorLines {
+    let mut baseline_order: Vec<usize> = (0..baseline.lines.len()).collect();
+    baseline_order.sort_by(|&a, &b| {
+        baseline.lines[a]
+            .cy
+            .total_cmp(&baseline.lines[b].cy)
+            .then_with(|| a.cmp(&b))
+    });
+    let mut fallback_order: Vec<usize> = (0..fallback.lines.len()).collect();
+    fallback_order.sort_by(|&a, &b| {
+        fallback.lines[a]
+            .cy
+            .total_cmp(&fallback.lines[b].cy)
+            .then_with(|| a.cmp(&b))
+    });
+
+    let rows = baseline_order.len();
+    let cols = fallback_order.len();
+    // 0 = 无操作，1 = 跳过首轮行，2 = 跳过复扫行，3 = 配对。
+    let mut choices = vec![vec![0u8; cols + 1]; rows + 1];
+    // (配对数, 累计几何偏差)；按配对数最大、偏差最小比较。
+    let mut dp = vec![vec![(0usize, 0.0f64); cols + 1]; rows + 1];
+    let better = |candidate: (usize, f64), current: (usize, f64)| -> bool {
+        candidate.0 > current.0 || (candidate.0 == current.0 && candidate.1 < current.1)
+    };
+    for i in 1..=rows {
+        dp[i][0] = dp[i - 1][0];
+        choices[i][0] = 1;
+    }
+    for j in 1..=cols {
+        dp[0][j] = dp[0][j - 1];
+        choices[0][j] = 2;
+    }
+    for i in 1..=rows {
+        for j in 1..=cols {
+            let mut best = dp[i - 1][j];
+            let mut choice = 1u8;
+            let skip_fallback = dp[i][j - 1];
+            if better(skip_fallback, best) {
+                best = skip_fallback;
+                choice = 2;
+            }
+            let baseline_line = &baseline.lines[baseline_order[i - 1]];
+            let fallback_line = &fallback.lines[fallback_order[j - 1]];
+            if let Some(dist) = anchor_lines_correspond(baseline_line, fallback_line) {
+                let previous = dp[i - 1][j - 1];
+                let candidate = (previous.0 + 1, previous.1 + dist);
+                if better(candidate, best) {
+                    best = candidate;
+                    choice = 3;
+                }
+            }
+            dp[i][j] = best;
+            choices[i][j] = choice;
+        }
+    }
+
+    let mut baseline_matched: Vec<Option<usize>> = vec![None; baseline.lines.len()];
+    let mut fallback_used = vec![false; fallback.lines.len()];
+    let mut i = rows;
+    let mut j = cols;
+    while i > 0 || j > 0 {
+        match choices[i][j] {
+            3 => {
+                let baseline_index = baseline_order[i - 1];
+                let fallback_index = fallback_order[j - 1];
+                baseline_matched[baseline_index] = Some(fallback_index);
+                fallback_used[fallback_index] = true;
+                i -= 1;
+                j -= 1;
+            }
+            1 => i -= 1,
+            2 => j -= 1,
+            _ => break,
+        }
+    }
+
+    let mut chosen: Vec<(SubtitleAnchorLine, usize)> =
+        Vec::with_capacity(baseline.lines.len() + fallback.lines.len());
+    for (baseline_index, baseline_line) in baseline.lines.iter().enumerate() {
+        let baseline_support = baseline
+            .frame_supports
+            .get(baseline_index)
+            .copied()
+            .unwrap_or(0);
+        match baseline_matched[baseline_index] {
+            Some(fallback_index) => {
+                let fallback_line = &fallback.lines[fallback_index];
+                let fallback_support = fallback
+                    .frame_supports
+                    .get(fallback_index)
+                    .copied()
+                    .unwrap_or(0);
+                let prefer_fallback = fallback_support > baseline_support
+                    || (fallback_support == baseline_support
+                        && anchor_line_has_known_language(fallback_line)
+                        && !anchor_line_has_known_language(baseline_line));
+                if prefer_fallback {
+                    chosen.push((fallback_line.clone(), fallback_support));
+                } else {
+                    chosen.push((baseline_line.clone(), baseline_support));
+                }
+            }
+            None => chosen.push((baseline_line.clone(), baseline_support)),
+        }
+    }
+    for (fallback_index, fallback_line) in fallback.lines.iter().enumerate() {
+        if !fallback_used[fallback_index] {
+            let fallback_support = fallback
+                .frame_supports
+                .get(fallback_index)
+                .copied()
+                .unwrap_or(0);
+            chosen.push((fallback_line.clone(), fallback_support));
+        }
+    }
+
+    chosen.sort_by(|a, b| {
+        a.0.cy
+            .total_cmp(&b.0.cy)
+            .then_with(|| a.0.cx.total_cmp(&b.0.cx))
+            .then_with(|| a.0.height.total_cmp(&b.0.height))
+    });
+    let frame_supports = chosen.iter().map(|(_, support)| *support).collect();
+    let mut lines: Vec<SubtitleAnchorLine> = chosen.into_iter().map(|(line, _)| line).collect();
+    for (index, line) in lines.iter_mut().enumerate() {
+        line.id = index as u32 + 1;
+    }
+    let max_score = match (baseline.max_score, fallback.max_score) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    BuiltAnchorLines {
+        lines,
+        max_score,
+        frame_supports,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_subtitle_anchor_lines_with_extractor<
+    D: TextDetector + ?Sized,
+    C: TextLineClassifier + ?Sized,
+    F,
+>(
+    meta: &VideoMeta,
+    opts: &AutoRoiOptions,
+    ocr_mode: OcrMode,
+    speech_segments: Option<&[SpeechSegment]>,
+    detector: &D,
+    classifier: Option<&C>,
+    mut extract_frame: F,
+) -> Result<AnchorAnalysisResult>
+where
+    F: FnMut(u64) -> Result<AutoRoiFrame>,
+{
+    let initial_count = opts.initial_samples.max(1);
+    let max_samples = opts.max_samples.max(initial_count).max(1);
+    let cleaned_vad = clean_speech_segments(speech_segments, meta.duration_ms);
+    let (initial_times, used_vad_guidance) =
+        if vad_guidance_is_eligible(&cleaned_vad, meta.duration_ms) {
+            (
+                sample_timestamps_in_speech(
+                    &cleaned_vad,
+                    meta.duration_ms,
+                    initial_count,
+                    opts.trim_edge_ratio as f64,
+                ),
+                true,
+            )
+        } else {
+            (
+                plan_sample_timestamps(meta.duration_ms, initial_count, opts.trim_edge_ratio),
+                false,
+            )
+        };
+
+    let mut samples: Vec<(u64, Vec<TextBox>)> = Vec::new();
+    let mut frames: Vec<AutoRoiFrame> = Vec::new();
+    for time in initial_times {
+        if samples.iter().any(|(existing, _)| *existing == time) {
+            continue;
+        }
+        let frame = extract_frame(time)?;
+        let boxes = detector.detect(&frame.rgb, frame.width, frame.height)?;
+        samples.push((time, boxes));
+        frames.push(frame);
+    }
+
+    let initial_boxes: Vec<Vec<TextBox>> = samples.iter().map(|(_, boxes)| boxes.clone()).collect();
+    let mut selected =
+        build_anchor_lines_with_classifier::<C>(&initial_boxes, &frames, ocr_mode, classifier);
+    let mut used_high_recall_fallback = false;
+    let first_round_sample_count = samples.len();
+    let mut sampled_frames = first_round_sample_count;
+
+    if anchor_lines_low_confidence(&selected, ocr_mode) && !samples.is_empty() {
+        used_high_recall_fallback = true;
+        let existing: Vec<u64> = samples.iter().map(|(time, _)| *time).collect();
+        let want = max_samples.saturating_sub(samples.len());
+        let extra_times = if want > 0 {
+            plan_refinement_timestamps(meta.duration_ms, &existing, want, opts.trim_edge_ratio)
+        } else {
+            Vec::new()
+        };
+        let fallback = (|| -> Result<(BuiltAnchorLines, usize)> {
+            let mut combined: Vec<((u64, Vec<TextBox>), AutoRoiFrame)> =
+                Vec::with_capacity(max_samples);
+            for ((time, boxes), frame) in samples.drain(..).zip(frames.drain(..)) {
+                let high = detector.detect_high_res(&frame.rgb, frame.width, frame.height)?;
+                let merged = merge_anchor_detection_boxes(&boxes, &high);
+                combined.push(((time, merged), frame));
+            }
+            for time in extra_times {
+                if combined.len() >= max_samples {
+                    break;
+                }
+                if combined.iter().any(|((existing, _), _)| *existing == time) {
+                    continue;
+                }
+                let frame = extract_frame(time)?;
+                let boxes = detector.detect_high_res(&frame.rgb, frame.width, frame.height)?;
+                combined.push(((time, boxes), frame));
+            }
+            combined.sort_by_key(|((time, _), _)| *time);
+            let total = combined.len();
+            let fallback_boxes: Vec<Vec<TextBox>> = combined
+                .iter()
+                .map(|((_, boxes), _)| boxes.clone())
+                .collect();
+            let fallback_frames: Vec<AutoRoiFrame> =
+                combined.into_iter().map(|(_, frame)| frame).collect();
+            let built = build_anchor_lines_with_classifier::<C>(
+                &fallback_boxes,
+                &fallback_frames,
+                ocr_mode,
+                classifier,
+            );
+            Ok((built, total))
+        })();
+        match fallback {
+            Ok((fallback, total)) => {
+                selected = merge_anchor_line_results(&selected, &fallback);
+                sampled_frames = total;
+            }
+            Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "高召回复扫失败，降级保留首轮锚点结果"
+                );
+            }
+        }
+    }
+
+    let low_confidence = anchor_lines_low_confidence(&selected, ocr_mode);
+    Ok(AnchorAnalysisResult {
+        lines: selected.lines,
+        sampled_frames,
+        used_vad_guidance,
+        used_high_recall_fallback,
+        low_confidence,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_subtitle_anchor_lines_impl<D: TextDetector + ?Sized, C: TextLineClassifier + ?Sized>(
+    tools: &FfmpegTools,
+    video_path: &Path,
+    meta: &VideoMeta,
+    opts: &AutoRoiOptions,
+    ocr_mode: OcrMode,
+    speech_segments: Option<&[SpeechSegment]>,
+    detector: &D,
+    classifier: Option<&C>,
+) -> Result<AnchorAnalysisResult> {
+    analyze_subtitle_anchor_lines_with_extractor::<D, C, _>(
+        meta,
+        opts,
+        ocr_mode,
+        speech_segments,
+        detector,
+        classifier,
+        |time| {
+            let rgb =
+                ffmpeg::extract_frame_rgb24(tools, video_path, time, meta.width, meta.height)?;
+            Ok(AutoRoiFrame {
+                time_ms: time,
+                rgb,
+                width: meta.width,
+                height: meta.height,
+            })
+        },
+    )
+}
+
+/// 视频级一键分析：仅当片长非零、清洗后人声段非空且覆盖率达标时调用
+/// `sample_timestamps_in_speech` 并标记 `used_vad_guidance = true`；否则（含 `None`、
+/// `Some(&[])`、清洗后全空或覆盖不足）统一走 `plan_sample_timestamps` 且标记为 `false`。
+///
+/// 任一保留目标行有效帧不足 4（或 `Bilingual` 下不足 2 行 / 无目标行）时自动走
+/// `detect_high_res` 复扫并在全片最大间隙补抽，按帧合并去重首轮与高召回结果后
+/// 按行位置/尺度/已知语种逐行择优，保留所有未匹配上的首轮有效目标行并重编号；
+/// 若高召回调用返回非取消错误，则记录告警并降级返回已有首轮锚点结果，
+/// 标记 `used_high_recall_fallback`。
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_subtitle_anchor_lines_with_detector<
+    D: TextDetector + ?Sized,
+    C: TextLineClassifier + ?Sized,
+>(
+    tools: &FfmpegTools,
+    video_path: &Path,
+    meta: &VideoMeta,
+    opts: &AutoRoiOptions,
+    ocr_mode: OcrMode,
+    speech_segments: Option<&[SpeechSegment]>,
+    detector: &D,
+    classifier: Option<&C>,
+) -> Result<AnchorAnalysisResult> {
+    analyze_subtitle_anchor_lines_impl::<D, C>(
+        tools,
+        video_path,
+        meta,
+        opts,
+        ocr_mode,
+        speech_segments,
+        detector,
+        classifier,
+    )
+}
+
+/// 便捷封装：使用进程级全局语种分类器，检测器由调用方注入。
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_subtitle_anchor_lines<D: TextDetector + ?Sized>(
+    tools: &FfmpegTools,
+    video_path: &Path,
+    meta: &VideoMeta,
+    opts: &AutoRoiOptions,
+    ocr_mode: OcrMode,
+    speech_segments: Option<&[SpeechSegment]>,
+    detector: &D,
+) -> Result<AnchorAnalysisResult> {
+    match TractLineClassifier::global() {
+        Ok(classifier) => analyze_subtitle_anchor_lines_with_detector(
+            tools,
+            video_path,
+            meta,
+            opts,
+            ocr_mode,
+            speech_segments,
+            detector,
+            Some(classifier),
+        ),
+        Err(_) => analyze_subtitle_anchor_lines_with_detector::<D, TractLineClassifier>(
+            tools,
+            video_path,
+            meta,
+            opts,
+            ocr_mode,
+            speech_segments,
+            detector,
+            None,
+        ),
+    }
+}
+
+/// 便捷封装：使用全局 `TractTextDetector` 与全局语种分类器。
+pub fn analyze_subtitle_anchor_lines_with_global_detector(
+    tools: &FfmpegTools,
+    video_path: &Path,
+    meta: &VideoMeta,
+    opts: &AutoRoiOptions,
+    ocr_mode: OcrMode,
+    speech_segments: Option<&[SpeechSegment]>,
+) -> Result<AnchorAnalysisResult> {
+    let detector = crate::text_detector::TractTextDetector::global();
+    analyze_subtitle_anchor_lines(
+        tools,
+        video_path,
+        meta,
+        opts,
+        ocr_mode,
+        speech_segments,
+        detector,
     )
 }
 
@@ -2977,5 +4434,1463 @@ mod tests {
                 .all(|b| !(b.roi.x > 0.80 && b.roi.y > 0.70 && b.roi.y < 0.85)),
             "英文书脊 PHILOSOPHY 应被过滤：{v2_zh:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 工字锚点行探测 / 双语独立分层 / 手动框收紧 / VAD 引导分析
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn probe_anchor_line_box_chains_word_gap_and_blocks_far_watermark() {
+        let anchor = SubtitleAnchorLine {
+            cx: 0.5,
+            cy: 0.90,
+            height: 0.06,
+            ..Default::default()
+        };
+        let left = TextBox::new(0.25, 0.87, 0.20, 0.06, 0.95);
+        let right = TextBox::new(0.498, 0.87, 0.20, 0.06, 0.93);
+        let watermark = TextBox::new(0.88, 0.87, 0.08, 0.06, 0.99);
+
+        let res = probe_anchor_line_box(&anchor, &[left, right, watermark])
+            .expect("应探测到字幕行并合并词间空格两侧");
+        assert_eq!(
+            res.matched_boxes.len(),
+            2,
+            "远处角标不应并入：{:?}",
+            res.matched_boxes
+        );
+        assert!(res.matched_boxes.iter().all(|b| b.x < 0.80));
+        assert!(res.dedup_roi.x <= 0.25 && res.dedup_roi.x + res.dedup_roi.w >= 0.698);
+        assert!(res.ocr_roi.x < 0.25 && res.ocr_roi.x + res.ocr_roi.w > 0.698);
+        res.dedup_roi.validate().unwrap();
+        res.ocr_roi.validate().unwrap();
+    }
+
+    #[test]
+    fn probe_anchor_line_box_symmetric_fill_for_centered_line() {
+        let anchor = SubtitleAnchorLine {
+            cx: 0.5,
+            cy: 0.90,
+            height: 0.08,
+            vlm_safe_roi: None,
+            ..Default::default()
+        };
+        // 仅左半句被检出（[0.22, 0.50]），右侧 2 字漏检。
+        let left = TextBox::new(0.22, 0.86, 0.28, 0.08, 0.92);
+        let res = probe_anchor_line_box(&anchor, &[left]).expect("应探测到居中行");
+
+        // half_w = 0.28 → 对称到 [0.22, 0.78]，再向两侧扩 1.5h = 0.12 → [0.10, 0.90]。
+        assert!(res.ocr_roi.x <= 0.10 + 1e-4, "{:?}", res.ocr_roi);
+        assert!(
+            res.ocr_roi.x + res.ocr_roi.w >= 0.90 - 1e-4,
+            "{:?}",
+            res.ocr_roi
+        );
+        let missing_right = TextBox::new(0.56, 0.86, 0.16, 0.08, 0.90);
+        assert!(
+            res.ocr_roi.x <= missing_right.x,
+            "应覆盖漏检右侧首字：{:?}",
+            res.ocr_roi
+        );
+        assert!(
+            res.ocr_roi.x + res.ocr_roi.w >= missing_right.x + missing_right.w - 1e-6,
+            "应覆盖漏检右侧末字：{:?}",
+            res.ocr_roi
+        );
+        assert!(res.dedup_roi.w < res.ocr_roi.w);
+        res.ocr_roi.validate().unwrap();
+    }
+
+    #[test]
+    fn probe_anchor_line_box_respects_vlm_safe_band_when_configured() {
+        let safe = Roi::new(0.05, 0.80, 0.90, 0.12);
+        let anchor = SubtitleAnchorLine {
+            cx: 0.5,
+            cy: 0.90,
+            height: 0.06,
+            vlm_safe_roi: Some(safe),
+            ..Default::default()
+        };
+        let short = TextBox::new(0.40, 0.87, 0.20, 0.06, 0.95);
+        let res = probe_anchor_line_box(&anchor, &[short]).expect("应探测到短句");
+        assert!(
+            res.dedup_roi.x > 0.30 && res.dedup_roi.x + res.dedup_roi.w < 0.70,
+            "去重紧贴框应保持短句宽度：{:?}",
+            res.dedup_roi
+        );
+        assert!(res.ocr_roi.x <= safe.x + 1e-6, "{:?}", res.ocr_roi);
+        assert!(
+            res.ocr_roi.x + res.ocr_roi.w >= safe.x + safe.w - 1e-6,
+            "送模框不得窄于全片安全宽带：{:?}",
+            res.ocr_roi
+        );
+        assert!(res.ocr_roi.y <= safe.y + 1e-6);
+        assert!(res.ocr_roi.y + res.ocr_roi.h >= safe.y + safe.h - 1e-6);
+        assert!(res.ocr_roi.w >= safe.w - 1e-6);
+        res.ocr_roi.validate().unwrap();
+    }
+
+    #[test]
+    fn probe_anchor_line_box_rejects_only_far_corner_watermark() {
+        let anchor = SubtitleAnchorLine {
+            cx: 0.5,
+            cy: 0.90,
+            height: 0.06,
+            ..Default::default()
+        };
+        let far_watermark = TextBox::new(0.92, 0.87, 0.06, 0.06, 0.99);
+        assert!(
+            probe_anchor_line_box(&anchor, &[far_watermark]).is_none(),
+            "仅远处角落水印时不应误选为字幕种子"
+        );
+    }
+
+    #[test]
+    fn probe_anchor_line_box_keeps_nested_overlapping_boxes_via_components() {
+        let anchor = SubtitleAnchorLine {
+            cx: 0.55,
+            cy: 0.90,
+            height: 0.06,
+            ..Default::default()
+        };
+        let wide = TextBox::new(0.20, 0.87, 0.38, 0.06, 0.95);
+        let nested = TextBox::new(0.30, 0.87, 0.02, 0.06, 0.90);
+        let right = TextBox::new(0.50, 0.87, 0.10, 0.06, 0.93);
+        // 乱序输入；旧单向扫描会停在窄框处漏掉最左侧宽框。
+        let res = probe_anchor_line_box(&anchor, &[right, nested, wide])
+            .expect("应保留同一连通分量内的全部重叠/嵌套框");
+        assert_eq!(res.matched_boxes.len(), 3, "{:?}", res.matched_boxes);
+        assert!(
+            res.matched_boxes
+                .iter()
+                .any(|b| (b.x - 0.20).abs() < 1e-6 && (b.w - 0.38).abs() < 1e-6),
+            "不得漏掉 [0.20, 0.58] 宽框：{:?}",
+            res.matched_boxes
+        );
+        assert!(res.dedup_roi.x <= 0.20 + 1e-6, "{:?}", res.dedup_roi);
+        assert!(
+            f64::from(res.dedup_roi.x) + f64::from(res.dedup_roi.w) >= 0.60,
+            "{:?}",
+            res.dedup_roi
+        );
+        res.dedup_roi.validate().unwrap();
+    }
+
+    #[test]
+    fn probe_anchor_line_box_union_covering_never_narrows_vlm_safe_roi() {
+        let safe = Roi::new(0.25, 0.80, 0.5 + (2.0_f32).powi(-24), 0.12);
+        safe.validate().unwrap();
+        let anchor = SubtitleAnchorLine {
+            cx: 0.5,
+            cy: 0.90,
+            height: 0.06,
+            vlm_safe_roi: Some(safe),
+            ..Default::default()
+        };
+        // 紧贴框左缘 = 0.125 + 2^-25，右缘 0.625 + 2^-25 落在安全带内。
+        let tight = TextBox::new(0.125 + (2.0_f32).powi(-25), 0.87, 0.5, 0.06, 0.95);
+        let res = probe_anchor_line_box(&anchor, &[tight]).expect("应探测到短句");
+
+        let safe_right = 0.75 + (2.0_f64).powi(-24);
+        let merged_right = f64::from(res.ocr_roi.x) + f64::from(res.ocr_roi.w);
+        assert!(
+            f64::from(res.ocr_roi.x) <= f64::from(safe.x),
+            "合并后左缘不得窄于安全带：{:?}",
+            res.ocr_roi
+        );
+        assert!(
+            merged_right >= safe_right,
+            "合并后右缘 {} 必须覆盖安全带右缘 {}：{:?}",
+            merged_right,
+            safe_right,
+            res.ocr_roi
+        );
+        assert!(merged_right <= 1.0, "{:?}", res.ocr_roi);
+        res.ocr_roi.validate().unwrap();
+    }
+
+    #[test]
+    fn probe_anchor_line_box_clamps_safe_band_endpoints_to_valid_frame() {
+        // safe.w = 0.25 的下一个 f32：f64 端点 x+w = 1.0 + 2^-25 越出 [0, 1]。
+        let safe = Roi::new(0.75, 0.84, f32::from_bits(0.25_f32.to_bits() + 1), 0.12);
+        safe.validate().unwrap();
+        let anchor = SubtitleAnchorLine {
+            cx: 0.80,
+            cy: 0.90,
+            height: 0.06,
+            vlm_safe_roi: Some(safe),
+            ..Default::default()
+        };
+        let tight = TextBox::new(0.79, 0.87, 0.02, 0.06, 0.95);
+        let res = probe_anchor_line_box(&anchor, &[tight]).expect("应探测到短句");
+        res.ocr_roi.validate().unwrap();
+        let left = f64::from(res.ocr_roi.x);
+        let right = left + f64::from(res.ocr_roi.w);
+        assert!(left <= 0.75, "应覆盖有效安全带左缘 0.75：{:?}", res.ocr_roi);
+        assert!(
+            right == 1.0,
+            "应完整覆盖 [0.75, 1.0] 且不越界，实际 right={right}：{:?}",
+            res.ocr_roi
+        );
+    }
+
+    #[test]
+    fn probe_anchor_lines_in_frame_assigns_bilingual_rows_without_cross_talk() {
+        let top_anchor = SubtitleAnchorLine {
+            id: 1,
+            cx: 0.5,
+            cy: 0.90,
+            height: 0.06,
+            ..Default::default()
+        };
+        let bottom_anchor = SubtitleAnchorLine {
+            id: 2,
+            cx: 0.5,
+            cy: 0.94,
+            height: 0.06,
+            ..Default::default()
+        };
+        let top_box = TextBox::new(0.25, 0.87, 0.50, 0.06, 0.95);
+        let bottom_box = TextBox::new(0.20, 0.91, 0.60, 0.06, 0.94);
+
+        let results =
+            probe_anchor_lines_in_frame(&[top_anchor, bottom_anchor], &[bottom_box, top_box]);
+        assert_eq!(results.len(), 2);
+        let top = results[0].as_ref().expect("上行应命中");
+        let bottom = results[1].as_ref().expect("下行应命中");
+        assert_eq!(top.matched_boxes, vec![top_box], "{:?}", top.matched_boxes);
+        assert_eq!(
+            bottom.matched_boxes,
+            vec![bottom_box],
+            "{:?}",
+            bottom.matched_boxes
+        );
+        assert!(top.dedup_roi.y <= 0.87 + 1e-6, "{:?}", top.dedup_roi);
+        assert!(
+            f64::from(top.dedup_roi.y) + f64::from(top.dedup_roi.h) <= 0.93 + 1e-5,
+            "上行去重框不应串入下行：{:?}",
+            top.dedup_roi
+        );
+        assert!(
+            bottom.dedup_roi.y >= 0.91 - 1e-6,
+            "下行去重框不应串入上行：{:?}",
+            bottom.dedup_roi
+        );
+        top.dedup_roi.validate().unwrap();
+        bottom.dedup_roi.validate().unwrap();
+    }
+
+    #[test]
+    fn probe_anchor_lines_in_frame_assigns_overlapping_same_height_boxes_before_merge() {
+        let top_anchor = SubtitleAnchorLine {
+            id: 1,
+            cx: 0.5,
+            cy: 0.90,
+            height: 0.06,
+            ..Default::default()
+        };
+        let bottom_anchor = SubtitleAnchorLine {
+            id: 2,
+            cx: 0.5,
+            cy: 0.93,
+            height: 0.06,
+            ..Default::default()
+        };
+        // 两框横向重叠、高度均为 0.06，中心分别位于 0.90 / 0.93：
+        // 旧预合并逻辑会先把它们并成 1 个框，导致其中一个锚点丢失归属。
+        let top_box = TextBox::new(0.20, 0.87, 0.50, 0.06, 0.95);
+        let bottom_box = TextBox::new(0.24, 0.90, 0.50, 0.06, 0.94);
+
+        let results =
+            probe_anchor_lines_in_frame(&[top_anchor, bottom_anchor], &[bottom_box, top_box]);
+        assert_eq!(results.len(), 2);
+        let top = results[0]
+            .as_ref()
+            .expect("上行锚点应独占命中 cy=0.90 的框");
+        let bottom = results[1]
+            .as_ref()
+            .expect("下行锚点应独占命中 cy=0.93 的框");
+        assert_eq!(top.matched_boxes, vec![top_box], "{:?}", top.matched_boxes);
+        assert_eq!(
+            bottom.matched_boxes,
+            vec![bottom_box],
+            "{:?}",
+            bottom.matched_boxes
+        );
+        top.dedup_roi.validate().unwrap();
+        bottom.dedup_roi.validate().unwrap();
+    }
+
+    fn bilingual_anchor_samples() -> Vec<Vec<TextBox>> {
+        (0..12)
+            .map(|_| {
+                vec![
+                    // 上行中文行：cy=0.903, h=0.063
+                    TextBox::new(0.20, 0.8715, 0.60, 0.063, 0.95),
+                    // 下行韩文行：cy=0.956, h=0.052
+                    TextBox::new(0.24, 0.930, 0.52, 0.052, 0.93),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn build_anchor_lines_from_samples_keeps_bilingual_lines_independent() {
+        let samples = bilingual_anchor_samples();
+        let lines = build_anchor_lines_from_samples(
+            &samples,
+            OcrMode::Bilingual,
+            AnchorLanguageHints::None,
+        );
+        assert_eq!(lines.len(), 2, "底部双语两行应独立成 2 条锚点：{lines:?}");
+        assert_eq!(lines.iter().map(|l| l.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert!((lines[0].cy - 0.903).abs() < 1e-4, "{:?}", lines[0]);
+        assert!((lines[0].height - 0.063).abs() < 1e-4, "{:?}", lines[0]);
+        assert!((lines[1].cy - 0.956).abs() < 1e-4, "{:?}", lines[1]);
+        assert!((lines[1].height - 0.052).abs() < 1e-4, "{:?}", lines[1]);
+        assert!(lines[0].cy < lines[1].cy, "应按 Y 从上到下编号");
+        for line in &lines {
+            let safe = line.vlm_safe_roi.expect("每行应附带 vlm_safe_roi");
+            safe.validate().unwrap();
+            assert!(safe.x >= 0.0 && safe.x + safe.w <= 1.0, "{safe:?}");
+            assert!(safe.y >= 0.0 && safe.y + safe.h <= 1.0, "{safe:?}");
+            assert!(safe.w > 0.60, "安全框应含左右 1.0*height 留白：{safe:?}");
+        }
+
+        // 提供逐行语种提示时按模式过滤并重新连续编号。
+        let languages = vec![Some("zh".to_string()), Some("foreign".to_string())];
+        let zh_lines = build_anchor_lines_from_samples(
+            &samples,
+            OcrMode::Zh,
+            AnchorLanguageHints::PerLine(&languages),
+        );
+        assert_eq!(zh_lines.len(), 1, "{zh_lines:?}");
+        assert_eq!(zh_lines[0].id, 1);
+        assert_eq!(zh_lines[0].language.as_deref(), Some("zh"));
+        let en_lines = build_anchor_lines_from_samples(
+            &samples,
+            OcrMode::En,
+            AnchorLanguageHints::PerLine(&languages),
+        );
+        assert_eq!(en_lines.len(), 1, "{en_lines:?}");
+        assert_eq!(en_lines[0].language.as_deref(), Some("foreign"));
+        assert!((en_lines[0].cy - 0.956).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tighten_roi_to_anchor_lines_splits_bilingual_and_drops_outside_noise() {
+        let samples: Vec<Vec<TextBox>> = (0..10)
+            .map(|_| {
+                vec![
+                    TextBox::new(0.20, 0.8715, 0.60, 0.063, 0.95),
+                    TextBox::new(0.24, 0.930, 0.52, 0.052, 0.93),
+                    // 手动粗框外的顶部标题/角标干扰。
+                    TextBox::new(0.30, 0.06, 0.40, 0.05, 0.99),
+                ]
+            })
+            .collect();
+        let manual = Roi::new(0.10, 0.84, 0.80, 0.16);
+        let lines = tighten_roi_to_anchor_lines(&manual, &samples).unwrap();
+        assert_eq!(lines.len(), 2, "双语两行应拆成 2 条独立锚点：{lines:?}");
+        assert_eq!(lines.iter().map(|l| l.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert!(
+            lines.iter().all(|l| l.cy >= 0.84),
+            "粗框外标题应被丢弃：{lines:?}"
+        );
+        assert!(lines.iter().all(|l| l.vlm_safe_roi.is_some()));
+        for line in &lines {
+            line.validate().unwrap();
+        }
+
+        let invalid = Roi::new(0.50, 0.50, 0.60, 0.20);
+        assert!(tighten_roi_to_anchor_lines(&invalid, &samples).is_err());
+    }
+
+    struct VadColorProbeDetector {
+        seen: Arc<Mutex<Vec<(u8, u8, u8)>>>,
+    }
+
+    impl TextDetector for VadColorProbeDetector {
+        fn name(&self) -> &'static str {
+            "vad-color-probe"
+        }
+
+        fn detect(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextBox>> {
+            let (w, h) = (width as usize, height as usize);
+            let idx = ((h / 2) * w + (w / 2)) * 3;
+            let px = (rgb[idx], rgb[idx + 1], rgb[idx + 2]);
+            self.seen.lock().unwrap().push(px);
+            let is_red = px.0 >= 180 && px.1 <= 80 && px.2 <= 80;
+            let is_blue = px.2 >= 180 && px.0 <= 80 && px.1 <= 80;
+            if is_red || is_blue {
+                Ok(vec![TextBox::new(0.25, 0.86, 0.50, 0.07, 0.95)])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    #[test]
+    fn analyze_subtitle_anchor_lines_with_vad_guidance_samples_speech_segments() {
+        let Ok(tools) = FfmpegTools::detect() else {
+            eprintln!("跳过 VAD 引导锚点分析测试：本机未安装 ffmpeg");
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("ocr-vad-anchor-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let video = root.join("vad_anchor.mp4");
+        // 4 秒视频：0-1s 黑、1-2s 红、2-3s 蓝、3-4s 黑；人声段只取红/蓝内部。
+        let output = tools
+            .command(&tools.ffmpeg)
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x36:r=10:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x36:r=10:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x36:r=10:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x36:r=10:d=1",
+                "-filter_complex",
+                "[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0,format=yuv420p[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "16",
+            ])
+            .arg(&video)
+            .output()
+            .expect("启动 ffmpeg 生成 VAD 测试视频");
+        if !output.status.success() {
+            let _ = std::fs::remove_dir_all(&root);
+            panic!(
+                "ffmpeg 生成 VAD 测试视频失败：{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let meta = ffmpeg::probe_video(&tools, &video).expect("探测测试视频元数据");
+        let segments = vec![
+            SpeechSegment {
+                start_ms: 1_200,
+                end_ms: 1_700,
+            },
+            SpeechSegment {
+                start_ms: 2_300,
+                end_ms: 2_700,
+            },
+        ];
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let detector = VadColorProbeDetector {
+            seen: Arc::clone(&seen),
+        };
+        let opts = AutoRoiOptions {
+            initial_samples: 6,
+            max_samples: 6,
+            trim_edge_ratio: 0.0,
+            ..Default::default()
+        };
+        let result = analyze_subtitle_anchor_lines_with_detector::<
+            VadColorProbeDetector,
+            TractLineClassifier,
+        >(
+            &tools,
+            &video,
+            &meta,
+            &opts,
+            OcrMode::Auto,
+            Some(&segments),
+            &detector,
+            None,
+        )
+        .expect("VAD 引导锚点分析应成功");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(result.used_vad_guidance, "传入人声段时应标记 VAD 引导抽样");
+        assert_eq!(result.sampled_frames, 6);
+        assert!(!result.lines.is_empty(), "{result:?}");
+        assert!(
+            !result.used_high_recall_fallback,
+            "全部帧命中时不应触发高召回回退"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 6, "所有样本点都应来自预期人声段附近");
+        assert!(
+            seen.iter().all(|&(r, g, b)| {
+                let red = r >= 180 && g <= 80 && b <= 80;
+                let blue = b >= 180 && r <= 80 && g <= 80;
+                red || blue
+            }),
+            "抽样帧应落在人声段对应的红/蓝画面：{seen:?}"
+        );
+        assert!(seen.iter().any(|&(r, _g, b)| r >= 180 && b <= 80));
+        assert!(seen.iter().any(|&(r, _g, b)| b >= 180 && r <= 80));
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2-B 审查收口回归
+    // -----------------------------------------------------------------------
+
+    fn time_encoded_frame(time_ms: u64) -> AutoRoiFrame {
+        let mut rgb = vec![0u8; 16 * 8 * 3];
+        rgb[..8].copy_from_slice(&time_ms.to_le_bytes());
+        AutoRoiFrame {
+            time_ms,
+            rgb,
+            width: 16,
+            height: 8,
+        }
+    }
+
+    fn frame_time_from_rgb(rgb: &[u8]) -> u64 {
+        let mut buf = [0u8; 8];
+        if rgb.len() < 8 {
+            return 0;
+        }
+        buf.copy_from_slice(&rgb[..8]);
+        u64::from_le_bytes(buf)
+    }
+
+    struct HighRecallMockDetector {
+        primary: Box<dyn Fn(u64) -> Vec<TextBox> + Send + Sync>,
+        high: Box<dyn Fn(u64) -> Vec<TextBox> + Send + Sync>,
+        high_calls: Arc<AtomicUsize>,
+    }
+
+    impl HighRecallMockDetector {
+        fn new(
+            primary: impl Fn(u64) -> Vec<TextBox> + Send + Sync + 'static,
+            high: impl Fn(u64) -> Vec<TextBox> + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                primary: Box::new(primary),
+                high: Box::new(high),
+                high_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn high_calls(&self) -> usize {
+            self.high_calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl TextDetector for HighRecallMockDetector {
+        fn name(&self) -> &'static str {
+            "high-recall-mock"
+        }
+
+        fn detect(&self, rgb: &[u8], _width: u32, _height: u32) -> Result<Vec<TextBox>> {
+            Ok((self.primary)(frame_time_from_rgb(rgb)))
+        }
+
+        fn detect_high_res(&self, rgb: &[u8], _width: u32, _height: u32) -> Result<Vec<TextBox>> {
+            self.high_calls.fetch_add(1, Ordering::Relaxed);
+            Ok((self.high)(frame_time_from_rgb(rgb)))
+        }
+    }
+
+    struct HighRecallErrorMockDetector {
+        primary: Box<dyn Fn(u64) -> Vec<TextBox> + Send + Sync>,
+        high_calls: Arc<AtomicUsize>,
+    }
+
+    impl HighRecallErrorMockDetector {
+        fn new(primary: impl Fn(u64) -> Vec<TextBox> + Send + Sync + 'static) -> Self {
+            Self {
+                primary: Box::new(primary),
+                high_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn high_calls(&self) -> usize {
+            self.high_calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl TextDetector for HighRecallErrorMockDetector {
+        fn name(&self) -> &'static str {
+            "high-recall-error-mock"
+        }
+
+        fn detect(&self, rgb: &[u8], _width: u32, _height: u32) -> Result<Vec<TextBox>> {
+            Ok((self.primary)(frame_time_from_rgb(rgb)))
+        }
+
+        fn detect_high_res(&self, rgb: &[u8], _width: u32, _height: u32) -> Result<Vec<TextBox>> {
+            self.high_calls.fetch_add(1, Ordering::Relaxed);
+            Err(OcrError::Parse(format!(
+                "注入式高召回失败 time={}",
+                frame_time_from_rgb(rgb)
+            )))
+        }
+    }
+
+    fn anchor_test_meta(duration_ms: u64) -> VideoMeta {
+        VideoMeta {
+            path: "mock.mp4".into(),
+            width: 64,
+            height: 36,
+            duration_ms,
+            fps: 24.0,
+            bit_depth: None,
+            codec: None,
+            pix_fmt: None,
+            subtitle_streams: Vec::new(),
+        }
+    }
+
+    fn run_mock_anchor_analysis(
+        detector: &dyn TextDetector,
+        opts: &AutoRoiOptions,
+        duration_ms: u64,
+        ocr_mode: OcrMode,
+        speech_segments: Option<&[SpeechSegment]>,
+    ) -> (AnchorAnalysisResult, Vec<u64>) {
+        let meta = anchor_test_meta(duration_ms);
+        let extract_calls = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&extract_calls);
+        let result = analyze_subtitle_anchor_lines_with_extractor::<
+            dyn TextDetector,
+            TractLineClassifier,
+            _,
+        >(
+            &meta,
+            opts,
+            ocr_mode,
+            speech_segments,
+            detector,
+            None::<&TractLineClassifier>,
+            |time| {
+                recorder.lock().unwrap().push(time);
+                Ok(time_encoded_frame(time))
+            },
+        )
+        .expect("mock 锚点分析应成功");
+        let times = extract_calls.lock().unwrap().clone();
+        (result, times)
+    }
+
+    #[test]
+    fn anchor_clustering_uses_local_height_and_keeps_thin_rows_independent() {
+        let mut samples = Vec::new();
+        for frame in 0..10u64 {
+            let mut boxes = vec![
+                // 20 个 h=0.06 背景行把全局中位高抬到 0.06。
+                TextBox::new(0.30, 0.04, 0.40, 0.06, 0.90),
+                TextBox::new(0.30, 0.86, 0.40, 0.06, 0.90),
+            ];
+            // 两条 h=0.012、中心差 0.014 的细行交替出现，旧全局中位容差 0.03 会并轨。
+            if frame % 2 == 0 {
+                boxes.push(TextBox::new(0.30, 0.494, 0.40, 0.012, 0.92));
+            } else {
+                boxes.push(TextBox::new(0.30, 0.508, 0.40, 0.012, 0.92));
+            }
+            samples.push(boxes);
+        }
+        let lines =
+            build_anchor_lines_from_samples(&samples, OcrMode::Auto, AnchorLanguageHints::None);
+        let mut thin: Vec<_> = lines
+            .iter()
+            .filter(|line| (line.height - 0.012).abs() < 1e-4)
+            .map(|line| line.cy)
+            .collect();
+        thin.sort_by(f64::total_cmp);
+        assert_eq!(thin.len(), 2, "两条细行应保持独立不并轨：{lines:?}");
+        assert!((thin[0] - 0.5).abs() < 1e-4, "{thin:?}");
+        assert!((thin[1] - 0.514).abs() < 1e-4, "{thin:?}");
+    }
+
+    #[test]
+    fn anchor_clustering_rejects_same_frame_different_rows_in_one_cluster() {
+        let mut samples = Vec::new();
+        for _ in 0..6 {
+            samples.push(vec![
+                // 中心差 0.024：未触发同行合并（>0.35*0.06），但 <=0.45*0.06 会触发旧簇匹配。
+                TextBox::new(0.30, 0.820, 0.40, 0.060, 0.90),
+                TextBox::new(0.30, 0.844, 0.40, 0.060, 0.90),
+            ]);
+        }
+        let lines =
+            build_anchor_lines_from_samples(&samples, OcrMode::Auto, AnchorLanguageHints::None);
+        assert_eq!(lines.len(), 2, "同帧两个不同纵行框严禁归入同簇：{lines:?}");
+        assert!(lines[0].cy < lines[1].cy);
+    }
+
+    #[test]
+    fn anchor_clustering_keeps_adjacent_bilingual_rows_independent_at_global_median_height() {
+        let mut samples = Vec::new();
+        for _ in 0..10 {
+            samples.push(vec![
+                // 3 条 h=0.06 背景行把全局中位高抬到 0.06。
+                TextBox::new(0.30, 0.04, 0.40, 0.06, 0.90),
+                TextBox::new(0.30, 0.30, 0.40, 0.06, 0.90),
+                TextBox::new(0.30, 0.92, 0.40, 0.06, 0.90),
+                // 紧邻双语两行：中心差 0.025 < 旧全局容差 0.5*0.06=0.03，
+                // 但 > 建锚专用容差 0.35*min_h；同帧严禁并入同簇。
+                TextBox::new(0.25, 0.820, 0.50, 0.050, 0.93),
+                TextBox::new(0.25, 0.844, 0.50, 0.052, 0.93),
+            ]);
+        }
+        let lines =
+            build_anchor_lines_from_samples(&samples, OcrMode::Auto, AnchorLanguageHints::None);
+        let mut bilingual: Vec<(f64, f64)> = lines
+            .iter()
+            .filter(|line| line.height <= 0.055)
+            .map(|line| (line.cy, line.height))
+            .collect();
+        bilingual.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(bilingual.len(), 2, "紧邻双语两行应保持独立：{lines:?}");
+        assert!((bilingual[0].0 - 0.845).abs() < 1e-3, "{bilingual:?}");
+        assert!((bilingual[1].0 - 0.870).abs() < 1e-3, "{bilingual:?}");
+    }
+
+    #[test]
+    fn anchor_safe_roi_keeps_low_frequency_long_line_and_filters_outliers() {
+        let mut samples = Vec::new();
+        for frame in 0..10u64 {
+            let boxes = if frame == 1 {
+                // 低频长句：P10/P90 会裁掉该右端，全包络必须保留。
+                vec![TextBox::new(0.10, 0.86, 0.70, 0.06, 0.95)]
+            } else if frame == 8 {
+                // 中心极度偏离主簇但宽度正常的离群框。
+                vec![TextBox::new(0.70, 0.86, 0.30, 0.06, 0.99)]
+            } else if frame == 9 {
+                // 中心接近主簇但宽度极度异常的超宽离群框。
+                vec![TextBox::new(0.00, 0.86, 0.99, 0.06, 0.99)]
+            } else {
+                vec![TextBox::new(0.30, 0.86, 0.30, 0.06, 0.95)]
+            };
+            samples.push(boxes);
+        }
+        let lines =
+            build_anchor_lines_from_samples(&samples, OcrMode::Auto, AnchorLanguageHints::None);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let safe = lines[0].vlm_safe_roi.expect("应附带 vlm_safe_roi");
+        safe.validate().unwrap();
+        let right = f64::from(safe.x) + f64::from(safe.w);
+        assert!(
+            f64::from(safe.x) <= 0.10 - 0.06 + 1e-4,
+            "横向安全带应包住长句左缘并留 1.0*h 空白：{safe:?}"
+        );
+        assert!(
+            right >= 0.10 + 0.70 + 0.06 - 1e-4,
+            "低频长句右端不得被 P10/P90 裁断：{safe:?}"
+        );
+        assert!(right < 0.90, "中心/宽度离群框不应把安全带拉宽：{safe:?}");
+        assert!(
+            f64::from(safe.y) <= 0.86 - 0.06 * 0.15 + 1e-4,
+            "纵向安全带应留 0.15*h 空白：{safe:?}"
+        );
+    }
+
+    #[test]
+    fn anchor_safe_roi_rejects_pure_corner_logo_cluster() {
+        let samples: Vec<Vec<TextBox>> = (0..6)
+            .map(|_| vec![TextBox::new(0.02, 0.02, 0.13, 0.04, 0.99)])
+            .collect();
+        let lines =
+            build_anchor_lines_from_samples(&samples, OcrMode::Auto, AnchorLanguageHints::None);
+        assert!(
+            lines.is_empty(),
+            "四角台标硬排除后剩余为空时必须放弃纯角标簇，不得回退产出锚点：{lines:?}"
+        );
+    }
+
+    #[test]
+    fn anchor_safe_roi_directly_rejects_pure_corner_logo_cluster() {
+        let cluster = Cluster {
+            refs: (0..6)
+                .map(|frame| BoxRef {
+                    frame,
+                    b: TextBox::new(0.02, 0.02, 0.13, 0.04, 0.99),
+                })
+                .collect(),
+        };
+        assert!(
+            is_corner_logo_rect(0.02, 0.02, 0.13, 0.04),
+            "样本应命中四角台标硬排除几何条件"
+        );
+        assert_eq!(
+            anchor_safe_roi(&cluster, 0.06),
+            None,
+            "硬排除后剩余样本为空时 anchor_safe_roi 必须直接返回 None，不得回退放回原角标簇"
+        );
+    }
+
+    #[test]
+    fn anchor_language_hints_normalize_foreign_labels_and_filter_neutral() {
+        let samples: Vec<Vec<TextBox>> = (0..4)
+            .map(|_| vec![TextBox::new(0.25, 0.86, 0.50, 0.06, 0.92)])
+            .collect();
+        for label in ["en", "ko", "ja", "foreign"] {
+            let labels = vec![Some(label.to_string())];
+            let en = build_anchor_lines_from_samples(
+                &samples,
+                OcrMode::En,
+                AnchorLanguageHints::PerLine(&labels),
+            );
+            assert_eq!(en.len(), 1, "En 应保留 {label}: {en:?}");
+            assert_eq!(en[0].language.as_deref(), Some(label));
+            let zh = build_anchor_lines_from_samples(
+                &samples,
+                OcrMode::Zh,
+                AnchorLanguageHints::PerLine(&labels),
+            );
+            assert!(zh.is_empty(), "Zh 应过滤外语标签 {label}: {zh:?}");
+        }
+        for locale in ["ko-KR", "ja_JP", "en-US", " ZH-cn "] {
+            let labels = vec![Some(locale.to_string())];
+            let zh = build_anchor_lines_from_samples(
+                &samples,
+                OcrMode::Zh,
+                AnchorLanguageHints::PerLine(&labels),
+            );
+            if locale.trim().to_ascii_lowercase().starts_with("zh") {
+                assert_eq!(zh.len(), 1, "Zh 应保留中文区域标签 {locale}: {zh:?}");
+            } else {
+                assert!(zh.is_empty(), "Zh 应过滤外语区域标签 {locale}: {zh:?}");
+            }
+            let en = build_anchor_lines_from_samples(
+                &samples,
+                OcrMode::En,
+                AnchorLanguageHints::PerLine(&labels),
+            );
+            if locale.trim().to_ascii_lowercase().starts_with("zh") {
+                assert!(en.is_empty(), "En 应过滤中文区域标签 {locale}: {en:?}");
+            } else {
+                assert_eq!(en.len(), 1, "En 应保留外语区域标签 {locale}: {en:?}");
+            }
+        }
+
+        let neutral = vec![Some("neutral".to_string())];
+        assert!(build_anchor_lines_from_samples(
+            &samples,
+            OcrMode::Zh,
+            AnchorLanguageHints::PerLine(&neutral),
+        )
+        .is_empty());
+        assert!(build_anchor_lines_from_samples(
+            &samples,
+            OcrMode::En,
+            AnchorLanguageHints::PerLine(&neutral),
+        )
+        .is_empty());
+        assert_eq!(
+            build_anchor_lines_from_samples(
+                &samples,
+                OcrMode::Auto,
+                AnchorLanguageHints::PerLine(&neutral),
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            build_anchor_lines_from_samples(
+                &samples,
+                OcrMode::Bilingual,
+                AnchorLanguageHints::PerLine(&neutral),
+            )
+            .len(),
+            1
+        );
+
+        let none_labels: Vec<Option<String>> = vec![None];
+        let unknown_labels = vec![Some("unknown-lang".to_string())];
+        for mode in [OcrMode::Zh, OcrMode::En] {
+            assert_eq!(
+                build_anchor_lines_from_samples(
+                    &samples,
+                    mode,
+                    AnchorLanguageHints::PerLine(&none_labels),
+                )
+                .len(),
+                1
+            );
+            assert_eq!(
+                build_anchor_lines_from_samples(
+                    &samples,
+                    mode,
+                    AnchorLanguageHints::PerLine(&unknown_labels),
+                )
+                .len(),
+                1
+            );
+            assert_eq!(
+                build_anchor_lines_from_samples(&samples, mode, AnchorLanguageHints::None).len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn anchor_language_hints_explicit_per_line_and_per_frame_have_no_length_ambiguity() {
+        // 2 帧 × 2 行：drafts.len() == samples.len() == 2，旧实现会按长度误判为逐行。
+        let samples: Vec<Vec<TextBox>> = (0..2)
+            .map(|_| {
+                vec![
+                    TextBox::new(0.25, 0.80, 0.50, 0.05, 0.93),
+                    TextBox::new(0.25, 0.86, 0.50, 0.05, 0.93),
+                ]
+            })
+            .collect();
+        let per_line = vec![Some("zh".to_string()), Some("ko".to_string())];
+        let zh_lines = build_anchor_lines_from_samples(
+            &samples,
+            OcrMode::Zh,
+            AnchorLanguageHints::PerLine(&per_line),
+        );
+        assert_eq!(zh_lines.len(), 1, "{zh_lines:?}");
+        assert_eq!(zh_lines[0].language.as_deref(), Some("zh"));
+        assert!((zh_lines[0].cy - 0.825).abs() < 1e-4);
+
+        let per_frame = vec![
+            vec![Some("zh".to_string()), Some("ko".to_string())],
+            vec![Some("zh".to_string()), Some("ko".to_string())],
+        ];
+        let en_lines = build_anchor_lines_from_samples(
+            &samples,
+            OcrMode::En,
+            AnchorLanguageHints::PerFrame(&per_frame),
+        );
+        assert_eq!(en_lines.len(), 1, "{en_lines:?}");
+        assert_eq!(en_lines[0].language.as_deref(), Some("ko"));
+        assert!((en_lines[0].cy - 0.885).abs() < 1e-4);
+    }
+
+    #[test]
+    fn anchor_per_frame_language_votes_normalize_before_majority() {
+        let samples: Vec<Vec<TextBox>> = (0..5)
+            .map(|_| vec![TextBox::new(0.25, 0.86, 0.50, 0.06, 0.92)])
+            .collect();
+        let frame_languages = vec![
+            vec![Some("en".to_string())],
+            vec![Some("en_US".to_string())],
+            vec![Some("EN-GB".to_string())],
+            vec![Some("zh".to_string())],
+            vec![Some("zh".to_string())],
+        ];
+        let lines = build_anchor_lines_from_samples(
+            &samples,
+            OcrMode::En,
+            AnchorLanguageHints::PerFrame(&frame_languages),
+        );
+        assert_eq!(
+            lines.len(),
+            1,
+            "归一化后 en 3 票应胜出并在 En 下保留：{lines:?}"
+        );
+        assert_eq!(lines[0].language.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn analyze_anchor_background_hit_frames_do_not_mask_low_support_target() {
+        let background = TextBox::new(0.30, 0.42, 0.35, 0.05, 0.90);
+        let target = TextBox::new(0.22, 0.84, 0.55, 0.06, 0.92);
+        let detector = HighRecallMockDetector::new(
+            move |time| {
+                let mut boxes = vec![background];
+                if time < 2000 {
+                    boxes.push(target);
+                }
+                boxes
+            },
+            move |_time| vec![background, target],
+        );
+        let opts = AutoRoiOptions {
+            initial_samples: 4,
+            max_samples: 4,
+            trim_edge_ratio: 0.0,
+            ..Default::default()
+        };
+        let (result, times) = run_mock_anchor_analysis(&detector, &opts, 4000, OcrMode::Auto, None);
+        assert_eq!(times.len(), 4);
+        assert_eq!(
+            detector.high_calls(),
+            4,
+            "4 帧背景字不应掩盖低支持目标行，应触发已有 4 帧高召回复扫"
+        );
+        assert!(result.used_high_recall_fallback, "{result:?}");
+        assert!(
+            !result.low_confidence,
+            "复扫补足支持度后应脱离低置信：{result:?}"
+        );
+        assert!(
+            result
+                .lines
+                .iter()
+                .any(|line| (line.cy - 0.87).abs() < 0.02),
+            "目标锚点行应保留：{result:?}"
+        );
+    }
+
+    #[test]
+    fn analyze_anchor_bilingual_single_line_triggers_high_recall_for_second_line() {
+        let upper = TextBox::new(0.22, 0.82, 0.55, 0.05, 0.93);
+        let lower = TextBox::new(0.22, 0.89, 0.55, 0.05, 0.93);
+        let detector =
+            HighRecallMockDetector::new(move |_time| vec![upper], move |_time| vec![upper, lower]);
+        let opts = AutoRoiOptions {
+            initial_samples: 4,
+            max_samples: 4,
+            trim_edge_ratio: 0.0,
+            ..Default::default()
+        };
+        let (result, _times) =
+            run_mock_anchor_analysis(&detector, &opts, 4000, OcrMode::Bilingual, None);
+        assert!(result.used_high_recall_fallback, "{result:?}");
+        assert!(detector.high_calls() >= 4);
+        assert_eq!(
+            result.lines.len(),
+            2,
+            "Bilingual 仅 1 行应触发复扫补出第 2 行：{result:?}"
+        );
+        assert!(!result.low_confidence, "{result:?}");
+    }
+
+    #[test]
+    fn analyze_anchor_high_recall_empty_never_drops_first_pass_anchors() {
+        let line = TextBox::new(0.22, 0.84, 0.55, 0.06, 0.92);
+        let detector =
+            HighRecallMockDetector::new(move |_time| vec![line], move |_time| Vec::new());
+        let opts = AutoRoiOptions {
+            initial_samples: 4,
+            max_samples: 6,
+            trim_edge_ratio: 0.0,
+            ..Default::default()
+        };
+        let (result, _times) =
+            run_mock_anchor_analysis(&detector, &opts, 6000, OcrMode::Bilingual, None);
+        assert!(result.used_high_recall_fallback, "{result:?}");
+        assert_eq!(result.sampled_frames, 6);
+        assert_eq!(
+            result.lines.len(),
+            1,
+            "高召回退化为空不得丢首轮锚点：{result:?}"
+        );
+        assert!((result.lines[0].cy - 0.87).abs() < 1e-4, "{result:?}");
+        assert!(result.low_confidence, "Bilingual 仍仅 1 行应保持低置信");
+    }
+
+    #[test]
+    fn analyze_anchor_high_recall_new_line_never_drops_first_pass_row() {
+        let a = TextBox::new(0.22, 0.86, 0.55, 0.06, 0.92);
+        let b = TextBox::new(0.25, 0.60, 0.50, 0.06, 0.90);
+        let c = TextBox::new(0.25, 0.30, 0.50, 0.06, 0.88);
+        let detector = HighRecallMockDetector::new(
+            move |time| {
+                let mut boxes = vec![a];
+                if time < 2000 {
+                    boxes.push(b);
+                }
+                boxes
+            },
+            move |_time| vec![a, c],
+        );
+        let opts = AutoRoiOptions {
+            initial_samples: 4,
+            max_samples: 4,
+            trim_edge_ratio: 0.0,
+            ..Default::default()
+        };
+        let (result, _times) =
+            run_mock_anchor_analysis(&detector, &opts, 4000, OcrMode::Auto, None);
+        assert!(result.used_high_recall_fallback, "{result:?}");
+        assert_eq!(
+            result.lines.len(),
+            3,
+            "应同时保留首轮 B 与复扫新行 C：{result:?}"
+        );
+        let cys: Vec<f64> = result.lines.iter().map(|line| line.cy).collect();
+        assert!((cys[0] - 0.33).abs() < 1e-4, "{cys:?}");
+        assert!(
+            (cys[1] - 0.63).abs() < 1e-4,
+            "首轮有效行 B 不得丢失：{cys:?}"
+        );
+        assert!((cys[2] - 0.89).abs() < 1e-4, "{cys:?}");
+        assert_eq!(
+            result.lines.iter().map(|line| line.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn merge_anchor_line_results_keeps_unmatched_baseline_row_with_higher_support_fallback() {
+        let baseline = BuiltAnchorLines {
+            lines: vec![
+                SubtitleAnchorLine {
+                    id: 1,
+                    cx: 0.5,
+                    cy: 0.50,
+                    height: 0.06,
+                    ..Default::default()
+                },
+                SubtitleAnchorLine {
+                    id: 2,
+                    cx: 0.5,
+                    cy: 0.90,
+                    height: 0.06,
+                    ..Default::default()
+                },
+            ],
+            max_score: Some(0.70),
+            frame_supports: vec![4, 4],
+        };
+        let fallback = BuiltAnchorLines {
+            lines: vec![
+                SubtitleAnchorLine {
+                    id: 1,
+                    cx: 0.5,
+                    cy: 0.70,
+                    height: 0.06,
+                    ..Default::default()
+                },
+                SubtitleAnchorLine {
+                    id: 2,
+                    cx: 0.5,
+                    cy: 0.901,
+                    height: 0.06,
+                    language: Some("en".into()),
+                    ..Default::default()
+                },
+            ],
+            max_score: Some(0.95),
+            frame_supports: vec![6, 8],
+        };
+        let merged = merge_anchor_line_results(&baseline, &fallback);
+        let rows: Vec<(u32, f64, Option<&str>, usize)> = merged
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                (
+                    line.id,
+                    line.cy,
+                    line.language.as_deref(),
+                    merged.frame_supports[index],
+                )
+            })
+            .collect();
+        assert_eq!(rows.len(), 3, "不得因复扫新行 C 丢掉首轮有效行 B：{rows:?}");
+        assert_eq!(rows[0].0, 1);
+        assert!((rows[0].1 - 0.50).abs() < 1e-6, "{rows:?}");
+        assert_eq!(rows[0].3, 4);
+        assert_eq!(rows[1].0, 2);
+        assert!((rows[1].1 - 0.70).abs() < 1e-6, "{rows:?}");
+        assert_eq!(rows[1].3, 6);
+        assert_eq!(rows[2].0, 3);
+        assert!((rows[2].1 - 0.901).abs() < 1e-6, "{rows:?}");
+        assert_eq!(rows[2].2, Some("en"));
+        assert_eq!(rows[2].3, 8);
+    }
+
+    #[test]
+    fn merge_anchor_line_results_uses_order_preserving_optimal_matching() {
+        let baseline = BuiltAnchorLines {
+            lines: vec![
+                SubtitleAnchorLine {
+                    id: 1,
+                    cx: 0.5,
+                    cy: 0.800,
+                    height: 0.06,
+                    ..Default::default()
+                },
+                SubtitleAnchorLine {
+                    id: 2,
+                    cx: 0.5,
+                    cy: 0.830,
+                    height: 0.06,
+                    ..Default::default()
+                },
+            ],
+            max_score: Some(0.70),
+            frame_supports: vec![4, 4],
+        };
+        let fallback = BuiltAnchorLines {
+            lines: vec![
+                SubtitleAnchorLine {
+                    id: 1,
+                    cx: 0.5,
+                    cy: 0.780,
+                    height: 0.06,
+                    ..Default::default()
+                },
+                SubtitleAnchorLine {
+                    id: 2,
+                    cx: 0.5,
+                    cy: 0.811,
+                    height: 0.06,
+                    ..Default::default()
+                },
+            ],
+            max_score: Some(0.95),
+            frame_supports: vec![6, 8],
+        };
+        let merged = merge_anchor_line_results(&baseline, &fallback);
+        assert_eq!(
+            merged.lines.len(),
+            2,
+            "保序一对一最优匹配应配成 2 对，不得误配 0.800↔0.811 导致输出 3 行：{:?}",
+            merged.lines
+        );
+        let rows: Vec<(f64, usize)> = merged
+            .lines
+            .iter()
+            .zip(merged.frame_supports.iter())
+            .map(|(line, &support)| (line.cy, support))
+            .collect();
+        assert!((rows[0].0 - 0.780).abs() < 1e-6, "{rows:?}");
+        assert_eq!(rows[0].1, 6);
+        assert!((rows[1].0 - 0.811).abs() < 1e-6, "{rows:?}");
+        assert_eq!(rows[1].1, 8);
+        assert_eq!(
+            merged.lines.iter().map(|line| line.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn analyze_anchor_high_recall_error_falls_back_to_first_pass_result() {
+        let line = TextBox::new(0.22, 0.84, 0.55, 0.06, 0.92);
+        let detector =
+            HighRecallErrorMockDetector::new(
+                move |time| {
+                    if time < 2000 {
+                        vec![line]
+                    } else {
+                        Vec::new()
+                    }
+                },
+            );
+        let opts = AutoRoiOptions {
+            initial_samples: 4,
+            max_samples: 6,
+            trim_edge_ratio: 0.0,
+            ..Default::default()
+        };
+        let (result, times) = run_mock_anchor_analysis(&detector, &opts, 4000, OcrMode::Auto, None);
+        assert!(detector.high_calls() > 0, "低支持度应触发高召回尝试");
+        assert_eq!(times.len(), 4, "复扫失败不得继续补抽帧");
+        assert_eq!(result.sampled_frames, 4);
+        assert!(result.used_high_recall_fallback, "{result:?}");
+        assert_eq!(
+            result.lines.len(),
+            1,
+            "复扫 Err 必须保留首轮锚点：{result:?}"
+        );
+        assert!((result.lines[0].cy - 0.87).abs() < 1e-4, "{result:?}");
+    }
+
+    #[test]
+    fn analyze_anchor_zero_duration_is_empty_and_never_marks_vad_guidance() {
+        let detector =
+            HighRecallMockDetector::new(|_time| vec![bottom_box()], |_time| vec![bottom_box()]);
+        let opts = AutoRoiOptions {
+            initial_samples: 4,
+            max_samples: 4,
+            ..Default::default()
+        };
+        let meta = anchor_test_meta(0);
+        let segments = vec![SpeechSegment {
+            start_ms: 0,
+            end_ms: 1000,
+        }];
+        let result = analyze_subtitle_anchor_lines_with_extractor::<
+            dyn TextDetector,
+            TractLineClassifier,
+            _,
+        >(
+            &meta,
+            &opts,
+            OcrMode::Auto,
+            Some(&segments),
+            &detector,
+            None::<&TractLineClassifier>,
+            |_time| -> Result<AutoRoiFrame> { panic!("零时长不应抽帧") },
+        )
+        .unwrap();
+        assert!(result.lines.is_empty(), "{result:?}");
+        assert_eq!(result.sampled_frames, 0);
+        assert!(!result.used_vad_guidance);
+        assert!(result.low_confidence);
+        assert!(!result.used_high_recall_fallback);
+        assert_eq!(detector.high_calls(), 0);
+    }
+
+    #[test]
+    fn analyze_anchor_all_empty_detection_stays_low_confidence_after_fallback() {
+        let detector = HighRecallMockDetector::new(|_time| Vec::new(), |_time| Vec::new());
+        let opts = AutoRoiOptions {
+            initial_samples: 4,
+            max_samples: 6,
+            trim_edge_ratio: 0.0,
+            ..Default::default()
+        };
+        let (result, _times) =
+            run_mock_anchor_analysis(&detector, &opts, 6000, OcrMode::Auto, None);
+        assert!(result.used_high_recall_fallback, "{result:?}");
+        assert!(result.lines.is_empty());
+        assert_eq!(result.sampled_frames, 6);
+        assert!(
+            result.low_confidence,
+            "全空检测复扫后仍应低置信：{result:?}"
+        );
+        assert_eq!(detector.high_calls(), 6);
+    }
+
+    #[test]
+    fn analyze_anchor_vad_falls_back_to_uniform_without_guidance_flag() {
+        let detector = HighRecallMockDetector::new(|_time| Vec::new(), |_time| Vec::new());
+        let opts = AutoRoiOptions {
+            initial_samples: 4,
+            max_samples: 4,
+            trim_edge_ratio: 0.0,
+            ..Default::default()
+        };
+        let tiny = vec![SpeechSegment {
+            start_ms: 4000,
+            end_ms: 4100,
+        }];
+        let (tiny_result, _times) =
+            run_mock_anchor_analysis(&detector, &opts, 10_000, OcrMode::Auto, Some(&tiny));
+        assert!(
+            !tiny_result.used_vad_guidance,
+            "人声覆盖不足回退均匀抽样时不得标记 VAD 引导：{tiny_result:?}"
+        );
+
+        let empty: &[SpeechSegment] = &[];
+        let (empty_result, _times) =
+            run_mock_anchor_analysis(&detector, &opts, 10_000, OcrMode::Auto, Some(empty));
+        assert!(
+            !empty_result.used_vad_guidance,
+            "清洗后空人声段不得标记 VAD 引导：{empty_result:?}"
+        );
+    }
+
+    #[test]
+    fn analyze_anchor_invalid_vad_unifies_to_trimmed_plan_sample_timestamps() {
+        let line = TextBox::new(0.22, 0.84, 0.55, 0.06, 0.92);
+        let detector = HighRecallMockDetector::new(move |_| vec![line], move |_| vec![line]);
+        let opts = AutoRoiOptions {
+            initial_samples: 4,
+            max_samples: 4,
+            trim_edge_ratio: 0.10,
+            ..Default::default()
+        };
+        let (none_result, none_times) =
+            run_mock_anchor_analysis(&detector, &opts, 10_000, OcrMode::Auto, None);
+        let empty: &[SpeechSegment] = &[];
+        let (empty_result, empty_times) =
+            run_mock_anchor_analysis(&detector, &opts, 10_000, OcrMode::Auto, Some(empty));
+        let expected = plan_sample_timestamps(10_000, 4, 0.10);
+        assert_eq!(
+            none_times, expected,
+            "None 应按 trim_edge_ratio 走统一均匀规划"
+        );
+        assert_eq!(
+            empty_times, expected,
+            "Some(&[]) 应与 None 完全一致地走 plan_sample_timestamps"
+        );
+        assert!(!none_result.used_vad_guidance, "{none_result:?}");
+        assert!(!empty_result.used_vad_guidance, "{empty_result:?}");
+    }
+
+    #[test]
+    fn analyze_anchor_refinement_fills_largest_gap_midpoint_across_full_duration() {
+        let detector = HighRecallMockDetector::new(|_time| Vec::new(), |_time| Vec::new());
+        let opts = AutoRoiOptions {
+            initial_samples: 4,
+            max_samples: 6,
+            trim_edge_ratio: 0.0,
+            ..Default::default()
+        };
+        let segments = vec![
+            SpeechSegment {
+                start_ms: 1000,
+                end_ms: 2000,
+            },
+            SpeechSegment {
+                start_ms: 9000,
+                end_ms: 9500,
+            },
+        ];
+        let (result, times) =
+            run_mock_anchor_analysis(&detector, &opts, 10_000, OcrMode::Auto, Some(&segments));
+        assert!(
+            result.used_vad_guidance,
+            "人声覆盖充分时应标记 VAD 引导：{result:?}"
+        );
+        assert!(result.used_high_recall_fallback);
+        assert!(result.low_confidence);
+        assert_eq!(result.sampled_frames, 6);
+        assert_eq!(times.len(), 6);
+        let initial = &times[..4];
+        let expected_extra = plan_refinement_timestamps(10_000, initial, 2, 0.0);
+        assert_eq!(
+            &times[4..],
+            expected_extra.as_slice(),
+            "补抽应按全片最大时间间隙中点规划，不得偏向 VAD 前缀"
+        );
+        assert!(
+            times[4..].iter().any(|&time| (3000..8000).contains(&time)),
+            "补抽点应落入两段人声之间的全片最大间隙：{times:?}"
+        );
+    }
+
+    #[test]
+    fn tighten_roi_anchor_selection_uses_center_in_closed_f64_bounds() {
+        // 1. 贴边：手动框右上贴到 1.0 应被接受；中心恰在闭区间左边界也保留。
+        let boundary_samples: Vec<Vec<TextBox>> = (0..4)
+            .map(|_| vec![TextBox::new(0.10, 0.85, 0.20, 0.06, 0.92)])
+            .collect();
+        let manual = Roi::new(0.20, 0.80, 0.80, 0.20);
+        let lines = tighten_roi_to_anchor_lines(&manual, &boundary_samples).unwrap();
+        assert_eq!(lines.len(), 1, "中心恰在闭区间边界应保留：{lines:?}");
+        let full_frame = Roi::new(0.0, 0.0, 1.0, 1.0);
+        assert!(tighten_roi_to_anchor_lines(&full_frame, &boundary_samples).is_ok());
+
+        // 2. 中心在框外但框体重叠：排除。
+        let overlap_samples: Vec<Vec<TextBox>> = (0..4)
+            .map(|_| vec![TextBox::new(0.30, 0.74, 0.40, 0.10, 0.92)])
+            .collect();
+        let overlap_lines = tighten_roi_to_anchor_lines(&manual, &overlap_samples).unwrap();
+        assert!(
+            overlap_lines.is_empty(),
+            "框体与手动框重叠但中心在框外应排除：{overlap_lines:?}"
+        );
+
+        // 3. 中心在框内但框体跨界：保留。
+        let crossing_samples: Vec<Vec<TextBox>> = (0..4)
+            .map(|_| vec![TextBox::new(0.10, 0.78, 0.80, 0.15, 0.92)])
+            .collect();
+        let crossing_lines = tighten_roi_to_anchor_lines(&manual, &crossing_samples).unwrap();
+        assert_eq!(
+            crossing_lines.len(),
+            1,
+            "中心在框内但框体跨界应保留：{crossing_lines:?}"
+        );
+
+        // 4. 严格越界校验：超过 [0.0, 1.0] 的手动框拒绝。
+        let invalid = Roi::new(0.20, 0.80, 0.80001, 0.20);
+        assert!(tighten_roi_to_anchor_lines(&invalid, &boundary_samples).is_err());
     }
 }
