@@ -10,11 +10,18 @@ import {
   type SubtitleRegion,
 } from "../../lib/regions";
 import { roiFromPixels, roiToPixels } from "../../lib/roi";
+import type { SelectionMode } from "../../store/useProject";
 import { Button } from "../ui/Button";
+import { Segmented, type SegmentedOption } from "../ui/Segmented";
 import { AlignmentPicker } from "./AlignmentPicker";
 import { RoiPresets } from "./RoiPresets";
 import { SubtitleWrapPicker } from "./SubtitleWrapPicker";
 import styles from "./RegionSettingsBar.module.css";
+
+const SELECTION_MODE_OPTIONS: SegmentedOption<SelectionMode>[] = [
+  { value: "box", label: "自由框", title: "自由框选字幕区域" },
+  { value: "anchor", label: "工字锚点", title: "按字幕行放置工字锚点" },
+];
 
 const FIELDS = [
   { key: "x", label: "X" },
@@ -162,6 +169,10 @@ export interface RegionSettingsBarProps {
   onDetectFrame?: () => void;
   /** 框选当前帧进行中：按钮显示 loading 并禁用。 */
   frameDetecting?: boolean;
+  /** 选择模式：默认 "box" 自由框；"anchor" 工字锚点。 */
+  selectionMode?: SelectionMode;
+  /** 切换选择模式；未提供时不渲染模式切换入口。 */
+  onSelectionModeChange?: (mode: SelectionMode) => void;
 }
 
 /**
@@ -181,6 +192,8 @@ export function RegionSettingsBar({
   autoDetecting = false,
   onDetectFrame,
   frameDetecting = false,
+  selectionMode = "box",
+  onSelectionModeChange,
 }: RegionSettingsBarProps) {
   const selected =
     regions.find((region) => region.id === selectedRegionId) ?? regions[0];
@@ -193,6 +206,15 @@ export function RegionSettingsBar({
         <SlidersHorizontal size={12} aria-hidden="true" />
         区域设置
       </span>
+
+      {onSelectionModeChange && (
+        <Segmented
+          value={selectionMode}
+          options={SELECTION_MODE_OPTIONS}
+          onChange={onSelectionModeChange}
+          label="选择模式"
+        />
+      )}
 
       <div className={styles.regionTabs} role="group" aria-label="字幕框列表">
         {regions.map((region) => {
