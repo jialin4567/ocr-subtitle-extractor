@@ -709,12 +709,12 @@ describe("App 区域设置栏与预估成本", () => {
   it("预估成本药丸位于开始提取附近，并随添加第二个框实时刷新", () => {
     render(<App />);
 
-    // 600s × 2fps × 75% 去重 / 每批 12 行 = 75 批（多框区翻倍为 150 批）。
-    expect(screen.getByText(/本集预计约 75 批/)).toBeInTheDocument();
+    // 600s × 2fps × 75% 去重 / 每批 8 行 = 113 批（多框区翻倍为 226 批）。
+    expect(screen.getByText(/本集预计约 113 批/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /添加框/ }));
     expect(useProject.getState().regions).toHaveLength(2);
-    expect(screen.getByText(/本集预计约 150 批/)).toBeInTheDocument();
+    expect(screen.getByText(/本集预计约 226 批/)).toBeInTheDocument();
 
     // 开始提取按钮仍在成本药丸右侧，二者同处顶部工具栏。
     expect(screen.getByRole("button", { name: /开始提取/ })).toBeInTheDocument();
@@ -1221,8 +1221,8 @@ describe("App 区域设置栏与预估成本", () => {
 
     render(<App />);
 
-    // 600s @ 2fps × 75% / 12 行 = 75 批/框，3 框 = 225 批。
-    expect(screen.getByText(/本集预计约 225 批/)).toBeInTheDocument();
+    // 600s @ 2fps × 75% / 8 行 = 113 批/框，3 框 = 339 批。
+    expect(screen.getByText(/本集预计约 339 批/)).toBeInTheDocument();
     expect(
       screen.getByRole("note", { name: /3 框区（3 套识别）.*未配置输出单价，按 0 计/ }),
     ).toBeInTheDocument();

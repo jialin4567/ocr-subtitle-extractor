@@ -185,10 +185,10 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     vi.useRealTimers();
   });
 
-  it("新默认参数贴合并发 12 / 每批 12 / 拼图 1024 / 自动识别", () => {
+  it("新默认参数贴合并发 12 / 每批 8 / 拼图 1024 / 自动识别", () => {
     expect(DEFAULT_SETTINGS.api.concurrency).toBe(12);
     expect(DEFAULT_SETTINGS.api.proxy_url).toBe("");
-    expect(DEFAULT_SETTINGS.run.batch_size).toBe(12);
+    expect(DEFAULT_SETTINGS.run.batch_size).toBe(8);
     expect(DEFAULT_SETTINGS.run.text_det_dedup).toBe(true);
     expect(DEFAULT_SETTINGS.run.stitch_width).toBe(1024);
     expect(DEFAULT_SETTINGS.run.mode).toBe("auto");

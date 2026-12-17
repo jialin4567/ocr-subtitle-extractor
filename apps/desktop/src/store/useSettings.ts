@@ -34,7 +34,7 @@ export const DEFAULT_SETTINGS: Settings = {
     iou_threshold: 0.8,
     mad_threshold: 0.02,
     stitch_width: 1024,
-    batch_size: 12,
+    batch_size: 8,
     mode: "auto",
     target_language: undefined,
     text_det_dedup: true,

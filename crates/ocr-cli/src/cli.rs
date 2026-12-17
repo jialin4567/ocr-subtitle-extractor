@@ -143,7 +143,7 @@ pub struct RunArgs {
     #[arg(long, default_value_t = 1024, value_name = "PX")]
     pub stitch_width: u32,
     /// 每张拼图行数（4~30）
-    #[arg(long, default_value_t = 12, value_name = "N")]
+    #[arg(long, default_value_t = 8, value_name = "N")]
     pub batch_size: u32,
     /// SRT 导出模式
     #[arg(long, default_value = "bilingual", value_name = "MODE")]

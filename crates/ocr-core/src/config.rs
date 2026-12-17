@@ -307,7 +307,7 @@ impl Default for RunConfig {
             dedup_iou_threshold: None,
             dedup_mad_threshold: None,
             stitch_width: 1024,
-            batch_size: 12,
+            batch_size: 8,
             export: ExportMode::Bilingual,
             encoding: Encoding::Utf8,
             output: None,
@@ -656,7 +656,7 @@ mod tests {
     fn defaults_match_practical_sweet_spot() {
         let cfg = RunConfig::default();
         assert_eq!(cfg.api.concurrency, 12);
-        assert_eq!(cfg.batch_size, 12);
+        assert_eq!(cfg.batch_size, 8);
         assert_eq!(cfg.stitch_width, 1024);
         // 新默认值仍在文档约束内。
         let mut cfg = cfg;

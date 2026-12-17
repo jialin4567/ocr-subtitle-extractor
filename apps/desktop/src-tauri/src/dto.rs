@@ -567,7 +567,7 @@ impl Default for RunSettings {
             iou_threshold: 0.80,
             mad_threshold: 0.02,
             stitch_width: 1024,
-            batch_size: 12,
+            batch_size: 8,
             mode: OcrMode::Auto,
             target_language: None,
             text_det_dedup: true,
@@ -1583,7 +1583,7 @@ mod tests {
     #[test]
     fn run_settings_defaults_are_practical_sweet_spot() {
         let run = RunSettings::default();
-        assert_eq!(run.batch_size, 12);
+        assert_eq!(run.batch_size, 8);
         assert_eq!(run.stitch_width, 1024);
         assert!(run.target_language.is_none());
         assert_eq!(ApiSettings::default().concurrency, 12);

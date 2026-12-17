@@ -14,6 +14,9 @@ pub const MIN_VLM_SIDE: u32 = 32;
 /// 拼图单行最小内容高度（不足时上下补黑居中），保证 `[NN]` 编号清晰且不压分隔线。
 pub const MIN_ROW_HEIGHT: u32 = 28;
 
+/// 拼图最小字幕内容区宽度（扣除左右两侧编号列后至少保留）。
+pub const MIN_CONTENT_WIDTH: u32 = 64;
+
 /// 极窄源图的最大横向放大倍数（超出后水平居中于内容区，避免单字被拉成巨高条带）。
 pub const MAX_ROW_UPSCALE: f64 = 2.0;
 
@@ -23,12 +26,12 @@ const LABEL_DIVIDER_PX: u32 = 2;
 const NEAR_BLACK_LUMA_THRESHOLD: u8 = 16;
 const MIN_VISIBLE_PIXELS: usize = 4;
 
-/// 拼图参数：每批 4~30 行（默认 18），总宽默认 1280，左侧编号 + 4px 分隔线。
+/// 拼图参数：每批 1~30 行（默认 8），总宽默认 1280，左右双侧编号 + 6px 三层分隔带。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StitchConfig {
     pub width: u32,
     pub batch_size: usize,
-    /// 左侧局部编号黑底白字区域宽度（总宽的一部分）。
+    /// 单侧局部编号黑底白字区域宽度（总宽的一部分，左右两侧镜像对称；`0` 表示跳过两侧编号绘制）。
     pub label_width: u32,
     pub separator_px: u32,
     pub jpeg_quality: u8,
@@ -38,22 +41,20 @@ impl Default for StitchConfig {
     fn default() -> Self {
         Self {
             width: 1280,
-            batch_size: 18,
+            batch_size: 8,
             label_width: 72,
-            separator_px: 4,
+            separator_px: 6,
             jpeg_quality: 88,
         }
     }
 }
 
 impl StitchConfig {
-    /// 字幕内容区宽度（总宽减去编号列）。
-    /// 按拼图总宽生成配置：编号列宽随总宽等比适配（48~96px，且不挤压内容区）。
+    /// 字幕内容区宽度（总宽扣除左右两侧编号列）。
+    /// 按拼图总宽生成配置：单侧编号列宽随总宽等比适配（48~96px，且为内容区保留至少 64px）。
     pub fn for_width(width: u32, batch_size: usize) -> Self {
-        let label_width = (width / 16)
-            .clamp(48, 96)
-            .min(width.saturating_sub(64))
-            .max(32);
+        let max_label_width = width.saturating_sub(MIN_CONTENT_WIDTH) / 2;
+        let label_width = (width / 16).clamp(48, 96).min(max_label_width).max(1);
         Self {
             width,
             batch_size,
@@ -63,7 +64,9 @@ impl StitchConfig {
     }
 
     pub fn content_width(&self) -> u32 {
-        self.width.saturating_sub(self.label_width).max(64)
+        self.width
+            .saturating_sub(self.label_width.saturating_mul(2))
+            .max(MIN_CONTENT_WIDTH)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -73,9 +76,9 @@ impl StitchConfig {
                 self.batch_size
             )));
         }
-        if self.width < 256 || self.label_width + 64 > self.width {
+        if self.width < 256 || self.label_width > (self.width - MIN_CONTENT_WIDTH) / 2 {
             return Err(OcrError::Config(format!(
-                "拼图宽度/编号列配置不合理：width={} label={}",
+                "拼图宽度/编号列配置不合理：width={} label_width={}（左右双侧）",
                 self.width, self.label_width
             )));
         }
@@ -219,18 +222,24 @@ fn draw_text(
         return false;
     }
     let units_h = GLYPH_H;
+    // 连 1 倍字形都放不下时不绘制，避免缩放被钳制到 1 后溢出到编号栏/内容区。
+    if area_w < units_w || area_h < units_h {
+        return false;
+    }
     let scale_w = area_w.saturating_sub(8) / units_w.max(1);
     let scale_h = area_h.saturating_sub(8) / units_h;
     let scale = scale_w.min(scale_h).clamp(1, 8);
     let text_w = units_w * scale;
     let text_h = units_h * scale;
-    let mut x = area_x + area_w.saturating_sub(text_w) / 2;
-    let y = area_y + area_h.saturating_sub(text_h) / 2;
+    let mut x = area_x.saturating_add(area_w.saturating_sub(text_w) / 2);
+    let y = area_y.saturating_add(area_h.saturating_sub(text_h) / 2);
+    let area_end_x = area_x.saturating_add(area_w);
+    let area_end_y = area_y.saturating_add(area_h);
     let mut drew = false;
 
     for ch in text.chars() {
         let Some(bits) = glyph(ch) else {
-            x += (GLYPH_W + GLYPH_GAP) * scale;
+            x = x.saturating_add((GLYPH_W + GLYPH_GAP) * scale);
             continue;
         };
         drew = true;
@@ -239,19 +248,25 @@ fn draw_text(
                 if bits & (1 << (GLYPH_W - 1 - col)) == 0 {
                     continue;
                 }
-                let px = x + col * scale;
-                let py = y + row as u32 * scale;
+                let px = x.saturating_add(col * scale);
+                let py = y.saturating_add(row as u32 * scale);
                 for dy in 0..scale {
                     for dx in 0..scale {
-                        let (px, py) = (px + dx, py + dy);
-                        if px < canvas.width() && py < canvas.height() {
+                        let (px, py) = (px.saturating_add(dx), py.saturating_add(dy));
+                        if px >= area_x
+                            && px < area_end_x
+                            && py >= area_y
+                            && py < area_end_y
+                            && px < canvas.width()
+                            && py < canvas.height()
+                        {
                             canvas.put_pixel(px, py, color);
                         }
                     }
                 }
             }
         }
-        x += (GLYPH_W + GLYPH_GAP) * scale;
+        x = x.saturating_add((GLYPH_W + GLYPH_GAP) * scale);
     }
     drew
 }
@@ -370,7 +385,7 @@ pub fn prepare_sprite_chunk(rows: &[SpriteRow], cfg: &StitchConfig) -> Result<Pr
     })
 }
 
-/// 纵向拼图：每行等比缩放 + 左侧 `[NN]` 编号 + 行间 4px 亮色分隔线。
+/// 纵向拼图：每行等比缩放 + 左右双侧 `[NN]` 编号 + 行间高对比分隔带。
 pub fn render_sprite(rows: &[SpriteRow], cfg: &StitchConfig) -> Result<SpriteInfo> {
     cfg.validate()?;
     if rows.is_empty() {
@@ -434,50 +449,92 @@ fn render_scaled(scaled: &[RgbImage], cfg: &StitchConfig) -> Result<SpriteInfo> 
     let mut canvas = RgbImage::from_pixel(out_w, out_h, Rgb([0, 0, 0]));
 
     let sep_color = Rgb([255, 215, 0]);
-    let divider_w = LABEL_DIVIDER_PX.min(cfg.label_width);
-    let label_bg_w = cfg.label_width.saturating_sub(divider_w);
+    let sep_dark = Rgb([0, 0, 0]);
+    let side_label_w = cfg.label_width.min(canvas.width());
+    let show_labels = side_label_w > 0;
+    let divider_w = if show_labels {
+        LABEL_DIVIDER_PX.min(side_label_w)
+    } else {
+        0
+    };
+    let label_bg_w = side_label_w.saturating_sub(divider_w);
+    let right_label_x = canvas.width().saturating_sub(side_label_w);
     let mut y = 0u32;
     for (index, img) in scaled.iter().enumerate() {
         let row_h = img.height();
-        // 左侧编号柱：深灰底色 + 右边缘 2px 亮灰竖线，与纯黑字幕内容区清晰隔开。
-        for row_y in y..(y + row_h).min(canvas.height()) {
-            for x in 0..label_bg_w.min(canvas.width()) {
-                canvas.put_pixel(x, row_y, LABEL_BG_COLOR);
-            }
-            for x in label_bg_w..cfg.label_width.min(canvas.width()) {
-                canvas.put_pixel(x, row_y, LABEL_DIVIDER_COLOR);
-            }
-        }
-        // 内容区
-        for (row_y, row) in img.rows().enumerate() {
-            for (col_x, px) in row.enumerate() {
-                let x = cfg.label_width + col_x as u32;
-                if x < canvas.width() && y + (row_y as u32) < canvas.height() {
-                    canvas.put_pixel(x, y + row_y as u32, *px);
+        let row_end = y.saturating_add(row_h).min(canvas.height());
+        // 左侧编号柱：深灰底色 + 靠内容区 2px 亮灰竖线。
+        // 右侧编号柱镜像对称：靠内容区 2px 亮灰竖线 + 深灰底色；
+        // label_width=0 时两侧均跳过编号背景、竖线与文字绘制。
+        if show_labels {
+            for row_y in y..row_end {
+                for x in 0..label_bg_w {
+                    canvas.put_pixel(x, row_y, LABEL_BG_COLOR);
+                }
+                for x in label_bg_w..side_label_w {
+                    canvas.put_pixel(x, row_y, LABEL_DIVIDER_COLOR);
+                }
+                for x in right_label_x..right_label_x.saturating_add(divider_w) {
+                    canvas.put_pixel(x, row_y, LABEL_DIVIDER_COLOR);
+                }
+                for x in right_label_x.saturating_add(divider_w)
+                    ..right_label_x.saturating_add(side_label_w)
+                {
+                    canvas.put_pixel(x, row_y, LABEL_BG_COLOR);
                 }
             }
         }
-        // 左侧编号（深灰底白字）
-        draw_text(
-            &mut canvas,
-            0,
-            y,
-            label_bg_w.max(1),
-            row_h,
-            &label_for(index + 1, scaled.len()),
-            Rgb([255, 255, 255]),
-        );
-        y += row_h;
+        // 内容区（仅写入左右编号列之间，避免越界覆盖右侧编号）
+        for (row_y, row) in img.rows().enumerate() {
+            let dest_y = y.saturating_add(row_y as u32);
+            if dest_y >= canvas.height() {
+                break;
+            }
+            for (col_x, px) in row.enumerate() {
+                let x = cfg.label_width.saturating_add(col_x as u32);
+                if x < right_label_x {
+                    canvas.put_pixel(x, dest_y, *px);
+                }
+            }
+        }
+        let label = label_for(index + 1, scaled.len());
+        // 左右两侧编号（深灰底白字，镜像对称）
+        if show_labels {
+            draw_text(
+                &mut canvas,
+                0,
+                y,
+                label_bg_w,
+                row_h,
+                &label,
+                Rgb([255, 255, 255]),
+            );
+            draw_text(
+                &mut canvas,
+                right_label_x.saturating_add(divider_w),
+                y,
+                label_bg_w,
+                row_h,
+                &label,
+                Rgb([255, 255, 255]),
+            );
+        }
+        y = y.saturating_add(row_h);
 
-        // 行间分隔线（最后一行不画）
+        // 行间分隔带（最后一行不画）：separator_px >= 3 时为黑-黄-黑三层高对比。
         if index + 1 < scaled.len() {
             let h = cfg.separator_px.min(canvas.height().saturating_sub(y));
             for dy in 0..h {
+                let color = if cfg.separator_px >= 3 && (dy == 0 || dy + 1 == cfg.separator_px) {
+                    sep_dark
+                } else {
+                    sep_color
+                };
                 for x in 0..canvas.width() {
-                    canvas.put_pixel(x, y + dy, sep_color);
+                    canvas.put_pixel(x, y + dy, color);
                 }
             }
-            y += h;
+            y = y.saturating_add(h);
         }
     }
 
@@ -581,28 +638,42 @@ mod tests {
         let cfg = StitchConfig {
             width: 320,
             label_width: 72,
-            separator_px: 4,
-            batch_size: 18,
-            jpeg_quality: 85,
+            separator_px: 6,
+            batch_size: 8,
+            jpeg_quality: 98,
         };
         let info = render_sprite(&rows, &cfg).unwrap();
-        let content_w = 320 - 72;
+        let content_w = 320 - 72 * 2;
         let row_h = ((40.0 * content_w as f64) / 160.0).round() as u32;
         assert_eq!(info.width, 320);
-        assert_eq!(info.height, row_h * 3 + 4 * 2);
+        assert_eq!(info.height, row_h * 3 + 6 * 2);
         assert_eq!(info.rows, 3);
         assert!(info.jpeg.starts_with(&[0xFF, 0xD8]));
         assert!(info.jpeg.len() > 2_000);
 
         let img = image::load_from_memory(&info.jpeg).unwrap().to_rgb8();
         assert_eq!(img.dimensions(), (320, info.height));
-        // 分隔线为亮色（JPEG 压缩后允许轻微色偏）
-        let sep = img.get_pixel(160, row_h).0;
-        assert!(
-            sep[0] > 200 && sep[1] > 180 && sep[2] < 90,
-            "分隔线颜色异常：{sep:?}"
-        );
-        // 编号区有白色点阵（JPEG 压缩后允许轻微色偏）
+        // 6px 分隔带：上下各 1px 黑边，中间 4px 亮黄（JPEG 压缩后允许轻微色偏）
+        for x in [4, 160, 315] {
+            let top = img.get_pixel(x, row_h).0;
+            assert!(
+                top[0] < 80 && top[1] < 80 && top[2] < 80,
+                "分隔带顶黑边异常 x={x}：{top:?}"
+            );
+            for y in (row_h + 1)..(row_h + 5) {
+                let mid = img.get_pixel(x, y).0;
+                assert!(
+                    mid[0] > 200 && mid[1] > 180 && mid[2] < 100,
+                    "分隔带黄色中间层异常 x={x} y={y}：{mid:?}"
+                );
+            }
+            let bottom = img.get_pixel(x, row_h + 5).0;
+            assert!(
+                bottom[0] < 80 && bottom[1] < 80 && bottom[2] < 80,
+                "分隔带底黑边异常 x={x}：{bottom:?}"
+            );
+        }
+        // 左侧编号区有白色点阵（JPEG 压缩后允许轻微色偏）
         let white = (0..70)
             .flat_map(|x| (0..row_h).map(move |y| (x, y)))
             .filter(|(x, y)| {
@@ -610,8 +681,183 @@ mod tests {
                 px[0] > 220 && px[1] > 220 && px[2] > 220
             })
             .count();
-        assert!(white > 10, "编号点阵像素过少：{white}");
+        assert!(white > 10, "左侧编号点阵像素过少：{white}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_side_label_columns_use_default_separator_and_batch_size() {
+        let dir = temp_dir("dual-labels");
+        let rows = vec![
+            write_row_image(&dir, "a.png", 160, 40, 10),
+            write_row_image(&dir, "b.png", 160, 40, 20),
+        ];
+        let default_cfg = StitchConfig::default();
+        assert_eq!(default_cfg.batch_size, 8);
+        assert_eq!(default_cfg.separator_px, 6);
+        let cfg = StitchConfig {
+            width: 320,
+            label_width: 72,
+            jpeg_quality: 98,
+            ..default_cfg
+        };
+        let info = render_sprite(&rows, &cfg).unwrap();
+        let content_w = 320 - 72 * 2;
+        let row_h = ((40.0 * content_w as f64) / 160.0).round() as u32;
+        assert_eq!(info.width, 320, "总宽必须严格等于配置宽度");
+        assert_eq!(info.height, row_h * 2 + 6);
+
+        let img = image::load_from_memory(&info.jpeg).unwrap().to_rgb8();
+        let right_label_x = 320 - 72;
+        // 左侧：深灰底 + 靠内容区 2px 亮灰竖线。
+        let left_bg = img.get_pixel(3, 3).0;
+        assert!(
+            (10..=50).contains(&left_bg[0])
+                && (10..=50).contains(&left_bg[1])
+                && (10..=50).contains(&left_bg[2]),
+            "左侧编号深灰底色异常：{left_bg:?}"
+        );
+        let left_div = img.get_pixel(70, 3).0;
+        assert!(
+            (90..=150).contains(&left_div[0])
+                && (90..=150).contains(&left_div[1])
+                && (90..=150).contains(&left_div[2]),
+            "左侧编号内竖线异常：{left_div:?}"
+        );
+        // 右侧镜像：靠内容区 2px 亮灰竖线 + 深灰底。
+        let right_div = img.get_pixel(right_label_x, 3).0;
+        assert!(
+            (90..=150).contains(&right_div[0])
+                && (90..=150).contains(&right_div[1])
+                && (90..=150).contains(&right_div[2]),
+            "右侧编号内竖线异常：{right_div:?}"
+        );
+        let right_bg = img.get_pixel(316, 3).0;
+        assert!(
+            (10..=50).contains(&right_bg[0])
+                && (10..=50).contains(&right_bg[1])
+                && (10..=50).contains(&right_bg[2]),
+            "右侧编号深灰底色异常：{right_bg:?}"
+        );
+        // 左右两侧编号栏内都应有白色点阵字形。
+        let white_in = |x0: u32, x1: u32| {
+            (x0..x1)
+                .flat_map(|x| (0..row_h).map(move |y| (x, y)))
+                .filter(|(x, y)| {
+                    let px = img.get_pixel(*x, *y).0;
+                    px[0] > 220 && px[1] > 220 && px[2] > 220
+                })
+                .count()
+        };
+        let left_white = white_in(0, 70);
+        let right_white = white_in(right_label_x + 2, 320);
+        assert!(left_white > 10, "左侧编号点阵像素过少：{left_white}");
+        assert!(right_white > 10, "右侧编号点阵像素过少：{right_white}");
+
+        // 6px 默认分隔带：整宽 1px 黑 + 4px 黄 + 1px 黑。
+        for x in [4, 160, 315] {
+            let top = img.get_pixel(x, row_h).0;
+            assert!(
+                top[0] < 80 && top[1] < 80 && top[2] < 80,
+                "默认分隔带顶黑边异常 x={x}：{top:?}"
+            );
+            for y in (row_h + 1)..(row_h + 5) {
+                let mid = img.get_pixel(x, y).0;
+                assert!(
+                    mid[0] > 200 && mid[1] > 180 && mid[2] < 100,
+                    "默认分隔带黄色层异常 x={x} y={y}：{mid:?}"
+                );
+            }
+            let bottom = img.get_pixel(x, row_h + 5).0;
+            assert!(
+                bottom[0] < 80 && bottom[1] < 80 && bottom[2] < 80,
+                "默认分隔带底黑边异常 x={x}：{bottom:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thin_separator_below_three_pixels_stays_pure_yellow() {
+        let dir = temp_dir("thin-sep");
+        let rows = vec![
+            write_row_image(&dir, "a.png", 160, 40, 10),
+            write_row_image(&dir, "b.png", 160, 40, 20),
+        ];
+        let cfg = StitchConfig {
+            width: 320,
+            label_width: 72,
+            separator_px: 2,
+            jpeg_quality: 100,
+            ..Default::default()
+        };
+        let info = render_sprite(&rows, &cfg).unwrap();
+        let content_w = 320 - 72 * 2;
+        let row_h = ((40.0 * content_w as f64) / 160.0).round() as u32;
+        assert_eq!(info.height, row_h * 2 + 2);
+        let img = image::load_from_memory(&info.jpeg).unwrap().to_rgb8();
+        for y in row_h..(row_h + 2) {
+            let px = img.get_pixel(160, y).0;
+            assert!(
+                px[0] > 200 && px[1] > 180 && px[2] < 100,
+                "细分隔线应保持纯亮黄 y={y}：{px:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn narrow_configs_clamp_label_width_and_never_panic() {
+        for width in [0u32, 1, 32, 64, 128, 255, 256, 512, 1280, 4096] {
+            let cfg = StitchConfig::for_width(width, 8);
+            assert_eq!(cfg.width, width);
+            assert!(cfg.content_width() >= 64, "width={width}");
+            if width >= 256 {
+                assert!(
+                    cfg.label_width.saturating_mul(2) + 64 <= width,
+                    "width={width} label={}",
+                    cfg.label_width
+                );
+                assert!(cfg.validate().is_ok(), "width={width}");
+            } else {
+                assert!(cfg.validate().is_err(), "合法宽度不应小于 256：{width}");
+            }
+        }
+
+        // 256px 窄画布下双侧编号占满允许上限，内容区仍有 64px 且渲染不 panic。
+        let cfg = StitchConfig {
+            width: 256,
+            label_width: 96,
+            jpeg_quality: 95,
+            ..Default::default()
+        };
+        assert_eq!(cfg.content_width(), 64);
+        assert!(cfg.validate().is_ok());
+        let dir = temp_dir("narrow");
+        let rows = vec![write_row_image(&dir, "narrow.png", 64, 20, 0)];
+        let info = render_sprite(&rows, &cfg).unwrap();
+        assert_eq!(info.width, 256);
+        // 编号列超出允许上限时必须报配置错误而不是 panic。
+        let bad = StitchConfig {
+            label_width: 97,
+            ..cfg
+        };
+        assert!(bad.validate().is_err());
+        assert!(render_sprite(&rows, &bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 极端超窄/非法宽度直接进入渲染路径也不能下溢或 panic。
+        let tiny = StitchConfig {
+            width: 0,
+            label_width: u32::MAX,
+            separator_px: 6,
+            jpeg_quality: 90,
+            ..Default::default()
+        };
+        let scaled = vec![RgbImage::from_pixel(1, 1, Rgb([255, 255, 255]))];
+        let info = render_scaled(&scaled, &tiny).unwrap();
+        assert!(info.width >= MIN_VLM_SIDE);
+        assert!(info.height >= MIN_VLM_SIDE);
     }
 
     #[test]
@@ -693,6 +939,48 @@ mod tests {
             "",
             Rgb([255, 255, 255])
         ));
+    }
+
+    #[test]
+    fn zero_and_tiny_label_width_never_intrude_into_content_area() {
+        for label_width in [0u32, 8u32] {
+            let cfg = StitchConfig {
+                width: 256,
+                label_width,
+                jpeg_quality: 100,
+                ..Default::default()
+            };
+            assert!(
+                cfg.validate().is_ok(),
+                "width=256 label_width={label_width} 应通过校验"
+            );
+            let scaled = vec![RgbImage::from_pixel(
+                cfg.content_width(),
+                MIN_ROW_HEIGHT,
+                Rgb([0, 0, 0]),
+            )];
+            let info = render_scaled(&scaled, &cfg).unwrap();
+            let img = image::load_from_memory(&info.jpeg).unwrap().to_rgb8();
+            assert_eq!(img.width(), 256);
+            assert_eq!(img.height(), MIN_VLM_SIDE);
+            assert!(img.height() >= MIN_ROW_HEIGHT);
+
+            // label_width=0 时整张图都不应出现编号像素；极窄编号栏下仅允许编号栏内出现。
+            let (x0, x1) = if label_width == 0 {
+                (0, 256)
+            } else {
+                (label_width + 2, 256 - label_width - 2)
+            };
+            for y in 0..MIN_ROW_HEIGHT {
+                for x in x0..x1 {
+                    let px = img.get_pixel(x, y).0;
+                    assert!(
+                        px[0] < 80 && px[1] < 80 && px[2] < 80,
+                        "label_width={label_width} 内容区被编号像素侵入 x={x} y={y} px={px:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
