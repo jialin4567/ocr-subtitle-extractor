@@ -7,6 +7,7 @@ use crate::types::{
     DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleRegionConfig,
     SubtitleWrap, MAX_SUBTITLE_REGIONS,
 };
+use crate::vad::VadConfig;
 use crate::vlm::redact_proxy_url;
 
 /// OpenAI 兼容接口配置。
@@ -240,6 +241,9 @@ pub struct RunConfig {
     pub pgs_subtitle_index: Option<usize>,
     /// 只做参数校验与计划展示，不触碰媒体与网络。
     pub dry_run: bool,
+    /// 人声检测（VAD）配置；旧配置缺失该字段时回退默认值（默认关闭）。
+    #[serde(default)]
+    pub vad: VadConfig,
 }
 
 impl std::fmt::Debug for RunConfig {
@@ -276,6 +280,7 @@ impl std::fmt::Debug for RunConfig {
             .field("ffprobe_path", &self.ffprobe_path)
             .field("pgs_subtitle_index", &self.pgs_subtitle_index)
             .field("dry_run", &self.dry_run)
+            .field("vad", &self.vad)
             .finish()
     }
 }
@@ -319,6 +324,7 @@ impl Default for RunConfig {
             ffprobe_path: None,
             pgs_subtitle_index: None,
             dry_run: false,
+            vad: VadConfig::default(),
         }
     }
 }
@@ -431,6 +437,7 @@ impl RunConfig {
             // 真正执行时（含续跑）必须校验 API 配置；dry-run / 计划展示不强制。
             self.api.validate()?;
         }
+        self.vad.validate()?;
         Ok(())
     }
 
@@ -869,6 +876,48 @@ mod tests {
         assert!(
             cfg.validate().is_ok(),
             "dry-run 计划展示不应强制要求 API 配置"
+        );
+    }
+
+    #[test]
+    fn legacy_config_json_defaults_vad_and_validate_rejects_invalid_vad() {
+        let cfg = RunConfig::default();
+        assert_eq!(cfg.vad, VadConfig::default());
+        assert!(!cfg.vad.enabled);
+
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        value.as_object_mut().unwrap().remove("vad");
+        let restored: RunConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.vad, VadConfig::default());
+
+        let mut cfg = RunConfig {
+            resume_dir: Some(std::env::temp_dir()),
+            api: ApiConfig {
+                base_url: "https://example.com/v1".into(),
+                api_key: "k".into(),
+                model: "m".into(),
+                ..Default::default()
+            },
+            vad: VadConfig {
+                enabled: true,
+                threshold: 0.01,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "非法 vad.threshold=0.01 必须被 Config::validate 拦截"
+        );
+        cfg.vad.threshold = 0.5;
+        assert!(cfg.validate().is_ok());
+
+        // 即使 vad.enabled=false，显式非法 vad 参数仍必须被 validate 拦截。
+        cfg.vad.enabled = false;
+        cfg.vad.threshold = 0.01;
+        assert!(
+            cfg.validate().is_err(),
+            "vad.enabled=false 时显式非法 vad.threshold=0.01 仍应返回 Err"
         );
     }
 }

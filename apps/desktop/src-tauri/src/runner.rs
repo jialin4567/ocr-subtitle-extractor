@@ -119,6 +119,7 @@ pub fn build_run_config(
         ffprobe_path: ffprobe,
         pgs_subtitle_index,
         dry_run: false,
+        vad: Default::default(),
     }
 }
 

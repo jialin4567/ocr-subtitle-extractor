@@ -158,6 +158,7 @@ fn run_cfg(api: ApiConfig, video: Option<PathBuf>, task_dir: PathBuf) -> RunConf
         ffprobe_path: None,
         pgs_subtitle_index: None,
         dry_run: false,
+        vad: Default::default(),
     }
 }
 

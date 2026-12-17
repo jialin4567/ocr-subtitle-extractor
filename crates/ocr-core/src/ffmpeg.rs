@@ -67,6 +67,81 @@ impl FfmpegTools {
             .map(ToString::to_string)
     }
 
+    /// 探测输入是否包含至少一条音频流（`-select_streams a:0`）。
+    pub fn probe_has_audio(&self, input: &Path) -> Result<bool> {
+        let output = self
+            .command(&self.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+                "-i",
+            ])
+            .arg(input)
+            .output()
+            .map_err(|e| OcrError::Media(format!("启动 ffprobe 探测音轨失败：{e}")))?;
+        if !output.status.success() {
+            return Err(OcrError::Media(format!(
+                "ffprobe 探测音轨失败：{}",
+                tail(&String::from_utf8_lossy(&output.stderr), 400)
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout
+            .lines()
+            .any(|l| l.trim().eq_ignore_ascii_case("audio")))
+    }
+
+    /// 探测首条视频流（`v:0`）的起始时间（秒）；缺失 / `N/A` / 非法值回退 `0.0`。
+    ///
+    /// 用于把音频 PCM 样本 0 对齐到视频首帧时间原点（`aresample` 的 `first_pts`）。
+    pub fn probe_video_start_time_secs(&self, input: &Path) -> Result<f64> {
+        let output = self
+            .command(&self.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=start_time",
+                "-of",
+                "csv=p=0",
+                "-i",
+            ])
+            .arg(input)
+            .output()
+            .map_err(|e| OcrError::Media(format!("启动 ffprobe 探测视频起始时间失败：{e}")))?;
+        if !output.status.success() {
+            return Err(OcrError::Media(format!(
+                "ffprobe 探测视频起始时间失败：{}",
+                tail(&String::from_utf8_lossy(&output.stderr), 400)
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let Some(raw) = stdout
+            .lines()
+            .map(str::trim)
+            .map(|line| line.trim_end_matches(','))
+            .find(|line| !line.is_empty())
+        else {
+            return Ok(0.0);
+        };
+        let Ok(secs) = raw.parse::<f64>() else {
+            return Ok(0.0);
+        };
+        if secs.is_finite() && secs >= 0.0 {
+            Ok(secs)
+        } else {
+            Ok(0.0)
+        }
+    }
+
     /// 将指定文本软字幕轨无损导出为 SRT（`-c:s srt`）；拒绝指向输入视频或覆盖已存在文件。
     pub fn extract_text_subtitle_to_srt(
         &self,
@@ -1096,6 +1171,217 @@ impl Drop for FrameReader {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 音频 PCM 管道（VAD 流式输入）
+// ---------------------------------------------------------------------------
+
+/// 生成 16kHz 单声道 `f32le` 音频 PCM 管道参数（不含可执行文件）。
+///
+/// `start_time_secs` 为视频首帧时间原点（秒）：先通过 `-copyts` 保留输入原始
+/// 绝对时间戳（避免非零容器起点被归零后与绝对 `first_pts` 错位），再把音频
+/// 重采样到目标采样率后以 `aresample=async=1:first_pts=<N>` 对齐到视频原点——
+/// `first_pts` 按滤镜输入采样率解释，因此必须先重采样到 `sample_rate`，
+/// 否则 48kHz 等非目标采样率输入会按 48kHz 换算而只裁掉一部分前置音频。
+/// 音频晚于视频时补静音，早于视频时裁掉前置音频，保证输出样本 0 对应视频首帧时刻。
+pub fn build_audio_pcm_args(input: &Path, sample_rate: u32, start_time_secs: f64) -> Vec<OsString> {
+    let first_pts = if start_time_secs.is_finite() && start_time_secs > 0.0 {
+        (start_time_secs * sample_rate as f64).round() as i64
+    } else {
+        0
+    };
+    vec![
+        "-nostdin".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-copyts".into(),
+        "-i".into(),
+        input.into(),
+        "-map".into(),
+        "0:a:0".into(),
+        "-vn".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-af".into(),
+        format!("aresample={sample_rate},aresample={sample_rate}:async=1:first_pts={first_pts}")
+            .into(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        sample_rate.to_string().into(),
+        "-acodec".into(),
+        "pcm_f32le".into(),
+        "-f".into(),
+        "f32le".into(),
+        "pipe:1".into(),
+    ]
+}
+
+/// stderr 尾部诊断缓冲上限（字节）：持续排空全部输出，仅保留末尾部分。
+const STDERR_TAIL_LIMIT: usize = 8192;
+
+/// 持续读取 `reader` 直到 EOF，仅在内存中保留末尾最多 `STDERR_TAIL_LIMIT` 字节。
+fn read_stderr_tail<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut tail: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let incoming = &chunk[..n];
+                if incoming.len() >= STDERR_TAIL_LIMIT {
+                    tail.clear();
+                    tail.extend_from_slice(&incoming[incoming.len() - STDERR_TAIL_LIMIT..]);
+                } else {
+                    let overflow = (tail.len() + incoming.len()).saturating_sub(STDERR_TAIL_LIMIT);
+                    if overflow > 0 {
+                        tail.copy_within(overflow.., 0);
+                        tail.truncate(tail.len() - overflow);
+                    }
+                    tail.extend_from_slice(incoming);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    tail
+}
+
+/// 从纯 `Read` 读取至多 `out.len()` 个 f32 小端样本；复用 `raw_buf` 避免逐块分配。
+///
+/// - `out` 为空返回 `OcrError::Config`；
+/// - 遇到 `Interrupted` 自动重试；
+/// - 流末尾残留 1..3 字节（非 4 字节对齐）返回 `OcrError::Media`。
+fn read_pcm_f32_from_reader<R: Read>(
+    reader: &mut R,
+    raw_buf: &mut Vec<u8>,
+    out: &mut [f32],
+) -> Result<usize> {
+    if out.is_empty() {
+        return Err(OcrError::Config("音频 PCM 读取目标缓冲区为空".into()));
+    }
+    let want_bytes = out
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| OcrError::Media("音频 PCM 分块过大".into()))?;
+    raw_buf.clear();
+    raw_buf.resize(want_bytes, 0);
+    let mut filled = 0usize;
+    while filled < want_bytes {
+        match reader.read(&mut raw_buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(OcrError::Media(format!("读取音频 PCM 管道失败：{e}"))),
+        }
+    }
+    if filled % 4 != 0 {
+        return Err(OcrError::Media(format!(
+            "音频 PCM 管道半样本 EOF：仅收到 {filled} 字节（非 4 字节对齐）"
+        )));
+    }
+    let n = filled / 4;
+    for (i, raw) in raw_buf[..filled].chunks_exact(4).enumerate() {
+        out[i] = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    }
+    Ok(n)
+}
+
+/// 流式音频 PCM 读取器：按定长小端 `f32` 读取，独立线程排空 stderr 防死锁。
+pub struct AudioPcmReader {
+    child: Child,
+    stdout: Option<ChildStdout>,
+    stderr_thread: Option<JoinHandle<Vec<u8>>>,
+    /// 复用的原始字节读缓冲。
+    raw_buf: Vec<u8>,
+    /// 子进程已被回收，避免重复等待。
+    reaped: bool,
+}
+
+impl AudioPcmReader {
+    pub fn spawn(
+        tools: &FfmpegTools,
+        input: &Path,
+        sample_rate: u32,
+        start_time_secs: f64,
+    ) -> Result<Self> {
+        let mut cmd = tools.command(&tools.ffmpeg);
+        cmd.args(build_audio_pcm_args(input, sample_rate, start_time_secs));
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| OcrError::Media(format!("启动 ffmpeg 音频解码失败：{e}")))?;
+
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(OcrError::Media("无法获取 ffmpeg 音频 stdout".into()));
+            }
+        };
+        let stderr_thread = child
+            .stderr
+            .take()
+            .map(|stderr| std::thread::spawn(move || read_stderr_tail(stderr)));
+
+        Ok(Self {
+            child,
+            stdout: Some(stdout),
+            stderr_thread,
+            raw_buf: Vec::new(),
+            reaped: false,
+        })
+    }
+
+    /// 读取至多 `out.len()` 个 `f32` 样本；返回 `0` 表示流已结束。
+    pub fn read_chunk_f32(&mut self, out: &mut [f32]) -> Result<usize> {
+        let stdout = self
+            .stdout
+            .as_mut()
+            .ok_or_else(|| OcrError::Media("音频 PCM 管道已关闭".into()))?;
+        read_pcm_f32_from_reader(stdout, &mut self.raw_buf, out)
+    }
+
+    /// 正常结束：先关闭 stdout 并等待子进程退出，再回收 stderr 诊断。
+    pub fn finish(mut self) -> Result<()> {
+        drop(self.stdout.take());
+        let status = self
+            .child
+            .wait()
+            .map_err(|e| OcrError::Media(format!("等待 ffmpeg 音频进程退出失败：{e}")))?;
+        self.reaped = true;
+        let stderr_tail = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&stderr_tail);
+            return Err(OcrError::Media(format!(
+                "ffmpeg 音频解码异常退出（{:?}）：{}",
+                status.code(),
+                tail(&stderr_text, 400)
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AudioPcmReader {
+    fn drop(&mut self) {
+        drop(self.stdout.take());
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// 便捷封装：一次性读完整个视频的所有帧（阶段 1 小片段测试用）。
 pub fn collect_frames(tools: &FfmpegTools, spec: &FramePipeSpec) -> Result<Vec<TimedFrame>> {
     let mut reader = FrameReader::open(tools, spec)?;
@@ -1310,6 +1596,154 @@ mod tests {
         let err = FrameReader::open(&tools, &spec).err().expect("半帧应失败");
         assert!(matches!(err, OcrError::Media(_)), "实际：{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_pcm_args_contain_single_channel_f32le() {
+        let args: Vec<String> = build_audio_pcm_args(Path::new("movie.mkv"), 16_000, 0.0)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let joined = args.join(" ");
+        assert!(joined.contains("-vn -sn -dn"), "{joined}");
+        assert!(joined.contains("-map 0:a:0"), "{joined}");
+        assert!(joined.contains("-copyts -i movie.mkv"), "{joined}");
+        assert!(
+            joined.contains("-af aresample=16000,aresample=16000:async=1:first_pts=0"),
+            "{joined}"
+        );
+        assert!(joined.contains("-ac 1"), "{joined}");
+        assert!(joined.contains("-ar 16000"), "{joined}");
+        assert!(joined.contains("-acodec pcm_f32le"), "{joined}");
+        assert!(joined.contains("-f f32le pipe:1"), "{joined}");
+
+        // 视频起始时间 1.0s → 16kHz 下 first_pts=16000，用于裁剪早于视频首帧的音频。
+        let shifted: Vec<String> = build_audio_pcm_args(Path::new("movie.mkv"), 16_000, 1.0)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            shifted
+                .join(" ")
+                .contains("-af aresample=16000,aresample=16000:async=1:first_pts=16000"),
+            "{shifted:?}"
+        );
+        // 负数 / 非有限值回退到 0，而非生成非法滤镜参数。
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            let fallback: Vec<String> = build_audio_pcm_args(Path::new("movie.mkv"), 16_000, bad)
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                fallback
+                    .join(" ")
+                    .contains("-af aresample=16000,aresample=16000:async=1:first_pts=0"),
+                "{bad} → {fallback:?}"
+            );
+        }
+    }
+
+    struct ChunkedRead {
+        data: Vec<u8>,
+        pos: usize,
+        max_step: usize,
+        interrupt_every: usize,
+        calls: usize,
+    }
+
+    impl Read for ChunkedRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.interrupt_every != 0 && self.calls % self.interrupt_every == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "interrupted",
+                ));
+            }
+            if self.pos >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            let n = self
+                .max_step
+                .max(1)
+                .min(buf.len())
+                .min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_pcm_f32_rejects_empty_output_slice() {
+        let mut reader = std::io::Cursor::new(Vec::<u8>::new());
+        let mut raw_buf = Vec::new();
+        let mut out: [f32; 0] = [];
+        let err = read_pcm_f32_from_reader(&mut reader, &mut raw_buf, &mut out).unwrap_err();
+        assert!(matches!(err, OcrError::Config(_)), "实际：{err}");
+    }
+
+    #[test]
+    fn read_pcm_f32_reassembles_short_reads_across_byte_boundaries_and_retries_interrupted() {
+        let expected = [1.5f32, -2.25, 0.125, f32::MAX, 42.0, -7.75];
+        let mut bytes = Vec::new();
+        for v in expected {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut reader = ChunkedRead {
+            data: bytes,
+            pos: 0,
+            max_step: 1,
+            interrupt_every: 2,
+            calls: 0,
+        };
+        let mut raw_buf = Vec::new();
+        let mut out = [0.0f32; 6];
+        let n = read_pcm_f32_from_reader(&mut reader, &mut raw_buf, &mut out).unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(out, expected);
+        assert_eq!(raw_buf.len(), 24);
+        assert!(
+            reader.calls > 24,
+            "跨字节边界短读且间隔 Interrupted 应全部重试成功"
+        );
+    }
+
+    #[test]
+    fn read_pcm_f32_rejects_trailing_partial_sample_bytes() {
+        for tail in 1..=3usize {
+            let mut bytes = 7.5f32.to_le_bytes().to_vec();
+            bytes.extend(std::iter::repeat(0xAB).take(tail));
+            let mut reader = ChunkedRead {
+                data: bytes,
+                pos: 0,
+                max_step: 2,
+                interrupt_every: 3,
+                calls: 0,
+            };
+            let mut raw_buf = Vec::new();
+            let mut out = [0.0f32; 2];
+            let err = read_pcm_f32_from_reader(&mut reader, &mut raw_buf, &mut out).unwrap_err();
+            assert!(matches!(err, OcrError::Media(_)), "tail={tail} 实际：{err}");
+        }
+    }
+
+    #[test]
+    fn stderr_tail_drains_all_bytes_and_keeps_last_8192() {
+        let mut bytes = vec![b'a'; 10_000];
+        bytes.extend_from_slice(&[b'Z'; 100]);
+        bytes.extend_from_slice(b"tail");
+        let mut reader = ChunkedRead {
+            data: bytes.clone(),
+            pos: 0,
+            max_step: 777,
+            interrupt_every: 5,
+            calls: 0,
+        };
+        let tail = read_stderr_tail(&mut reader);
+        assert_eq!(tail.len(), STDERR_TAIL_LIMIT);
+        assert_eq!(tail, &bytes[bytes.len() - STDERR_TAIL_LIMIT..]);
+        assert_eq!(reader.pos, bytes.len(), "必须排空全部 stderr 字节");
     }
 
     #[test]

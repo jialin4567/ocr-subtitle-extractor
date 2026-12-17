@@ -1,7 +1,7 @@
-# 内置模型资产（Auto-ROI 检测与行级语种分类）
+# 内置模型资产（Auto-ROI 检测、行级语种分类与 Silero VAD）
 
-本目录存放 Auto-ROI 自动框选使用的 PaddleOCR 文本检测（DBNet）ONNX 模型，以及行级语种分类使用的 PaddleOCR 轻量文本识别（SVTR/CTC）ONNX 模型与词表。
-两套模型均通过 `include_bytes!` / `include_str!` 内嵌进 `ocr-core`，供文本检测与轻量语种判定使用；完整高精度字幕识别仍走现有 VLM 管线。
+本目录存放 Auto-ROI 自动框选使用的 PaddleOCR 文本检测（DBNet）ONNX 模型、行级语种分类使用的 PaddleOCR 轻量文本识别（SVTR/CTC）ONNX 模型与词表，以及可选人声检测使用的 Silero VAD（16 kHz）ONNX 模型。
+三套模型均通过 `include_bytes!` / `include_str!` 内嵌进 `ocr-core`，供文本检测、轻量语种判定与 VAD 人声区间检测使用；完整高精度字幕识别仍走现有 VLM 管线。
 
 ## 默认文本检测模型（Auto-ROI）
 
@@ -98,6 +98,55 @@ tract_onnx::onnx()
 - 归档报告：`docs/spikes/2026-12-14-auto-roi-spike0/REPORT.md`（Spike 0 方法论与样本）；
   v6 对比原始数据位于 `/tmp/auto-roi-v6-bench/`（临时目录，未入库）。
 
+## 人声检测模型（Silero VAD，16 kHz）
+
+| 项 | 值 |
+| :--- | :--- |
+| 文件 | `silero_vad.onnx`（上游原名 `silero_vad_16k_op15.onnx`） |
+| 模型 | Silero VAD v6.3 的 16 kHz 专用 opset 15 ONNX 导出（producer: pytorch 2.9.1） |
+| 大小 | `1,250,932` bytes / 1.19 MiB |
+| SHA256 | `59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b` |
+| 来源 | <https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad_16k_op15.onnx>（官方仓库 `snakers4/silero-vad`，tag `v6.3`，commit `63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01`） |
+| 格式 | ONNX，IR 8，opset 15，FP32 |
+| 输入 | `input`：float32 `[batch, sequence]`（实际喂入 `[1, 576]` = 64 样本历史 context + 512 样本 / 32 ms 分块）；`state`：float32 `[2, batch, 128]`（实际 `[2, 1, 128]` LSTM 状态）；`sr`：int64 标量，固定 `16000` |
+| 输出 | `output`：float32 `[batch, 1]` 人声概率；`stateN`：float32 `[2, batch, 128]` 更新后的 LSTM 状态 |
+| 许可证 | MIT（`snakers4/silero-vad` 仓库 `LICENSE`，Copyright (c) 2020-present Silero Team） |
+
+### 选型与 `tract-onnx` 兼容性说明
+
+- 官方主模型 `silero_vad.onnx`（opset 16）含动态采样率 `If`/`Equal` 分支；本资产选用同 tag 下官方提供的 16 kHz 专用 opset 15 导出 `silero_vad_16k_op15.onnx`，仅含 `Conv/Gemm/...` 等标准算子，无 `If` 分支，可直接由 `tract-onnx 0.23.11` 加载。
+- 已实测 `tract_onnx::onnx().model_for_read(...) -> into_optimized() -> into_runnable()` 通过，并固定输入事实为 `input: [1, 576]`、`state: [2, 1, 128]`、`sr: []`（int64）。
+- 全零输入实测首块概率约 `0.0108196`，与 ONNX Runtime 输出（`0.0108197`）一致；运行时不依赖 ONNX Runtime 原生库。
+- 推理封装位于 `crates/ocr-core/src/vad.rs`：进程级 `OnceLock<Result<SileroVadModel, String>>` 缓存编译计划，首次初始化结果（成功或失败）均被永久缓存，失败后后续调用直接返回同一错误而不重试；`SileroVadSession` 维护独立 LSTM 状态与 64 样本 context，提供 `infer_chunk`、`detect_pcm_f32`，以及纯函数 `postprocess_vad_probs` 与 `sample_timestamps_in_speech`。
+
+### Silero VAD 许可证（MIT）
+
+```text
+MIT License
+
+Copyright (c) 2020-present Silero Team
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+版权归属：`Copyright (c) 2020-present Silero Team`；来源仓库 <https://github.com/snakers4/silero-vad>（tag `v6.3`，commit `63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01`）的 `LICENSE` 与 `silero_vad_16k_op15.onnx` 模型资产。
+
 ## 备选模型（未入库，按需下载并核对 SHA256）
 
 | 代号 | 模型 | 大小 | SHA256 | 来源 |
@@ -107,7 +156,7 @@ tract_onnx::onnx()
 
 ## 许可证
 
-模型权重来自 PaddleOCR 官方体系（`PaddlePaddle/PP-OCRv6_tiny_det_onnx` 与 `PaddlePaddle/PP-OCRv6_tiny_rec_onnx`，Apache-2.0）；
+模型权重来自 PaddleOCR 官方体系（`PaddlePaddle/PP-OCRv6_tiny_det_onnx` 与 `PaddlePaddle/PP-OCRv6_tiny_rec_onnx`，Apache-2.0），以及 Silero VAD（`snakers4/silero-vad`，MIT）；
 随应用分发前请复核上游仓库的许可证与署名要求。
 
 ## 校验

@@ -122,6 +122,7 @@ fn cmd_run(
         ffprobe_path,
         pgs_subtitle_index: args.pgs_track,
         dry_run: args.dry_run,
+        vad: Default::default(),
     };
 
     cfg.validate()?;
