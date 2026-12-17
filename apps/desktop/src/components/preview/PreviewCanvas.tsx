@@ -2,7 +2,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ImageOff } from "lucide-react";
 
 import { useReducedMotion } from "../../hooks/useReducedMotion";
-import type { PreviewFrameDto, RoiDto, SubtitleCueDto, VideoMetaDto } from "../../ipc/types";
+import type {
+  FrameAnchorProbeItemDto,
+  PreviewFrameDto,
+  RoiDto,
+  SubtitleAnchorLineDto,
+  SubtitleCueDto,
+  VideoMetaDto,
+} from "../../ipc/types";
 import {
   CMP_MARGIN,
   alignmentToTextAlign,
@@ -18,7 +25,9 @@ import {
   clampPreviewComparisonFontSize,
   PREVIEW_COMPARISON_FONT_SIZE_DEFAULT,
 } from "../../lib/settings";
+import type { SelectionMode } from "../../store/useProject";
 import { Button } from "../ui/Button";
+import { AnchorLayer, type AnchorPatch } from "./AnchorLayer";
 import { RoiLayer } from "./RoiLayer";
 import styles from "./PreviewCanvas.module.css";
 
@@ -48,6 +57,16 @@ export interface PreviewCanvasProps {
   selectedRegionId?: string;
   onSelectRegion?: (id: string) => void;
   onRegionChange?: (id: string, roi: RoiDto) => void;
+  /** 选择模式：默认 "box" 自由框选；"anchor" 时渲染工字锚点层替代 ROI 层。 */
+  selectionMode?: SelectionMode;
+  /** 工字锚点行（selectionMode === "anchor" 时渲染）。 */
+  anchorLines?: SubtitleAnchorLineDto[];
+  activeAnchorId?: number | null;
+  frameAnchorProbes?: FrameAnchorProbeItemDto[];
+  hideAnchorDetections?: boolean;
+  onSelectAnchor?: (id: number) => void;
+  onUpdateAnchor?: (id: number, patch: AnchorPatch) => void;
+  onCommitAnchor?: (id: number) => void;
   onRetry: () => void;
 }
 
@@ -106,6 +125,14 @@ export function PreviewCanvas({
   selectedRegionId,
   onSelectRegion,
   onRegionChange,
+  selectionMode = "box",
+  anchorLines,
+  activeAnchorId = null,
+  frameAnchorProbes,
+  hideAnchorDetections,
+  onSelectAnchor,
+  onUpdateAnchor,
+  onCommitAnchor,
   onRetry,
 }: PreviewCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -233,16 +260,28 @@ export function PreviewCanvas({
               {formatDuration(timeMs)} / {formatDuration(video.duration_ms)}
             </span>
           )}
-          <RoiLayer
-            roi={roi}
-            onChange={onRoiChange}
-            secondaryRoi={dualRoi ? secondaryRoi : undefined}
-            onSecondaryChange={dualRoi ? onSecondaryRoiChange : undefined}
-            regions={regions}
-            selectedRegionId={selectedRegionId}
-            onSelectRegion={onSelectRegion}
-            onRegionChange={onRegionChange}
-          />
+          {selectionMode === "anchor" ? (
+            <AnchorLayer
+              anchors={anchorLines ?? []}
+              activeAnchorId={activeAnchorId}
+              probes={frameAnchorProbes}
+              hideDetections={hideAnchorDetections}
+              onSelectAnchor={onSelectAnchor ?? (() => {})}
+              onChangeAnchor={onUpdateAnchor ?? (() => {})}
+              onCommitAnchor={onCommitAnchor}
+            />
+          ) : (
+            <RoiLayer
+              roi={roi}
+              onChange={onRoiChange}
+              secondaryRoi={dualRoi ? secondaryRoi : undefined}
+              onSecondaryChange={dualRoi ? onSecondaryRoiChange : undefined}
+              regions={regions}
+              selectedRegionId={selectedRegionId}
+              onSelectRegion={onSelectRegion}
+              onRegionChange={onRegionChange}
+            />
+          )}
           {regionBars.map((bar) => (
             <div
               key={bar.id}

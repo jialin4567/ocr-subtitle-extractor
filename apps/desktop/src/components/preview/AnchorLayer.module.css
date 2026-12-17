@@ -1,0 +1,161 @@
+.layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  touch-action: none;
+  user-select: none;
+}
+
+.disabled {
+  cursor: default;
+}
+
+/* 当前帧探测框：仅展示，不拦截指针事件。 */
+.detection {
+  position: absolute;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+/* 去重紧贴框：2px 实线 + 明暗双描边阴影，亮暗画面下都清晰可见。 */
+.dedupBox {
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.65),
+    0 0 0 2px rgba(255, 255, 255, 0.35),
+    0 2px 6px rgba(0, 0, 0, 0.55);
+}
+
+/* 送 VLM 的安全保宽框：半透明虚线护城河。 */
+.ocrBox {
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28);
+}
+
+.anchor {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.anchorActive {
+  z-index: 2;
+}
+
+/* 工字竖线：从锚点上沿贯穿到下沿。 */
+.line {
+  position: absolute;
+  width: 2px;
+  transform: translateX(-50%);
+  border-radius: 1px;
+  background: var(--anchor-color);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.5),
+    0 0 4px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+
+.anchorActive .line {
+  width: 3px;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.72),
+    0 0 7px rgba(255, 255, 255, 0.4);
+}
+
+/* 手柄本体只负责独立命中热区；横杠与中心圆点视觉元素独立绘在真实几何坐标。 */
+.handle {
+  position: absolute;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  touch-action: none;
+  pointer-events: auto;
+  overflow: visible;
+}
+
+.topHandle,
+.bottomHandle {
+  z-index: 1;
+  width: 44px;
+  height: 18px;
+  cursor: ns-resize;
+}
+
+.topHandle {
+  transform: translate(-50%, -100%);
+}
+
+.bottomHandle {
+  transform: translate(-50%, 0%);
+}
+
+.visualBar {
+  position: absolute;
+  width: 32px;
+  height: 6px;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: var(--anchor-color);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.65),
+    0 0 0 2px rgba(255, 255, 255, 0.35),
+    0 2px 5px rgba(0, 0, 0, 0.75);
+  pointer-events: none;
+}
+
+.anchorActive .visualBar {
+  width: 38px;
+  height: 8px;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.75),
+    0 0 0 2px rgba(255, 255, 255, 0.55),
+    0 2px 7px rgba(0, 0, 0, 0.8);
+}
+
+.centerHandle {
+  z-index: 2;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  cursor: move;
+}
+
+.centerDot {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  border: 2px solid #ffffff;
+  border-radius: 50%;
+  box-sizing: border-box;
+  background: var(--anchor-color);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.65),
+    0 0 0 2px rgba(255, 255, 255, 0.35),
+    0 2px 5px rgba(0, 0, 0, 0.75);
+  pointer-events: none;
+}
+
+.anchorActive .centerDot {
+  width: 12px;
+  height: 12px;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.75),
+    0 0 0 2px rgba(255, 255, 255, 0.55),
+    0 2px 7px rgba(0, 0, 0, 0.8);
+}
+
+.handle:hover {
+  background: transparent;
+}
+
+.handle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.disabled .handle,
+.disabled .visualBar,
+.disabled .centerDot {
+  opacity: 0.85;
+}
