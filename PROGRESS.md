@@ -1,6 +1,19 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-16（发布 **`v1.0.8`**：完成行级语种分类联动自动框选、字幕对照框宽修复与 27 项全仓审查问题修复；最新全仓测试基线：Rust **342 passed / 0 failed** / 前端 **43 个测试文件 434 passed**）
+> 更新时间：2026-12-17（完成 **VLM 拼图防串行错位修复**：强化拼图视觉分隔、默认 `batch_size` 调为 `8`，新增单层有界二分防串行复核；最新全仓测试基线：Rust **356 passed / 0 failed** / 前端 **43 个测试文件 434 passed**）
+
+## 2026-12-17 VLM 拼图防串行修复
+
+### 已完成项
+1. **拼图视觉分隔强化**：`stitch.rs` 左右双侧对称 `[NN]` 编号栏 + 6px 黑-黄-黑三层分隔带 + 极窄/零 `label_width` 裁剪防护；默认 `batch_size` 由 `12` 统一调优为 `8`（`config.rs`、`cli.rs`、`dto.rs`、`useSettings.ts` 及对应单测/断言）。
+2. **防串行检测与有界复核**：`vlm.rs` 经多轮交叉审查与终审，最终采用「取消规则 B、规则 A 收窄为前部 trim 后含 `\n` 且末格双空、仅原始批允许 1 层有界二分复核、结构性拆分子批禁用复核、子批出错或新增 `FailedRow` 时回滚失败行并无损回退父批、与 `parse_failures` 日志/统计分离」；同步修正 `prompt.rs` 第 6/9 条与语言过滤一致及 `App.test.tsx` 默认 `batch_size = 8` 成本估算断言。
+3. **仓库权限修复**：修复 `.git/refs/`、`.git/logs/`、`.git/objects/`、`.git/info/exclude` 及工作区异常权限。
+4. **后续立项**：完成「独立字幕行收紧 + 高帧率轻量时间轴 + 可选 Silero VAD」三阶段升级架构摸底与方案立项。
+- **工作日志**：详见 `docs/worklog/2026-12-17.md`。
+
+### 最新全仓测试基线（2026-12-17）
+- **Rust**：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` **0 警告**；`cargo test --workspace` **356 passed / 0 failed**。
+- **前端**：`tsc --noEmit` **0 错误**；`vitest run` **43 文件 434 passed / 0 failed**；`npm run build` 通过。
 
 ## 2026-12-16 v1.0.8 发版与全仓代码审查收口
 
