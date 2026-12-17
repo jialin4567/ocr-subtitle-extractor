@@ -8,9 +8,10 @@ use ocr_core::config::ApiConfig;
 use ocr_core::error::OcrError;
 use ocr_core::ffmpeg::SubtitleStreamInfo;
 use ocr_core::types::{
-    DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleRegionConfig,
-    SubtitleWrap, VideoMeta,
+    DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleAnchorLine,
+    SubtitleRegionConfig, SubtitleWrap, VideoMeta,
 };
+use ocr_core::vad::VadConfig;
 use serde::{Deserialize, Serialize};
 
 pub const BUILTIN_SAMPLE_JPEG: &[u8] = include_bytes!("../../assets/sample.jpg");
@@ -1211,7 +1212,7 @@ pub struct DetectFrameRoisRequest {
 }
 
 /// 自动框选检测框（归一化坐标 `0..1`，左上原点）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoRoiBoxDto {
     pub x: f32,
     pub y: f32,
@@ -1275,6 +1276,239 @@ pub struct AutoDetectRoiResult {
     /// 空结果/低置信时给前端的回退提示文案。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_hint: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 工字字幕锚点行 / VAD 引导分析 / 当前帧多锚点实时探测
+// ---------------------------------------------------------------------------
+
+/// 工字字幕锚点行 DTO（对应 `ocr_core::types::SubtitleAnchorLine`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleAnchorLineDto {
+    /// 1-based 锚点序号。
+    pub id: u32,
+    /// 归一化水平中心点 `[0.0, 1.0]`。
+    pub cx: f64,
+    /// 归一化行中心纵坐标 `[0.0, 1.0]`。
+    pub cy: f64,
+    /// 归一化字幕行高 `(0.0, 1.0]`。
+    pub height: f64,
+    /// 可选语种标签（如 `"zh"` / `"en"` / `"ja"` / `"ko"`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// 去重紧贴横向拓展系数（相对行高）。
+    pub dedup_expand_x: f64,
+    /// 去重纵向拓展系数（相对行高）。
+    pub dedup_expand_y: f64,
+    /// 可选整行安全宽带（全片多帧并集产出）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vlm_safe_roi: Option<RoiDto>,
+}
+
+impl Default for SubtitleAnchorLineDto {
+    fn default() -> Self {
+        SubtitleAnchorLine::default().into()
+    }
+}
+
+impl From<SubtitleAnchorLine> for SubtitleAnchorLineDto {
+    fn from(line: SubtitleAnchorLine) -> Self {
+        Self {
+            id: line.id,
+            cx: line.cx,
+            cy: line.cy,
+            height: line.height,
+            language: line.language,
+            dedup_expand_x: line.dedup_expand_x,
+            dedup_expand_y: line.dedup_expand_y,
+            vlm_safe_roi: line.vlm_safe_roi.map(RoiDto::from),
+        }
+    }
+}
+
+impl TryFrom<SubtitleAnchorLineDto> for SubtitleAnchorLine {
+    type Error = OcrError;
+
+    fn try_from(dto: SubtitleAnchorLineDto) -> Result<Self, Self::Error> {
+        let line = Self {
+            id: dto.id,
+            cx: dto.cx,
+            cy: dto.cy,
+            height: dto.height,
+            language: dto.language,
+            dedup_expand_x: dto.dedup_expand_x,
+            dedup_expand_y: dto.dedup_expand_y,
+            vlm_safe_roi: dto.vlm_safe_roi.map(|roi| roi.to_roi()),
+        };
+        line.validate()?;
+        Ok(line)
+    }
+}
+
+/// VAD 配置 DTO（对应 `ocr_core::vad::VadConfig`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VadConfigDto {
+    /// 显式开关；`None` 表示请求未指定，由上层优先级决定是否启用。
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    pub threshold: f32,
+    pub hysteresis: f32,
+    pub min_speech_ms: u64,
+    pub min_silence_ms: u64,
+    pub pad_ms: u64,
+}
+
+impl Default for VadConfigDto {
+    fn default() -> Self {
+        let cfg = VadConfig::default();
+        Self {
+            enabled: None,
+            threshold: cfg.threshold,
+            hysteresis: cfg.hysteresis,
+            min_speech_ms: cfg.min_speech_ms,
+            min_silence_ms: cfg.min_silence_ms,
+            pad_ms: cfg.pad_ms,
+        }
+    }
+}
+
+impl From<VadConfig> for VadConfigDto {
+    fn from(cfg: VadConfig) -> Self {
+        Self {
+            enabled: Some(cfg.enabled),
+            threshold: cfg.threshold,
+            hysteresis: cfg.hysteresis,
+            min_speech_ms: cfg.min_speech_ms,
+            min_silence_ms: cfg.min_silence_ms,
+            pad_ms: cfg.pad_ms,
+        }
+    }
+}
+
+impl TryFrom<VadConfigDto> for VadConfig {
+    type Error = OcrError;
+
+    fn try_from(dto: VadConfigDto) -> Result<Self, Self::Error> {
+        let cfg = Self {
+            // 保持与共享 core 默认值一致：DTO 未显式指定开关时转为关闭。
+            enabled: dto.enabled.unwrap_or(false),
+            threshold: dto.threshold,
+            hysteresis: dto.hysteresis,
+            min_speech_ms: dto.min_speech_ms,
+            min_silence_ms: dto.min_silence_ms,
+            pad_ms: dto.pad_ms,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+/// VAD 引导一键分析字幕行锚点请求。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalyzeSubtitleAnchorsRequest {
+    /// 目标视频路径；兼容 `video_path` 别名。
+    #[serde(alias = "video_path")]
+    pub path: String,
+    /// 识别模式；缺省时回退全局设置 `settings.run.mode`。
+    #[serde(default)]
+    pub mode: Option<OcrMode>,
+    /// 是否尝试使用 VAD 引导抽样；缺省回退到 `vad.enabled`，再缺省为 `true`。
+    #[serde(default)]
+    pub use_vad: Option<bool>,
+    /// VAD 参数；缺省使用默认 `VadConfig`，其中 `enabled` 可显式覆盖 VAD 开关。
+    #[serde(default)]
+    pub vad: Option<VadConfigDto>,
+    /// 第一阶段抽样帧数；缺省使用 core 默认值。
+    #[serde(default)]
+    pub initial_samples: Option<usize>,
+    /// 两阶段抽样总上限；缺省使用 core 默认值。
+    #[serde(default)]
+    pub max_samples: Option<usize>,
+    /// 避开片头片尾的比例；缺省使用 core 默认值。
+    #[serde(default)]
+    pub trim_edge_ratio: Option<f64>,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
+    #[serde(default)]
+    pub ffprobe_path: Option<String>,
+}
+
+impl AnalyzeSubtitleAnchorsRequest {
+    /// 有效 VAD 开关优先级：顶层 `use_vad` 显式值 > 嵌套 `vad.enabled` 显式值 > 默认 `true`。
+    pub fn vad_enabled(&self) -> bool {
+        self.use_vad
+            .or_else(|| self.vad.as_ref().and_then(|cfg| cfg.enabled))
+            .unwrap_or(true)
+    }
+}
+
+/// VAD 引导一键分析字幕行锚点结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalyzeSubtitleAnchorsResult {
+    #[serde(default)]
+    pub lines: Vec<SubtitleAnchorLineDto>,
+    /// 按 `lines` 同步映射出的兼容区域列表（可直接回填前端 `SubtitleRegion[]`）。
+    #[serde(default)]
+    pub regions: Vec<SubtitleRegionDto>,
+    /// 超过 `MAX_SUBTITLE_REGIONS` 被截断的锚点行数量（与 `low_confidence` 独立）。
+    #[serde(default)]
+    pub truncated_line_count: usize,
+    #[serde(default)]
+    pub sampled_frames: usize,
+    #[serde(default)]
+    pub used_vad_guidance: bool,
+    #[serde(default)]
+    pub used_high_recall_fallback: bool,
+    #[serde(default)]
+    pub low_confidence: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    /// 低置信时给前端的回退提示文案。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_hint: Option<String>,
+}
+
+/// 当前帧多锚点实时探测请求。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeFrameAnchorsRequest {
+    /// 目标视频路径；兼容 `video_path` 别名。
+    #[serde(alias = "video_path")]
+    pub path: String,
+    pub time_ms: u64,
+    #[serde(default)]
+    pub anchors: Vec<SubtitleAnchorLineDto>,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
+    #[serde(default)]
+    pub ffprobe_path: Option<String>,
+}
+
+/// 单个锚点在当前帧的探测结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameAnchorProbeItemDto {
+    pub anchor_id: u32,
+    #[serde(default)]
+    pub matched: bool,
+    /// 当前帧紧贴文字的去重框。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_roi: Option<RoiDto>,
+    /// 当前帧送 VLM 的安全保宽框。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_roi: Option<RoiDto>,
+    #[serde(default)]
+    pub matched_boxes: Vec<AutoRoiBoxDto>,
+}
+
+/// 当前帧多锚点实时探测结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeFrameAnchorsResult {
+    pub time_ms: u64,
+    #[serde(default)]
+    pub items: Vec<FrameAnchorProbeItemDto>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2245,5 +2479,304 @@ mod tests {
             frame_override.mode.unwrap_or(settings.run.mode),
             OcrMode::Bilingual
         );
+    }
+
+    #[test]
+    fn subtitle_anchor_line_dto_defaults_roundtrip_and_validation() {
+        let empty: SubtitleAnchorLineDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, SubtitleAnchorLineDto::default());
+        assert_eq!(empty.id, 1);
+        assert_eq!(empty.cx, 0.5);
+        assert_eq!(empty.cy, 0.90);
+        assert_eq!(empty.height, 0.06);
+        assert_eq!(empty.language, None);
+        assert_eq!(
+            empty.dedup_expand_x,
+            ocr_core::types::DEFAULT_ANCHOR_EXPAND_X
+        );
+        assert_eq!(
+            empty.dedup_expand_y,
+            ocr_core::types::DEFAULT_ANCHOR_EXPAND_Y
+        );
+        assert!(empty.vlm_safe_roi.is_none());
+        assert_eq!(
+            SubtitleAnchorLine::try_from(empty.clone()).unwrap(),
+            SubtitleAnchorLine::default()
+        );
+
+        let partial: SubtitleAnchorLineDto = serde_json::from_str(
+            r#"{"id":3,"language":"ko","vlm_safe_roi":{"x":0.1,"y":0.2,"w":0.8,"h":0.1}}"#,
+        )
+        .unwrap();
+        assert_eq!(partial.id, 3);
+        assert_eq!(partial.cy, 0.90);
+        assert_eq!(partial.height, 0.06);
+        assert_eq!(partial.language.as_deref(), Some("ko"));
+        assert_eq!(
+            partial.vlm_safe_roi,
+            Some(RoiDto {
+                x: 0.1,
+                y: 0.2,
+                w: 0.8,
+                h: 0.1
+            })
+        );
+        SubtitleAnchorLine::try_from(partial).unwrap();
+
+        let full = SubtitleAnchorLine {
+            id: 2,
+            cx: 0.4,
+            cy: 0.82,
+            height: 0.08,
+            language: Some("zh".into()),
+            dedup_expand_x: 0.2,
+            dedup_expand_y: 0.1,
+            vlm_safe_roi: Some(Roi::new(0.05, 0.76, 0.9, 0.08)),
+        };
+        let dto: SubtitleAnchorLineDto = full.clone().into();
+        let json = serde_json::to_string(&dto).unwrap();
+        let back: SubtitleAnchorLineDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, dto);
+        assert_eq!(SubtitleAnchorLine::try_from(back).unwrap(), full);
+
+        let mut bad = dto.clone();
+        bad.id = 0;
+        assert!(SubtitleAnchorLine::try_from(bad).is_err());
+        let mut bad = dto.clone();
+        bad.cx = f64::NAN;
+        assert!(SubtitleAnchorLine::try_from(bad).is_err());
+        let mut bad = dto.clone();
+        bad.cy = 1.01;
+        assert!(SubtitleAnchorLine::try_from(bad).is_err());
+        let mut bad = dto.clone();
+        bad.height = 0.0;
+        assert!(SubtitleAnchorLine::try_from(bad).is_err());
+        let mut bad = dto.clone();
+        bad.dedup_expand_x = ocr_core::types::MAX_ANCHOR_EXPAND_RATIO + 0.1;
+        assert!(SubtitleAnchorLine::try_from(bad).is_err());
+        let mut bad = dto;
+        bad.vlm_safe_roi = Some(RoiDto {
+            x: 0.9,
+            y: 0.9,
+            w: 0.2,
+            h: 0.2,
+        });
+        assert!(SubtitleAnchorLine::try_from(bad).is_err());
+    }
+
+    #[test]
+    fn vad_config_dto_defaults_roundtrip_and_validation() {
+        let empty: VadConfigDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, VadConfigDto::default());
+        let expected_default = VadConfig::default();
+        assert_eq!(empty.enabled, None);
+        assert_eq!(empty.threshold, expected_default.threshold);
+        assert_eq!(empty.hysteresis, expected_default.hysteresis);
+        assert_eq!(empty.min_speech_ms, expected_default.min_speech_ms);
+        assert_eq!(empty.min_silence_ms, expected_default.min_silence_ms);
+        assert_eq!(empty.pad_ms, expected_default.pad_ms);
+        // DTO 省略 enabled 时必须保持共享 core 默认开关（false）。
+        assert_eq!(VadConfig::try_from(empty).unwrap(), expected_default);
+
+        let partial: VadConfigDto = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(partial.enabled, Some(true));
+        assert_eq!(partial.threshold, 0.50);
+        assert_eq!(partial.min_speech_ms, 250);
+        assert!(VadConfig::try_from(partial).unwrap().enabled);
+
+        // 仅指定阈值时 enabled 仍保持未指定，转换到 core 不改变默认关闭。
+        let threshold_only: VadConfigDto = serde_json::from_str(r#"{"threshold":0.6}"#).unwrap();
+        assert_eq!(threshold_only.enabled, None);
+        let threshold_cfg = VadConfig::try_from(threshold_only).unwrap();
+        assert!(!threshold_cfg.enabled);
+        assert_eq!(threshold_cfg.threshold, 0.6);
+
+        let cfg = VadConfig {
+            enabled: true,
+            threshold: 0.4,
+            hysteresis: 0.1,
+            min_speech_ms: 200,
+            min_silence_ms: 150,
+            pad_ms: 40,
+        };
+        let dto: VadConfigDto = cfg.clone().into();
+        assert_eq!(dto.enabled, Some(true));
+        let back: VadConfig = VadConfig::try_from(dto.clone()).unwrap();
+        assert_eq!(back, cfg);
+        let back_default = VadConfig::default();
+        let dto_default: VadConfigDto = back_default.clone().into();
+        assert_eq!(dto_default.enabled, Some(false));
+        assert_eq!(VadConfig::try_from(dto_default).unwrap(), back_default);
+
+        let mut bad = dto.clone();
+        bad.threshold = 0.01;
+        assert!(VadConfig::try_from(bad).is_err());
+        let mut bad = dto.clone();
+        bad.hysteresis = f32::NAN;
+        assert!(VadConfig::try_from(bad).is_err());
+        let mut bad = dto.clone();
+        bad.min_speech_ms = 60_001;
+        assert!(VadConfig::try_from(bad).is_err());
+        let mut bad = dto.clone();
+        bad.min_silence_ms = 60_001;
+        assert!(VadConfig::try_from(bad).is_err());
+        let mut bad = dto;
+        bad.pad_ms = 10_001;
+        assert!(VadConfig::try_from(bad).is_err());
+    }
+
+    #[test]
+    fn anchor_requests_keep_legacy_alias_and_optional_defaults() {
+        let legacy: AnalyzeSubtitleAnchorsRequest =
+            serde_json::from_value(serde_json::json!({"video_path": "/v/a.mp4"})).unwrap();
+        assert_eq!(legacy.path, "/v/a.mp4");
+        assert!(legacy.mode.is_none());
+        assert!(legacy.use_vad.is_none());
+        assert!(legacy.vad_enabled());
+        assert!(legacy.vad.is_none());
+        assert!(legacy.initial_samples.is_none());
+        assert!(legacy.max_samples.is_none());
+        assert!(legacy.trim_edge_ratio.is_none());
+        assert!(legacy.ffmpeg_path.is_none());
+        assert!(legacy.ffprobe_path.is_none());
+
+        let explicit: AnalyzeSubtitleAnchorsRequest = serde_json::from_value(serde_json::json!({
+            "path": "/v/b.mp4",
+            "mode": "bilingual",
+            "use_vad": false,
+            "vad": {
+                "enabled": true,
+                "threshold": 0.6,
+                "hysteresis": 0.1,
+                "min_speech_ms": 200,
+                "min_silence_ms": 120,
+                "pad_ms": 25
+            },
+            "initial_samples": 12,
+            "max_samples": 30,
+            "trim_edge_ratio": 0.05,
+            "ffmpeg_path": "/opt/ffmpeg",
+            "ffprobe_path": "/opt/ffprobe"
+        }))
+        .unwrap();
+        assert_eq!(explicit.path, "/v/b.mp4");
+        assert_eq!(explicit.mode, Some(OcrMode::Bilingual));
+        // 顶层 use_vad 显式 false 优先于嵌套 vad.enabled 显式 true。
+        assert!(!explicit.vad_enabled());
+        assert_eq!(explicit.vad.as_ref().unwrap().enabled, Some(true));
+        assert_eq!(explicit.vad.as_ref().unwrap().threshold, 0.6);
+        assert_eq!(explicit.initial_samples, Some(12));
+        assert_eq!(explicit.max_samples, Some(30));
+        assert_eq!(explicit.trim_edge_ratio, Some(0.05));
+        assert_eq!(explicit.ffmpeg_path.as_deref(), Some("/opt/ffmpeg"));
+        assert_eq!(explicit.ffprobe_path.as_deref(), Some("/opt/ffprobe"));
+
+        let probe_legacy: ProbeFrameAnchorsRequest = serde_json::from_value(serde_json::json!({
+            "video_path": "/v/a.mp4",
+            "time_ms": 1500
+        }))
+        .unwrap();
+        assert_eq!(probe_legacy.path, "/v/a.mp4");
+        assert_eq!(probe_legacy.time_ms, 1500);
+        assert!(probe_legacy.anchors.is_empty());
+        assert!(probe_legacy.ffmpeg_path.is_none());
+        assert!(probe_legacy.ffprobe_path.is_none());
+
+        let probe: ProbeFrameAnchorsRequest = serde_json::from_value(serde_json::json!({
+            "path": "/v/b.mp4",
+            "time_ms": 42,
+            "anchors": [{
+                "id": 1,
+                "cx": 0.5,
+                "cy": 0.88,
+                "height": 0.06,
+                "language": "zh",
+                "dedup_expand_x": 0.1,
+                "dedup_expand_y": 0.0,
+                "vlm_safe_roi": {"x": 0.05, "y": 0.84, "w": 0.9, "h": 0.08}
+            }],
+            "ffmpeg_path": "ffmpeg",
+            "ffprobe_path": "ffprobe"
+        }))
+        .unwrap();
+        assert_eq!(probe.anchors.len(), 1);
+        assert_eq!(probe.anchors[0].id, 1);
+        assert_eq!(probe.anchors[0].language.as_deref(), Some("zh"));
+        assert_eq!(
+            probe.anchors[0].vlm_safe_roi,
+            Some(RoiDto {
+                x: 0.05,
+                y: 0.84,
+                w: 0.9,
+                h: 0.08
+            })
+        );
+        SubtitleAnchorLine::try_from(probe.anchors[0].clone()).unwrap();
+        assert_eq!(probe.ffmpeg_path.as_deref(), Some("ffmpeg"));
+        assert_eq!(probe.ffprobe_path.as_deref(), Some("ffprobe"));
+    }
+
+    #[test]
+    fn anchor_mapping_results_roundtrip_through_serde() {
+        let analyze = AnalyzeSubtitleAnchorsResult {
+            lines: vec![SubtitleAnchorLineDto::default()],
+            regions: vec![SubtitleRegionDto {
+                id: "anchor-1".into(),
+                slot: 1,
+                roi: RoiDto {
+                    x: 0.0,
+                    y: 0.84,
+                    w: 1.0,
+                    h: 0.12,
+                },
+                language: "auto".into(),
+                detected_language: None,
+                alignment: SubtitleAlignment::An2,
+                wrap: SubtitleWrap::default(),
+                origin: Some("auto".into()),
+            }],
+            sampled_frames: 12,
+            used_vad_guidance: true,
+            used_high_recall_fallback: false,
+            low_confidence: true,
+            elapsed_ms: 345,
+            fallback_hint: Some("回退提示".into()),
+            truncated_line_count: 7,
+        };
+        let back: AnalyzeSubtitleAnchorsResult =
+            serde_json::from_str(&serde_json::to_string(&analyze).unwrap()).unwrap();
+        assert_eq!(back, analyze);
+
+        let probe = ProbeFrameAnchorsResult {
+            time_ms: 1500,
+            items: vec![FrameAnchorProbeItemDto {
+                anchor_id: 2,
+                matched: true,
+                dedup_roi: Some(RoiDto {
+                    x: 0.1,
+                    y: 0.8,
+                    w: 0.8,
+                    h: 0.1,
+                }),
+                ocr_roi: Some(RoiDto {
+                    x: 0.05,
+                    y: 0.78,
+                    w: 0.9,
+                    h: 0.14,
+                }),
+                matched_boxes: vec![AutoRoiBoxDto {
+                    x: 0.1,
+                    y: 0.8,
+                    w: 0.8,
+                    h: 0.1,
+                    confidence: 0.92,
+                    band_index: None,
+                }],
+            }],
+            elapsed_ms: 17,
+        };
+        let back: ProbeFrameAnchorsResult =
+            serde_json::from_str(&serde_json::to_string(&probe).unwrap()).unwrap();
+        assert_eq!(back, probe);
     }
 }

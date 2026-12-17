@@ -94,6 +94,8 @@ pub fn run() {
             commands::clear_completed_cache,
             commands::auto_detect_roi,
             commands::detect_frame_rois,
+            commands::analyze_subtitle_anchors,
+            commands::probe_frame_anchors,
             commands::preview_ocr_frame,
             proof::load_subtitle_file,
             proof::save_subtitle_file,

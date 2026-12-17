@@ -9,7 +9,8 @@ use base64::Engine;
 use ocr_core::ffmpeg::{self, FfmpegTools};
 use ocr_core::pipeline;
 use ocr_core::stitch::StitchConfig;
-use ocr_core::types::OcrMode;
+use ocr_core::types::{OcrMode, Roi, SubtitleAlignment, SubtitleAnchorLine};
+use ocr_core::vad::VadConfig;
 use ocr_core::vlm::{RetryConfig, VlmClient};
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
@@ -972,7 +973,7 @@ fn apply_preview_wrap(
 }
 
 /// 自动框选结果 DTO 组装（供命令与单测复用）。
-use ocr_core::auto_roi::AutoRoiResult;
+use ocr_core::auto_roi::{AnchorAnalysisResult, AnchorProbeResult, AutoRoiResult};
 
 fn map_detected_language_to_region_language(detected: Option<&str>) -> String {
     match detected {
@@ -1064,6 +1065,229 @@ pub(crate) fn map_auto_roi_result(result: AutoRoiResult, elapsed_ms: u64) -> Aut
         elapsed_ms,
         fallback_hint,
     }
+}
+
+const ANCHOR_LOW_CONFIDENCE_HINT: &str =
+    "未检测到足够稳定的字幕行锚点，请确认视频含有清晰字幕，或改用手动框选字幕区域";
+
+/// 一键分析抽样帧数硬上限，防止 IPC 传入超大预算拖垮分析。
+pub(crate) const MAX_ANCHOR_ANALYSIS_SAMPLES: usize = 240;
+
+fn anchor_alignment_for_cy(cy: f64) -> SubtitleAlignment {
+    if cy < 0.35 {
+        SubtitleAlignment::An8
+    } else if cy > 0.60 {
+        SubtitleAlignment::An2
+    } else {
+        SubtitleAlignment::An5
+    }
+}
+
+/// 合并缺省值并校验一键分析参数：完全缺省仍为 `24 / 36`，
+/// 校验 `1 <= initial_samples <= max_samples <= MAX_ANCHOR_ANALYSIS_SAMPLES`，
+/// 且拒绝非有限 `trim_edge_ratio`，合法有限值钳制到 `[0.0, 0.45]`。
+pub(crate) fn build_anchor_analysis_options(
+    mode: OcrMode,
+    req: &AnalyzeSubtitleAnchorsRequest,
+) -> IpcResult<ocr_core::auto_roi::AutoRoiOptions> {
+    let mut opts = ocr_core::auto_roi::AutoRoiOptions {
+        mode,
+        ..Default::default()
+    };
+    let initial_samples = req.initial_samples.unwrap_or(opts.initial_samples);
+    let max_samples = req.max_samples.unwrap_or(opts.max_samples);
+    if initial_samples == 0 {
+        return Err(IpcError::new("config", "initial_samples 必须至少为 1"));
+    }
+    if initial_samples > max_samples {
+        return Err(IpcError::new(
+            "config",
+            format!("initial_samples（{initial_samples}）不能超过 max_samples（{max_samples}）"),
+        ));
+    }
+    if max_samples > MAX_ANCHOR_ANALYSIS_SAMPLES {
+        return Err(IpcError::new(
+            "config",
+            format!("max_samples 不能超过 {MAX_ANCHOR_ANALYSIS_SAMPLES}，当前为 {max_samples}"),
+        ));
+    }
+    opts.initial_samples = initial_samples;
+    opts.max_samples = max_samples;
+    if let Some(trim_edge_ratio) = req.trim_edge_ratio {
+        if !trim_edge_ratio.is_finite() {
+            return Err(IpcError::new("config", "trim_edge_ratio 非法"));
+        }
+        opts.trim_edge_ratio = trim_edge_ratio.clamp(0.0, 0.45) as f32;
+    }
+    Ok(opts)
+}
+
+/// 执行一键分析的 VAD 引导策略（可注入 VAD 执行闭包便于单测）：
+/// 关闭时绝不调用闭包；成功（含无音轨返回空片段）透传为 `Some`；
+/// 非取消错误降级为 `None`，`Cancelled` 原样透传。
+pub(crate) fn resolve_anchor_analysis_speech<F>(
+    use_vad: bool,
+    vad_cfg: &VadConfig,
+    mut run_vad: F,
+) -> IpcResult<Option<Vec<ocr_core::vad::SpeechSegment>>>
+where
+    F: FnMut(&VadConfig) -> ocr_core::error::Result<Vec<ocr_core::vad::SpeechSegment>>,
+{
+    if !use_vad {
+        return Ok(None);
+    }
+    match run_vad(vad_cfg) {
+        Ok(segments) => Ok(Some(segments)),
+        Err(ocr_core::error::OcrError::Cancelled) => {
+            Err(IpcError::from(ocr_core::error::OcrError::Cancelled))
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "VAD 人声检测失败，降级为非 VAD 引导字幕行分析"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// 将锚点行原始语种标签映射到前端 `RegionLanguage` 白名单与 `detectedLanguage`。
+/// 无法具体归类时返回 `("auto", None)`，不把未知标签猜成具体语种。
+fn map_anchor_region_language(detected: Option<&str>) -> (&str, Option<&str>) {
+    match detected {
+        Some(lang) if matches!(lang, "zh" | "zh-tw" | "en" | "ja" | "ko") => (lang, Some(lang)),
+        _ => ("auto", None),
+    }
+}
+
+/// 逐条转换并校验探测锚点：数量上限 `MAX_SUBTITLE_REGIONS`，
+/// 逐条校验通过后再检查整组 ID 唯一，避免重复 ID 穿过探测入口。
+pub(crate) fn convert_probe_anchor_lines(
+    raw_anchors: Vec<SubtitleAnchorLineDto>,
+) -> IpcResult<Vec<SubtitleAnchorLine>> {
+    if raw_anchors.len() > ocr_core::types::MAX_SUBTITLE_REGIONS {
+        return Err(IpcError::new(
+            "config",
+            format!(
+                "锚点数量不能超过 {} 个",
+                ocr_core::types::MAX_SUBTITLE_REGIONS
+            ),
+        ));
+    }
+    let mut anchors = Vec::with_capacity(raw_anchors.len());
+    for anchor in raw_anchors {
+        anchors.push(SubtitleAnchorLine::try_from(anchor).map_err(IpcError::from)?);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(anchors.len());
+    for anchor in &anchors {
+        if !seen.insert(anchor.id) {
+            return Err(IpcError::new(
+                "config",
+                format!("锚点 ID 重复：{}", anchor.id),
+            ));
+        }
+    }
+    Ok(anchors)
+}
+
+/// 工字锚点分析结果 DTO 组装（供命令与单测复用）：
+/// 在 IPC 结果边界统一截断为最多 `MAX_SUBTITLE_REGIONS` 条，并由同一批选中锚点
+/// 生成 `lines` 与兼容 `regions`，保证两数组同序一一对应、槽位连续唯一。
+pub(crate) fn map_anchor_analysis_result(
+    result: AnchorAnalysisResult,
+    elapsed_ms: u64,
+) -> AnalyzeSubtitleAnchorsResult {
+    let truncated_line_count = result
+        .lines
+        .len()
+        .saturating_sub(ocr_core::types::MAX_SUBTITLE_REGIONS);
+    let selected: Vec<SubtitleAnchorLine> = result
+        .lines
+        .into_iter()
+        .take(ocr_core::types::MAX_SUBTITLE_REGIONS)
+        .collect();
+    let regions: Vec<SubtitleRegionDto> = selected
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let roi = line.vlm_safe_roi.unwrap_or_else(|| {
+                line.to_horizontal_band_roi(0.15)
+                    .unwrap_or_else(|_| Roi::new(0.0, 0.0, 1.0, 1.0))
+            });
+            let (language, detected_language) =
+                map_anchor_region_language(line.language.as_deref());
+            SubtitleRegionDto {
+                id: format!("anchor-{}", line.id),
+                slot: (index + 1).min(ocr_core::types::MAX_SUBTITLE_REGIONS) as u8,
+                roi: RoiDto::from(roi),
+                language: language.to_string(),
+                detected_language: detected_language.map(str::to_string),
+                alignment: anchor_alignment_for_cy(line.cy),
+                wrap: ocr_core::types::SubtitleWrap::default(),
+                origin: Some("auto".into()),
+            }
+        })
+        .collect();
+    let lines: Vec<SubtitleAnchorLineDto> = selected
+        .iter()
+        .cloned()
+        .map(SubtitleAnchorLineDto::from)
+        .collect();
+    let fallback_hint = result
+        .low_confidence
+        .then(|| ANCHOR_LOW_CONFIDENCE_HINT.to_string());
+    AnalyzeSubtitleAnchorsResult {
+        lines,
+        regions,
+        truncated_line_count,
+        sampled_frames: result.sampled_frames,
+        used_vad_guidance: result.used_vad_guidance,
+        used_high_recall_fallback: result.used_high_recall_fallback,
+        low_confidence: result.low_confidence,
+        elapsed_ms,
+        fallback_hint,
+    }
+}
+
+/// 当前帧多锚点探测结果 DTO 组装：严格按传入锚点原顺序一一对应，
+/// 未命中/缺失探测结果返回 `matched = false` 与空框列表。
+pub(crate) fn map_frame_anchor_probes(
+    anchors: &[SubtitleAnchorLine],
+    probes: &[Option<AnchorProbeResult>],
+) -> Vec<FrameAnchorProbeItemDto> {
+    anchors
+        .iter()
+        .enumerate()
+        .map(
+            |(index, anchor)| match probes.get(index).and_then(|probe| probe.as_ref()) {
+                Some(probe) => FrameAnchorProbeItemDto {
+                    anchor_id: anchor.id,
+                    matched: true,
+                    dedup_roi: Some(RoiDto::from(probe.dedup_roi)),
+                    ocr_roi: Some(RoiDto::from(probe.ocr_roi)),
+                    matched_boxes: probe
+                        .matched_boxes
+                        .iter()
+                        .map(|b| AutoRoiBoxDto {
+                            x: b.x,
+                            y: b.y,
+                            w: b.w,
+                            h: b.h,
+                            confidence: b.confidence,
+                            band_index: None,
+                        })
+                        .collect(),
+                },
+                None => FrameAnchorProbeItemDto {
+                    anchor_id: anchor.id,
+                    matched: false,
+                    dedup_roi: None,
+                    ocr_roi: None,
+                    matched_boxes: Vec::new(),
+                },
+            },
+        )
+        .collect()
 }
 
 /// 自动框选：两阶段抽样整帧文本检测并聚类出字幕带/预填多框。
@@ -1235,6 +1459,131 @@ pub async fn detect_frame_rois(
     })
     .await
     .map_err(|e| IpcError::new("io", format!("单帧框选任务异常：{e}")))?
+}
+
+/// VAD 引导一键分析字幕行锚点：优先在 VAD 人声区间抽样，
+/// 无音轨或 VAD 异常时自动降级为全片抽样，绝不因音轨问题阻断分析。
+#[tauri::command]
+pub async fn analyze_subtitle_anchors(
+    state: State<'_, Arc<AppState>>,
+    req: AnalyzeSubtitleAnchorsRequest,
+) -> IpcResult<AnalyzeSubtitleAnchorsResult> {
+    let started = std::time::Instant::now();
+    let path = PathBuf::from(req.path.trim());
+    if req.path.trim().is_empty() || !path.is_file() {
+        return Err(IpcError::new(
+            "config",
+            format!("视频不存在或不是文件：{}", path.display()),
+        ));
+    }
+    let settings = state.settings_snapshot();
+    let effective_mode = req.mode.unwrap_or(settings.run.mode);
+    let ffmpeg_path = req
+        .ffmpeg_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| settings.ffmpeg_pathbuf());
+    let ffprobe_path = req
+        .ffprobe_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| settings.ffprobe_pathbuf());
+    let opts = build_anchor_analysis_options(effective_mode, &req)?;
+    let use_vad = req.vad_enabled();
+    let vad_cfg = match req.vad {
+        Some(vad) => VadConfig::try_from(vad).map_err(IpcError::from)?,
+        None => VadConfig::default(),
+    };
+
+    tauri::async_runtime::spawn_blocking(move || -> IpcResult<AnalyzeSubtitleAnchorsResult> {
+        let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+        let meta = ffmpeg::probe_video(&tools, &path).map_err(IpcError::from)?;
+        let speech = resolve_anchor_analysis_speech(use_vad, &vad_cfg, |cfg| {
+            ocr_core::vad::detect_speech_in_video(&tools, &path, meta.duration_ms, cfg)
+        })?;
+        let result = ocr_core::auto_roi::analyze_subtitle_anchor_lines_with_global_detector(
+            &tools,
+            &path,
+            &meta,
+            &opts,
+            effective_mode,
+            speech.as_deref(),
+        )
+        .map_err(IpcError::from)?;
+        Ok(map_anchor_analysis_result(
+            result,
+            started.elapsed().as_millis() as u64,
+        ))
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("字幕锚点分析任务异常：{e}")))?
+}
+
+/// 当前帧多锚点实时探测：单帧抽取 + 高召回文本检测，按锚点顺序返回双轨框。
+#[tauri::command]
+pub async fn probe_frame_anchors(
+    state: State<'_, Arc<AppState>>,
+    req: ProbeFrameAnchorsRequest,
+) -> IpcResult<ProbeFrameAnchorsResult> {
+    let started = std::time::Instant::now();
+    let ProbeFrameAnchorsRequest {
+        path: raw_path,
+        time_ms,
+        anchors: raw_anchors,
+        ffmpeg_path: raw_ffmpeg_path,
+        ffprobe_path: raw_ffprobe_path,
+    } = req;
+    let anchors = convert_probe_anchor_lines(raw_anchors)?;
+    if anchors.is_empty() {
+        return Ok(ProbeFrameAnchorsResult {
+            time_ms,
+            items: Vec::new(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+    let path = PathBuf::from(raw_path.trim());
+    if raw_path.trim().is_empty() || !path.is_file() {
+        return Err(IpcError::new(
+            "config",
+            format!("视频不存在或不是文件：{}", path.display()),
+        ));
+    }
+    let settings = state.settings_snapshot();
+    let ffmpeg_path = raw_ffmpeg_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| settings.ffmpeg_pathbuf());
+    let ffprobe_path = raw_ffprobe_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| settings.ffprobe_pathbuf());
+
+    tauri::async_runtime::spawn_blocking(move || -> IpcResult<ProbeFrameAnchorsResult> {
+        let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+        let meta = ffmpeg::probe_video(&tools, &path).map_err(IpcError::from)?;
+        let rgb = ffmpeg::extract_frame_rgb24(&tools, &path, time_ms, meta.width, meta.height)
+            .map_err(IpcError::from)?;
+        let detector = ocr_core::text_detector::TractTextDetector::global();
+        let boxes = detector
+            .detect_high_res(&rgb, meta.width, meta.height)
+            .map_err(IpcError::from)?;
+        let probes = ocr_core::auto_roi::probe_anchor_lines_in_frame(&anchors, &boxes);
+        Ok(ProbeFrameAnchorsResult {
+            time_ms,
+            items: map_frame_anchor_probes(&anchors, &probes),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("当前帧锚点探测任务异常：{e}")))?
 }
 
 type PreviewOcrTarget = (
@@ -2002,5 +2351,510 @@ mod tests {
         assert!(task_dir.join("keep.txt").is_file());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn anchor_analysis_mapping_builds_independent_lines_regions_and_hint() {
+        use ocr_core::types::Roi;
+
+        let bottom = SubtitleAnchorLine {
+            id: 1,
+            cx: 0.5,
+            cy: 0.86,
+            height: 0.06,
+            language: Some("zh".into()),
+            dedup_expand_x: 0.1,
+            dedup_expand_y: 0.0,
+            vlm_safe_roi: Some(Roi::new(0.05, 0.82, 0.9, 0.1)),
+        };
+        let top = SubtitleAnchorLine {
+            id: 2,
+            cx: 0.5,
+            cy: 0.20,
+            height: 0.05,
+            language: Some("en".into()),
+            dedup_expand_x: 0.1,
+            dedup_expand_y: 0.0,
+            vlm_safe_roi: None,
+        };
+        let expected_top_band = top.to_horizontal_band_roi(0.15).unwrap();
+
+        let result = map_anchor_analysis_result(
+            AnchorAnalysisResult {
+                lines: vec![bottom.clone(), top],
+                sampled_frames: 9,
+                used_vad_guidance: true,
+                used_high_recall_fallback: true,
+                low_confidence: false,
+            },
+            123,
+        );
+        assert_eq!(result.lines.len(), 2);
+        assert_eq!(result.regions.len(), 2);
+        assert_eq!(result.lines[0].id, 1);
+        assert_eq!(result.lines[1].id, 2);
+        assert_eq!(result.lines[1].language.as_deref(), Some("en"));
+        assert_eq!(result.sampled_frames, 9);
+        assert!(result.used_vad_guidance);
+        assert!(result.used_high_recall_fallback);
+        assert!(!result.low_confidence);
+        assert_eq!(result.truncated_line_count, 0);
+        assert_eq!(result.elapsed_ms, 123);
+        assert!(result.fallback_hint.is_none());
+
+        // 第 1 行优先使用 vlm_safe_roi，底部字幕对齐 an2，语言字段同步。
+        assert_eq!(result.regions[0].id, "anchor-1");
+        assert_eq!(result.regions[0].slot, 1);
+        assert_eq!(
+            result.regions[0].roi,
+            RoiDto::from(Roi::new(0.05, 0.82, 0.9, 0.1))
+        );
+        assert_eq!(result.regions[0].language, "zh");
+        assert_eq!(result.regions[0].detected_language.as_deref(), Some("zh"));
+        assert_eq!(result.regions[0].alignment, SubtitleAlignment::An2);
+        assert_eq!(result.regions[0].origin.as_deref(), Some("auto"));
+
+        // 第 2 行无安全宽带时回退全宽水平条带，顶部字幕对齐 an8。
+        assert_eq!(result.regions[1].id, "anchor-2");
+        assert_eq!(result.regions[1].slot, 2);
+        assert_eq!(result.regions[1].roi, RoiDto::from(expected_top_band));
+        assert_eq!(result.regions[1].language, "en");
+        assert_eq!(result.regions[1].detected_language.as_deref(), Some("en"));
+        assert_eq!(result.regions[1].alignment, SubtitleAlignment::An8);
+
+        // 低置信结果提供清晰中文回退提示。
+        let low = map_anchor_analysis_result(
+            AnchorAnalysisResult {
+                lines: vec![bottom],
+                sampled_frames: 1,
+                used_vad_guidance: false,
+                used_high_recall_fallback: false,
+                low_confidence: true,
+            },
+            8,
+        );
+        assert!(low.low_confidence);
+        let hint = low.fallback_hint.as_deref().expect("低置信应返回提示");
+        assert!(hint.contains("字幕"), "{hint}");
+        assert!(hint.contains("手动"), "{hint}");
+        assert!(!low.used_vad_guidance);
+    }
+
+    #[test]
+    fn frame_anchor_probe_mapping_keeps_anchor_order_and_hit_state() {
+        use ocr_core::auto_roi::TextBox;
+        use ocr_core::types::Roi;
+
+        let a1 = SubtitleAnchorLine {
+            id: 3,
+            ..Default::default()
+        };
+        let a2 = SubtitleAnchorLine {
+            id: 7,
+            ..Default::default()
+        };
+        let a3 = SubtitleAnchorLine {
+            id: 9,
+            ..Default::default()
+        };
+        let probes = vec![
+            Some(AnchorProbeResult {
+                dedup_roi: Roi::new(0.1, 0.8, 0.8, 0.1),
+                ocr_roi: Roi::new(0.05, 0.78, 0.9, 0.14),
+                matched_boxes: vec![
+                    TextBox::new(0.1, 0.8, 0.4, 0.1, 0.9),
+                    TextBox::new(0.52, 0.81, 0.38, 0.1, 0.8),
+                ],
+            }),
+            None,
+            Some(AnchorProbeResult {
+                dedup_roi: Roi::new(0.2, 0.1, 0.6, 0.06),
+                ocr_roi: Roi::new(0.15, 0.08, 0.7, 0.1),
+                matched_boxes: vec![TextBox::new(0.2, 0.1, 0.6, 0.06, 0.95)],
+            }),
+        ];
+
+        let items = map_frame_anchor_probes(&[a1, a2, a3], &probes);
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            items.iter().map(|item| item.anchor_id).collect::<Vec<_>>(),
+            vec![3, 7, 9]
+        );
+        assert!(items[0].matched);
+        assert_eq!(
+            items[0].dedup_roi,
+            Some(RoiDto::from(Roi::new(0.1, 0.8, 0.8, 0.1)))
+        );
+        assert_eq!(
+            items[0].ocr_roi,
+            Some(RoiDto::from(Roi::new(0.05, 0.78, 0.9, 0.14)))
+        );
+        assert_eq!(items[0].matched_boxes.len(), 2);
+        assert_eq!(items[0].matched_boxes[1].x, 0.52);
+        assert_eq!(items[0].matched_boxes[1].confidence, 0.8);
+        assert!(items[0].matched_boxes[1].band_index.is_none());
+
+        assert!(!items[1].matched);
+        assert!(items[1].dedup_roi.is_none());
+        assert!(items[1].ocr_roi.is_none());
+        assert!(items[1].matched_boxes.is_empty());
+
+        assert!(items[2].matched);
+        assert_eq!(items[2].matched_boxes.len(), 1);
+
+        // 探测结果数量少于锚点时，后续锚点仍按原顺序返回未命中。
+        let short = map_frame_anchor_probes(
+            &[
+                SubtitleAnchorLine {
+                    id: 11,
+                    ..Default::default()
+                },
+                SubtitleAnchorLine {
+                    id: 12,
+                    ..Default::default()
+                },
+            ],
+            &[],
+        );
+        assert_eq!(short.len(), 2);
+        assert_eq!(short[0].anchor_id, 11);
+        assert_eq!(short[1].anchor_id, 12);
+        assert!(short
+            .iter()
+            .all(|item| !item.matched && item.matched_boxes.is_empty()));
+    }
+
+    fn anchor_req_with_samples(
+        initial_samples: Option<usize>,
+        max_samples: Option<usize>,
+        trim_edge_ratio: Option<f64>,
+    ) -> AnalyzeSubtitleAnchorsRequest {
+        AnalyzeSubtitleAnchorsRequest {
+            path: "/tmp/unused.mp4".into(),
+            mode: None,
+            use_vad: None,
+            vad: None,
+            initial_samples,
+            max_samples,
+            trim_edge_ratio,
+            ffmpeg_path: None,
+            ffprobe_path: None,
+        }
+    }
+
+    #[test]
+    fn anchor_analysis_sample_budget_merges_defaults_and_rejects_invalid() {
+        // 完全缺省保持 core 默认 24 / 36。
+        let defaults = build_anchor_analysis_options(
+            OcrMode::Auto,
+            &anchor_req_with_samples(None, None, None),
+        )
+        .unwrap();
+        assert_eq!(defaults.initial_samples, 24);
+        assert_eq!(defaults.max_samples, 36);
+        assert_eq!(
+            defaults.trim_edge_ratio,
+            ocr_core::auto_roi::AutoRoiOptions::default().trim_edge_ratio
+        );
+
+        // ① initial_samples=0 或 initial_samples > max_samples：纯校验即返回 config，
+        // 不进入媒体任务（工具探测/VAD 均未启动）。
+        let err = build_anchor_analysis_options(
+            OcrMode::Auto,
+            &anchor_req_with_samples(Some(0), Some(36), None),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "config");
+        let err = build_anchor_analysis_options(
+            OcrMode::Auto,
+            &anchor_req_with_samples(Some(12), Some(8), None),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "config");
+        // 只提高首轮或只压低总上限时不得静默提高 max_samples。
+        let err = build_anchor_analysis_options(
+            OcrMode::Auto,
+            &anchor_req_with_samples(Some(37), None, None),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "config");
+        let err = build_anchor_analysis_options(
+            OcrMode::Auto,
+            &anchor_req_with_samples(None, Some(12), None),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "config");
+
+        // ② 硬上限 B：1 / B 通过，B+1 拒绝。
+        let cap = MAX_ANCHOR_ANALYSIS_SAMPLES;
+        let cap_ok = build_anchor_analysis_options(
+            OcrMode::Auto,
+            &anchor_req_with_samples(Some(1), Some(cap), None),
+        )
+        .unwrap();
+        assert_eq!(cap_ok.initial_samples, 1);
+        assert_eq!(cap_ok.max_samples, cap);
+        let err = build_anchor_analysis_options(
+            OcrMode::Auto,
+            &anchor_req_with_samples(Some(1), Some(cap + 1), None),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "config");
+
+        // ③ trim_edge_ratio 非有限值拒绝，有限值钳制到 [0.0, 0.45]。
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = build_anchor_analysis_options(
+                OcrMode::Auto,
+                &anchor_req_with_samples(None, None, Some(bad)),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "config");
+        }
+        let low = build_anchor_analysis_options(
+            OcrMode::Auto,
+            &anchor_req_with_samples(None, None, Some(-0.3)),
+        )
+        .unwrap();
+        assert_eq!(low.trim_edge_ratio, 0.0);
+        let high = build_anchor_analysis_options(
+            OcrMode::Auto,
+            &anchor_req_with_samples(None, None, Some(0.9)),
+        )
+        .unwrap();
+        assert_eq!(high.trim_edge_ratio, 0.45);
+        let mid = build_anchor_analysis_options(
+            OcrMode::Auto,
+            &anchor_req_with_samples(None, None, Some(0.075)),
+        )
+        .unwrap();
+        assert_eq!(mid.trim_edge_ratio, 0.075_f32);
+    }
+
+    #[test]
+    fn anchor_analysis_mapping_truncates_to_region_limit() {
+        let limit = ocr_core::types::MAX_SUBTITLE_REGIONS;
+        let make_lines = |count: usize| -> Vec<SubtitleAnchorLine> {
+            (1..=count)
+                .map(|id| SubtitleAnchorLine {
+                    id: id as u32,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let anchor_result = |lines: Vec<SubtitleAnchorLine>| AnchorAnalysisResult {
+            lines,
+            sampled_frames: 4,
+            used_vad_guidance: false,
+            used_high_recall_fallback: true,
+            low_confidence: false,
+        };
+
+        // ① 6 条有效行：两数组完整保留 6 项，槽位 1..=6，无截断。
+        let six = map_anchor_analysis_result(anchor_result(make_lines(limit)), 10);
+        assert_eq!(six.lines.len(), limit);
+        assert_eq!(six.regions.len(), limit);
+        assert_eq!(six.truncated_line_count, 0);
+        assert_eq!(
+            six.regions.iter().map(|r| r.slot).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+        for (index, (line, region)) in six.lines.iter().zip(six.regions.iter()).enumerate() {
+            assert_eq!(line.id, (index + 1) as u32);
+            assert_eq!(region.id, format!("anchor-{}", line.id));
+            assert_eq!(region.slot, (index + 1) as u8);
+        }
+
+        // ② 7 条有效行（ID 1..=7）：统一截断为 6 条，lines 与 regions 同序对齐，
+        // 槽位唯一连续，截断计数与 low_confidence 独立。
+        let seven = map_anchor_analysis_result(anchor_result(make_lines(limit + 1)), 11);
+        assert_eq!(seven.lines.len(), limit);
+        assert_eq!(seven.regions.len(), limit);
+        assert_eq!(seven.truncated_line_count, 1);
+        assert!(!seven.low_confidence);
+        let slots: Vec<u8> = seven.regions.iter().map(|r| r.slot).collect();
+        assert_eq!(slots, vec![1, 2, 3, 4, 5, 6]);
+        let unique_slots: std::collections::HashSet<u8> = slots.iter().copied().collect();
+        assert_eq!(unique_slots.len(), slots.len());
+        for (index, (line, region)) in seven.lines.iter().zip(seven.regions.iter()).enumerate() {
+            assert_eq!(line.id, (index + 1) as u32);
+            assert_eq!(region.id, format!("anchor-{}", line.id));
+            assert_eq!(region.slot, (index + 1) as u8);
+        }
+        // 返回的 lines 可通过 probe_frame_anchors 的入口数量/ID 校验。
+        let probe_lines = convert_probe_anchor_lines(seven.lines.clone()).unwrap();
+        assert_eq!(probe_lines.len(), limit);
+    }
+
+    #[test]
+    fn anchor_analysis_mapping_region_language_stays_in_frontend_whitelist() {
+        use ocr_core::types::Roi;
+
+        let line = |id: u32, language: Option<&str>| SubtitleAnchorLine {
+            id,
+            language: language.map(str::to_string),
+            vlm_safe_roi: Some(Roi::new(0.05, 0.82, 0.9, 0.1)),
+            ..Default::default()
+        };
+        let result = map_anchor_analysis_result(
+            AnchorAnalysisResult {
+                lines: vec![line(1, Some("foreign")), line(2, Some("zh-tw"))],
+                sampled_frames: 2,
+                used_vad_guidance: false,
+                used_high_recall_fallback: false,
+                low_confidence: false,
+            },
+            5,
+        );
+
+        // 原始分类标签保留在 lines[].language。
+        assert_eq!(result.lines[0].language.as_deref(), Some("foreign"));
+        assert_eq!(result.lines[1].language.as_deref(), Some("zh-tw"));
+
+        // ① 未知标签：region.language 回退 auto，detectedLanguage 序列化省略。
+        assert_eq!(result.regions[0].language, "auto");
+        assert!(result.regions[0].detected_language.is_none());
+        let foreign_json = serde_json::to_value(&result.regions[0]).unwrap();
+        assert_eq!(foreign_json["language"], "auto");
+        assert!(
+            foreign_json.get("detectedLanguage").is_none(),
+            "{foreign_json}"
+        );
+
+        // ② 白名单内的 zh-tw：language 与 detectedLanguage（camelCase）均保留。
+        assert_eq!(result.regions[1].language, "zh-tw");
+        assert_eq!(
+            result.regions[1].detected_language.as_deref(),
+            Some("zh-tw")
+        );
+        let zh_tw_json = serde_json::to_value(&result.regions[1]).unwrap();
+        assert_eq!(zh_tw_json["language"], "zh-tw");
+        assert_eq!(zh_tw_json["detectedLanguage"], "zh-tw");
+    }
+
+    #[test]
+    fn probe_frame_anchor_ids_reject_duplicates_before_media_and_preserve_order() {
+        // ① 两个缺省锚点都取 id=1：入口校验返回 config 并指出重复 ID，
+        // 校验发生在 spawn_blocking/媒体工具探测之前。
+        let dup_req: ProbeFrameAnchorsRequest = serde_json::from_value(serde_json::json!({
+            "path": "/tmp/does-not-exist.mp4",
+            "time_ms": 0,
+            "anchors": [{}, {}]
+        }))
+        .unwrap();
+        assert_eq!(
+            dup_req.anchors.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        let err = convert_probe_anchor_lines(dup_req.anchors).unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("重复"), "{}", err.message);
+        assert!(err.message.contains('1'), "{}", err.message);
+
+        // ② 非连续但唯一的合法 ID 不重排、不重编号，仍按原顺序返回。
+        let req: ProbeFrameAnchorsRequest = serde_json::from_value(serde_json::json!({
+            "path": "/tmp/does-not-exist.mp4",
+            "time_ms": 0,
+            "anchors": [{"id": 7}, {"id": 3}]
+        }))
+        .unwrap();
+        let anchors = convert_probe_anchor_lines(req.anchors).unwrap();
+        assert_eq!(anchors.iter().map(|a| a.id).collect::<Vec<_>>(), vec![7, 3]);
+        let items = map_frame_anchor_probes(&anchors, &[]);
+        assert_eq!(
+            items.iter().map(|i| i.anchor_id).collect::<Vec<_>>(),
+            vec![7, 3]
+        );
+
+        // 超过上限仍拒绝。
+        let limit = ocr_core::types::MAX_SUBTITLE_REGIONS;
+        let too_many: Vec<SubtitleAnchorLineDto> = (1..=(limit + 1))
+            .map(|id| SubtitleAnchorLineDto {
+                id: id as u32,
+                ..Default::default()
+            })
+            .collect();
+        let err = convert_probe_anchor_lines(too_many).unwrap_err();
+        assert_eq!(err.code, "config");
+    }
+
+    #[test]
+    fn anchor_analysis_vad_policy_priority_attempts_and_degradation() {
+        let parse = |value: serde_json::Value| -> AnalyzeSubtitleAnchorsRequest {
+            serde_json::from_value(value).unwrap()
+        };
+
+        // ① 均省略，或仅传 vad.threshold：均应尝试调用 VAD。
+        let omitted = parse(serde_json::json!({"path": "/tmp/a.mp4"}));
+        assert!(omitted.vad_enabled());
+        let threshold_only = parse(serde_json::json!({
+            "path": "/tmp/a.mp4",
+            "vad": {"threshold": 0.6}
+        }));
+        assert_eq!(threshold_only.vad.as_ref().unwrap().enabled, None);
+        assert!(threshold_only.vad_enabled());
+
+        // ② 顶层 use_vad:false 优先于嵌套 vad.enabled:true。
+        let top_off = parse(serde_json::json!({
+            "path": "/tmp/a.mp4",
+            "use_vad": false,
+            "vad": {"enabled": true}
+        }));
+        assert!(!top_off.vad_enabled());
+        // ③ 仅传 vad.enabled:false：不尝试 VAD。
+        let nested_off = parse(serde_json::json!({
+            "path": "/tmp/a.mp4",
+            "vad": {"enabled": false}
+        }));
+        assert!(!nested_off.vad_enabled());
+        // 顶层 true 优先于嵌套 false。
+        let top_on = parse(serde_json::json!({
+            "path": "/tmp/a.mp4",
+            "use_vad": true,
+            "vad": {"enabled": false}
+        }));
+        assert!(top_on.vad_enabled());
+
+        let cfg = VadConfig::default();
+        for (req, expected_calls) in [
+            (&omitted, 1usize),
+            (&threshold_only, 1usize),
+            (&top_off, 0usize),
+            (&nested_off, 0usize),
+            (&top_on, 1usize),
+        ] {
+            let calls = std::cell::Cell::new(0usize);
+            let speech = resolve_anchor_analysis_speech(req.vad_enabled(), &cfg, |_| {
+                calls.set(calls.get() + 1);
+                // 无音轨时 core 返回空片段，仍按成功透传。
+                Ok(Vec::new())
+            })
+            .unwrap();
+            assert_eq!(calls.get(), expected_calls);
+            if expected_calls == 1 {
+                assert_eq!(speech, Some(Vec::new()));
+            } else {
+                assert!(speech.is_none());
+            }
+        }
+
+        // 非取消运行时错误降级为 None，不阻断字幕行分析。
+        let calls = std::cell::Cell::new(0usize);
+        let degraded = resolve_anchor_analysis_speech(true, &cfg, |_| {
+            calls.set(calls.get() + 1);
+            Err(ocr_core::error::OcrError::Media("音轨解码失败".into()))
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(degraded.is_none());
+
+        // Cancelled 原样透传，不吞成降级。
+        let calls = std::cell::Cell::new(0usize);
+        let err = resolve_anchor_analysis_speech(true, &cfg, |_| {
+            calls.set(calls.get() + 1);
+            Err(ocr_core::error::OcrError::Cancelled)
+        })
+        .unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(err.code, "cancelled");
     }
 }
