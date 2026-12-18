@@ -1,10 +1,10 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-18 收工（**字幕引擎 v2 升级 Phase 2 收尾 + Phase 3 全量 + 防线 2/3 全部代码完成**，今日新增 11 个本地提交，累计领先 `origin/main` 15 个提交暂未 push；最新全仓自动化测试基线：Rust **529 passed / 0 failed** / 前端 **45 个测试文件 552 passed**，全仓合计 **1,081 passed / 0 failed**）
+> 更新时间：2026-12-18 15:25 收工（**字幕引擎 v2 升级 Phase 2 收尾 + Phase 3 全量 + 防线 2/3 全部代码完成**，今日新增 11 个代码提交，连同昨日未推 4 个提交与文档提交 `dc56e32`（`8a5c495..dc56e32` 共 16 个提交）**已全部推送同步至 `origin/main`**；GitHub 远端已重定向至 `https://github.com/jialin4567/ocr-subtitle-extractor.git`；最新全仓自动化测试基线：Rust **529 passed / 0 failed** / 前端 **45 个测试文件 552 passed**，全仓合计 **1,081 passed / 0 failed**）
 
 ## 2026-12-18 收工交接（Phase 2 收尾 + Phase 3 全量 + 防线 2/3 完成）
 
-### 一、今日已完成并本地提交（11 commits ahead of `origin/main`，累计领先 15 个提交，暂未 push）
+### 一、今日已完成并提交推送（`8a5c495..dc56e32` 共 16 个提交全部已同步远端，含今日 11 个代码提交）
 
 | 阶段 | Commit | 内容 |
 | :--- | :--- | :--- |
@@ -33,7 +33,7 @@
 
 ### 三、下一步待办
 1. **真机实片端到端验收**：中韩双语、纯中文、PGS 蓝光、VFR、无音轨、自然场景文字（如衣服印花/招牌干扰）实测。
-2. **确认后统一 `git push`**：当前本地领先 `origin/main` 15 个代码提交（+ 待提交的进度/日志文档）。
+2. **远端同步**：已完成（`8a5c495..dc56e32` 共 16 个提交全部推送至 `origin/main`；GitHub 远端重定向至 `https://github.com/jialin4567/ocr-subtitle-extractor.git`，本地 `origin` URL 按需更新）。
 - **工作日志**：详见 `docs/worklog/2026-12-18.md`。
 
 ---
@@ -44,7 +44,7 @@
 - `7ce7a11`：`fix(ocr): 强化 VLM 拼图视觉分隔、默认批大小调为 8 并新增单层防串行复核`
 - `8a5c495`：`docs: 更新 2026-12-17 工作日志与 VLM 防串行修复进度`（已推送至 `origin/main`）
 
-### 二、今日已完成并本地提交（6 commits ahead of `origin/main`，均已通过交叉审查，暂未 push）
+### 二、今日已完成并本地提交（6 commits ahead of `origin/main`，均已通过交叉审查；后续已随 2026-12-18 `8a5c495..dc56e32` 全部推送至 `origin/main`）
 1. **Phase 1（`a965b01`）**：`feat(vad): 集成 Silero VAD v6.3 ONNX 引擎与音视频对齐流式音频管道`
    - 内嵌官方 MIT `silero_vad_16k_op15.onnx`（v6.3，1,250,932 B，SHA256 已登记 `SHA256SUMS` 与 `README.md`）。
    - 新增 `crates/ocr-core/src/vad.rs`（`SileroVadModel::global()`、`VadConfig`、`SpeechSegment`、流式推理与后处理、语音段采样 `sample_timestamps_in_speech`、`detect_speech_in_video`）。
