@@ -1123,6 +1123,9 @@ pub struct DedupStream {
     anchor: Option<GrayFrame>,
     /// 当前锚点帧对应的检测文字框（归一化坐标）。
     anchor_boxes: Vec<TextBox>,
+    /// 显式区分锚点来源：`true` 为文本锚点（`anchor_boxes` 有效），
+    /// `false` 为像素路径建立的锚点（不能按紧贴文本框几何与整带比较）。
+    anchor_has_text: bool,
     /// 当前字幕段已持续的帧数（含段首帧）。
     current_segment_len: u32,
     blank_run: u32,
@@ -1142,6 +1145,7 @@ impl DedupStream {
             cfg,
             anchor: None,
             anchor_boxes: Vec::new(),
+            anchor_has_text: false,
             current_segment_len: 0,
             blank_run: 0,
             first_blank_ms: 0,
@@ -1198,6 +1202,7 @@ impl DedupStream {
         if self.closed || self.anchor.is_none() {
             self.anchor = Some(cur);
             self.anchor_boxes.clear();
+            self.anchor_has_text = false;
             self.closed = false;
             self.current_segment_len = 1;
             self.stats.kept_frames += 1;
@@ -1228,6 +1233,7 @@ impl DedupStream {
             self.settle_segment();
             self.anchor = Some(cur);
             self.anchor_boxes.clear();
+            self.anchor_has_text = false;
             self.current_segment_len = 1;
             self.stats.kept_frames += 1;
             ScoredVerdict {
@@ -1262,6 +1268,35 @@ impl DedupStream {
             return ScoredVerdict {
                 verdict: FrameVerdict::NewSegment,
                 score: 1.0,
+                timestamp_ms,
+            };
+        }
+
+        // 像素路径建立的锚点没有文本框，恢复时先按整帧像素相似度判断是否同段；
+        // 属于原段则仅补建文本锚点，不重切段、不丢失段起点与段内累计。
+        if !self.anchor_has_text {
+            let threshold = self.cfg.similarity_threshold();
+            let otsu = self.median_otsu();
+            let sim = {
+                let anchor = self.anchor.as_ref().expect("anchor 已确认存在");
+                similarity_with_otsu(anchor, &cur, &self.cfg, otsu)
+            };
+            self.record_similarity(sim);
+            if sim >= threshold {
+                self.current_segment_len += 1;
+                self.anchor_boxes = boxes.to_vec();
+                self.anchor_has_text = true;
+                return ScoredVerdict {
+                    verdict: FrameVerdict::Duplicate,
+                    score: sim,
+                    timestamp_ms,
+                };
+            }
+            self.settle_segment();
+            self.reset_anchor(cur, boxes);
+            return ScoredVerdict {
+                verdict: FrameVerdict::NewSegment,
+                score: sim,
                 timestamp_ms,
             };
         }
@@ -1383,6 +1418,7 @@ impl DedupStream {
             self.closed = true;
             self.anchor = None;
             self.anchor_boxes.clear();
+            self.anchor_has_text = false;
             self.settle_segment();
             FrameVerdict::SegmentEnd
         } else {
@@ -1398,6 +1434,7 @@ impl DedupStream {
     fn reset_anchor(&mut self, frame: GrayFrame, boxes: &[TextBox]) {
         self.anchor = Some(frame);
         self.anchor_boxes = boxes.to_vec();
+        self.anchor_has_text = true;
         self.closed = false;
         self.current_segment_len = 1;
         self.stats.kept_frames += 1;

@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
@@ -1287,9 +1288,31 @@ fn read_pcm_f32_from_reader<R: Read>(
     Ok(n)
 }
 
+/// 音频解码子进程的并发中止句柄：用于在阻塞读取 PCM 管道时立即 kill 子进程，
+/// 唤醒读取方并交由读取器回收。
+#[derive(Clone)]
+pub struct AudioPcmAbortHandle {
+    child: Arc<Mutex<Child>>,
+}
+
+impl AudioPcmAbortHandle {
+    /// 立即终止子进程；重复调用或进程已退出时静默忽略错误。
+    pub fn kill(&self) {
+        match self.child.lock() {
+            Ok(mut child) => {
+                let _ = child.kill();
+            }
+            Err(poisoned) => {
+                let mut child = poisoned.into_inner();
+                let _ = child.kill();
+            }
+        }
+    }
+}
+
 /// 流式音频 PCM 读取器：按定长小端 `f32` 读取，独立线程排空 stderr 防死锁。
 pub struct AudioPcmReader {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     stdout: Option<ChildStdout>,
     stderr_thread: Option<JoinHandle<Vec<u8>>>,
     /// 复用的原始字节读缓冲。
@@ -1326,12 +1349,19 @@ impl AudioPcmReader {
             .map(|stderr| std::thread::spawn(move || read_stderr_tail(stderr)));
 
         Ok(Self {
-            child,
+            child: Arc::new(Mutex::new(child)),
             stdout: Some(stdout),
             stderr_thread,
             raw_buf: Vec::new(),
             reaped: false,
         })
+    }
+
+    /// 获取可在另一线程并发中止子进程的句柄（用于阻塞读取消）。
+    pub fn abort_handle(&self) -> AudioPcmAbortHandle {
+        AudioPcmAbortHandle {
+            child: Arc::clone(&self.child),
+        }
     }
 
     /// 读取至多 `out.len()` 个 `f32` 样本；返回 `0` 表示流已结束。
@@ -1346,10 +1376,15 @@ impl AudioPcmReader {
     /// 正常结束：先关闭 stdout 并等待子进程退出，再回收 stderr 诊断。
     pub fn finish(mut self) -> Result<()> {
         drop(self.stdout.take());
-        let status = self
-            .child
-            .wait()
-            .map_err(|e| OcrError::Media(format!("等待 ffmpeg 音频进程退出失败：{e}")))?;
+        let status = {
+            let mut child = match self.child.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            child
+                .wait()
+                .map_err(|e| OcrError::Media(format!("等待 ffmpeg 音频进程退出失败：{e}")))?
+        };
         self.reaped = true;
         let stderr_tail = self
             .stderr_thread
@@ -1372,8 +1407,12 @@ impl Drop for AudioPcmReader {
     fn drop(&mut self) {
         drop(self.stdout.take());
         if !self.reaped {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let mut child = match self.child.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let _ = child.kill();
+            let _ = child.wait();
             self.reaped = true;
         }
         if let Some(handle) = self.stderr_thread.take() {

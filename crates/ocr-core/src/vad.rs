@@ -14,7 +14,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tract_onnx::prelude::*;
@@ -418,35 +420,107 @@ pub fn detect_speech_in_video(
     duration_ms: u64,
     cfg: &VadConfig,
 ) -> Result<Vec<SpeechSegment>> {
+    detect_speech_in_video_with_cancel(tools, video_path, duration_ms, cfg, || false)
+}
+
+/// 同 [`detect_speech_in_video`]，但在读取与推理循环中支持协作式取消。
+///
+/// 取消置位后会立即 kill 音频解码子进程以唤醒可能阻塞的 PCM 读取，随后回收
+/// 监视线程、FFmpeg 子进程与 stderr 线程并返回 [`OcrError::Cancelled`]。
+pub fn detect_speech_in_video_with_cancel<F>(
+    tools: &FfmpegTools,
+    video_path: &Path,
+    duration_ms: u64,
+    cfg: &VadConfig,
+    is_cancelled: F,
+) -> Result<Vec<SpeechSegment>>
+where
+    F: Fn() -> bool + Send + Sync,
+{
     cfg.validate()?;
+    if is_cancelled() {
+        return Err(OcrError::Cancelled);
+    }
     if duration_ms == 0 {
         return Ok(Vec::new());
     }
     if !tools.probe_has_audio(video_path)? {
         return Ok(Vec::new());
     }
+    if is_cancelled() {
+        return Err(OcrError::Cancelled);
+    }
 
     let video_start_secs = tools.probe_video_start_time_secs(video_path)?;
+    if is_cancelled() {
+        return Err(OcrError::Cancelled);
+    }
     let mut reader = AudioPcmReader::spawn(tools, video_path, SAMPLE_RATE, video_start_secs)?;
+    let abort_handle = reader.abort_handle();
     let mut session = SileroVadSession::new()?;
     let mut chunks = StreamingVadChunks::new(duration_ms);
     let mut buf = [0.0f32; CHUNK_SAMPLES];
     let mut total_samples: u64 = 0;
     let mut non_finite_count: u64 = 0;
-    loop {
-        let n = reader.read_chunk_f32(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        total_samples = total_samples.saturating_add(n as u64);
-        for sample in &mut buf[..n] {
-            if !sample.is_finite() {
-                *sample = 0.0;
-                non_finite_count += 1;
+    let stop_watch = AtomicBool::new(false);
+
+    let loop_result: Result<bool> = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            while !stop_watch.load(Ordering::Relaxed) {
+                if is_cancelled() {
+                    abort_handle.kill();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
+        });
+        let loop_result = (|| -> Result<bool> {
+            loop {
+                if is_cancelled() {
+                    return Ok(true);
+                }
+                let n = reader.read_chunk_f32(&mut buf)?;
+                if is_cancelled() {
+                    return Ok(true);
+                }
+                if n == 0 {
+                    break;
+                }
+                total_samples = total_samples.saturating_add(n as u64);
+                for sample in &mut buf[..n] {
+                    if !sample.is_finite() {
+                        *sample = 0.0;
+                        non_finite_count += 1;
+                    }
+                }
+                // 超出片长上限的样本在推理前截断，但仍继续排空管道以保证 ffmpeg 正常退出。
+                chunks.push_chunk(&mut session, &mut buf, n)?;
+                if is_cancelled() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        stop_watch.store(true, Ordering::Relaxed);
+        let _ = watcher.join();
+        loop_result
+    });
+
+    match loop_result {
+        Ok(false) => {}
+        Ok(true) => {
+            abort_handle.kill();
+            drop(reader);
+            return Err(OcrError::Cancelled);
         }
-        // 超出片长上限的样本在推理前截断，但仍继续排空管道以保证 ffmpeg 正常退出。
-        chunks.push_chunk(&mut session, &mut buf, n)?;
+        Err(err) => {
+            abort_handle.kill();
+            drop(reader);
+            if is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
+            return Err(err);
+        }
     }
     reader.finish()?;
     if non_finite_count > 0 {
