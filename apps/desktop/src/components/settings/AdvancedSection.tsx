@@ -1,4 +1,6 @@
-import type { DedupMode } from "../../ipc/types";
+import { useState } from "react";
+
+import type { DedupMode, EndTimeMode } from "../../ipc/types";
 import { validateApi, validateRun } from "../../lib/settings";
 import { useSettings } from "../../store/useSettings";
 import { toast } from "../../store/useToast";
@@ -11,12 +13,46 @@ import styles from "./settings.module.css";
 export function AdvancedSection() {
   const settings = useSettings((s) => s.settings);
   const setRun = useSettings((s) => s.setRun);
+  const setVad = useSettings((s) => s.setVad);
   const setApi = useSettings((s) => s.setApi);
   const resetRun = useSettings((s) => s.resetRun);
   const run = settings.run;
+  const vad = run.vad;
   const errors = { ...validateRun(run), ...validateApi(settings.api) };
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+
+  const changeNumber = (key: string, raw: string, apply: (value: number) => void) => {
+    if (raw.trim() === "") {
+      setDrafts((prev) => ({ ...prev, [key]: raw }));
+      return;
+    }
+    const value = Number(raw);
+    if (!Number.isFinite(value)) {
+      setDrafts((prev) => ({ ...prev, [key]: raw }));
+      return;
+    }
+    setDrafts((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    apply(value);
+  };
+
+  const clearDraft = (key: string) => {
+    setDrafts((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const draftValue = (key: string, value: number) => drafts[key] ?? String(value);
 
   const restore = () => {
+    setDrafts({});
     resetRun();
     setApi({ concurrency: 12, timeout_secs: 120 });
     toast.info("已恢复高级参数默认值");
@@ -24,18 +60,62 @@ export function AdvancedSection() {
 
   return (
     <>
-      <Field label="抽帧帧率 fps" htmlFor="settings-fps" error={errors.fps} hint="默认 2，范围 1~5">
+      <Field
+        label="抽帧帧率 fps"
+        htmlFor="settings-fps"
+        error={errors.fps}
+        hint="默认 2，范围 1~10，支持小数；滑块可快速调节"
+      >
         <input
           id="settings-fps"
+          className={styles.number}
+          type="number"
+          min={1}
+          max={10}
+          step="any"
+          value={draftValue("fps", run.fps)}
+          onChange={(event) =>
+            changeNumber("fps", event.target.value, (fps) => setRun({ fps }))
+          }
+          onBlur={() => clearDraft("fps")}
+        />
+        <input
+          aria-label="抽帧帧率滑块"
           className={styles.range}
           type="range"
           min={1}
-          max={5}
-          step={1}
-          value={run.fps}
-          onChange={(event) => setRun({ fps: Number(event.target.value) })}
+          max={10}
+          step={0.5}
+          value={Number.isFinite(run.fps) ? Math.min(10, Math.max(1, run.fps)) : 1}
+          onChange={(event) => {
+            clearDraft("fps");
+            setRun({ fps: Number(event.target.value) });
+          }}
         />
         <span className={styles.value}>{run.fps}</span>
+      </Field>
+
+      <Field
+        label="一级像素差预筛阈值"
+        htmlFor="settings-pixel-diff-thresh"
+        error={errors.pixel_diff_thresh}
+        hint="0 为关闭一级预筛，默认 25 跳过静止帧"
+      >
+        <input
+          id="settings-pixel-diff-thresh"
+          className={styles.number}
+          type="number"
+          min={0}
+          max={255}
+          step={1}
+          value={draftValue("pixel_diff_thresh", run.pixel_diff_thresh)}
+          onChange={(event) =>
+            changeNumber("pixel_diff_thresh", event.target.value, (value) =>
+              setRun({ pixel_diff_thresh: value }),
+            )
+          }
+          onBlur={() => clearDraft("pixel_diff_thresh")}
+        />
       </Field>
 
       <div className={styles.stack}>
@@ -173,6 +253,254 @@ export function AdvancedSection() {
           }}
         />
       </Field>
+
+      <section className={styles.subgroup}>
+        <h3 className={styles.groupTitle}>时间轴精细规则</h3>
+        <Field
+          label="最短持续时间（ms）"
+          htmlFor="settings-min-duration"
+          error={errors.min_duration_ms}
+          hint="整数 0~10000 ms，默认 100"
+        >
+          <input
+            id="settings-min-duration"
+            className={styles.number}
+            type="number"
+            min={0}
+            max={10000}
+            step={1}
+            value={draftValue("min_duration_ms", run.min_duration_ms)}
+            onChange={(event) =>
+              changeNumber("min_duration_ms", event.target.value, (value) =>
+                setRun({ min_duration_ms: value }),
+              )
+            }
+            onBlur={() => clearDraft("min_duration_ms")}
+          />
+        </Field>
+
+        <div className={styles.stack}>
+          <span className={styles.rowLabel}>结束时间判定</span>
+          <Segmented<EndTimeMode>
+            label="结束时间判定"
+            value={run.end_time_mode}
+            options={[
+              { value: "next_frame", label: "下一帧时间" },
+              { value: "last_frame", label: "末帧时间" },
+            ]}
+            onChange={(end_time_mode) => setRun({ end_time_mode })}
+          />
+          {errors.end_time_mode && <p className={styles.errorText}>{errors.end_time_mode}</p>}
+        </div>
+
+        <Field
+          label="连续字幕最小间隔（ms）"
+          htmlFor="settings-min-gap"
+          error={errors.min_gap_ms}
+          hint="整数 0~5000 ms，默认 1ms 防重叠闪烁，0 为关闭"
+        >
+          <input
+            id="settings-min-gap"
+            className={styles.number}
+            type="number"
+            min={0}
+            max={5000}
+            step={1}
+            value={draftValue("min_gap_ms", run.min_gap_ms)}
+            onChange={(event) =>
+              changeNumber("min_gap_ms", event.target.value, (value) =>
+                setRun({ min_gap_ms: value }),
+              )
+            }
+            onBlur={() => clearDraft("min_gap_ms")}
+          />
+        </Field>
+      </section>
+
+      <section className={styles.subgroup}>
+        <h3 className={styles.groupTitle}>锚点去重框拓展系数</h3>
+        <div className={styles.fieldGrid}>
+          <Field
+            label="横向拓展系数"
+            htmlFor="settings-anchor-expand-x"
+            error={errors.anchor_expand_x}
+            hint="相对字高比例，0~5，默认 0.1"
+          >
+            <input
+              id="settings-anchor-expand-x"
+              className={styles.number}
+              type="number"
+              min={0}
+              max={5}
+              step={0.05}
+              value={draftValue("anchor_expand_x", run.anchor_expand_x)}
+              onChange={(event) =>
+                changeNumber("anchor_expand_x", event.target.value, (value) =>
+                  setRun({ anchor_expand_x: value }),
+                )
+              }
+              onBlur={() => clearDraft("anchor_expand_x")}
+            />
+          </Field>
+          <Field
+            label="纵向拓展系数"
+            htmlFor="settings-anchor-expand-y"
+            error={errors.anchor_expand_y}
+            hint="相对字高比例，0~5，默认 0"
+          >
+            <input
+              id="settings-anchor-expand-y"
+              className={styles.number}
+              type="number"
+              min={0}
+              max={5}
+              step={0.05}
+              value={draftValue("anchor_expand_y", run.anchor_expand_y)}
+              onChange={(event) =>
+                changeNumber("anchor_expand_y", event.target.value, (value) =>
+                  setRun({ anchor_expand_y: value }),
+                )
+              }
+              onBlur={() => clearDraft("anchor_expand_y")}
+            />
+          </Field>
+        </div>
+      </section>
+
+      <section className={styles.subgroup}>
+        <h3 className={styles.groupTitle}>Silero VAD 人声预筛</h3>
+        <div className={styles.row}>
+          <span className={styles.rowLabel}>
+            任务开始前自动进行人声检测
+            <span className={styles.rowHint}> · 过滤静音画面道具杂字并提速</span>
+          </span>
+          <Switch
+            label="任务开始前自动进行人声检测"
+            checked={vad.enabled}
+            onChange={(enabled) => setVad({ enabled })}
+          />
+        </div>
+        <p className={styles.note}>
+          开启后先由 Silero VAD 识别语音段，再针对语音区间抽帧与识别；关闭后仍可调整下方参数。
+        </p>
+        {errors.vad && (
+          <p className={styles.errorText} role="alert">
+            {errors.vad}
+          </p>
+        )}
+
+        <div className={styles.fieldGrid}>
+          <Field
+            label="人声阈值"
+            htmlFor="settings-vad-threshold"
+            hint="范围 0.05~1.0，默认 0.50"
+          >
+            <input
+              id="settings-vad-threshold"
+              className={styles.number}
+              type="number"
+              min={0.05}
+              max={1}
+              step={0.05}
+              value={draftValue("vad_threshold", vad.threshold)}
+              onChange={(event) =>
+                changeNumber("vad_threshold", event.target.value, (value) =>
+                  setVad({ threshold: value }),
+                )
+              }
+              onBlur={() => clearDraft("vad_threshold")}
+            />
+          </Field>
+          <Field
+            label="迟滞阈值"
+            htmlFor="settings-vad-hysteresis"
+            hint="范围 0~1.0，默认 0.15"
+          >
+            <input
+              id="settings-vad-hysteresis"
+              className={styles.number}
+              type="number"
+              min={0}
+              max={1}
+              step={0.05}
+              value={draftValue("vad_hysteresis", vad.hysteresis)}
+              onChange={(event) =>
+                changeNumber("vad_hysteresis", event.target.value, (value) =>
+                  setVad({ hysteresis: value }),
+                )
+              }
+              onBlur={() => clearDraft("vad_hysteresis")}
+            />
+          </Field>
+        </div>
+
+        <div className={styles.fieldGrid}>
+          <Field
+            label="最短人声（ms）"
+            htmlFor="settings-vad-min-speech"
+            hint="范围 0~60000 ms，默认 250"
+          >
+            <input
+              id="settings-vad-min-speech"
+              className={styles.number}
+              type="number"
+              min={0}
+              max={60000}
+              step={1}
+              value={draftValue("vad_min_speech_ms", vad.min_speech_ms)}
+              onChange={(event) =>
+                changeNumber("vad_min_speech_ms", event.target.value, (value) =>
+                  setVad({ min_speech_ms: value }),
+                )
+              }
+              onBlur={() => clearDraft("vad_min_speech_ms")}
+            />
+          </Field>
+          <Field
+            label="最短静音（ms）"
+            htmlFor="settings-vad-min-silence"
+            hint="范围 0~60000 ms，默认 100"
+          >
+            <input
+              id="settings-vad-min-silence"
+              className={styles.number}
+              type="number"
+              min={0}
+              max={60000}
+              step={1}
+              value={draftValue("vad_min_silence_ms", vad.min_silence_ms)}
+              onChange={(event) =>
+                changeNumber("vad_min_silence_ms", event.target.value, (value) =>
+                  setVad({ min_silence_ms: value }),
+                )
+              }
+              onBlur={() => clearDraft("vad_min_silence_ms")}
+            />
+          </Field>
+        </div>
+
+        <Field
+          label="前后留白（ms）"
+          htmlFor="settings-vad-pad"
+          hint="范围 0~10000 ms，默认 30"
+        >
+          <input
+            id="settings-vad-pad"
+            className={styles.number}
+            type="number"
+            min={0}
+            max={10000}
+            step={1}
+            value={draftValue("vad_pad_ms", vad.pad_ms)}
+            onChange={(event) =>
+              changeNumber("vad_pad_ms", event.target.value, (value) =>
+                setVad({ pad_ms: value }),
+              )
+            }
+            onBlur={() => clearDraft("vad_pad_ms")}
+          />
+        </Field>
+      </section>
 
       <div className={styles.inline}>
         <Button size="sm" variant="ghost" onClick={restore}>

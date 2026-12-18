@@ -74,6 +74,25 @@ describe("RunSection 多语种识别模式", () => {
       screen.getByText("仅外文：只提取外语字幕，可进一步指定目标语种。"),
     ).toBeInTheDocument();
   });
+
+  it("采样频率支持 10 fps 快捷档位，并兼容非预设自定义 fps", () => {
+    render(<RunSection />);
+    expect(screen.getByRole("radio", { name: "10 fps" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: "10 fps" }));
+    expect(useSettings.getState().settings.run.fps).toBe(10);
+    expect(screen.getByRole("radio", { name: "10 fps" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+
+    cleanup();
+    seed({ fps: 4 });
+    render(<RunSection />);
+    const custom = screen.getByRole("radio", { name: "4 fps" });
+    expect(custom).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("radio", { name: "5 fps" }));
+    expect(useSettings.getState().settings.run.fps).toBe(5);
+  });
 });
 
 describe("ExportSection 导出语言文案", () => {

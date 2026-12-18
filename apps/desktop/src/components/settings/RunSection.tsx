@@ -18,13 +18,13 @@ function errorText(err: unknown): string {
   return String(e?.message ?? err);
 }
 
-/** 采样间隔 ↔ 底层 fps（1~5）的直观映射；0.2s = 5fps，1s = 1fps。 */
-const SAMPLE_INTERVALS: { value: string; label: string }[] = [
-  { value: "1", label: "1s" },
-  { value: "2", label: "0.5s" },
-  { value: "3", label: "0.33s" },
-  { value: "4", label: "0.25s" },
-  { value: "5", label: "0.2s" },
+/** 高帧率快捷档位 ↔ 底层 fps（1~10）：10fps = 每 0.1 秒采样 1 帧。 */
+const SAMPLE_FPS_PRESETS: { value: number; label: string; interval: string }[] = [
+  { value: 1, label: "1 fps", interval: "1s" },
+  { value: 2, label: "2 fps", interval: "0.5s" },
+  { value: 3, label: "3 fps", interval: "0.33s" },
+  { value: 5, label: "5 fps", interval: "0.2s" },
+  { value: 10, label: "10 fps", interval: "0.1s" },
 ];
 
 const MODE_NOTES: Record<OcrMode, string> = {
@@ -82,6 +82,25 @@ export function RunSection() {
     else toast.error("仍无法检测到 FFmpeg", result?.version ?? "请指定可执行文件路径");
   };
 
+  const fps = settings.run.fps;
+  const hasPreset = SAMPLE_FPS_PRESETS.some((item) => item.value === fps);
+  const fpsOptions = [
+    ...SAMPLE_FPS_PRESETS.map((item) => ({
+      value: String(item.value),
+      label: item.label,
+      title: `每 ${item.interval} 采样 1 帧（${item.value} fps）`,
+    })),
+    ...(hasPreset
+      ? []
+      : [
+          {
+            value: String(fps),
+            label: `${fps} fps`,
+            title: `当前自定义帧率（${fps} fps）`,
+          },
+        ]),
+  ];
+
   return (
     <>
       <div className={styles.stack}>
@@ -122,23 +141,19 @@ export function RunSection() {
 
       <div className={styles.stack}>
         <div className={styles.row}>
-          <span className={styles.rowLabel}>采样间隔</span>
+          <span className={styles.rowLabel}>采样频率</span>
           <span className={styles.rowHint}>
-            当前每秒 {settings.run.fps} 帧
+            当前每秒 {fps} 帧
           </span>
         </div>
         <Segmented<string>
-          label="采样间隔"
-          value={String(settings.run.fps)}
-          options={SAMPLE_INTERVALS.map((item) => ({
-            value: item.value,
-            label: item.label,
-            title: `每 ${item.label} 采样 1 帧（${item.value} fps）`,
-          }))}
+          label="采样频率"
+          value={String(fps)}
+          options={fpsOptions}
           onChange={(value) => setRun({ fps: Number(value) })}
         />
         <p className={styles.note}>
-          底层按 <code>settings.run.fps</code> 保存（1~5 fps）；如 2 fps 即每 0.5 秒采样 1 帧。
+          底层按 <code>settings.run.fps</code> 保存（1~10 fps）；如 2 fps 即每 0.5 秒采样 1 帧，10 fps 即每 0.1 秒采样 1 帧。
         </p>
       </div>
 
