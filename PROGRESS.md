@@ -2,6 +2,13 @@
 
 > 更新时间：2026-12-18 15:25 收工（**字幕引擎 v2 升级 Phase 2 收尾 + Phase 3 全量 + 防线 2/3 全部代码完成**，今日新增 11 个代码提交，连同昨日未推 4 个提交与文档提交 `dc56e32`（`8a5c495..dc56e32` 共 16 个提交）**已全部推送同步至 `origin/main`**；GitHub 远端已重定向至 `https://github.com/jialin4567/ocr-subtitle-extractor.git`；最新全仓自动化测试基线：Rust **529 passed / 0 failed** / 前端 **45 个测试文件 552 passed**，全仓合计 **1,081 passed / 0 failed**）
 
+## 2026-12-18 v1.0.9 发版准备
+
+- **版本同步（`1.0.8` → `1.0.9`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-core` / `ocr-cli` / `ocr-desktop`，未升级第三方依赖）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包 `ocr-desktop`）、`apps/desktop/src-tauri/tauri.conf.json`。
+- **更新日志**：`CHANGELOG.md` 新增 `## [v1.0.9] - 2026-12-18`（匹配 `.github/workflows/release.yml` 自动提取正则），汇总 PGS 零成本直出（Phase 1）、Silero VAD 语音引导与工字锚点交互（Phase 2）、字幕引擎 v2 精准时间轴与两级双轨去重（Phase 3）、自然场景/道具文字拒识强化与绑定语种输出后过滤（防线 2/3）。
+- **发版校验**：版本 JSON（`tauri.conf.json` / `package.json` / `package-lock.json`）均为 `1.0.9`、`CHANGELOG.md` 命中发布工作流提取正则；`CARGO_TARGET_DIR=/home/wxkk/.cache/ocr-cargo-target cargo check --workspace` 通过；`apps/desktop` `npm run build` 通过。本记录仅发版准备，未执行 `git commit` / 打 tag / 推送。
+- **工作日志**：详见 `docs/worklog/2026-12-18.md`。
+
 ## 2026-12-18 收工交接（Phase 2 收尾 + Phase 3 全量 + 防线 2/3 完成）
 
 ### 一、今日已完成并提交推送（`8a5c495..dc56e32` 共 16 个提交全部已同步远端，含今日 11 个代码提交）
@@ -295,7 +302,8 @@
 
 ## 版本状态（最新）
 
-- **`v1.0.8`（2026-12-16，最新，`fcb4367`，标签已推送）**：极轻量本地行级语种分类（`PP-OCRv6_tiny_rec` + `tract-onnx`）与识别模式联动自动框选、字幕对照框宽修复、27 项全仓代码审查 Bug 修复；基线 Rust **342 passed** / 前端 **43 文件 434 passed**。
+- **`v1.0.9`（2026-12-18，发版准备中，未提交/未打标）**：PGS 蓝光图形字幕零成本直出（Phase 1）、Silero VAD 语音引导与工字字幕行锚点分析及前端交互（Phase 2）、字幕引擎 v2 精准时间轴与两级双轨去重（Phase 3）、自然场景/道具文字拒识强化与绑定语种输出后过滤（防线 2/3）；自动化测试基线 Rust **529 passed** / 前端 **45 文件 552 passed**。
+- **`v1.0.8`（2026-12-16，`fcb4367`，标签已推送）**：极轻量本地行级语种分类（`PP-OCRv6_tiny_rec` + `tract-onnx`）与识别模式联动自动框选、字幕对照框宽修复、27 项全仓代码审查 Bug 修复；基线 Rust **342 passed** / 前端 **43 文件 434 passed**。
 - **`v1.0.7`（2026-12-15，`ea01bfe`，标签已推送）**：DBNet 连通域后处理新增 PCA 倾角过滤与极稀疏大空框填充率过滤；修复「+ 补框当前帧」巨框挤掉底部主字幕、误框右下角极小水印以及设置页识别模式说明文字写死问题；微调高清单帧检测阈值 `box_thresh = 0.42`；基线 Rust **298 passed** / 前端 **42 文件 402 passed**。
 - **`v1.0.6`（2026-12-15，已交付并推送，`4d976a7`，标签已推送）**：修复 `text_detector` 整帧 letterbox 换算、全片自动框选底部主字幕截断与画面中央误框/左上角混聚、单帧补框漏检、空白状态幽灵 `框1` 与区域工具栏「重置」不彻底；优化按钮文案与单帧非居中框右侧边距；基线 Rust **295 passed** / 前端 **42 文件 401 passed**。
 - **`v1.0.5`（2026-12-15，已交付并推送，`8056831`，标签已推送）**：1～6 框完整多框管理与「框选当前帧」、自动框选双语/多行合并与左上角歌词注释识别、试识别当前帧全部多框分组展示、代理地址一键开关、右侧识别结果栏排版挤压修复、任务完成展示实际批数/Token/实费、一键繁体转简体支持撤销；新增 `CHANGELOG.md` 与 CI 自动填充 Release Notes；基线 Rust **291 passed** / 前端 **42 文件 397 passed**。
