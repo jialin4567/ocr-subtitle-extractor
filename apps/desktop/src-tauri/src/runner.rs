@@ -5,14 +5,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ocr_core::config::RunConfig;
+use ocr_core::config::{EndTimeMode, RunConfig};
+use ocr_core::error::OcrError;
 use ocr_core::pipeline::{count_valid_batches, PipelineHooks, PipelineStage, ProgressEvent};
 use ocr_core::store::TaskStore;
+use ocr_core::types::Manifest;
 use tauri::{AppHandle, Emitter};
 
 use crate::dto::{
-    IpcError, LogPayload, OutputPolicy, PipelineReportDto, ProgressPayload, ResumableTaskDto,
-    Settings, TaskDto, TaskProgress, TaskStatus,
+    ExportSettings, IpcError, LogPayload, OutputPolicy, PipelineReportDto, ProgressPayload,
+    ResumableTaskDto, RunSettings, Settings, TaskDto, TaskProgress, TaskStatus,
 };
 use crate::state::AppState;
 
@@ -21,6 +23,8 @@ pub const EVENT_LOG: &str = "task://log";
 pub const EVENT_STATE: &str = "task://state";
 /// 完整成功导出 SRT 后写入任务目录的白名单标记文件名。
 pub const COMPLETED_MARKER: &str = ".completed";
+/// 任务创建/启动时固化到任务目录的运行参数快照，重启续跑优先读取它。
+pub const TASK_RUN_SETTINGS_FILE: &str = "task_run_settings.json";
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -69,7 +73,71 @@ pub fn task_name(input: &Path) -> String {
         .unwrap_or_else(|| "未命名".into())
 }
 
-/// 由设置 + 单任务参数构造 core 配置。
+/// 任务运行参数快照路径：`<task_dir>/task_run_settings.json`。
+pub fn task_run_settings_path(task_dir: &Path) -> PathBuf {
+    task_dir.join(TASK_RUN_SETTINGS_FILE)
+}
+
+/// 原子写入任务运行参数快照（临时文件 + fsync + rename）。
+pub fn save_task_run_settings(task_dir: &Path, run: &RunSettings) -> Result<(), OcrError> {
+    use std::io::Write as _;
+
+    std::fs::create_dir_all(task_dir)
+        .map_err(|e| OcrError::Store(format!("无法创建任务目录 {}：{e}", task_dir.display())))?;
+    let path = task_run_settings_path(task_dir);
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| OcrError::Store(format!("写入 {} 失败：{e}", tmp.display())))?;
+        serde_json::to_writer_pretty(&mut f, run)
+            .map_err(|e| OcrError::Store(format!("序列化任务运行参数失败：{e}")))?;
+        f.write_all(b"\n")
+            .map_err(|e| OcrError::Store(format!("写入 {} 失败：{e}", tmp.display())))?;
+        f.sync_all()
+            .map_err(|e| OcrError::Store(format!("同步 {} 失败：{e}", tmp.display())))?;
+    }
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| OcrError::Store(format!("替换 {} 失败：{e}", path.display())))?;
+    Ok(())
+}
+
+/// 读取任务运行参数快照；文件缺失或损坏时返回 `None`，由调用方回退 manifest。
+pub fn load_task_run_settings(task_dir: &Path) -> Option<RunSettings> {
+    let bytes = std::fs::read(task_run_settings_path(task_dir)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// 旧任务缺少运行参数快照时，从 manifest 已有字段恢复，其余使用默认值。
+pub fn run_settings_from_manifest(manifest: &Manifest) -> RunSettings {
+    let mut run = RunSettings {
+        mode: manifest.mode,
+        target_language: manifest.target_language.clone(),
+        fps: manifest.fps,
+        dedup_mode: manifest.dedup_mode,
+        stitch_width: manifest.stitch_width,
+        batch_size: manifest.batch_size,
+        ..RunSettings::default()
+    };
+    if let Some(enabled) = manifest.vad_enabled {
+        run.vad.enabled = enabled;
+    }
+    if let Some(thresh) = manifest.pixel_diff_thresh {
+        run.pixel_diff_thresh = thresh;
+    }
+    if let Some(min_duration) = manifest.min_duration_ms {
+        run.min_duration_ms = min_duration;
+    }
+    if let Some(mode) = manifest.end_time_mode.as_deref() {
+        run.end_time_mode = match mode {
+            "last_frame" => EndTimeMode::LastFrame,
+            "next_frame" => EndTimeMode::NextFrame,
+            _ => run.end_time_mode,
+        };
+    }
+    run
+}
+
+/// 由设置 + 单任务参数构造 core 配置；区域锚点转换失败时向上返回配置错误。
 #[allow(clippy::too_many_arguments)]
 pub fn build_run_config(
     input: Option<PathBuf>,
@@ -89,8 +157,17 @@ pub fn build_run_config(
     ffmpeg: Option<PathBuf>,
     ffprobe: Option<PathBuf>,
     pgs_subtitle_index: Option<usize>,
-) -> RunConfig {
-    RunConfig {
+) -> Result<RunConfig, OcrError> {
+    let regions = regions
+        .iter()
+        .map(|region| {
+            region.to_config_with_expand(
+                f64::from(run.anchor_expand_x),
+                f64::from(run.anchor_expand_y),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(RunConfig {
         input,
         roi,
         primary_alignment,
@@ -98,11 +175,17 @@ pub fn build_run_config(
         secondary_alignment,
         primary_wrap,
         secondary_wrap,
-        regions: regions.iter().map(|region| region.to_config()).collect(),
+        regions,
         mode: run.mode,
         target_language: run.target_language.clone(),
         fps: run.fps,
         text_det_dedup: run.text_det_dedup,
+        pixel_diff_thresh: run.pixel_diff_thresh,
+        min_duration_ms: run.min_duration_ms,
+        end_time_mode: run.end_time_mode,
+        min_gap_ms: run.min_gap_ms,
+        anchor_expand_x: run.anchor_expand_x,
+        anchor_expand_y: run.anchor_expand_y,
         dedup_mode: run.dedup_mode,
         dedup_iou_threshold: Some(run.iou_threshold),
         dedup_mad_threshold: Some(run.mad_threshold),
@@ -119,9 +202,8 @@ pub fn build_run_config(
         ffprobe_path: ffprobe,
         pgs_subtitle_index,
         dry_run: false,
-        vad: Default::default(),
-        ..RunConfig::default()
-    }
+        vad: run.vad.clone(),
+    })
 }
 
 pub fn report_to_dto(report: &ocr_core::pipeline::PipelineReport) -> PipelineReportDto {
@@ -314,6 +396,9 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default()
             });
+        // 优先加载任务创建/启动时固化的运行参数快照；旧任务回退 manifest 字段。
+        let run =
+            load_task_run_settings(&dir).unwrap_or_else(|| run_settings_from_manifest(&manifest));
         out.push(ResumableTaskDto {
             task_id: dir
                 .file_name()
@@ -335,6 +420,7 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
                 .map(crate::dto::SubtitleRegionDto::from_config)
                 .collect(),
             pgs_subtitle_index: manifest.pgs_subtitle_index,
+            run,
             batches_done: summary.batches_done,
             batches_total: summary.batches_total,
             frames_kept: summary.frames_kept,
@@ -345,29 +431,94 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
     out
 }
 
+/// 把可续跑扫描结果还原为内存队列任务（`list_resumable_tasks` 与单测共用）。
+pub fn task_from_resumable(item: &ResumableTaskDto) -> TaskDto {
+    TaskDto {
+        task_id: item.task_id.clone(),
+        path: item.video_path.clone(),
+        name: item.name.clone(),
+        status: TaskStatus::Paused,
+        task_dir: item.task_dir.clone(),
+        roi: None,
+        primary_alignment: item.primary_alignment,
+        secondary_roi: item.secondary_roi.clone(),
+        secondary_alignment: item.secondary_alignment,
+        primary_wrap: item.primary_wrap.clone(),
+        secondary_wrap: item.secondary_wrap.clone(),
+        regions: item.regions.clone(),
+        pgs_subtitle_index: item.pgs_subtitle_index,
+        run: item.run.clone(),
+        export: ExportSettings::default(),
+        progress: TaskProgress {
+            frames_extracted: 0,
+            frames_kept: item.frames_kept as u64,
+            batches_done: item.batches_done,
+            batches_total: item.batches_total,
+            tokens: 0,
+            resumed_from: (item.batches_done > 0).then_some(item.batches_done),
+            ..Default::default()
+        },
+        aspect_deviation_percent: None,
+        srt_path: None,
+        subtitle_count: None,
+        failed_rows: None,
+        batch_errors: None,
+        error: None,
+        resumable: true,
+    }
+}
+
 /// 队列调度：空闲且允许自动推进时，串行启动下一条等待任务。
 /// 任务结束（完成/失败/暂停）后由 `run_task` 再次调用，实现自动推进。
 pub fn pump(app: &AppHandle, state: &Arc<AppState>) {
-    let Some((task, run_id)) = state.claim_next_waiting() else {
+    loop {
+        let Some((task, run_id)) = state.claim_next_waiting() else {
+            return;
+        };
+        let settings = state.settings_snapshot();
+        let prepared = cfg_for_queued_task(&task, &settings).and_then(|cfg| {
+            save_task_run_settings(Path::new(&task.task_dir), &task.run)?;
+            Ok(cfg)
+        });
+        let cfg = match prepared {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let ipc = IpcError::from(err);
+                if state.finish_with_error_if(&task.task_id, run_id, ipc.clone()) {
+                    log(
+                        app,
+                        state,
+                        "error",
+                        Some(&task.task_id),
+                        Some("task"),
+                        &format!("任务配置无效：{ipc}"),
+                    );
+                    emit_state(app, state, &task.task_id);
+                }
+                // 配置失败不得留下卡死的 active：清空后继续调度下一条等待任务。
+                if !state.clear_active_if(&task.task_id, run_id) {
+                    return;
+                }
+                continue;
+            }
+        };
+        // 认领即进入 probing：立即推送状态，避免前端在首个进度事件前一直显示「等待」。
+        emit_state(app, state, &task.task_id);
+        let app2 = app.clone();
+        let state2 = state.clone();
+        let id = task.task_id.clone();
+        tauri::async_runtime::spawn(async move {
+            run_task(app2, state2, id, run_id, cfg).await;
+        });
         return;
-    };
-    let settings = state.settings_snapshot();
-    let cfg = cfg_for_queued_task(&task, &settings);
-    // 认领即进入 probing：立即推送状态，避免前端在首个进度事件前一直显示「等待」。
-    emit_state(app, state, &task.task_id);
-    let app2 = app.clone();
-    let state2 = state.clone();
-    let id = task.task_id.clone();
-    tauri::async_runtime::spawn(async move {
-        run_task(app2, state2, id, run_id, cfg).await;
-    });
+    }
 }
 
 /// 队列任务配置：任务目录已有完整 manifest 即走断点续跑。
 ///
 /// 重启恢复任务可能没有 ROI；只有 manifest 存在时 `resume_dir` 才能让
 /// `RunConfig::validate` 跳过 input/roi 校验，因此这里必须以磁盘状态为准。
-pub fn cfg_for_queued_task(task: &TaskDto, settings: &Settings) -> RunConfig {
+pub fn cfg_for_queued_task(task: &TaskDto, settings: &Settings) -> Result<RunConfig, OcrError> {
     let has_manifest = Path::new(&task.task_dir)
         .join(ocr_core::MANIFEST_FILE)
         .is_file();
@@ -825,7 +976,11 @@ pub fn finalize_completed_dir(
 }
 
 /// 由任务信息构造新的执行配置（resume 时只带目录与设置）。
-pub fn cfg_from_task(task: &TaskDto, settings: &Settings, resume: bool) -> RunConfig {
+pub fn cfg_from_task(
+    task: &TaskDto,
+    settings: &Settings,
+    resume: bool,
+) -> Result<RunConfig, OcrError> {
     let task_dir = PathBuf::from(&task.task_dir);
     let api = settings.effective_api();
     let output = match settings.output_policy {
@@ -879,10 +1034,12 @@ pub fn cfg_from_task(task: &TaskDto, settings: &Settings, resume: bool) -> RunCo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::{ExportSettings, RoiDto, RunSettings};
+    use crate::dto::{ExportSettings, RoiDto, RunSettings, SubtitleRegionDto};
+    use ocr_core::config::EndTimeMode;
     use ocr_core::types::{
         BatchRecord, FrameEntry, Manifest, OcrMode, Roi, SubtitleItem, VideoMeta,
     };
+    use ocr_core::vad::VadConfig;
     use std::sync::atomic::AtomicU64;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1030,7 +1187,7 @@ mod tests {
 
         // 重启恢复任务没有 ROI：有 manifest 时必须走续跑，否则 validate 必败。
         let task = task_for(&dir, None);
-        let cfg = cfg_for_queued_task(&task, &settings);
+        let cfg = cfg_for_queued_task(&task, &settings).unwrap();
         assert_eq!(cfg.resume_dir.as_deref(), Some(dir.as_path()));
         assert!(cfg.input.is_none());
         assert!(cfg.roi.is_none());
@@ -1046,7 +1203,7 @@ mod tests {
                 h: 0.1,
             }),
         );
-        let cfg = cfg_for_queued_task(&task_with_roi, &settings);
+        let cfg = cfg_for_queued_task(&task_with_roi, &settings).unwrap();
         assert_eq!(cfg.resume_dir.as_deref(), Some(dir.as_path()));
         assert!(cfg.roi.is_none());
 
@@ -1061,7 +1218,7 @@ mod tests {
                 h: 0.1,
             }),
         );
-        let cfg = cfg_for_queued_task(&task, &settings);
+        let cfg = cfg_for_queued_task(&task, &settings).unwrap();
         assert!(cfg.resume_dir.is_none());
         assert!(cfg.input.is_some());
         assert!(cfg.roi.is_some());
@@ -1122,7 +1279,7 @@ mod tests {
         let settings = settings_with_valid_api();
         let mut task = task_for(&dir, None);
         task.pgs_subtitle_index = Some(3);
-        let cfg = cfg_for_queued_task(&task, &settings);
+        let cfg = cfg_for_queued_task(&task, &settings).unwrap();
         assert_eq!(cfg.resume_dir.as_deref(), Some(dir.as_path()));
         assert_eq!(cfg.pgs_subtitle_index, Some(3));
         cfg.validate().expect("PGS 续跑配置应通过校验");
@@ -1131,7 +1288,7 @@ mod tests {
         let fresh = task_for(&root.join("pgs-fresh"), None);
         let mut fresh = fresh;
         fresh.pgs_subtitle_index = Some(2);
-        let cfg = cfg_from_task(&fresh, &settings, false);
+        let cfg = cfg_from_task(&fresh, &settings, false).unwrap();
         assert_eq!(cfg.pgs_subtitle_index, Some(2));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1164,7 +1321,7 @@ mod tests {
 
         let mut settings = Settings::default();
         settings.api.rpm = Some(30);
-        let cfg = cfg_from_task(&task, &settings, false);
+        let cfg = cfg_from_task(&task, &settings, false).unwrap();
         assert_eq!(cfg.primary_alignment, SubtitleAlignment::An1);
         assert_eq!(cfg.secondary_alignment, SubtitleAlignment::An8);
         assert_eq!(cfg.primary_wrap, SubtitleWrap::new("(", ")"));
@@ -1189,10 +1346,111 @@ mod tests {
             currency: "CNY".into(),
         });
         settings.active_ocr_profile_id = Some("p1".into());
-        let cfg = cfg_from_task(&task, &settings, false);
+        let cfg = cfg_from_task(&task, &settings, false).unwrap();
         assert_eq!(cfg.api.model, "model-p1");
         assert_eq!(cfg.api.rpm, Some(120));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_run_config_passes_phase3_settings_vad_and_region_anchors() {
+        let root = temp_dir("phase3-config");
+        let video = root.join("ep1.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let mut task = task_for(
+            &root.join("phase3"),
+            Some(RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }),
+        );
+        task.path = video.display().to_string();
+        let vad = VadConfig {
+            enabled: true,
+            threshold: 0.62,
+            hysteresis: 0.21,
+            min_speech_ms: 320,
+            min_silence_ms: 140,
+            pad_ms: 45,
+        };
+        task.run = RunSettings {
+            fps: 8.0,
+            iou_threshold: 0.75,
+            mad_threshold: 0.03,
+            stitch_width: 1536,
+            batch_size: 12,
+            text_det_dedup: false,
+            pixel_diff_thresh: 42,
+            min_duration_ms: 350,
+            end_time_mode: EndTimeMode::LastFrame,
+            min_gap_ms: 120,
+            anchor_expand_x: 0.35,
+            anchor_expand_y: 0.2,
+            vad: vad.clone(),
+            ..RunSettings::default()
+        };
+        let omitted: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "anchor": {
+                "id": 1,
+                "cx": 0.5,
+                "cy": 0.88,
+                "height": 0.06,
+                "language": "zh"
+            }
+        }))
+        .unwrap();
+        let explicit: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "r2",
+            "slot": 2,
+            "roi": {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.1},
+            "anchor": {
+                "id": 2,
+                "cx": 0.4,
+                "cy": 0.1,
+                "height": 0.07,
+                "language": "en",
+                "dedup_expand_x": 0.5,
+                "dedup_expand_y": 0.15
+            }
+        }))
+        .unwrap();
+        task.regions = vec![omitted, explicit];
+
+        let settings = settings_with_valid_api();
+        let cfg = cfg_from_task(&task, &settings, false).unwrap();
+        assert_eq!(cfg.fps, 8.0);
+        assert_eq!(cfg.dedup_iou_threshold, Some(0.75));
+        assert_eq!(cfg.dedup_mad_threshold, Some(0.03));
+        assert_eq!(cfg.stitch_width, 1536);
+        assert_eq!(cfg.batch_size, 12);
+        assert!(!cfg.text_det_dedup);
+        assert_eq!(cfg.pixel_diff_thresh, 42);
+        assert_eq!(cfg.min_duration_ms, 350);
+        assert_eq!(cfg.end_time_mode, EndTimeMode::LastFrame);
+        assert_eq!(cfg.min_gap_ms, 120);
+        assert_eq!(cfg.anchor_expand_x, 0.35);
+        assert_eq!(cfg.anchor_expand_y, 0.2);
+        assert_eq!(cfg.vad, vad);
+        cfg.validate().expect("Phase 3 配置应通过 core 校验");
+
+        assert_eq!(cfg.regions.len(), 2);
+        let anchor0 = cfg.regions[0].anchor.as_ref().expect("锚点应透传");
+        assert_eq!(anchor0.id, 1);
+        assert_eq!(anchor0.language.as_deref(), Some("zh"));
+        assert!((anchor0.dedup_expand_x - f64::from(0.35_f32)).abs() < 1e-12);
+        assert!((anchor0.dedup_expand_y - f64::from(0.2_f32)).abs() < 1e-12);
+
+        let anchor1 = cfg.regions[1].anchor.as_ref().expect("锚点应透传");
+        assert_eq!(anchor1.id, 2);
+        assert_eq!(anchor1.language.as_deref(), Some("en"));
+        assert!((anchor1.dedup_expand_x - 0.5).abs() < 1e-12);
+        assert!((anchor1.dedup_expand_y - 0.15).abs() < 1e-12);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1333,6 +1591,490 @@ mod tests {
             .append_result(&valid_record(&sec_manifest, 1))
             .unwrap();
         assert!(read_resumable(&root).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct MockServer {
+        base: String,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        join: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.join.abort();
+        }
+    }
+
+    async fn start_mock_server() -> MockServer {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let join = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let headers_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < headers_end + len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let content = serde_json::json!({
+                        "items": [{ "id": 1, "zh": "后续", "en": "later" }]
+                    })
+                    .to_string();
+                    let payload = serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": content } }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        MockServer {
+            base: format!("http://{addr}"),
+            hits,
+            join,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_resume_preserves_phase3_run_settings() {
+        use ocr_core::pipeline::{self, PipelineHooks};
+        use ocr_core::types::{SubtitleAlignment, SubtitleRegionConfig, SubtitleWrap};
+
+        let root = temp_dir("phase3-restart");
+        let custom_vad = VadConfig {
+            enabled: true,
+            threshold: 0.62,
+            hysteresis: 0.21,
+            min_speech_ms: 320,
+            min_silence_ms: 140,
+            pad_ms: 45,
+        };
+        let snapshot = RunSettings {
+            fps: 8.0,
+            iou_threshold: 0.75,
+            mad_threshold: 0.03,
+            stitch_width: 1536,
+            batch_size: 4,
+            mode: OcrMode::Bilingual,
+            target_language: Some("韩语".into()),
+            text_det_dedup: false,
+            pixel_diff_thresh: 42,
+            min_duration_ms: 0,
+            end_time_mode: EndTimeMode::LastFrame,
+            min_gap_ms: 0,
+            anchor_expand_x: 0.35,
+            anchor_expand_y: 0.2,
+            vad: custom_vad.clone(),
+            ..RunSettings::default()
+        };
+
+        // ---- 场景 1：80ms 字幕在 min_duration_ms=0 / min_gap_ms=0 快照下续跑导出 ----
+        let task_dir = root.join("1700000000000-000001-short");
+        let store = TaskStore::open(&task_dir).unwrap();
+        let frames_dir = task_dir.join("frames");
+        std::fs::create_dir_all(&frames_dir).unwrap();
+        let frame_img = image::RgbImage::from_pixel(64, 32, image::Rgb([255, 255, 255]));
+        let mut frames = Vec::new();
+        for id in 1..=5u32 {
+            let rel = PathBuf::from(format!("frames/{id:06}.jpg"));
+            frame_img.save(task_dir.join(&rel)).unwrap();
+            let (start, end) = if id == 1 {
+                (1000, 1080)
+            } else {
+                (id as u64 * 1000, id as u64 * 1000 + 500)
+            };
+            frames.push(FrameEntry {
+                id,
+                start_ms: start,
+                end_ms: end,
+                image: rel,
+            });
+        }
+        let video_path = root.join("ep1.mp4");
+        std::fs::write(&video_path, b"video").unwrap();
+        let mut manifest = Manifest::new(
+            VideoMeta {
+                path: video_path.clone(),
+                width: 1920,
+                height: 1080,
+                duration_ms: 60_000,
+                fps: 30.0,
+                bit_depth: Some(8),
+                codec: Some("h264".into()),
+                pix_fmt: Some("yuv420p".into()),
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            snapshot.mode,
+            snapshot.fps,
+            snapshot.dedup_mode,
+            snapshot.stitch_width,
+            snapshot.batch_size,
+            frames,
+        )
+        .with_target_language(snapshot.target_language.clone())
+        .with_wrap(SubtitleWrap::default(), SubtitleWrap::default());
+        // manifest 字段故意与快照冲突，证明恢复时优先使用 task_run_settings.json。
+        manifest.vad_enabled = Some(false);
+        manifest.pixel_diff_thresh = Some(7);
+        manifest.min_duration_ms = Some(200);
+        manifest.end_time_mode = Some("next_frame".into());
+        store.save_manifest(&manifest).unwrap();
+        let mut batch0 = valid_record(&manifest, 0);
+        batch0.items[0].zh = "短字幕".into();
+        batch0.items[0].en = "short".into();
+        for item in batch0.items.iter_mut().skip(1) {
+            item.zh.clear();
+            item.en.clear();
+        }
+        store.append_result(&batch0).unwrap();
+        save_task_run_settings(&task_dir, &snapshot).unwrap();
+
+        let mock = start_mock_server().await;
+        let mut settings = Settings::default();
+        settings.api.base_url = format!("{}/v1", mock.base);
+        settings.api.api_key = "sk-test-123456".into();
+        settings.api.model = "mock-vl".into();
+        settings.output_policy = OutputPolicy::TaskDir;
+        // 全局设置改为完全不同的 Phase 3 参数，不得影响已有任务续跑。
+        settings.run = RunSettings {
+            fps: 1.0,
+            stitch_width: 512,
+            batch_size: 18,
+            min_duration_ms: 300,
+            min_gap_ms: 80,
+            pixel_diff_thresh: 9,
+            end_time_mode: EndTimeMode::NextFrame,
+            anchor_expand_x: 0.1,
+            anchor_expand_y: 0.05,
+            vad: VadConfig::default(),
+            ..RunSettings::default()
+        };
+
+        let list = read_resumable(&root);
+        assert_eq!(list.len(), 1, "应恢复 1 个未完成任务：{list:?}");
+        let item = &list[0];
+        assert_eq!(item.run.min_duration_ms, 0);
+        assert_eq!(item.run.min_gap_ms, 0);
+        assert_eq!(item.run.pixel_diff_thresh, 42);
+        assert_eq!(item.run.end_time_mode, EndTimeMode::LastFrame);
+        assert_eq!(item.run.vad, custom_vad);
+        assert_eq!(item.frames_kept, 5);
+        assert_eq!(item.batches_done, 1);
+        assert_eq!(item.batches_total, 2);
+
+        let task = task_from_resumable(item);
+        assert_eq!(task.progress.frames_kept, 5);
+        assert_eq!(task.progress.batches_done, 1);
+        assert_eq!(task.progress.resumed_from, Some(1));
+        let cfg = cfg_for_queued_task(&task, &settings).unwrap();
+        assert_eq!(cfg.resume_dir.as_deref(), Some(task_dir.as_path()));
+        assert!(cfg.input.is_none());
+        assert!(cfg.roi.is_none());
+        assert_eq!(cfg.min_duration_ms, 0);
+        assert_eq!(cfg.min_gap_ms, 0);
+        assert_eq!(cfg.pixel_diff_thresh, 42);
+        assert_eq!(cfg.end_time_mode, EndTimeMode::LastFrame);
+        assert_eq!(cfg.vad, custom_vad);
+        assert_eq!(cfg.fps, 8.0);
+        assert_eq!(cfg.stitch_width, 1536);
+        assert_eq!(cfg.batch_size, 4);
+        assert_eq!(cfg.target_language.as_deref(), Some("韩语"));
+        assert!(!cfg.text_det_dedup);
+        assert_eq!(cfg.anchor_expand_x, 0.35);
+        assert_eq!(cfg.anchor_expand_y, 0.2);
+        cfg.validate().expect("恢复后的 Phase 3 配置应通过校验");
+
+        let report = pipeline::run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("续跑导出应成功");
+        assert_eq!(report.frames_extracted, 0, "续跑必须复用已有帧，不得重抽帧");
+        assert_eq!(report.frames_kept, 5);
+        assert_eq!(report.batches_skipped, 1);
+        assert_eq!(
+            report.batches_run,
+            1,
+            "batches_done={} total={} frames={} parsed={} failed={}",
+            report.batches_skipped + report.batches_run,
+            report.batches_total,
+            report.frames_kept,
+            report.items_parsed,
+            report.failed_rows
+        );
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+        let content = std::fs::read_to_string(task_dir.join("output.srt")).unwrap();
+        assert!(
+            content.contains("00:00:01,000 --> 00:00:01,080"),
+            "80ms 字幕不得被默认 min_duration_ms=100 过滤：{content}"
+        );
+        assert!(content.contains("短字幕"), "{content}");
+        assert_eq!(report.segments_exported, 2);
+
+        // ---- 场景 2：双区域任务只完成首区域抽帧，重启后保留参数与锚点拓展并复用已有帧 ----
+        let dual_dir = root.join("1700000000001-000002-dual");
+        let dual_store = TaskStore::open(&dual_dir).unwrap();
+        let dual_frames_dir = dual_dir.join("frames");
+        std::fs::create_dir_all(&dual_frames_dir).unwrap();
+        let mut dual_frames = Vec::new();
+        for id in 1..=2u32 {
+            let rel = PathBuf::from(format!("frames/{id:06}.jpg"));
+            let bytes = format!("kept-primary-frame-{id}");
+            std::fs::write(dual_dir.join(&rel), bytes).unwrap();
+            dual_frames.push(FrameEntry {
+                id,
+                start_ms: id as u64 * 1000,
+                end_ms: id as u64 * 1000 + 500,
+                image: rel,
+            });
+        }
+        let region1: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "anchor": {
+                "id": 1,
+                "cx": 0.5,
+                "cy": 0.88,
+                "height": 0.06,
+                "language": "zh"
+            }
+        }))
+        .unwrap();
+        let region2: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "r2",
+            "slot": 2,
+            "roi": {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.1},
+            "anchor": {
+                "id": 2,
+                "cx": 0.4,
+                "cy": 0.1,
+                "height": 0.07,
+                "language": "en",
+                "dedup_expand_x": 0.5,
+                "dedup_expand_y": 0.15
+            }
+        }))
+        .unwrap();
+        let dual_regions: Vec<SubtitleRegionConfig> = vec![
+            region1
+                .to_config_with_expand(f64::from(0.35_f32), f64::from(0.2_f32))
+                .unwrap(),
+            region2
+                .to_config_with_expand(f64::from(0.35_f32), f64::from(0.2_f32))
+                .unwrap(),
+        ];
+        let dual_run = RunSettings {
+            fps: 6.0,
+            stitch_width: 1280,
+            batch_size: 4,
+            mode: OcrMode::Bilingual,
+            text_det_dedup: true,
+            ..snapshot.clone()
+        };
+        let dual_video = root.join("dual.mp4");
+        std::fs::write(&dual_video, b"video").unwrap();
+        let mut dual_manifest = Manifest::new(
+            VideoMeta {
+                path: dual_video,
+                width: 1920,
+                height: 1080,
+                duration_ms: 60_000,
+                fps: 30.0,
+                bit_depth: Some(8),
+                codec: Some("h264".into()),
+                pix_fmt: Some("yuv420p".into()),
+                subtitle_streams: Vec::new(),
+            },
+            dual_regions[0].roi,
+            dual_run.mode,
+            dual_run.fps,
+            dual_run.dedup_mode,
+            dual_run.stitch_width,
+            dual_run.batch_size,
+            dual_frames,
+        )
+        .with_dual_roi(
+            SubtitleAlignment::An2,
+            Some(dual_regions[1].roi),
+            SubtitleAlignment::An8,
+        )
+        .with_regions(dual_regions.clone());
+        dual_manifest.pixel_diff_thresh = Some(7);
+        dual_manifest.end_time_mode = Some("next_frame".into());
+        dual_manifest.min_duration_ms = Some(200);
+        dual_manifest.vad_enabled = Some(false);
+        dual_store.save_manifest(&dual_manifest).unwrap();
+        // 首个区域识别批次已完成，但第二区域尚未抽帧（无 secondary/manifest.json）。
+        dual_store
+            .append_result(&valid_record(&dual_manifest, 0))
+            .unwrap();
+        save_task_run_settings(&dual_dir, &dual_run).unwrap();
+
+        let list = read_resumable(&root);
+        assert_eq!(list.len(), 1, "双区域缺副框 manifest 仍应可续跑：{list:?}");
+        let dual_item = &list[0];
+        assert_eq!(dual_item.task_id, "1700000000001-000002-dual");
+        assert_eq!(dual_item.frames_kept, 2);
+        assert_eq!(dual_item.run.pixel_diff_thresh, 42);
+        assert_eq!(dual_item.run.end_time_mode, EndTimeMode::LastFrame);
+        assert_eq!(dual_item.run.vad, custom_vad);
+        assert_eq!(dual_item.run.min_duration_ms, 0);
+        assert_eq!(dual_item.run.min_gap_ms, 0);
+        assert_eq!(dual_item.run.fps, 6.0);
+        assert_eq!(dual_item.run.stitch_width, 1280);
+        assert_eq!(dual_item.regions.len(), 2);
+
+        let dual_task = task_from_resumable(dual_item);
+        assert_eq!(dual_task.regions.len(), 2);
+        let dual_cfg = cfg_for_queued_task(&dual_task, &settings).unwrap();
+        assert_eq!(dual_cfg.resume_dir.as_deref(), Some(dual_dir.as_path()));
+        assert!(dual_cfg.input.is_none());
+        assert!(dual_cfg.roi.is_none());
+        assert_eq!(dual_cfg.pixel_diff_thresh, 42);
+        assert_eq!(dual_cfg.end_time_mode, EndTimeMode::LastFrame);
+        assert_eq!(dual_cfg.vad, custom_vad);
+        assert_eq!(dual_cfg.min_duration_ms, 0);
+        assert_eq!(dual_cfg.min_gap_ms, 0);
+        assert_eq!(dual_cfg.fps, 6.0);
+        assert_eq!(dual_cfg.stitch_width, 1280);
+        assert_eq!(dual_cfg.regions.len(), 2);
+        let anchor0 = dual_cfg.regions[0]
+            .anchor
+            .as_ref()
+            .expect("首区域锚点应保留");
+        assert_eq!(anchor0.id, 1);
+        assert!((anchor0.dedup_expand_x - f64::from(0.35_f32)).abs() < 1e-12);
+        assert!((anchor0.dedup_expand_y - f64::from(0.2_f32)).abs() < 1e-12);
+        let anchor1 = dual_cfg.regions[1]
+            .anchor
+            .as_ref()
+            .expect("次区域锚点应保留");
+        assert_eq!(anchor1.id, 2);
+        assert!((anchor1.dedup_expand_x - 0.5).abs() < 1e-12);
+        assert!((anchor1.dedup_expand_y - 0.15).abs() < 1e-12);
+        dual_cfg.validate().expect("双区域恢复配置应通过校验");
+        // 已有帧与 manifest 保持原样，续跑通过 resume_dir 复用，不重抽首区域。
+        let validated = pipeline::load_and_validate_manifest(&dual_store, &dual_dir)
+            .expect("已有帧应仍完整可复用");
+        assert_eq!(validated.frames.len(), 2);
+        for id in 1..=2u32 {
+            let bytes = std::fs::read(dual_dir.join(format!("frames/{id:06}.jpg"))).unwrap();
+            assert_eq!(bytes, format!("kept-primary-frame-{id}").into_bytes());
+        }
+
+        // ---- 场景 3：旧任务无快照时回退 manifest 字段 + RunSettings::default() ----
+        let legacy_dir = root.join("1700000000002-000003-legacy");
+        let legacy_store = TaskStore::open(&legacy_dir).unwrap();
+        let legacy_frames_dir = legacy_dir.join("frames");
+        std::fs::create_dir_all(&legacy_frames_dir).unwrap();
+        let mut legacy_frames = Vec::new();
+        for id in 1..=6u32 {
+            let rel = PathBuf::from(format!("frames/{id:06}.jpg"));
+            std::fs::write(legacy_dir.join(&rel), b"img").unwrap();
+            legacy_frames.push(FrameEntry {
+                id,
+                start_ms: id as u64 * 1000,
+                end_ms: id as u64 * 1000 + 500,
+                image: rel,
+            });
+        }
+        let mut legacy_manifest = Manifest::new(
+            VideoMeta {
+                path: root.join("legacy.mp4"),
+                width: 1920,
+                height: 1080,
+                duration_ms: 60_000,
+                fps: 30.0,
+                bit_depth: Some(8),
+                codec: Some("h264".into()),
+                pix_fmt: Some("yuv420p".into()),
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Zh,
+            2.0,
+            ocr_core::types::DedupMode::Iou,
+            1280,
+            4,
+            legacy_frames,
+        )
+        .with_target_language(Some("日语".into()));
+        legacy_manifest.vad_enabled = Some(true);
+        legacy_manifest.pixel_diff_thresh = Some(42);
+        legacy_manifest.min_duration_ms = Some(0);
+        legacy_manifest.end_time_mode = Some("last_frame".into());
+        legacy_store.save_manifest(&legacy_manifest).unwrap();
+        legacy_store
+            .append_result(&valid_record(&legacy_manifest, 0))
+            .unwrap();
+        assert!(!task_run_settings_path(&legacy_dir).exists());
+
+        let list = read_resumable(&root);
+        let legacy_item = list
+            .iter()
+            .find(|item| item.task_id == "1700000000002-000003-legacy")
+            .expect("旧任务应从 manifest 回退恢复");
+        let legacy_run = &legacy_item.run;
+        assert_eq!(legacy_run.mode, OcrMode::Zh);
+        assert_eq!(legacy_run.target_language.as_deref(), Some("日语"));
+        assert_eq!(legacy_run.batch_size, 4);
+        assert_eq!(legacy_run.stitch_width, 1280);
+        assert_eq!(legacy_run.pixel_diff_thresh, 42);
+        assert_eq!(legacy_run.min_duration_ms, 0);
+        assert_eq!(legacy_run.end_time_mode, EndTimeMode::LastFrame);
+        assert!(legacy_run.vad.enabled);
+        assert_eq!(legacy_run.vad.threshold, VadConfig::default().threshold);
+        assert_eq!(legacy_run.min_gap_ms, RunSettings::default().min_gap_ms);
+        assert_eq!(
+            legacy_run.anchor_expand_x,
+            RunSettings::default().anchor_expand_x
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

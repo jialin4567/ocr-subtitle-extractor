@@ -368,44 +368,7 @@ pub async fn list_resumable_tasks(
         if state_arc.task(&item.task_id).is_some() {
             continue;
         }
-        let run = RunSettings {
-            mode: item.mode,
-            target_language: item.target_language.clone(),
-            ..RunSettings::default()
-        };
-        let info = TaskDto {
-            task_id: item.task_id.clone(),
-            path: item.video_path.clone(),
-            name: item.name.clone(),
-            status: TaskStatus::Paused,
-            task_dir: item.task_dir.clone(),
-            roi: None,
-            primary_alignment: item.primary_alignment,
-            secondary_roi: item.secondary_roi.clone(),
-            secondary_alignment: item.secondary_alignment,
-            primary_wrap: item.primary_wrap.clone(),
-            secondary_wrap: item.secondary_wrap.clone(),
-            regions: item.regions.clone(),
-            pgs_subtitle_index: item.pgs_subtitle_index,
-            run,
-            export: ExportSettings::default(),
-            progress: TaskProgress {
-                frames_extracted: 0,
-                frames_kept: item.frames_kept as u64,
-                batches_done: item.batches_done,
-                batches_total: item.batches_total,
-                tokens: 0,
-                resumed_from: (item.batches_done > 0).then_some(item.batches_done),
-                ..Default::default()
-            },
-            aspect_deviation_percent: None,
-            srt_path: None,
-            subtitle_count: None,
-            failed_rows: None,
-            batch_errors: None,
-            error: None,
-            resumable: true,
-        };
+        let info = runner::task_from_resumable(item);
         let _ = state_arc.try_insert_task(info, Arc::new(AtomicBool::new(false)));
     }
     Ok(list)
@@ -416,16 +379,13 @@ pub async fn list_tasks(state: State<'_, Arc<AppState>>) -> IpcResult<Vec<TaskDt
     Ok(state.tasks_snapshot())
 }
 
-#[tauri::command]
-pub async fn start_task(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    req: EnqueueTasksRequest,
-) -> IpcResult<Vec<TaskDto>> {
+/// 入队前整体校验（运行参数、区域/ROI 与路径），失败时不插入任何任务。
+fn validate_enqueue_request(req: &EnqueueTasksRequest) -> IpcResult<()> {
     if req.paths.is_empty() {
         return Err(IpcError::new("config", "没有选择视频文件"));
     }
     req.run.validate()?;
+    req.validate_regions()?;
     // 先整体校验，避免部分路径无效时留下已插入但未调度的孤儿任务。
     for path in &req.paths {
         if !path.is_file() {
@@ -435,10 +395,15 @@ pub async fn start_task(
             ));
         }
     }
-    let state_arc = state.inner().clone();
+    Ok(())
+}
+
+/// `start_task` 的同步入队核心（校验 + 插入 Waiting 队列），失败时不留孤儿任务。
+fn enqueue_tasks(state: &AppState, req: &EnqueueTasksRequest) -> IpcResult<Vec<TaskDto>> {
+    validate_enqueue_request(req)?;
     let mut created: Vec<TaskDto> = Vec::new();
     for path in &req.paths {
-        let task_dir = runner::task_dir_for(&state_arc.tasks_root(), path);
+        let task_dir = runner::task_dir_for(&state.tasks_root(), path);
         let task_id = task_dir
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -468,15 +433,25 @@ pub async fn start_task(
             error: None,
             resumable: false,
         };
-        if let Err(err) = state_arc.try_insert_task(info.clone(), Arc::new(AtomicBool::new(false)))
-        {
+        if let Err(err) = state.try_insert_task(info.clone(), Arc::new(AtomicBool::new(false))) {
             for prev in &created {
-                let _ = state_arc.remove_task(&prev.task_id);
+                let _ = state.remove_task(&prev.task_id);
             }
             return Err(err);
         }
         created.push(info);
     }
+    Ok(created)
+}
+
+#[tauri::command]
+pub async fn start_task(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: EnqueueTasksRequest,
+) -> IpcResult<Vec<TaskDto>> {
+    let state_arc = state.inner().clone();
+    let created = enqueue_tasks(&state_arc, &req)?;
     // 用户主动开始提取时恢复自动推进，任务按队列串行执行。
     state_arc.set_auto_advance(true);
     runner::pump(&app, &state_arc);
@@ -521,16 +496,22 @@ pub async fn pause_task(
         .ok_or_else(|| IpcError::new("config", "任务不存在"))
 }
 
+/// 恢复任务入队状态：在 `try_resume_task` 内先校验区域/锚点，失败保持原状态。
+fn begin_resume_task(state: &AppState, task_id: &str) -> IpcResult<TaskDto> {
+    let task = state.try_resume_task(task_id)?;
+    // 继续任务即恢复自动推进。
+    state.set_auto_advance(true);
+    Ok(task)
+}
+
 #[tauri::command]
 pub async fn resume_task(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     req: TaskIdRequest,
 ) -> IpcResult<TaskDto> {
-    let task = state.try_resume_task(&req.task_id)?;
+    let task = begin_resume_task(&state, &req.task_id)?;
     let state_arc = state.inner().clone();
-    // 继续任务即恢复自动推进。
-    state.set_auto_advance(true);
     runner::log(
         &app,
         &state,
@@ -1006,6 +987,7 @@ pub(crate) fn map_auto_roi_result(result: AutoRoiResult, elapsed_ms: u64) -> Aut
                 alignment: band.alignment_hint,
                 wrap: ocr_core::types::SubtitleWrap::default(),
                 origin: Some("auto".into()),
+                anchor: None,
             }
         })
         .collect();
@@ -1225,6 +1207,7 @@ pub(crate) fn map_anchor_analysis_result(
                 alignment: anchor_alignment_for_cy(line.cy),
                 wrap: ocr_core::types::SubtitleWrap::default(),
                 origin: Some("auto".into()),
+                anchor: None,
             }
         })
         .collect();
@@ -1956,6 +1939,82 @@ mod tests {
             error: None,
             resumable: false,
         }
+    }
+
+    #[test]
+    fn queue_entry_rejects_invalid_regions() {
+        let root = temp_dir("queue-invalid-regions");
+        let state = make_state(&root);
+        let video = root.join("ep1.mp4");
+        std::fs::write(&video, b"video").unwrap();
+
+        // 1) regions 为空 + 旧式 roi 非法：start_task 校验同步返回 config，队列无新增任务。
+        let bad_enqueue: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": [video.display().to_string()],
+            "regions": [],
+            "roi": {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.1}
+        }))
+        .unwrap();
+        let before = state.tasks_snapshot().len();
+        let err = enqueue_tasks(&state, &bad_enqueue).unwrap_err();
+        assert_eq!(err.code, "config");
+        assert_eq!(state.tasks_snapshot().len(), before);
+        assert!(state.tasks_snapshot().is_empty(), "校验失败不得插入队列");
+
+        // PGS 无 ROI 仍合法；旧任务无锚点/仅从清单恢复主 ROI（roi=None）也合法。
+        let pgs_enqueue: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": [video.display().to_string()],
+            "pgs_subtitle_index": 0
+        }))
+        .unwrap();
+        assert!(validate_enqueue_request(&pgs_enqueue).is_ok());
+        let legacy_task = task_with_status("legacy", &root.join("legacy"), TaskStatus::Paused);
+        assert!(legacy_task.roi.is_none());
+        assert!(legacy_task.validate_regions().is_ok());
+        let legacy_no_anchor: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "legacy-r1",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1}
+        }))
+        .unwrap();
+        let mut legacy_with_region = legacy_task.clone();
+        legacy_with_region.regions = vec![legacy_no_anchor];
+        assert!(legacy_with_region.validate_regions().is_ok());
+
+        // 2) 暂停任务 ROI/槽位合法但锚点 cx 越界：resume_task 返回 config，状态仍 Paused。
+        let paused_dir = root.join("paused-bad-anchor");
+        std::fs::create_dir_all(&paused_dir).unwrap();
+        let mut paused = task_with_status("paused-bad-anchor", &paused_dir, TaskStatus::Paused);
+        paused.roi = Some(RoiDto {
+            x: 0.1,
+            y: 0.8,
+            w: 0.8,
+            h: 0.1,
+        });
+        paused.regions = vec![serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "anchor": {
+                "id": 1,
+                "cx": 1.5,
+                "cy": 0.88,
+                "height": 0.06
+            }
+        }))
+        .unwrap()];
+        state.insert_task(paused, Arc::new(AtomicBool::new(false)));
+        let err = begin_resume_task(&state, "paused-bad-anchor").unwrap_err();
+        assert_eq!(err.code, "config");
+        let after = state.task("paused-bad-anchor").expect("任务应仍在");
+        assert_eq!(after.status, TaskStatus::Paused);
+        assert!(after.error.is_none());
+        assert!(
+            runner::cfg_from_task(&after, &Settings::default(), true).is_err(),
+            "build_run_config 必须传播区域锚点转换错误，不得静默丢弃锚点"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

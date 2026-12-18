@@ -237,12 +237,25 @@ mod tests {
     fn invalid_settings_are_rejected() {
         let dir = temp_dir("invalid");
         let mut settings = Settings::default();
-        settings.run.fps = 9.0;
+        // 放宽后的 FPS 上限：10.0 合法。
+        settings.run.fps = 10.0;
+        save_to(&dir, &settings).unwrap();
+        assert_eq!(load_from(&dir).unwrap().run.fps, 10.0);
+
+        // fps=11.0 必须被拒绝；失败不得覆盖/破坏已保存文件。
+        let before = fs::read(settings_path(&dir)).unwrap();
+        settings.run.fps = 11.0;
         let err = save_to(&dir, &settings).unwrap_err();
         assert_eq!(err.code, "config");
-        // 不得留下半截文件。
-        assert!(!dir.join("settings.json").exists());
+        assert_eq!(fs::read(settings_path(&dir)).unwrap(), before);
         let _ = fs::remove_dir_all(&dir);
+
+        // 全新目录保存非法配置不得留下半截文件。
+        let dir2 = temp_dir("invalid-fresh");
+        let err = save_to(&dir2, &settings).unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(!dir2.join("settings.json").exists());
+        let _ = fs::remove_dir_all(&dir2);
     }
 
     #[test]
@@ -277,6 +290,53 @@ mod tests {
         assert!(settings.active_ocr_profile_id.is_none());
         assert_eq!(settings.currency, "CNY");
         assert!(settings.api.rpm.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_json_missing_phase3_fields_fills_defaults_and_validates() {
+        let dir = temp_dir("legacy-phase3");
+        fs::write(
+            settings_path(&dir),
+            br#"{
+                "api": {
+                    "base_url": "https://legacy.example.com/v1",
+                    "api_key": "sk-legacy-123456",
+                    "model": "legacy-model",
+                    "concurrency": 4,
+                    "timeout_secs": 120,
+                    "json_object": true
+                },
+                "run": {
+                    "fps": 2.0,
+                    "dedup_mode": "iou",
+                    "iou_threshold": 0.8,
+                    "mad_threshold": 0.02,
+                    "stitch_width": 1280,
+                    "batch_size": 18,
+                    "mode": "auto"
+                }
+            }"#,
+        )
+        .unwrap();
+        let settings = load_from(&dir).unwrap();
+        assert_eq!(settings.run.min_duration_ms, 100);
+        assert_eq!(
+            settings.run.end_time_mode,
+            ocr_core::config::EndTimeMode::NextFrame
+        );
+        assert_eq!(settings.run.min_gap_ms, 1);
+        assert_eq!(settings.run.pixel_diff_thresh, 25);
+        assert_eq!(
+            settings.run.anchor_expand_x,
+            ocr_core::types::DEFAULT_ANCHOR_EXPAND_X as f32
+        );
+        assert_eq!(
+            settings.run.anchor_expand_y,
+            ocr_core::types::DEFAULT_ANCHOR_EXPAND_Y as f32
+        );
+        assert_eq!(settings.run.vad, ocr_core::vad::VadConfig::default());
+        assert!(settings.validate().is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

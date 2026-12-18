@@ -4,12 +4,13 @@
 
 use std::path::{Path, PathBuf};
 
-use ocr_core::config::ApiConfig;
+use ocr_core::config::{ApiConfig, EndTimeMode};
 use ocr_core::error::OcrError;
 use ocr_core::ffmpeg::SubtitleStreamInfo;
 use ocr_core::types::{
     DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleAnchorLine,
-    SubtitleRegionConfig, SubtitleWrap, VideoMeta,
+    SubtitleRegionConfig, SubtitleWrap, VideoMeta, DEFAULT_ANCHOR_EXPAND_X,
+    DEFAULT_ANCHOR_EXPAND_Y, MAX_ANCHOR_EXPAND_RATIO, MAX_SUBTITLE_REGIONS,
 };
 use ocr_core::vad::VadConfig;
 use serde::{Deserialize, Serialize};
@@ -176,6 +177,21 @@ impl RoiDto {
     pub fn to_roi(&self) -> Roi {
         Roi::new(self.x, self.y, self.w, self.h)
     }
+
+    /// 校验 ROI 相对比例合法性（0~1、非零面积且不越界）。
+    pub fn validate(&self) -> IpcResult<()> {
+        self.to_roi().validate().map_err(IpcError::from)
+    }
+}
+
+fn validate_optional_roi(roi: Option<&RoiDto>, label: &str) -> IpcResult<()> {
+    if let Some(roi) = roi {
+        roi.validate().map_err(|err| IpcError {
+            message: format!("{label}：{}", err.message),
+            ..err
+        })?;
+    }
+    Ok(())
 }
 
 fn default_region_slot() -> u8 {
@@ -212,19 +228,54 @@ pub struct SubtitleRegionDto {
     /// 来源：`manual` / `auto` / `preset` / `legacy`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// 可选工字字幕锚点行；旧请求缺省为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<RegionAnchorLineDto>,
 }
 
 impl SubtitleRegionDto {
-    /// 转为 core 区域配置；字幕语言由任务级 `mode` 承担，区域不覆写 `mode`。
-    pub fn to_config(&self) -> SubtitleRegionConfig {
-        SubtitleRegionConfig {
+    /// 转为 core 区域配置（使用 core 默认锚点拓展系数）；字幕语言由任务级
+    /// `mode` 承担，区域不覆写 `mode`。非法锚点返回配置错误。
+    pub fn to_config(&self) -> IpcResult<SubtitleRegionConfig> {
+        self.to_config_with_expand(DEFAULT_ANCHOR_EXPAND_X, DEFAULT_ANCHOR_EXPAND_Y)
+            .map_err(IpcError::from)
+    }
+
+    /// 转为 core 区域配置，按全局拓展系数填充锚点缺省轴；
+    /// 锚点显式配置的拓展系数（含显式默认值）保持不变，且始终做合法性校验。
+    pub fn to_config_with_expand(
+        &self,
+        default_expand_x: f64,
+        default_expand_y: f64,
+    ) -> Result<SubtitleRegionConfig, OcrError> {
+        let anchor = match &self.anchor {
+            Some(dto) => Some(dto.to_anchor_line_with_expand(default_expand_x, default_expand_y)?),
+            None => None,
+        };
+        Ok(SubtitleRegionConfig {
             slot: self.slot,
             roi: self.roi.to_roi(),
             mode: None,
             alignment: self.alignment,
             wrap: self.wrap.clone(),
-            anchor: None,
+            anchor,
+        })
+    }
+
+    /// 校验区域 ROI、槽位与可选锚点。
+    pub fn validate(&self) -> IpcResult<()> {
+        self.roi.validate()?;
+        if !(1..=MAX_SUBTITLE_REGIONS as u8).contains(&self.slot) {
+            return Err(IpcError::new(
+                "config",
+                format!(
+                    "字幕区域 slot 应在 1~{MAX_SUBTITLE_REGIONS}，实际 {}",
+                    self.slot
+                ),
+            ));
         }
+        self.to_config()?;
+        Ok(())
     }
 
     pub fn from_config(config: &SubtitleRegionConfig) -> Self {
@@ -237,8 +288,39 @@ impl SubtitleRegionDto {
             alignment: config.alignment,
             wrap: config.wrap.clone(),
             origin: None,
+            anchor: config.anchor.clone().map(RegionAnchorLineDto::from),
         }
     }
+}
+
+fn validate_subtitle_regions(regions: &[SubtitleRegionDto]) -> IpcResult<()> {
+    if regions.len() > MAX_SUBTITLE_REGIONS {
+        return Err(IpcError::new(
+            "config",
+            format!(
+                "字幕区域最多 {MAX_SUBTITLE_REGIONS} 个，实际 {} 个",
+                regions.len()
+            ),
+        ));
+    }
+    let mut seen_slots = std::collections::HashSet::with_capacity(regions.len());
+    for (index, region) in regions.iter().enumerate() {
+        region.validate().map_err(|err| IpcError {
+            message: format!("第 {} 个字幕区域：{}", index + 1, err.message),
+            ..err
+        })?;
+        if !seen_slots.insert(region.slot) {
+            return Err(IpcError::new(
+                "config",
+                format!(
+                    "第 {} 个字幕区域 slot={} 重复（每个字幕区域 slot 必须唯一）",
+                    index + 1,
+                    region.slot
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -559,6 +641,55 @@ pub struct RunSettings {
     /// 启用文字检测去重；旧 settings.json 缺省为 true。
     #[serde(default = "default_true")]
     pub text_det_dedup: bool,
+    /// 一级像素差预筛阈值（0 表示关闭预筛）。
+    #[serde(default = "default_pixel_diff_thresh")]
+    pub pixel_diff_thresh: u8,
+    /// 最短字幕时长（毫秒）。
+    #[serde(default = "default_min_duration_ms")]
+    pub min_duration_ms: u64,
+    /// 关键帧结束时间判定模式。
+    #[serde(default = "default_end_time_mode")]
+    pub end_time_mode: EndTimeMode,
+    /// 相邻字幕最小间隔（毫秒）。
+    #[serde(default = "default_min_gap_ms")]
+    pub min_gap_ms: u64,
+    /// 去重检测框横向拓展系数（相对字幕行高）。
+    #[serde(default = "default_anchor_expand_x")]
+    pub anchor_expand_x: f32,
+    /// 去重检测框纵向拓展系数（相对字幕行高）。
+    #[serde(default = "default_anchor_expand_y")]
+    pub anchor_expand_y: f32,
+    /// 人声检测（VAD）配置；旧 settings.json 缺省采用 core 默认（关闭）。
+    #[serde(default = "default_run_vad")]
+    pub vad: VadConfig,
+}
+
+fn default_pixel_diff_thresh() -> u8 {
+    25
+}
+
+fn default_min_duration_ms() -> u64 {
+    100
+}
+
+fn default_end_time_mode() -> EndTimeMode {
+    EndTimeMode::NextFrame
+}
+
+fn default_min_gap_ms() -> u64 {
+    1
+}
+
+fn default_anchor_expand_x() -> f32 {
+    DEFAULT_ANCHOR_EXPAND_X as f32
+}
+
+fn default_anchor_expand_y() -> f32 {
+    DEFAULT_ANCHOR_EXPAND_Y as f32
+}
+
+fn default_run_vad() -> VadConfig {
+    VadConfig::default()
 }
 
 impl Default for RunSettings {
@@ -573,14 +704,21 @@ impl Default for RunSettings {
             mode: OcrMode::Auto,
             target_language: None,
             text_det_dedup: true,
+            pixel_diff_thresh: 25,
+            min_duration_ms: 100,
+            end_time_mode: EndTimeMode::NextFrame,
+            min_gap_ms: 1,
+            anchor_expand_x: DEFAULT_ANCHOR_EXPAND_X as f32,
+            anchor_expand_y: DEFAULT_ANCHOR_EXPAND_Y as f32,
+            vad: VadConfig::default(),
         }
     }
 }
 
 impl RunSettings {
     pub fn validate(&self) -> IpcResult<()> {
-        if !(1.0..=5.0).contains(&self.fps) || !self.fps.is_finite() {
-            return Err(IpcError::new("config", "fps 应在 1~5"));
+        if !(1.0..=10.0).contains(&self.fps) || !self.fps.is_finite() {
+            return Err(IpcError::new("config", "fps 应在 1~10"));
         }
         if !(4..=30).contains(&self.batch_size) {
             return Err(IpcError::new("config", "每批行数应在 4~30"));
@@ -594,6 +732,27 @@ impl RunSettings {
         if !(512..=4096).contains(&self.stitch_width) {
             return Err(IpcError::new("config", "拼图宽度应在 512~4096"));
         }
+        if self.min_duration_ms > 10_000 {
+            return Err(IpcError::new("config", "最短字幕时长应在 0~10000 ms"));
+        }
+        if self.min_gap_ms > 5_000 {
+            return Err(IpcError::new("config", "相邻字幕最小间隔应在 0~5000 ms"));
+        }
+        let max_expand = MAX_ANCHOR_EXPAND_RATIO as f32;
+        if !self.anchor_expand_x.is_finite()
+            || !(0.0..=max_expand).contains(&self.anchor_expand_x)
+            || !self.anchor_expand_y.is_finite()
+            || !(0.0..=max_expand).contains(&self.anchor_expand_y)
+        {
+            return Err(IpcError::new(
+                "config",
+                format!(
+                    "锚点拓展系数应为 [0.0, {max_expand}] 内有限值，实际 x={}, y={}",
+                    self.anchor_expand_x, self.anchor_expand_y
+                ),
+            ));
+        }
+        self.vad.validate().map_err(IpcError::from)?;
         Ok(())
     }
 }
@@ -910,6 +1069,15 @@ pub struct TaskDto {
     pub resumable: bool,
 }
 
+impl TaskDto {
+    /// 校验任务区域配置（含旧式主/副 ROI 与可选工字锚点）。
+    pub fn validate_regions(&self) -> IpcResult<()> {
+        validate_optional_roi(self.roi.as_ref(), "主字幕区域")?;
+        validate_optional_roi(self.secondary_roi.as_ref(), "副字幕区域")?;
+        validate_subtitle_regions(&self.regions)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PipelineReportDto {
     pub total_ms: u64,
@@ -1049,6 +1217,9 @@ pub struct ResumableTaskDto {
     /// 若来自内封 PGS 直出任务，续跑时恢复到 `TaskDto`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgs_subtitle_index: Option<usize>,
+    /// 任务创建/启动时固化的运行参数快照；旧 JSON 缺省回退默认值。
+    #[serde(default)]
+    pub run: RunSettings,
     pub batches_done: usize,
     pub batches_total: usize,
     pub frames_kept: usize,
@@ -1284,6 +1455,8 @@ pub struct AutoDetectRoiResult {
 // ---------------------------------------------------------------------------
 
 /// 工字字幕锚点行 DTO（对应 `ocr_core::types::SubtitleAnchorLine`）。
+///
+/// 两轴拓展系数保持 `f64`，显式 `null` 天然反序列化失败，保留前端契约。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubtitleAnchorLineDto {
@@ -1344,6 +1517,105 @@ impl TryFrom<SubtitleAnchorLineDto> for SubtitleAnchorLine {
         };
         line.validate()?;
         Ok(line)
+    }
+}
+
+/// 区域锚点边界专用 DTO：逐轴用 `Option<f64>` 区分「键缺省」与「显式数值」。
+///
+/// - 键缺省：由 `#[serde(default)]` 得 `None`，生成配置时回退全局拓展系数；
+/// - 键存在但值为 `null`：`deserialize_present_f64` 直接反序列化失败。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegionAnchorLineDto {
+    pub id: u32,
+    pub cx: f64,
+    pub cy: f64,
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// 缺省（`None`）回退全局横向拓展系数；显式数值保持原值。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_f64"
+    )]
+    pub dedup_expand_x: Option<f64>,
+    /// 缺省（`None`）回退全局纵向拓展系数；显式数值保持原值。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_f64"
+    )]
+    pub dedup_expand_y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlm_safe_roi: Option<RoiDto>,
+}
+
+fn deserialize_present_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    f64::deserialize(deserializer).map(Some)
+}
+
+impl Default for RegionAnchorLineDto {
+    fn default() -> Self {
+        let base = SubtitleAnchorLine::default();
+        Self {
+            id: base.id,
+            cx: base.cx,
+            cy: base.cy,
+            height: base.height,
+            language: base.language,
+            dedup_expand_x: None,
+            dedup_expand_y: None,
+            vlm_safe_roi: base.vlm_safe_roi.map(RoiDto::from),
+        }
+    }
+}
+
+impl From<SubtitleAnchorLine> for RegionAnchorLineDto {
+    fn from(line: SubtitleAnchorLine) -> Self {
+        Self {
+            id: line.id,
+            cx: line.cx,
+            cy: line.cy,
+            height: line.height,
+            language: line.language,
+            dedup_expand_x: Some(line.dedup_expand_x),
+            dedup_expand_y: Some(line.dedup_expand_y),
+            vlm_safe_roi: line.vlm_safe_roi.map(RoiDto::from),
+        }
+    }
+}
+
+impl RegionAnchorLineDto {
+    /// 按全局拓展系数填充缺省轴并校验锚点合法性。
+    pub fn to_anchor_line_with_expand(
+        &self,
+        default_expand_x: f64,
+        default_expand_y: f64,
+    ) -> Result<SubtitleAnchorLine, OcrError> {
+        let line = SubtitleAnchorLine {
+            id: self.id,
+            cx: self.cx,
+            cy: self.cy,
+            height: self.height,
+            language: self.language.clone(),
+            dedup_expand_x: self.dedup_expand_x.unwrap_or(default_expand_x),
+            dedup_expand_y: self.dedup_expand_y.unwrap_or(default_expand_y),
+            vlm_safe_roi: self.vlm_safe_roi.as_ref().map(|roi| roi.to_roi()),
+        };
+        line.validate()?;
+        Ok(line)
+    }
+}
+
+impl TryFrom<RegionAnchorLineDto> for SubtitleAnchorLine {
+    type Error = OcrError;
+
+    fn try_from(dto: RegionAnchorLineDto) -> Result<Self, Self::Error> {
+        dto.to_anchor_line_with_expand(DEFAULT_ANCHOR_EXPAND_X, DEFAULT_ANCHOR_EXPAND_Y)
     }
 }
 
@@ -1579,6 +1851,15 @@ pub struct EnqueueTasksRequest {
     pub run: RunSettings,
     #[serde(default)]
     pub export: ExportSettings,
+}
+
+impl EnqueueTasksRequest {
+    /// 校验多字幕框配置及旧式主/副 ROI（含可选工字锚点），非法配置在入队前拒绝。
+    pub fn validate_regions(&self) -> IpcResult<()> {
+        validate_optional_roi(self.roi.as_ref(), "主字幕区域")?;
+        validate_optional_roi(self.secondary_roi.as_ref(), "副字幕区域")?;
+        validate_subtitle_regions(&self.regions)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1906,7 +2187,9 @@ mod tests {
     fn run_settings_ranges_are_checked() {
         let mut run = RunSettings::default();
         assert!(run.validate().is_ok());
-        run.fps = 6.0;
+        run.fps = 10.0;
+        assert!(run.validate().is_ok());
+        run.fps = 10.5;
         assert!(run.validate().is_err());
         run = RunSettings::default();
         run.batch_size = 3;
@@ -1924,6 +2207,118 @@ mod tests {
         run.stitch_width = 512;
         assert!(run.validate().is_ok());
         run.stitch_width = 4097;
+        assert!(run.validate().is_err());
+    }
+
+    #[test]
+    fn run_settings_phase3_defaults_backfill_and_vad_partial_json() {
+        let legacy = serde_json::json!({
+            "fps": 2.0,
+            "dedup_mode": "iou",
+            "iou_threshold": 0.8,
+            "mad_threshold": 0.02,
+            "stitch_width": 1280,
+            "batch_size": 18,
+            "mode": "auto"
+        });
+        let run: RunSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(run.min_duration_ms, 100);
+        assert_eq!(run.end_time_mode, EndTimeMode::NextFrame);
+        assert_eq!(run.min_gap_ms, 1);
+        assert_eq!(run.pixel_diff_thresh, 25);
+        assert_eq!(run.anchor_expand_x, DEFAULT_ANCHOR_EXPAND_X as f32);
+        assert_eq!(run.anchor_expand_y, DEFAULT_ANCHOR_EXPAND_Y as f32);
+        assert_eq!(run.vad, VadConfig::default());
+        run.validate().expect("旧配置补齐默认值后应通过校验");
+
+        let value = serde_json::to_value(&run).unwrap();
+        assert_eq!(value["end_time_mode"], "next_frame");
+        let vad = value["vad"].as_object().expect("vad 应序列化为对象");
+        for key in [
+            "enabled",
+            "threshold",
+            "hysteresis",
+            "min_speech_ms",
+            "min_silence_ms",
+            "pad_ms",
+        ] {
+            assert!(vad.contains_key(key), "vad 缺少字段 {key}: {value}");
+        }
+        assert_eq!(vad["enabled"], false);
+
+        // 局部 vad JSON 只写 enabled，其余 5 项回退 core 默认。
+        let partial: RunSettings = serde_json::from_value(serde_json::json!({
+            "fps": 2.0,
+            "dedup_mode": "iou",
+            "iou_threshold": 0.8,
+            "mad_threshold": 0.02,
+            "stitch_width": 1280,
+            "batch_size": 18,
+            "mode": "auto",
+            "end_time_mode": "last_frame",
+            "vad": { "enabled": true }
+        }))
+        .unwrap();
+        assert_eq!(partial.end_time_mode, EndTimeMode::LastFrame);
+        assert!(partial.vad.enabled);
+        let defaults = VadConfig::default();
+        assert_eq!(partial.vad.threshold, defaults.threshold);
+        assert_eq!(partial.vad.hysteresis, defaults.hysteresis);
+        assert_eq!(partial.vad.min_speech_ms, defaults.min_speech_ms);
+        assert_eq!(partial.vad.min_silence_ms, defaults.min_silence_ms);
+        assert_eq!(partial.vad.pad_ms, defaults.pad_ms);
+        partial.validate().expect("局部 vad JSON 补齐后应通过校验");
+    }
+
+    #[test]
+    fn run_settings_phase3_rejects_invalid_ranges_and_vad() {
+        let mut run = RunSettings {
+            fps: 10.5,
+            ..RunSettings::default()
+        };
+        assert!(run.validate().is_err());
+        run.fps = f32::NAN;
+        assert!(run.validate().is_err());
+        run.fps = 10.0;
+        assert!(run.validate().is_ok());
+        run.fps = 1.0;
+        assert!(run.validate().is_ok());
+
+        let mut run = RunSettings {
+            min_duration_ms: 10_001,
+            ..RunSettings::default()
+        };
+        assert!(run.validate().is_err());
+        run.min_duration_ms = 10_000;
+        assert!(run.validate().is_ok());
+
+        let mut run = RunSettings {
+            min_gap_ms: 5_001,
+            ..RunSettings::default()
+        };
+        assert!(run.validate().is_err());
+        run.min_gap_ms = 5_000;
+        assert!(run.validate().is_ok());
+
+        let mut run = RunSettings {
+            anchor_expand_x: f32::NAN,
+            ..RunSettings::default()
+        };
+        assert!(run.validate().is_err());
+        run.anchor_expand_x = -0.01;
+        assert!(run.validate().is_err());
+        run.anchor_expand_x = MAX_ANCHOR_EXPAND_RATIO as f32 + 0.01;
+        assert!(run.validate().is_err());
+        run = RunSettings::default();
+        run.anchor_expand_y = f32::INFINITY;
+        assert!(run.validate().is_err());
+        run.anchor_expand_y = MAX_ANCHOR_EXPAND_RATIO as f32;
+        assert!(run.validate().is_ok());
+
+        // 即使 VAD 关闭，非法参数仍须被拒绝。
+        let mut run = RunSettings::default();
+        run.vad.enabled = false;
+        run.vad.threshold = 0.01;
         assert!(run.validate().is_err());
     }
 
@@ -2434,11 +2829,148 @@ mod tests {
         assert_eq!(region.detected_language.as_deref(), Some("zh"));
         assert_eq!(region.alignment, SubtitleAlignment::An8);
         assert_eq!(region.origin.as_deref(), Some("auto"));
-        let cfg = region.to_config();
+        let cfg = region.to_config().unwrap();
         assert_eq!(cfg.slot, 2);
         assert_eq!(cfg.alignment, SubtitleAlignment::An8);
         assert_eq!(cfg.wrap.prefix, "<i>");
         assert_eq!(cfg.wrap.suffix, "</i>");
+    }
+
+    fn anchor_region_with(anchor: Option<serde_json::Value>) -> SubtitleRegionDto {
+        let mut value = serde_json::json!({
+            "id": "r1",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "language": "auto",
+            "alignment": "an2",
+            "wrap": {"prefix": "", "suffix": ""}
+        });
+        if let Some(anchor) = anchor {
+            value["anchor"] = anchor;
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn region_anchor_preserves_explicit_expand_and_falls_back_to_global() {
+        let legacy = anchor_region_with(None);
+        assert!(legacy.anchor.is_none());
+        assert!(legacy.to_config().unwrap().anchor.is_none());
+
+        // 未指定 dedup_expand_x/y：使用全局拓展系数。
+        let region = anchor_region_with(Some(serde_json::json!({
+            "id": 2,
+            "cx": 0.5,
+            "cy": 0.88,
+            "height": 0.06,
+            "language": "zh"
+        })));
+        assert!(region.validate().is_ok());
+        let cfg = region.to_config_with_expand(0.35, 0.2).unwrap();
+        let anchor = cfg.anchor.expect("锚点应透传");
+        assert_eq!(anchor.id, 2);
+        assert_eq!(anchor.language.as_deref(), Some("zh"));
+        assert!((anchor.dedup_expand_x - 0.35).abs() < 1e-12);
+        assert!((anchor.dedup_expand_y - 0.2).abs() < 1e-12);
+
+        // 显式自定义拓展系数：保留锚点自身设置。
+        let custom = anchor_region_with(Some(serde_json::json!({
+            "id": 3,
+            "cx": 0.4,
+            "cy": 0.85,
+            "height": 0.07,
+            "dedup_expand_x": 0.4,
+            "dedup_expand_y": 0.15
+        })));
+        let cfg = custom.to_config_with_expand(0.35, 0.2).unwrap();
+        let anchor = cfg.anchor.expect("锚点应透传");
+        assert!((anchor.dedup_expand_x - 0.4).abs() < 1e-12);
+        assert!((anchor.dedup_expand_y - 0.15).abs() < 1e-12);
+
+        // 显式写出默认值也视为用户已指定，不再被全局值覆盖。
+        let explicit_default = anchor_region_with(Some(serde_json::json!({
+            "id": 4,
+            "cx": 0.5,
+            "cy": 0.9,
+            "height": 0.06,
+            "dedup_expand_x": 0.1,
+            "dedup_expand_y": 0.0
+        })));
+        let cfg = explicit_default.to_config_with_expand(0.35, 0.2).unwrap();
+        let anchor = cfg.anchor.expect("锚点应透传");
+        assert!((anchor.dedup_expand_x - 0.1).abs() < 1e-12);
+        assert_eq!(anchor.dedup_expand_y, 0.0);
+    }
+
+    #[test]
+    fn region_anchor_invalid_coordinates_are_rejected_at_enqueue_validation() {
+        let bad = anchor_region_with(Some(serde_json::json!({
+            "id": 1,
+            "cx": 1.5,
+            "cy": 0.9,
+            "height": 0.06
+        })));
+        let err = bad.to_config().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("锚点"), "{}", err.message);
+        assert!(bad.validate().is_err());
+
+        let good = anchor_region_with(Some(serde_json::json!({
+            "id": 1,
+            "cx": 0.5,
+            "cy": 0.9,
+            "height": 0.06
+        })));
+        let req: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"],
+            "regions": [serde_json::to_value(&good).unwrap()]
+        }))
+        .unwrap();
+        assert!(req.validate_regions().is_ok());
+
+        let bad_req: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"],
+            "regions": [serde_json::to_value(&bad).unwrap()]
+        }))
+        .unwrap();
+        let err = bad_req.validate_regions().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("锚点"), "{}", err.message);
+
+        // TaskDto 入队校验同样接受合法锚点、拒绝非法锚点。
+        let task_json = |region: &SubtitleRegionDto| {
+            serde_json::json!({
+                "task_id": "t1",
+                "path": "/v/a.mp4",
+                "name": "a.mp4",
+                "status": "waiting",
+                "task_dir": "/tmp/t1",
+                "regions": [serde_json::to_value(region).unwrap()],
+                "run": {
+                    "fps": 2.0,
+                    "dedup_mode": "iou",
+                    "iou_threshold": 0.8,
+                    "mad_threshold": 0.02,
+                    "stitch_width": 1280,
+                    "batch_size": 18,
+                    "mode": "auto"
+                },
+                "export": {"mode": "bilingual", "encoding": "utf8"},
+                "progress": {
+                    "frames_extracted": 0,
+                    "frames_kept": 0,
+                    "batches_done": 0,
+                    "batches_total": 0,
+                    "tokens": 0
+                }
+            })
+        };
+        let good_task: TaskDto = serde_json::from_value(task_json(&good)).unwrap();
+        assert!(good_task.validate_regions().is_ok());
+        let bad_task: TaskDto = serde_json::from_value(task_json(&bad)).unwrap();
+        let err = bad_task.validate_regions().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("锚点"), "{}", err.message);
     }
 
     #[test]
@@ -2735,6 +3267,7 @@ mod tests {
                 alignment: SubtitleAlignment::An2,
                 wrap: SubtitleWrap::default(),
                 origin: Some("auto".into()),
+                anchor: None,
             }],
             sampled_frames: 12,
             used_vad_guidance: true,
@@ -2779,5 +3312,138 @@ mod tests {
         let back: ProbeFrameAnchorsResult =
             serde_json::from_str(&serde_json::to_string(&probe).unwrap()).unwrap();
         assert_eq!(back, probe);
+    }
+
+    #[test]
+    fn anchor_expand_json_roundtrip() {
+        // 区域锚点：省略 x、显式写 y=0.0；全局 0.35/0.2。
+        let region: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "anchor": {
+                "id": 1,
+                "cx": 0.5,
+                "cy": 0.88,
+                "height": 0.06,
+                "language": "zh",
+                "dedup_expand_y": 0.0
+            }
+        }))
+        .unwrap();
+        let cfg = region.to_config_with_expand(0.35, 0.2).unwrap();
+        let anchor = cfg.anchor.expect("锚点应透传");
+        assert!((anchor.dedup_expand_x - 0.35).abs() < 1e-12);
+        assert_eq!(anchor.dedup_expand_y, 0.0);
+
+        let json = serde_json::to_value(&region).unwrap();
+        assert!(json["anchor"].get("dedup_expand_x").is_none(), "{json}");
+        assert_eq!(json["anchor"]["dedup_expand_y"], 0.0);
+        assert!(
+            !json.to_string().contains("dedup_expand_explicit"),
+            "JSON 不得出现隐藏标记字段：{json}"
+        );
+        let round: SubtitleRegionDto = serde_json::from_value(json).unwrap();
+        let cfg_round = round.to_config_with_expand(0.35, 0.2).unwrap();
+        let anchor_round = cfg_round.anchor.expect("往返后锚点应透传");
+        assert!((anchor_round.dedup_expand_x - 0.35).abs() < 1e-12);
+        assert_eq!(anchor_round.dedup_expand_y, 0.0);
+
+        // 显式默认值（0.1 / 0.0）也必须在往返后保持，不得回退全局。
+        let explicit_default: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "r2",
+            "slot": 2,
+            "roi": {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.1},
+            "anchor": {
+                "id": 2,
+                "cx": 0.4,
+                "cy": 0.1,
+                "height": 0.07,
+                "dedup_expand_x": 0.1,
+                "dedup_expand_y": 0.0
+            }
+        }))
+        .unwrap();
+        let explicit_json = serde_json::to_value(&explicit_default).unwrap();
+        let explicit_round: SubtitleRegionDto = serde_json::from_value(explicit_json).unwrap();
+        let explicit_cfg = explicit_round.to_config_with_expand(0.35, 0.2).unwrap();
+        let explicit_anchor = explicit_cfg.anchor.expect("锚点应透传");
+        assert!((explicit_anchor.dedup_expand_x - 0.1).abs() < 1e-12);
+        assert_eq!(explicit_anchor.dedup_expand_y, 0.0);
+
+        // 区域锚点任一拓展字段显式 null 必须反序列化失败。
+        for field in ["dedup_expand_x", "dedup_expand_y"] {
+            let mut region_json = serde_json::json!({
+                "id": "bad",
+                "slot": 1,
+                "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+                "anchor": {
+                    "id": 1,
+                    "cx": 0.5,
+                    "cy": 0.88,
+                    "height": 0.06,
+                    "dedup_expand_x": 0.1,
+                    "dedup_expand_y": 0.0
+                }
+            });
+            region_json["anchor"][field] = serde_json::Value::Null;
+            assert!(
+                serde_json::from_value::<SubtitleRegionDto>(region_json).is_err(),
+                "区域锚点 {field}=null 应反序列化失败"
+            );
+        }
+
+        // 分析结果 lines 原样 JSON 传给 probe_frame_anchors，保留两轴数值与安全带。
+        let safe_roi = Roi::new(0.05, 0.82, 0.9, 0.1);
+        let line = SubtitleAnchorLine {
+            id: 1,
+            cx: 0.5,
+            cy: 0.86,
+            height: 0.06,
+            language: Some("zh".into()),
+            dedup_expand_x: 0.4,
+            dedup_expand_y: 0.0,
+            vlm_safe_roi: Some(safe_roi),
+        };
+        let analyzed = AnalyzeSubtitleAnchorsResult {
+            lines: vec![line.into()],
+            regions: vec![round],
+            truncated_line_count: 0,
+            sampled_frames: 1,
+            used_vad_guidance: false,
+            used_high_recall_fallback: false,
+            low_confidence: false,
+            elapsed_ms: 1,
+            fallback_hint: None,
+        };
+        let analyzed_json = serde_json::to_value(&analyzed).unwrap();
+        let probe_req: ProbeFrameAnchorsRequest = serde_json::from_value(serde_json::json!({
+            "path": "/tmp/a.mp4",
+            "time_ms": 1500,
+            "anchors": analyzed_json["lines"].clone()
+        }))
+        .unwrap();
+        assert_eq!(probe_req.anchors.len(), 1);
+        assert_eq!(probe_req.anchors[0].dedup_expand_x, 0.4);
+        assert_eq!(probe_req.anchors[0].dedup_expand_y, 0.0);
+        assert_eq!(
+            probe_req.anchors[0].vlm_safe_roi,
+            Some(RoiDto::from(safe_roi))
+        );
+
+        // probe_frame_anchors 的锚点任一拓展字段显式 null 也必须失败。
+        for field in ["dedup_expand_x", "dedup_expand_y"] {
+            let mut bad_lines = analyzed_json["lines"].clone();
+            bad_lines[0][field] = serde_json::Value::Null;
+            let bad_probe = serde_json::json!({
+                "path": "/tmp/a.mp4",
+                "time_ms": 1500,
+                "anchors": bad_lines
+            });
+            assert!(
+                serde_json::from_value::<ProbeFrameAnchorsRequest>(bad_probe).is_err(),
+                "probe 锚点 {field}=null 应反序列化失败"
+            );
+        }
     }
 }

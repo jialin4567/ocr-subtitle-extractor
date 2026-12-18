@@ -512,6 +512,8 @@ impl AppState {
         if cleaning.contains(&norm) {
             return Err(IpcError::new("config", "任务目录正在清理缓存，请稍后再试"));
         }
+        // 进入 Waiting 前校验旧式 ROI、区域槽位与可选锚点；校验失败保持原状态。
+        entry.info.validate_regions()?;
         entry.info.status = TaskStatus::Waiting;
         entry.info.error = None;
         entry.info.resumable = false;
