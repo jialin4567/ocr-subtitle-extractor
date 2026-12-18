@@ -1,6 +1,6 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-18 15:36 收工（**`v1.0.9` 已正式提交、打标并推送**；字幕引擎 v2 升级 Phase 2 收尾 + Phase 3 全量 + 防线 2/3 全部代码完成，今日新增 11 个代码提交，连同昨日未推 4 个提交与文档提交 `dc56e32`（`8a5c495..dc56e32` 共 16 个提交）**已全部推送同步至 `origin/main`**；GitHub 远端已重定向至 `https://github.com/jialin4567/ocr-subtitle-extractor.git`；最新全仓自动化测试基线：Rust **529 passed / 0 failed** / 前端 **45 个测试文件 552 passed**，全仓合计 **1,081 passed / 0 failed**）
+> 更新时间：2026-12-18 17:20 收工（**`v1.0.10` 已正式提交、打标并推送**，包含 Bug 1 修复提交 `649c7ad`；最新全仓自动化测试基线：Rust **542 passed / 0 failed** / 前端 **45 个测试文件 552 passed**，全仓合计 **1,094 passed / 0 failed**；**硬约束：Bug 2（片头「全片自动框选」结果异常 & 拖动进度条框选不随画面变化）留待明后天优先排查修复，下一次推送/发布新版本（`v1.0.11`）之前必须先修复 Bug 2！**）
 
 ## 固定发版与日志收工 SOP（每次开工必读，严禁遗漏）
 
@@ -15,6 +15,16 @@
    - 开工先读 `PROGRESS.md` 与最新一份 `docs/worklog/*.md`；
    - 收工必须记录最新版本号/tag、提交哈希、全仓测试基线、Release 打包状态与下次接手入口，并同步提交推送保持 `main` 干净。
 
+## 2026-12-18 v1.0.10 正式发布
+
+- **版本同步（`1.0.9` → `1.0.10`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-core` / `ocr-cli` / `ocr-desktop`，未升级第三方依赖）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包 `ocr-desktop`）、`apps/desktop/src-tauri/tauri.conf.json`。
+- **更新日志**：`CHANGELOG.md` 新增 `## [v1.0.10] - 2026-12-18`（匹配 `.github/workflows/release.yml` 自动提取正则），汇总 Bug 1（OCR 独立单字字幕丢失）修复：`frame_local_pixel_diff` 改为 `64×64`（步长 `32px`）2D 重叠滑窗 + 第 `k` 大顺序统计量；`PREFILTER_UNCONFIRMED_RECHECK_FRAMES` `2 → 1`；Free/Anchor 双模式基于 `pending_boxes` 的帧间局部支撑变化复核；补齐 13 项回归测试（Rust 542 passed）。
+- **核心修复提交**：`649c7ad` `fix(ocr): 修复 1080p 宽 ROI 下像素预筛稀释与空白复检导致孤立单字丢失 (Bug 1)`。
+- **自动化基线**：Rust **542 passed / 0 failed** + 前端 **552 passed / 0 failed** = **1,094 passed / 0 failed**。
+- **发版校验**：版本 JSON（`tauri.conf.json` / `package.json` / `package-lock.json`）均为 `1.0.10`、`CHANGELOG.md` 命中发布工作流提取正则；`CARGO_TARGET_DIR=/home/wxkk/.cache/ocr-cargo-target cargo check --workspace` 通过；`apps/desktop` `npm run build` 通过。
+- **正式发布**：提交 `chore(release): v1.0.10` 并打 annotated tag `v1.0.10` 推送至 `origin`，触发 GitHub Actions `release.yml` 自动打包 Windows `.exe`/`.msi`/绿色便携 `.zip`、macOS Apple Silicon/Intel `.dmg` 及全平台 CLI 发布至 GitHub Releases。
+- **工作日志**：详见 `docs/worklog/2026-12-18.md`。
+
 ## 2026-12-18 v1.0.9 正式发布
 
 - **版本同步（`1.0.8` → `1.0.9`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-core` / `ocr-cli` / `ocr-desktop`，未升级第三方依赖）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包 `ocr-desktop`）、`apps/desktop/src-tauri/tauri.conf.json`。
@@ -25,12 +35,15 @@
 
 ## 2026-12-18 16:07 近期优先：v1.0.9 真机实测待排查 Bug 清单（下次接手入口）
 
-> 用户 `v1.0.9` 真机实测反馈，尚未开始排查修复；详细复现与排查切入点见 `docs/worklog/2026-12-18.md` 末尾「16:07 补充」。
+> 用户 `v1.0.9` 真机实测反馈；详细复现与排查切入点见 `docs/worklog/2026-12-18.md` 末尾「16:07 补充」「17:17 补充」。
 
-1. **Bug 1（v1.0.9）：OCR 丢失独立单字字幕**
-   - `v1.0.9`，输出时间戳步进 `0.5s`（`2 fps`）；丢失 `00:00:05,366 --> 00:00:06,133`「哼」与 `00:00:09,433 --> 00:00:10,200`「哎」（前后空白较长）；紧邻长句、`31,666 --> 32,000`「嗯」被保留为第 11 条 `00:00:31,500 --> 00:00:31,999`。
-   - 排查切入点：`crates/ocr-core/src/{dedup.rs,pipeline.rs}`（像素差分预筛 / MAD 去重阈值对无字幕→单字微小变化面积的敏感度）、`crates/ocr-core/src/vad.rs`（短促单字叹词漏检 vs 紧邻长句 500ms 保护窗）、`crates/ocr-core/src/{srt.rs,lang_classifier.rs,prompt.rs}`（最短时长、孤立帧/单字过滤或防线 2/3 后过滤）。
-2. **Bug 2（v1.0.9）：片头执行「全片自动框选」结果异常，且拖动进度条后框选不随画面变化更新**
+> **硬约束（醒目）：Bug 2（片头「全片自动框选」结果异常 & 拖动进度条框选不随画面变化）留待明后天优先排查修复；下一次推送/发布新版本（`v1.0.11`）之前必须先修复 Bug 2！**
+
+1. **Bug 1（v1.0.9 → 已在 `v1.0.10` 修复，提交 `649c7ad`，待真机验证）：OCR 丢失独立单字字幕**
+   - 状态：**已在 `v1.0.10` 修复（`649c7ad`），待真机验证**。修复摘要：`frame_local_pixel_diff` 改为 `64×64`（步长 `32px`）2D 重叠滑窗 + 第 `k` 大顺序统计量；`PREFILTER_UNCONFIRMED_RECHECK_FRAMES` `2 → 1`；Free/Anchor 双模式统一引入基于 `pending_boxes` 的帧间局部支撑变化复核；补齐 13 项回归测试（Rust 全仓测试增至 542 passed）。
+   - 原现象：`v1.0.9`，输出时间戳步进 `0.5s`（`2 fps`）；丢失 `00:00:05,366 --> 00:00:06,133`「哼」与 `00:00:09,433 --> 00:00:10,200`「哎」（前后空白较长）；紧邻长句、`31,666 --> 32,000`「嗯」被保留为第 11 条 `00:00:31,500 --> 00:00:31,999`。
+   - 排查切入点（已修复）：`crates/ocr-core/src/{dedup.rs,pipeline.rs}`（像素差分预筛 / MAD 去重阈值对无字幕→单字微小变化面积的敏感度）、`crates/ocr-core/src/vad.rs`（短促单字叹词漏检 vs 紧邻长句 500ms 保护窗）、`crates/ocr-core/src/{srt.rs,lang_classifier.rs,prompt.rs}`（最短时长、孤立帧/单字过滤或防线 2/3 后过滤）。
+2. **Bug 2（v1.0.9，未修复，硬约束：明后天优先排查修复，下一次推送/发布新版本 `v1.0.11` 之前必须先修复）：片头执行「全片自动框选」结果异常，且拖动进度条后框选不随画面变化更新**
    - 样本 `01.mp4`（`1920×1080`，`1:10:54`，中韩双语硬字幕 + 右下角「小玩剧」水印）；片头黑屏 `00:00` 点击「全片自动框选」（自由框模式）后预览未跳转代表帧，生成 `框1`=`X=230, Y=929, W=1690, H=150`（贴右边界、左右不对称、框入水印）且顶部左上角多出细长 `框2`；拖进度条至 `06:16` 后框选坐标与数量完全不变。
    - 排查切入点：`crates/ocr-core/src/{auto_roi.rs,text_detector.rs}`（全片采样点选择、水印并入致宽度偏右贴边、片头/左上角误检 `框2`）、`apps/desktop/src/App.tsx` 与 `apps/desktop/src/components/preview/{RegionSettingsBar.tsx,PreviewCanvas.tsx,Timeline.tsx}`（自动框选后跳转代表帧、拖动进度条时框选交互预期与刷新机制）。
 
@@ -327,7 +340,8 @@
 
 ## 版本状态（最新）
 
-- **`v1.0.9`（2026-12-18，最新，`a203e33` `chore(release): v1.0.9`，标签 `v1.0.9` 已推送至 `origin`，GitHub Actions `release.yml` 自动打包发布至 GitHub Releases）**：PGS 蓝光图形字幕零成本直出（Phase 1）、Silero VAD 语音引导与工字字幕行锚点分析及前端交互（Phase 2）、字幕引擎 v2 精准时间轴与两级双轨去重（Phase 3）、自然场景/道具文字拒识强化与绑定语种输出后过滤（防线 2/3）；自动化测试基线 Rust **529 passed** / 前端 **45 文件 552 passed**。
+- **`v1.0.10`（2026-12-18，发版准备中，未提交/未打标，包含 Bug 1 修复提交 `649c7ad`，待真机验证）**：修复 OCR 独立单字字幕丢失（Bug 1）：`frame_local_pixel_diff` 重构为 `64×64`（步长 `32px`）2D 重叠滑窗 + 第 `k` 大顺序统计量、收紧空白态无确认强制复检上限 `2 → 1`、Free/Anchor 双模式统一引入基于 `pending_boxes` 的帧间局部支撑变化复核、补齐 13 项回归测试；自动化测试基线 Rust **542 passed** / 前端 **45 文件 552 passed**，全仓合计 **1,094 passed / 0 failed**。
+- **`v1.0.9`（2026-12-18，`a203e33` `chore(release): v1.0.9`，标签 `v1.0.9` 已推送至 `origin`，GitHub Actions `release.yml` 自动打包发布至 GitHub Releases）**：PGS 蓝光图形字幕零成本直出（Phase 1）、Silero VAD 语音引导与工字字幕行锚点分析与前端交互（Phase 2）、字幕引擎 v2 精准时间轴与两级双轨去重（Phase 3）、自然场景/道具文字拒识强化与绑定语种输出后过滤（防线 2/3）；自动化测试基线 Rust **529 passed** / 前端 **45 文件 552 passed**。
 - **`v1.0.8`（2026-12-16，`fcb4367`，标签已推送）**：极轻量本地行级语种分类（`PP-OCRv6_tiny_rec` + `tract-onnx`）与识别模式联动自动框选、字幕对照框宽修复、27 项全仓代码审查 Bug 修复；基线 Rust **342 passed** / 前端 **43 文件 434 passed**。
 - **`v1.0.7`（2026-12-15，`ea01bfe`，标签已推送）**：DBNet 连通域后处理新增 PCA 倾角过滤与极稀疏大空框填充率过滤；修复「+ 补框当前帧」巨框挤掉底部主字幕、误框右下角极小水印以及设置页识别模式说明文字写死问题；微调高清单帧检测阈值 `box_thresh = 0.42`；基线 Rust **298 passed** / 前端 **42 文件 402 passed**。
 - **`v1.0.6`（2026-12-15，已交付并推送，`4d976a7`，标签已推送）**：修复 `text_detector` 整帧 letterbox 换算、全片自动框选底部主字幕截断与画面中央误框/左上角混聚、单帧补框漏检、空白状态幽灵 `框1` 与区域工具栏「重置」不彻底；优化按钮文案与单帧非居中框右侧边距；基线 Rust **295 passed** / 前端 **42 文件 401 passed**。
