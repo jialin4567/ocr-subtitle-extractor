@@ -111,6 +111,13 @@ function applySafeRoi(
   return sanitized ?? current;
 }
 
+/** 锚点行高契约 `(0, 1]`：合法小行高原样保留，显式非正值回退最小高度。 */
+function clampAnchorHeight(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  if (value <= 0) return MIN_ANCHOR_HEIGHT;
+  return Math.min(1, value);
+}
+
 /** 合并局部补丁：数值做边界夹紧、忽略非有限数；不可变字段忽略。 */
 function patchAnchorLine(
   line: SubtitleAnchorLineDto,
@@ -120,7 +127,7 @@ function patchAnchorLine(
     id: line.id,
     cx: clampFinite(patch.cx, line.cx, 0, 1),
     cy: clampFinite(patch.cy, line.cy, 0, 1),
-    height: clampFinite(patch.height, line.height, MIN_ANCHOR_HEIGHT, 1),
+    height: clampAnchorHeight(patch.height, line.height),
     dedup_expand_x: clampFinite(
       patch.dedup_expand_x,
       line.dedup_expand_x,

@@ -31,11 +31,14 @@ import { subscribeTaskEvents } from "./ipc/events";
 import type {
   Appearance,
   OcrMode,
+  RegionAnchorLineInput,
   RoiDto,
+  RunSettings,
   SubtitleAnchorLineDto,
   SubtitleCueDto,
   TaskDto,
   TaskStatus,
+  VideoMetaDto,
 } from "./ipc/types";
 import {
   computeActualUsage,
@@ -118,6 +121,11 @@ function formatModeEmptyDetails(
 }
 
 const REGION_LANGUAGES: RegionLanguage[] = ["auto", "zh", "zh-tw", "en", "ja", "ko"];
+const MAX_ANCHOR_EXPAND_RATIO = 5;
+const MAX_ANCHOR_ID = 0xffffffff;
+const MIN_ANCHOR_HEIGHT = 0.01;
+
+type EnqueueRegion = SubtitleRegion & { anchor?: RegionAnchorLineInput };
 
 function normalizeAnchorLanguage(language: string | null | undefined): RegionLanguage {
   if (!language) return "auto";
@@ -125,6 +133,260 @@ function normalizeAnchorLanguage(language: string | null | undefined): RegionLan
   return (REGION_LANGUAGES as string[]).includes(normalized)
     ? (normalized as RegionLanguage)
     : "auto";
+}
+
+function finiteInRange(value: unknown, min: number, max: number): value is number {
+  return (
+    typeof value === "number" && Number.isFinite(value) && value >= min && value <= max
+  );
+}
+
+function clampAnchorNumber(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+/** 与 Rust `Roi::validate` 的 `1.0 + f32::EPSILON` 上限保持一致。 */
+const RUST_ROI_MAX_END = Math.fround(1 + 2 ** -23);
+
+function validAnchorSafeRoi(roi: RoiDto | null | undefined): RoiDto | undefined {
+  if (!roi) return undefined;
+  const { x, y, w, h } = roi;
+  if (![x, y, w, h].every((value) => typeof value === "number")) return undefined;
+  const fx = Math.fround(x);
+  const fy = Math.fround(y);
+  const fw = Math.fround(w);
+  const fh = Math.fround(h);
+  if (![fx, fy, fw, fh].every(Number.isFinite)) return undefined;
+  if (fx < 0 || fy < 0 || fw <= 0 || fh <= 0) return undefined;
+  if (fx > 1 || fy > 1 || fw > 1 || fh > 1) return undefined;
+  if (
+    Math.fround(fx + fw) > RUST_ROI_MAX_END ||
+    Math.fround(fy + fh) > RUST_ROI_MAX_END
+  ) {
+    return undefined;
+  }
+  return { x, y, w, h };
+}
+
+/** 锚点行高序列化保留 Rust 契约 `(0, 1]`，仅非正值回退最小合法高度。 */
+function anchorLineHeight(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0.06;
+  if (value <= 0) return MIN_ANCHOR_HEIGHT;
+  return Math.min(1, value);
+}
+
+/** 锚点行 → 区域锚点入参；省略 dedup_expand_x/y，交由后端回退全局设置。 */
+function anchorLineInput(
+  line: SubtitleAnchorLineDto,
+): RegionAnchorLineInput | undefined {
+  if (!Number.isInteger(line.id) || line.id < 1 || line.id > MAX_ANCHOR_ID) {
+    return undefined;
+  }
+  const input: RegionAnchorLineInput = {
+    id: line.id,
+    cx: clampAnchorNumber(line.cx, 0.5, 0, 1),
+    cy: clampAnchorNumber(line.cy, 0.9, 0, 1),
+    height: anchorLineHeight(line.height),
+  };
+  const language = normalizeAnchorLanguage(line.language);
+  if (language !== "auto") input.language = language;
+  const safeRoi = validAnchorSafeRoi(line.vlm_safe_roi);
+  if (safeRoi) input.vlm_safe_roi = safeRoi;
+  return input;
+}
+
+/** 锚点模式入队区域：复用 H4 区域映射，并逐条附带有效锚点入参。 */
+function anchorRegionsForEnqueue(lines: SubtitleAnchorLineDto[]): EnqueueRegion[] {
+  const limited = lines.slice(0, MAX_REGIONS);
+  const regions = anchorLinesToRegions(limited);
+  const out: EnqueueRegion[] = [];
+  regions.forEach((region, index) => {
+    const line = limited[index];
+    if (!line || !hasRoi(region.roi)) return;
+    const anchor = anchorLineInput(line);
+    if (!anchor) return;
+    out.push({ ...region, anchor });
+  });
+  return out;
+}
+
+/** 自由框入队区域：过滤 0×0 占位框，并确保不携带 anchor 字段。 */
+function freeRegionsForEnqueue(regions: SubtitleRegion[]): EnqueueRegion[] {
+  return regions
+    .filter((region) => hasRoi(region.roi))
+    .map((region) => {
+      const copy: EnqueueRegion = { ...region };
+      delete copy.anchor;
+      return copy;
+    });
+}
+
+interface EnqueueBatch {
+  pgsIndex: number | undefined;
+  paths: string[];
+  regions?: EnqueueRegion[];
+}
+
+interface SkippedVideo {
+  path: string;
+  reason: string;
+}
+
+interface EnqueuePlan {
+  batches: EnqueueBatch[];
+  skipped: SkippedVideo[];
+  enqueueCount: number;
+}
+
+interface EnqueuePlanInput {
+  videos: VideoMetaDto[];
+  pgsTracks: Record<string, number>;
+  selectionMode: SelectionMode;
+  currentPath: string | undefined;
+  regions: SubtitleRegion[];
+  defaultRegions: SubtitleRegion[];
+  regionsByVideo: Record<string, SubtitleRegion[]>;
+  anchorLines: SubtitleAnchorLineDto[];
+  anchorLinesByVideo: Record<string, SubtitleAnchorLineDto[]>;
+}
+
+function hasOwnKey<T>(record: Record<string, T>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+/**
+ * 按视频统一生成入队计划：先判 PGS，再按该视频区域快照判 OCR。
+ * 显式空框组/占位框不回退旧式 roi/secondary_roi，直接跳过并记录原因。
+ */
+function buildEnqueuePlan(input: EnqueuePlanInput): EnqueuePlan {
+  const batches = new Map<string, EnqueueBatch>();
+  const skipped: SkippedVideo[] = [];
+  let enqueueCount = 0;
+
+  for (const item of input.videos) {
+    const pgsIndex = input.pgsTracks[item.path];
+    if (pgsIndex !== undefined) {
+      const key = `pgs:${pgsIndex}`;
+      const existing = batches.get(key);
+      if (existing) existing.paths.push(item.path);
+      else batches.set(key, { pgsIndex, paths: [item.path] });
+      enqueueCount += 1;
+      continue;
+    }
+
+    let regionsForVideo: EnqueueRegion[];
+    if (input.selectionMode === "anchor") {
+      const hasEntry = hasOwnKey(input.anchorLinesByVideo, item.path);
+      const lines = hasEntry
+        ? (input.anchorLinesByVideo[item.path] ?? [])
+        : item.path === input.currentPath
+          ? input.anchorLines
+          : [];
+      regionsForVideo = anchorRegionsForEnqueue(lines);
+      if (regionsForVideo.length === 0) {
+        skipped.push({
+          path: item.path,
+          reason:
+            lines.length === 0
+              ? "未配置工字锚点行"
+              : "锚点行缺少有效 ID 或字幕区域",
+        });
+        continue;
+      }
+    } else {
+      const hasEntry = hasOwnKey(input.regionsByVideo, item.path);
+      const source = hasEntry
+        ? (input.regionsByVideo[item.path] ?? [])
+        : item.path === input.currentPath
+          ? input.regions
+          : input.defaultRegions;
+      regionsForVideo = freeRegionsForEnqueue(source);
+      if (regionsForVideo.length === 0) {
+        skipped.push({
+          path: item.path,
+          reason: hasEntry
+            ? source.length === 0
+              ? "字幕框组为空"
+              : "字幕框组仅含 0×0 等无效占位框"
+            : "项目默认字幕框组为空或仅含 0×0 等无效占位框",
+        });
+        continue;
+      }
+    }
+
+    const key = `roi:${JSON.stringify(regionsForVideo)}`;
+    const existing = batches.get(key);
+    if (existing) existing.paths.push(item.path);
+    else batches.set(key, { pgsIndex: undefined, paths: [item.path], regions: regionsForVideo });
+    enqueueCount += 1;
+  }
+
+  return { batches: [...batches.values()], skipped, enqueueCount };
+}
+
+function skippedSummary(skipped: SkippedVideo[]): string {
+  return skipped
+    .map((item) => `${baseName(item.path)}：${item.reason}`)
+    .join("；");
+}
+
+interface ProbeExpandSnapshot {
+  x?: number;
+  y?: number;
+}
+
+/** 从同一份设置快照提取每轴有效拓展系数；非法轴回退锚点自身值。 */
+function probeExpandSnapshot(
+  run: Pick<RunSettings, "anchor_expand_x" | "anchor_expand_y">,
+): ProbeExpandSnapshot {
+  return {
+    x: finiteInRange(run.anchor_expand_x, 0, MAX_ANCHOR_EXPAND_RATIO)
+      ? run.anchor_expand_x
+      : undefined,
+    y: finiteInRange(run.anchor_expand_y, 0, MAX_ANCHOR_EXPAND_RATIO)
+      ? run.anchor_expand_y
+      : undefined,
+  };
+}
+
+function expandSnapshotsEqual(
+  a: ProbeExpandSnapshot,
+  b: ProbeExpandSnapshot,
+): boolean {
+  return a.x === b.x && a.y === b.y;
+}
+
+function anchorProbeKey(
+  path: string,
+  timeMs: number,
+  generation: number,
+  expand: ProbeExpandSnapshot,
+): string {
+  return JSON.stringify([
+    path,
+    Math.round(timeMs),
+    generation,
+    expand.x ?? null,
+    expand.y ?? null,
+  ]);
+}
+
+/** 实时探测锚点：dedup_expand_x/y 对齐当前设置页拓展系数，非法值回退锚点原值。 */
+function probeAnchorsWithSettings(
+  anchors: SubtitleAnchorLineDto[],
+  expand: ProbeExpandSnapshot,
+): SubtitleAnchorLineDto[] {
+  return anchors.map((line) => ({
+    ...line,
+    dedup_expand_x: expand.x ?? line.dedup_expand_x,
+    dedup_expand_y: expand.y ?? line.dedup_expand_y,
+  }));
 }
 
 /**
@@ -188,6 +450,8 @@ export default function App() {
   const importing = useProject((s) => s.importing);
   const roi = useProject((s) => s.roi);
   const regions = useProject((s) => s.regions);
+  const defaultRegions = useProject((s) => s.defaultRegions);
+  const regionsByVideo = useProject((s) => s.regionsByVideo);
   const activeRegionId = useProject((s) => s.activeRegionId);
   const dualRoi = useProject((s) => s.dualRoi);
   const secondaryRoi = useProject((s) => s.secondaryRoi);
@@ -206,6 +470,7 @@ export default function App() {
   const replaceRegions = useProject((s) => s.replaceRegions);
   const selectionMode = useProject((s) => s.selectionMode);
   const anchorLines = useProject((s) => s.anchorLines);
+  const anchorLinesByVideo = useProject((s) => s.anchorLinesByVideo);
   const activeAnchorId = useProject((s) => s.activeAnchorId);
   const frameAnchorProbes = useProject((s) => s.frameAnchorProbes);
   const hideAnchorDetections = useProject((s) => s.hideAnchorDetections);
@@ -242,6 +507,7 @@ export default function App() {
   const anchorAnalyzeSeqRef = useRef(0);
   const anchorProbeTimerRef = useRef<number | undefined>(undefined);
   const lastAnchorProbeKeyRef = useRef<string | undefined>(undefined);
+  const lastAnchorProbeSeqRef = useRef<number | undefined>(undefined);
   const [rightTab, setRightTab] = useState<QueuePanelTab>("queue");
   const openProofFile = useProof((s) => s.openFile);
   const proofFilePath = useProof((s) => s.filePath);
@@ -466,6 +732,35 @@ export default function App() {
     });
   }, [videos]);
 
+  const probeExpand = useMemo(
+    () => probeExpandSnapshot(settings.run),
+    [settings.run.anchor_expand_x, settings.run.anchor_expand_y],
+  );
+  const enqueuePlan = useMemo(
+    () =>
+      buildEnqueuePlan({
+        videos,
+        pgsTracks,
+        selectionMode,
+        currentPath: video?.path,
+        regions,
+        defaultRegions,
+        regionsByVideo,
+        anchorLines,
+        anchorLinesByVideo,
+      }),
+    [
+      videos,
+      pgsTracks,
+      selectionMode,
+      video?.path,
+      regions,
+      defaultRegions,
+      regionsByVideo,
+      anchorLines,
+      anchorLinesByVideo,
+    ],
+  );
   const effectiveRegions = useMemo(
     () =>
       selectionMode === "anchor"
@@ -489,8 +784,6 @@ export default function App() {
       ? validRegions.length > 0
       : validRegions.length > 0 || (regions.length === 0 && hasRoi(roi));
   const pgsSubtitleIndex = video ? pgsTracks[video.path] : undefined;
-  // 仅对未选择 PGS 轨的视频需要 ROI；全部走 PGS 直出时可直接开始。
-  const roiNeeded = videos.some((v) => pgsTracks[v.path] === undefined);
 
   const updatePgsSubtitleIndex = useCallback(
     (index: number | undefined) => {
@@ -581,10 +874,16 @@ export default function App() {
     ? "请先安装或指定 FFmpeg"
     : videos.length === 0
       ? "请先添加视频"
-      : roiNeeded && !roiReady
-        ? selectionMode === "anchor" && anchorLines.length === 0
-          ? "请先分析字幕行或手动添加字幕行（或为所有视频开启 PGS 直出）"
-          : "请先框选字幕区域（或为所有视频开启 PGS 直出）"
+      : enqueuePlan.batches.length === 0
+        ? (() => {
+            const base =
+              selectionMode === "anchor"
+                ? "请先分析字幕行或手动添加字幕行（或为所有视频开启 PGS 直出）"
+                : "请先框选字幕区域（或为所有视频开启 PGS 直出）";
+            return enqueuePlan.skipped.length > 0
+              ? `${base}；已跳过：${skippedSummary(enqueuePlan.skipped)}`
+              : base;
+          })()
         : undefined;
 
   const pricing = resolvePricing(settings);
@@ -813,6 +1112,7 @@ export default function App() {
         anchorProbeTimerRef.current = undefined;
       }
       lastAnchorProbeKeyRef.current = undefined;
+      lastAnchorProbeSeqRef.current = undefined;
       setAnalyzingAnchors(false);
       setProbingAnchors(false);
     };
@@ -838,32 +1138,62 @@ export default function App() {
       if (targetAnchors.length === 0) return;
       const expectedGen = current.anchorProbeGeneration;
       const targetTimeMs = Math.round(current.timeMs);
-      lastAnchorProbeKeyRef.current = `${targetPath}|${targetTimeMs}|${expectedGen}`;
+      // 同一份设置快照同时生成请求参数、去重 key 与响应校验快照。
+      const latestRun = useSettings.getState().settings.run;
+      const expand = probeExpandSnapshot(latestRun);
+      const probeKey = anchorProbeKey(
+        targetPath,
+        targetTimeMs,
+        expectedGen,
+        expand,
+      );
       const seq = anchorProbeSeqRef.current + 1;
       anchorProbeSeqRef.current = seq;
+      lastAnchorProbeKeyRef.current = probeKey;
+      lastAnchorProbeSeqRef.current = seq;
+      // 仅撤销仍由当前请求持有的去重记录，避免清掉更新请求的记录。
+      const releaseOwnProbeKey = () => {
+        if (
+          lastAnchorProbeKeyRef.current === probeKey &&
+          lastAnchorProbeSeqRef.current === seq
+        ) {
+          lastAnchorProbeKeyRef.current = undefined;
+          lastAnchorProbeSeqRef.current = undefined;
+        }
+      };
       setProbingAnchors(true);
       try {
         const result = await probeFrameAnchors({
           path: targetPath,
           time_ms: targetTimeMs,
-          anchors: targetAnchors,
+          anchors: probeAnchorsWithSettings(targetAnchors, expand),
         });
         const latest = useProject.getState();
+        const currentExpand = probeExpandSnapshot(
+          useSettings.getState().settings.run,
+        );
         if (
           anchorProbeSeqRef.current !== seq ||
           latest.video?.path !== targetPath ||
-          latest.anchorProbeGeneration !== expectedGen
+          latest.anchorProbeGeneration !== expectedGen ||
+          !expandSnapshotsEqual(expand, currentExpand)
         ) {
+          releaseOwnProbeKey();
           return;
         }
         setFrameAnchorProbes(result.items, expectedGen);
       } catch (err) {
         const latest = useProject.getState();
+        const currentExpand = probeExpandSnapshot(
+          useSettings.getState().settings.run,
+        );
         if (
           anchorProbeSeqRef.current !== seq ||
           latest.video?.path !== targetPath ||
-          latest.anchorProbeGeneration !== expectedGen
+          latest.anchorProbeGeneration !== expectedGen ||
+          !expandSnapshotsEqual(expand, currentExpand)
         ) {
+          releaseOwnProbeKey();
           return;
         }
         const e = err as { message?: string; hint?: string };
@@ -882,12 +1212,52 @@ export default function App() {
     if (analyzingAnchors) return;
     const targetPath = useProject.getState().video?.path;
     if (!targetPath) return;
-    const mode = settings.run.mode;
+    const latestRun = useSettings.getState().settings.run;
+    const mode = latestRun.mode;
+    // 复用 settings.ts 的 VAD 校验规则，但只校验本请求透传的 5 项参数：
+    // 合成合法的非 VAD 字段并固定 enabled=true，避免无关草稿或 vad.enabled 阻断分析。
+    const vadCheck = validateRun({
+      ...latestRun,
+      fps: 1,
+      batch_size: 4,
+      iou_threshold: 0.5,
+      mad_threshold: 0,
+      stitch_width: 512,
+      pixel_diff_thresh: 0,
+      min_duration_ms: 0,
+      end_time_mode: "next_frame",
+      min_gap_ms: 0,
+      anchor_expand_x: 0,
+      anchor_expand_y: 0,
+      vad: {
+        ...latestRun.vad,
+        enabled: true,
+      },
+    });
+    const vadError = vadCheck.vad;
+    if (vadError) {
+      toast.info("VAD 参数不合法，已使用默认 VAD 参数", vadError);
+    }
+    const vad = latestRun.vad;
+    const vadPayload = vadError
+      ? undefined
+      : {
+          threshold: vad.threshold,
+          hysteresis: vad.hysteresis,
+          min_speech_ms: vad.min_speech_ms,
+          min_silence_ms: vad.min_silence_ms,
+          pad_ms: vad.pad_ms,
+        };
     const seq = anchorAnalyzeSeqRef.current + 1;
     anchorAnalyzeSeqRef.current = seq;
     setAnalyzingAnchors(true);
     try {
-      const result = await analyzeSubtitleAnchors({ path: targetPath, mode });
+      const result = await analyzeSubtitleAnchors({
+        path: targetPath,
+        mode,
+        use_vad: true,
+        ...(vadPayload ? { vad: vadPayload } : {}),
+      });
       if (
         anchorAnalyzeSeqRef.current !== seq ||
         useProject.getState().video?.path !== targetPath
@@ -957,7 +1327,6 @@ export default function App() {
     replaceAnchorLines,
     replaceRegions,
     selectRegion,
-    settings.run.mode,
   ]);
 
   const handleSelectionModeChange = useCallback(
@@ -1036,8 +1405,14 @@ export default function App() {
       const current = useProject.getState();
       const currentPath = current.video?.path;
       if (!currentPath) return;
-      const key = `${currentPath}|${Math.round(current.timeMs)}|${current.anchorProbeGeneration}`;
-      // 拖拽停顿已由防抖探测过同一状态时，松手不再重复发送。
+      const expand = probeExpandSnapshot(useSettings.getState().settings.run);
+      const key = anchorProbeKey(
+        currentPath,
+        current.timeMs,
+        current.anchorProbeGeneration,
+        expand,
+      );
+      // 拖拽停顿已由防抖探测过同一状态（含有效拓展系数）时，松手不再重复发送。
       if (lastAnchorProbeKeyRef.current === key) return;
       void handleProbeFrameAnchors({ silent: true });
     },
@@ -1054,7 +1429,12 @@ export default function App() {
     ) {
       return;
     }
-    const key = `${video.path}|${Math.round(timeMs)}|${anchorProbeGeneration}`;
+    const key = anchorProbeKey(
+      video.path,
+      timeMs,
+      anchorProbeGeneration,
+      probeExpand,
+    );
     if (lastAnchorProbeKeyRef.current === key) return;
     if (anchorProbeTimerRef.current !== undefined) {
       window.clearTimeout(anchorProbeTimerRef.current);
@@ -1069,7 +1449,15 @@ export default function App() {
       ) {
         return;
       }
-      const currentKey = `${current.video.path}|${Math.round(current.timeMs)}|${current.anchorProbeGeneration}`;
+      const currentExpand = probeExpandSnapshot(
+        useSettings.getState().settings.run,
+      );
+      const currentKey = anchorProbeKey(
+        current.video.path,
+        current.timeMs,
+        current.anchorProbeGeneration,
+        currentExpand,
+      );
       if (lastAnchorProbeKeyRef.current === currentKey) return;
       void handleProbeFrameAnchors({ silent: true });
     }, 200);
@@ -1085,13 +1473,26 @@ export default function App() {
     timeMs,
     anchorProbeGeneration,
     anchorLines.length,
+    probeExpand,
     analyzingAnchors,
     handleProbeFrameAnchors,
   ]);
 
   const start = useCallback(async () => {
     if (startingRef.current || starting || busy || useQueue.getState().busy) return;
-    if (!ffmpegReady || videos.length === 0 || (roiNeeded && !roiReady)) {
+    const project = useProject.getState();
+    const plan = buildEnqueuePlan({
+      videos,
+      pgsTracks,
+      selectionMode: project.selectionMode,
+      currentPath: project.video?.path,
+      regions: project.regions,
+      defaultRegions: project.defaultRegions,
+      regionsByVideo: project.regionsByVideo,
+      anchorLines: project.anchorLines,
+      anchorLinesByVideo: project.anchorLinesByVideo,
+    });
+    if (!ffmpegReady || videos.length === 0 || plan.batches.length === 0) {
       toast.error("还缺少开始条件", startHint);
       return;
     }
@@ -1113,35 +1514,32 @@ export default function App() {
     try {
       // 确保 300ms 防抖内的最新设置已落盘，后端流水线读取到的是新值。
       await flushSave();
-      // 按各自的提取模式分组入队：PGS 轨随所属视频传入，绝不跨视频串用。
-      const groups = new Map<number | undefined, string[]>();
-      for (const item of videos) {
-        const key = pgsTracks[item.path];
-        const list = groups.get(key) ?? [];
-        list.push(item.path);
-        groups.set(key, list);
+      if (plan.skipped.length > 0) {
+        toast.info(
+          `已跳过 ${plan.skipped.length} 个未配置有效区域的视频`,
+          plan.skipped
+            .map((item) => `${baseName(item.path)}：${item.reason}`)
+            .join("\n"),
+        );
       }
-      const primaryRoi = validRegions[0]?.roi ?? roi;
-      const hasMultipleValid = validRegions.length >= 2;
       let failed = false;
-      for (const [pgsIndex, paths] of groups) {
+      for (const { pgsIndex, paths, regions: batchRegions } of plan.batches) {
+        const isPgs = pgsIndex !== undefined;
+        const primary = batchRegions?.[0];
+        const secondary = batchRegions?.[1];
         await startQueue(
           paths,
-          pgsIndex === undefined ? primaryRoi : undefined,
+          isPgs ? undefined : (primary?.roi ?? roi),
           settings.run,
           settings.export,
           {
             pgsSubtitleIndex: pgsIndex,
-            primaryAlignment: validRegions[0]?.alignment ?? primaryAlignment,
-            secondaryAlignment: validRegions[1]?.alignment ?? secondaryAlignment,
-            primaryWrap: validRegions[0]?.wrap ?? primaryWrap,
-            secondaryWrap: hasMultipleValid
-              ? (validRegions[1]?.wrap ?? secondaryWrap)
-              : undefined,
-            secondaryRoi: hasMultipleValid
-              ? (validRegions[1]?.roi ?? secondaryRoi)
-              : undefined,
-            regions: pgsIndex === undefined ? validRegions : undefined,
+            primaryAlignment: primary?.alignment ?? primaryAlignment,
+            secondaryAlignment: secondary?.alignment ?? secondaryAlignment,
+            primaryWrap: primary?.wrap ?? primaryWrap,
+            secondaryWrap: secondary ? (secondary.wrap ?? secondaryWrap) : undefined,
+            secondaryRoi: secondary?.roi,
+            regions: isPgs ? undefined : batchRegions,
           },
         );
         if (useQueue.getState().error) {
@@ -1150,7 +1548,7 @@ export default function App() {
         }
       }
       if (failed) toast.error("开始提取失败", useQueue.getState().error);
-      else toast.success(`已加入队列：${videos.length} 个视频`);
+      else toast.success(`已加入队列：${plan.enqueueCount} 个视频`);
     } finally {
       startingRef.current = false;
       setStarting(false);
@@ -1163,8 +1561,6 @@ export default function App() {
     primaryAlignment,
     primaryWrap,
     roi,
-    roiNeeded,
-    roiReady,
     secondaryAlignment,
     secondaryRoi,
     secondaryWrap,
@@ -1174,7 +1570,6 @@ export default function App() {
     startHint,
     startQueue,
     starting,
-    validRegions,
     videos,
   ]);
 
@@ -1364,7 +1759,11 @@ export default function App() {
         }}
         onStart={() => void start()}
         canStart={
-          ffmpegReady && videos.length > 0 && (!roiNeeded || roiReady) && !starting && !busy
+          ffmpegReady &&
+          videos.length > 0 &&
+          enqueuePlan.batches.length > 0 &&
+          !starting &&
+          !busy
         }
         startHint={startHint}
         starting={starting}
