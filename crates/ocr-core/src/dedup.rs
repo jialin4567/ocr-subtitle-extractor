@@ -216,12 +216,19 @@ impl DedupStats {
 
 /// 一级轻量像素差预筛：计算两帧灰度图（需同尺寸）的局部最大显著像素差（0..=255）。
 ///
-/// 将行带沿水平方向切分为若干局部块（块宽约 `max(height, 16)`，最多约 32 块），
-/// 全像素遍历（256 桶直方图、零分配），在每个块内取绝对像素差 Top-10% 的均值并取
-/// 各块最大值；过窄的尾部块并入前一个块，避免单点因分母骤减而过线。
-/// 这样可以避免全图平均 MAD 被大片静止背景稀释而漏检短字，同时不会因单像素孤立
-/// 噪点或均匀压缩噪声触发。尺寸不一致、空帧或数据长度非法时返回 `u8::MAX`。
+/// 采用 2D 字符级重叠滑窗：基础格 32px，窗口 64×64、步长 32px（窗口覆盖最多
+/// 2×2 个基础格；某维 `<= 64px` 时直接覆盖整条范围），统计域与 ROI 总尺寸解耦，
+/// 且重叠窗口避免旧版非重叠块接缝把单个汉字笔画劈半。先预计算每个基础格的最大
+/// 像素差，滑窗覆盖格最大值不超过当前 `max_local` 时直接剪枝跳过直方图扫描。
+/// 每个窗口取顺序统计量（第 k 大绝对像素差），`k` 在小样本时退化为 1、其余按
+/// 10% 分位并锁定在 `[2, 32]`：既能挡住同窗少量坏点与均匀压缩噪点、避免窄 ROI
+/// 单点被均值放大，又能让任意大 ROI 中的稀疏单字笔画稳过阈值。
+/// 尺寸不一致、空帧或数据长度非法时返回 `u8::MAX`。
 pub fn frame_local_pixel_diff(prev: &GrayFrame, cur: &GrayFrame) -> u8 {
+    const CELL: usize = 32;
+    const WIN: usize = 64;
+    const MAX_RANK: u32 = 32;
+
     let (width, height) = (prev.width as usize, prev.height as usize);
     if width == 0 || height == 0 || prev.width != cur.width || prev.height != cur.height {
         return u8::MAX;
@@ -233,48 +240,86 @@ pub fn frame_local_pixel_diff(prev: &GrayFrame, cur: &GrayFrame) -> u8 {
         return u8::MAX;
     }
 
-    let min_block_w = width.div_ceil(32).max(1);
-    let block_w = height.max(16).max(min_block_w);
-    let mut max_local: u8 = 0;
-
-    let mut block_x = 0usize;
-    while block_x < width {
-        let mut block_end = (block_x + block_w).min(width);
-        let tail = width - block_end;
-        if tail > 0 && tail < block_w / 2 {
-            block_end = width;
-        }
-        let mut hist = [0u64; 256];
-        let mut samples: u64 = 0;
-        for y in 0..height {
-            let row = y * width;
-            for x in block_x..block_end {
-                let idx = row + x;
-                let d = prev.data[idx].abs_diff(cur.data[idx]);
-                hist[d as usize] += 1;
-                samples += 1;
-            }
-        }
-
-        if samples > 0 {
-            let top_k = ((samples as f64 * 0.10).ceil() as u64).max(1);
-            let mut remaining = top_k;
-            let mut sum: u64 = 0;
-            for value in (0..=255u16).rev() {
-                let count = hist[value as usize].min(remaining);
-                if count > 0 {
-                    sum += u64::from(value) * count;
-                    remaining -= count;
-                    if remaining == 0 {
-                        break;
-                    }
+    let cells_x = width.div_ceil(CELL);
+    let cells_y = height.div_ceil(CELL);
+    let mut cell_max = vec![0u8; cells_x * cells_y];
+    for cy in 0..cells_y {
+        let y0 = cy * CELL;
+        let y1 = (y0 + CELL).min(height);
+        for cx in 0..cells_x {
+            let x0 = cx * CELL;
+            let x1 = (x0 + CELL).min(width);
+            let mut m = 0u8;
+            for y in y0..y1 {
+                let row = y * width;
+                for x in x0..x1 {
+                    let idx = row + x;
+                    m = m.max(prev.data[idx].abs_diff(cur.data[idx]));
                 }
             }
-            let mean = ((sum as f64 / top_k as f64).round() as u32).min(255) as u8;
-            max_local = max_local.max(mean);
+            cell_max[cy * cells_x + cx] = m;
         }
+    }
 
-        block_x = block_end;
+    let mut max_local: u8 = 0;
+    let mut wy0 = 0usize;
+    loop {
+        let wy1 = (wy0 + WIN).min(height);
+        let cy0 = wy0 / CELL;
+        let cy1 = wy1.div_ceil(CELL).min(cells_y);
+        let mut wx0 = 0usize;
+        loop {
+            let wx1 = (wx0 + WIN).min(width);
+            let cx0 = wx0 / CELL;
+            let cx1 = wx1.div_ceil(CELL).min(cells_x);
+
+            let mut window_max: u8 = 0;
+            for cy in cy0..cy1 {
+                for cx in cx0..cx1 {
+                    window_max = window_max.max(cell_max[cy * cells_x + cx]);
+                }
+            }
+
+            if window_max > max_local {
+                let mut hist = [0u32; 256];
+                let mut samples: u32 = 0;
+                for y in wy0..wy1 {
+                    let row = y * width;
+                    for x in wx0..wx1 {
+                        let idx = row + x;
+                        let d = prev.data[idx].abs_diff(cur.data[idx]);
+                        hist[d as usize] += 1;
+                        samples += 1;
+                    }
+                }
+                if samples > 0 {
+                    let k = if samples <= 4 {
+                        1
+                    } else {
+                        samples.div_ceil(10).clamp(2, MAX_RANK)
+                    };
+                    let mut seen: u32 = 0;
+                    let mut score: u8 = 0;
+                    for value in (0..256u16).rev() {
+                        seen += hist[value as usize];
+                        if seen >= k {
+                            score = value as u8;
+                            break;
+                        }
+                    }
+                    max_local = max_local.max(score);
+                }
+            }
+
+            if wx1 >= width {
+                break;
+            }
+            wx0 += CELL;
+        }
+        if wy1 >= height {
+            break;
+        }
+        wy0 += CELL;
     }
 
     max_local
@@ -3023,6 +3068,98 @@ mod tests {
         assert!(
             frame_local_pixel_diff(&prev, &cur) < 25,
             "窄尾块单点坏点不得因分母骤减而过线"
+        );
+    }
+
+    #[test]
+    fn local_pixel_diff_wide_roi_sparse_single_glyph_crossing_seam() {
+        let (w, h) = (1920u32, 160u32);
+        let base = vec![20u8; (w * h) as usize];
+        let mut cur = base.clone();
+        // 48×48 外框 (x=152..200, y=56..104)，故意跨越旧块接缝 x=160；
+        // 双横 + 双竖笔画共 188 px，低对比灰差 150。
+        let mut stroke_pixels = 0usize;
+        for x in 152u32..200 {
+            for y in [60u32, 61] {
+                let idx = (y * w + x) as usize;
+                if cur[idx] == 20 {
+                    cur[idx] = 170;
+                    stroke_pixels += 1;
+                }
+            }
+        }
+        for y in 56u32..104 {
+            for x in [172u32, 173] {
+                let idx = (y * w + x) as usize;
+                if cur[idx] == 20 {
+                    cur[idx] = 170;
+                    stroke_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            (180..=220).contains(&stroke_pixels),
+            "模拟稀疏笔画像素数应落在 180~220，实际 {stroke_pixels}"
+        );
+        let prev = GrayFrame::new(w, h, base);
+        let cur = GrayFrame::new(w, h, cur);
+        let diff = frame_local_pixel_diff(&prev, &cur);
+        assert!(
+            diff >= 25,
+            "1920×160 大 ROI 中跨接缝稀疏单字不得被稀释漏检，实际局部差 {diff}"
+        );
+    }
+
+    #[test]
+    fn local_pixel_diff_wide_roi_rejects_hot_pixels_and_uniform_noise() {
+        let (w, h) = (1920u32, 160u32);
+        let n = (w * h) as usize;
+        let base = vec![0u8; n];
+        let mut spikes = base.clone();
+        for (x, y) in [(100u32, 40u32), (500, 80), (1234, 120), (1800, 150)] {
+            spikes[(y * w + x) as usize] = 255;
+        }
+        let prev = GrayFrame::new(w, h, base);
+        let spikes = GrayFrame::new(w, h, spikes);
+        let diff = frame_local_pixel_diff(&prev, &spikes);
+        assert!(
+            diff < 25,
+            "1920×160 ROI 中 4 个差值 255 的孤立坏点不应触发阈值 25，实际 {diff}"
+        );
+
+        let uniform_a = GrayFrame::new(w, h, vec![100u8; n]);
+        let uniform_b = GrayFrame::new(w, h, vec![112u8; n]);
+        let diff = frame_local_pixel_diff(&uniform_a, &uniform_b);
+        assert!(diff < 25, "全 ROI 均匀差值 12 不应触发阈值 25，实际 {diff}");
+    }
+
+    #[test]
+    fn local_pixel_diff_hot_pixels_plus_uniform_noise_below_threshold() {
+        let (w, h) = (1921u32, 161u32);
+        let prev = GrayFrame::new(w, h, vec![0u8; (w * h) as usize]);
+        let mut cur = vec![12u8; (w * h) as usize];
+        for (x, y) in [(1918u32, 158u32), (1920, 158), (1918, 160), (1920, 160)] {
+            cur[(y * w + x) as usize] = 255;
+        }
+        let cur = GrayFrame::new(w, h, cur);
+        let diff = frame_local_pixel_diff(&prev, &cur);
+        assert!(
+            diff < 25,
+            "1921×161 同窗 4 个差值 255 坏点叠加均匀差 12 不应触发阈值 25，实际 {diff}"
+        );
+    }
+
+    #[test]
+    fn local_pixel_diff_narrow_roi_single_hot_pixel_not_amplified() {
+        let (w, h) = (65u32, 3u32);
+        let prev = GrayFrame::new(w, h, vec![0u8; (w * h) as usize]);
+        let mut cur = vec![0u8; (w * h) as usize];
+        cur[(2 * w + 64) as usize] = 255;
+        let cur = GrayFrame::new(w, h, cur);
+        let diff = frame_local_pixel_diff(&prev, &cur);
+        assert!(
+            diff < 25,
+            "65×3 窄 ROI 末窗单点坏点不得被放大过阈值 25，实际 {diff}"
         );
     }
 

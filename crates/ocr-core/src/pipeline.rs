@@ -180,7 +180,9 @@ fn speech_window_index(ts_ms: u64, windows: &[SpeechSegment]) -> Option<usize> {
 
 /// 未确认有字状态下，像素预筛允许连续跳过而未触发阶段二检测的最大帧数；
 /// 超过后即使像素差低于阈值也强制复检一次，避免慢渐入被永久锁死。
-const PREFILTER_UNCONFIRMED_RECHECK_FRAMES: u32 = 2;
+/// 收紧为 1：空白态最多跳过 1 帧，第 2 帧必强制复检，确保 2fps 下仅占 2 帧的
+/// 极暗/低对比孤立单字至少命中 1 帧检测；已有 `pending` 的时长句快速路径不受影响。
+const PREFILTER_UNCONFIRMED_RECHECK_FRAMES: u32 = 1;
 
 /// 阶段一轻量像素差预筛：是否需要进入阶段二检测。
 fn pixel_diff_triggers_stage2(prev: Option<&GrayFrame>, cur: &GrayFrame, thresh: u8) -> bool {
@@ -191,6 +193,142 @@ fn pixel_diff_triggers_stage2(prev: Option<&GrayFrame>, cur: &GrayFrame, thresh:
         None => true,
         Some(prev) => frame_local_pixel_diff(prev, cur) >= thresh,
     }
+}
+
+/// 判断当前活跃字幕框区域是否相对上一检测帧发生了有效变化。
+///
+/// 主预筛使用局部顺序统计量，当变化点不足 `k` 时，即使笔画本身变化明显或
+/// 低幅淡字消失，也可能返回低于阈值的分数。本函数在 `pending` 的有效框内
+/// 结合背景中位数底噪与 4-邻域支撑统计，识别「画面已变但主预筛未过线」的帧，
+/// 让它们进入阶段二检测；同时保持真正静止、全框均匀漂移与孤立坏点的快速跳过。
+///
+/// `prev` / `cur` 与 `boxes` 必须处于同一坐标系（自由模式为整帧，锚点模式为
+/// 行带比较图）。阈值 0、无有效框或尺寸/长度非法时返回 `true` 以安全进入检测。
+fn pending_boxes_have_change(
+    prev: &GrayFrame,
+    cur: &GrayFrame,
+    boxes: &[TextBox],
+    thresh: u8,
+) -> bool {
+    if thresh == 0 || boxes.is_empty() {
+        return true;
+    }
+    let (w, h) = (prev.width as usize, prev.height as usize);
+    if w == 0 || h == 0 || prev.width != cur.width || prev.height != cur.height {
+        return true;
+    }
+    let Some(frame_area) = w.checked_mul(h) else {
+        return true;
+    };
+    if prev.data.len() != frame_area || cur.data.len() != frame_area {
+        return true;
+    }
+    let low_delta = thresh.clamp(1, 4);
+    let mut inspected_valid_box = false;
+    for b in boxes {
+        if ![b.x, b.y, b.w, b.h].iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let (bx, by, bw_norm, bh_norm) = (
+            f64::from(b.x),
+            f64::from(b.y),
+            f64::from(b.w),
+            f64::from(b.h),
+        );
+        let x_lo = bx.min(bx + bw_norm).clamp(0.0, 1.0);
+        let x_hi = bx.max(bx + bw_norm).clamp(0.0, 1.0);
+        let y_lo = by.min(by + bh_norm).clamp(0.0, 1.0);
+        let y_hi = by.max(by + bh_norm).clamp(0.0, 1.0);
+        if !(x_hi > x_lo && y_hi > y_lo) {
+            continue;
+        }
+        let x0 = (x_lo * w as f64).floor() as usize;
+        let x1 = (x_hi * w as f64).ceil() as usize;
+        let y0 = (y_lo * h as f64).floor() as usize;
+        let y1 = (y_hi * h as f64).ceil() as usize;
+        let (x0, x1) = (x0.min(w), x1.min(w));
+        let (y0, y1) = (y0.min(h), y1.min(h));
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        inspected_valid_box = true;
+        let bw = x1 - x0;
+        let bh = y1 - y0;
+        let area = bw * bh;
+
+        let mut diffs = vec![0u8; area];
+        let mut hist = [0usize; 256];
+        for y in y0..y1 {
+            let row = y * w;
+            let local_row = (y - y0) * bw;
+            for x in x0..x1 {
+                let d = prev.data[row + x].abs_diff(cur.data[row + x]);
+                diffs[local_row + (x - x0)] = d;
+                hist[d as usize] += 1;
+            }
+        }
+        let median_rank = area / 2 + 1;
+        let mut cumulative = 0usize;
+        let mut baseline = 0u8;
+        for (value, &count) in hist.iter().enumerate() {
+            cumulative += count;
+            if cumulative >= median_rank {
+                baseline = value as u8;
+                break;
+            }
+        }
+
+        let high_required = if area < 4 { 1 } else { 4 };
+        let min_low_support = area.div_ceil(20).clamp(4, 32).min(area);
+        let mut high_supported = 0usize;
+        let mut low_supported = 0usize;
+        for ly in 0..bh {
+            for lx in 0..bw {
+                let idx = ly * bw + lx;
+                let d = diffs[idx];
+                let high_active = d >= thresh;
+                let low_active = d.saturating_sub(baseline) >= low_delta;
+                if !high_active && !low_active {
+                    continue;
+                }
+                let mut high_neighbor = false;
+                let mut low_neighbor = false;
+                {
+                    let mut inspect = |nx: usize, ny: usize| {
+                        let nd = diffs[ny * bw + nx];
+                        if nd >= thresh {
+                            high_neighbor = true;
+                        }
+                        if nd.saturating_sub(baseline) >= low_delta {
+                            low_neighbor = true;
+                        }
+                    };
+                    if lx > 0 {
+                        inspect(lx - 1, ly);
+                    }
+                    if lx + 1 < bw {
+                        inspect(lx + 1, ly);
+                    }
+                    if ly > 0 {
+                        inspect(lx, ly - 1);
+                    }
+                    if ly + 1 < bh {
+                        inspect(lx, ly + 1);
+                    }
+                }
+                if high_active && high_neighbor {
+                    high_supported += 1;
+                }
+                if low_active && low_neighbor {
+                    low_supported += 1;
+                }
+                if high_supported >= high_required || low_supported >= min_low_support {
+                    return true;
+                }
+            }
+        }
+    }
+    !inspected_valid_box
 }
 
 /// 以 f64 端点向外舍入构造合法 ROI：保证覆盖 `[x0, x1] × [y0, y1]`。
@@ -446,6 +584,9 @@ struct ExtractEngine {
     stream: DedupStream,
     params: ExtractEngineParams,
     pending: Option<PendingSegment>,
+    /// 当前活跃 `pending` 对应的有效文本框，坐标与 `last_checked_gray` 严格一致
+    /// （自由模式为整帧框，锚点模式为映射后的行带框），用于框内变化复核。
+    pending_boxes: Vec<TextBox>,
     last_checked_gray: Option<GrayFrame>,
     /// 无活跃/未确认字幕段时，连续被像素预筛跳过且未进入阶段二的帧数。
     prefilter_skipped_unconfirmed: u32,
@@ -467,6 +608,7 @@ impl ExtractEngine {
             stream: DedupStream::new(dedup_cfg),
             params,
             pending: None,
+            pending_boxes: Vec::new(),
             last_checked_gray: None,
             prefilter_skipped_unconfirmed: 0,
             last_vad_window: None,
@@ -532,13 +674,15 @@ impl ExtractEngine {
             self.last_vad_window = vad_window;
             self.last_checked_gray = None;
             self.prefilter_skipped_unconfirmed = 0;
+            self.pending_boxes.clear();
         }
 
         if self.vad_skipped(timestamp_ms) {
             self.last_checked_gray = None;
             self.prefilter_skipped_unconfirmed = 0;
+            self.pending_boxes.clear();
             let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
-            let closed = self.apply_verdict(verdict, rgb, width, height, None);
+            let closed = self.apply_verdict(verdict, rgb, width, height, None, &[]);
             return Ok(FrameOutcome {
                 closed,
                 verdict: verdict.verdict,
@@ -546,15 +690,26 @@ impl ExtractEngine {
             });
         }
 
-        if self.det_active
+        let prefilter_below = self.det_active
             && !pixel_diff_triggers_stage2(
                 self.last_checked_gray.as_ref(),
                 &gray,
                 self.params.pixel_diff_thresh,
-            )
-        {
-            if let Some(pending) = &mut self.pending {
-                pending.last_member_ts = timestamp_ms;
+            );
+        if prefilter_below {
+            if self.pending.is_some()
+                && self.last_checked_gray.as_ref().is_some_and(|prev| {
+                    !pending_boxes_have_change(
+                        prev,
+                        &gray,
+                        &self.pending_boxes,
+                        self.params.pixel_diff_thresh,
+                    )
+                })
+            {
+                if let Some(pending) = &mut self.pending {
+                    pending.last_member_ts = timestamp_ms;
+                }
                 return Ok(FrameOutcome {
                     closed: Vec::new(),
                     verdict: FrameVerdict::Duplicate,
@@ -562,11 +717,13 @@ impl ExtractEngine {
                 });
             }
             // 无活跃字幕段：未确认有字时避免把每次未命中的检测帧当成永久静态基准，
-            // 有界复检强制阶段二重新观察（已确认字幕段仍走上方快速路径）。
-            if self.prefilter_skipped_unconfirmed < PREFILTER_UNCONFIRMED_RECHECK_FRAMES {
+            // 有界复检强制阶段二重新观察（已确认高对比字幕段仍走上方快速路径）。
+            if self.pending.is_none()
+                && self.prefilter_skipped_unconfirmed < PREFILTER_UNCONFIRMED_RECHECK_FRAMES
+            {
                 self.prefilter_skipped_unconfirmed += 1;
                 let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
-                let closed = self.apply_verdict(verdict, rgb, width, height, None);
+                let closed = self.apply_verdict(verdict, rgb, width, height, None, &[]);
                 return Ok(FrameOutcome {
                     closed,
                     verdict: verdict.verdict,
@@ -575,24 +732,26 @@ impl ExtractEngine {
             }
         }
 
-        let verdict = if self.det_active {
+        let (verdict, detected_boxes) = if self.det_active {
             match detect(rgb, width, height) {
                 Ok(boxes) => {
                     self.det_consecutive_failures = 0;
                     self.prefilter_skipped_unconfirmed = 0;
                     self.last_checked_gray = Some(gray.clone());
-                    self.stream.push_with_text_boxes(gray, timestamp_ms, &boxes)
+                    let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &boxes);
+                    (verdict, Some(boxes))
                 }
                 Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
                 Err(err) => {
                     self.record_detection_failure(&err);
-                    self.stream.push(gray, timestamp_ms)
+                    (self.stream.push(gray, timestamp_ms), None)
                 }
             }
         } else {
-            self.stream.push(gray, timestamp_ms)
+            (self.stream.push(gray, timestamp_ms), None)
         };
-        let closed = self.apply_verdict(verdict, rgb, width, height, None);
+        let detected_boxes_ref = detected_boxes.as_deref().unwrap_or(&[]);
+        let closed = self.apply_verdict(verdict, rgb, width, height, None, detected_boxes_ref);
         Ok(FrameOutcome {
             closed,
             verdict: verdict.verdict,
@@ -621,13 +780,15 @@ impl ExtractEngine {
             self.last_vad_window = vad_window;
             self.last_checked_gray = None;
             self.prefilter_skipped_unconfirmed = 0;
+            self.pending_boxes.clear();
         }
 
         if self.vad_skipped(timestamp_ms) {
             self.last_checked_gray = None;
             self.prefilter_skipped_unconfirmed = 0;
+            self.pending_boxes.clear();
             let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
-            let closed = self.apply_verdict(verdict, rgb, width, height, None);
+            let closed = self.apply_verdict(verdict, rgb, width, height, None, &[]);
             return Ok(FrameOutcome {
                 closed,
                 verdict: verdict.verdict,
@@ -635,15 +796,26 @@ impl ExtractEngine {
             });
         }
 
-        if self.det_active
+        let prefilter_below = self.det_active
             && !pixel_diff_triggers_stage2(
                 self.last_checked_gray.as_ref(),
                 &gray,
                 self.params.pixel_diff_thresh,
-            )
-        {
-            if let Some(pending) = &mut self.pending {
-                pending.last_member_ts = timestamp_ms;
+            );
+        if prefilter_below {
+            if self.pending.is_some()
+                && self.last_checked_gray.as_ref().is_some_and(|prev| {
+                    !pending_boxes_have_change(
+                        prev,
+                        &gray,
+                        &self.pending_boxes,
+                        self.params.pixel_diff_thresh,
+                    )
+                })
+            {
+                if let Some(pending) = &mut self.pending {
+                    pending.last_member_ts = timestamp_ms;
+                }
                 return Ok(FrameOutcome {
                     closed: Vec::new(),
                     verdict: FrameVerdict::Duplicate,
@@ -651,11 +823,13 @@ impl ExtractEngine {
                 });
             }
             // 无活跃字幕段：未确认有字时避免把每次未命中的检测帧当成永久静态基准，
-            // 有界复检强制阶段二重新观察（已确认字幕段仍走上方快速路径）。
-            if self.prefilter_skipped_unconfirmed < PREFILTER_UNCONFIRMED_RECHECK_FRAMES {
+            // 有界复检强制阶段二重新观察（已确认高对比字幕段仍走上方快速路径）。
+            if self.pending.is_none()
+                && self.prefilter_skipped_unconfirmed < PREFILTER_UNCONFIRMED_RECHECK_FRAMES
+            {
                 self.prefilter_skipped_unconfirmed += 1;
                 let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
-                let closed = self.apply_verdict(verdict, rgb, width, height, None);
+                let closed = self.apply_verdict(verdict, rgb, width, height, None, &[]);
                 return Ok(FrameOutcome {
                     closed,
                     verdict: verdict.verdict,
@@ -666,7 +840,7 @@ impl ExtractEngine {
 
         if !self.det_active {
             let verdict = self.stream.push(gray, timestamp_ms);
-            let closed = self.apply_verdict(verdict, rgb, width, height, Some(band_roi));
+            let closed = self.apply_verdict(verdict, rgb, width, height, Some(band_roi), &[]);
             return Ok(FrameOutcome {
                 closed,
                 verdict: verdict.verdict,
@@ -691,8 +865,14 @@ impl ExtractEngine {
                         let verdict =
                             self.stream
                                 .push_with_text_boxes(gray, timestamp_ms, &stream_boxes);
-                        let closed =
-                            self.apply_verdict(verdict, rgb, width, height, Some(probe.ocr_roi));
+                        let closed = self.apply_verdict(
+                            verdict,
+                            rgb,
+                            width,
+                            height,
+                            Some(probe.ocr_roi),
+                            &stream_boxes,
+                        );
                         Ok(FrameOutcome {
                             closed,
                             verdict: verdict.verdict,
@@ -701,7 +881,7 @@ impl ExtractEngine {
                     }
                     None => {
                         let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
-                        let closed = self.apply_verdict(verdict, rgb, width, height, None);
+                        let closed = self.apply_verdict(verdict, rgb, width, height, None, &[]);
                         Ok(FrameOutcome {
                             closed,
                             verdict: verdict.verdict,
@@ -715,7 +895,7 @@ impl ExtractEngine {
                 self.record_detection_failure(&err);
                 self.prefilter_skipped_unconfirmed = 0;
                 let verdict = self.stream.push(gray, timestamp_ms);
-                let closed = self.apply_verdict(verdict, rgb, width, height, Some(band_roi));
+                let closed = self.apply_verdict(verdict, rgb, width, height, Some(band_roi), &[]);
                 Ok(FrameOutcome {
                     closed,
                     verdict: verdict.verdict,
@@ -761,6 +941,7 @@ impl ExtractEngine {
         }
         self.last_checked_gray = None;
         self.prefilter_skipped_unconfirmed = 0;
+        self.pending_boxes.clear();
     }
 
     fn apply_verdict(
@@ -770,6 +951,7 @@ impl ExtractEngine {
         width: u32,
         height: u32,
         ocr_roi: Option<Roi>,
+        detected_boxes: &[TextBox],
     ) -> Vec<TimelineSegment> {
         let mut closed = Vec::new();
         match verdict.verdict {
@@ -804,10 +986,17 @@ impl ExtractEngine {
             }
             FrameVerdict::Blank => {}
         }
+        if self.pending.is_some() && !detected_boxes.is_empty() {
+            self.pending_boxes.clear();
+            self.pending_boxes.extend_from_slice(detected_boxes);
+        } else {
+            self.pending_boxes.clear();
+        }
         closed
     }
 
     fn take_pending_closed(&mut self, next_frame_end: u64) -> Option<TimelineSegment> {
+        self.pending_boxes.clear();
         let pending = self.pending.take()?;
         let raw_end = match self.params.end_time_mode {
             EndTimeMode::NextFrame => next_frame_end,
@@ -864,6 +1053,7 @@ impl ExtractEngine {
                 closed.push(seg);
             }
         }
+        self.pending_boxes.clear();
         let stats = self.stream.finish();
         (closed, stats)
     }
@@ -3069,6 +3259,67 @@ mod tests {
         rgb
     }
 
+    /// 生成单个模拟稀疏汉字笔画（48×48 外框内双横 + 双竖共 188 px，灰差可控）。
+    /// `bar_x`/`bar_y` 控制双竖/双横的偏移，用于构造不同笔画形态。
+    fn sparse_glyph_pattern_rgb(
+        width: u32,
+        height: u32,
+        origin_x: u32,
+        origin_y: u32,
+        bg: u8,
+        fg: u8,
+        bars: (u32, u32),
+    ) -> Vec<u8> {
+        let (bar_x, bar_y) = bars;
+        let mut rgb = solid_rgb(width, height, bg);
+        let set = |rgb: &mut [u8], x: u32, y: u32| {
+            if x < width && y < height {
+                let idx = (y as usize * width as usize + x as usize) * 3;
+                rgb[idx] = fg;
+                rgb[idx + 1] = fg;
+                rgb[idx + 2] = fg;
+            }
+        };
+        for x in origin_x..(origin_x + 48).min(width) {
+            set(&mut rgb, x, origin_y + bar_y);
+            set(&mut rgb, x, origin_y + bar_y + 1);
+        }
+        for y in origin_y..(origin_y + 48).min(height) {
+            set(&mut rgb, origin_x + bar_x, y);
+            set(&mut rgb, origin_x + bar_x + 1, y);
+        }
+        rgb
+    }
+
+    fn sparse_glyph_rgb(
+        width: u32,
+        height: u32,
+        origin_x: u32,
+        origin_y: u32,
+        bg: u8,
+        fg: u8,
+    ) -> Vec<u8> {
+        sparse_glyph_pattern_rgb(width, height, origin_x, origin_y, bg, fg, (20, 4))
+    }
+
+    fn fill_gray_rect_rgb(
+        rgb: &mut [u8],
+        width: u32,
+        height: u32,
+        rect: (u32, u32, u32, u32),
+        value: u8,
+    ) {
+        let (x, y, rect_w, rect_h) = rect;
+        for py in y..(y + rect_h).min(height) {
+            for px in x..(x + rect_w).min(width) {
+                let idx = (py as usize * width as usize + px as usize) * 3;
+                rgb[idx] = value;
+                rgb[idx + 1] = value;
+                rgb[idx + 2] = value;
+            }
+        }
+    }
+
     fn test_anchor() -> SubtitleAnchorLine {
         SubtitleAnchorLine {
             id: 1,
@@ -3350,6 +3601,618 @@ mod tests {
                 .expect("VAD 窗口帧");
         }
         assert_eq!(calls, 2, "两个 VAD 窗口的首个采样帧都应调用检测器");
+    }
+
+    #[test]
+    fn free_prefilter_captures_two_frame_sparse_single_chars_at_2fps() {
+        let (w, h) = (1920u32, 160u32);
+        let bg = solid_rgb(w, h, 20);
+        let hmm_origin = (152u32, 56u32);
+        let ai_origin = (700u32, 56u32);
+        let hmm = sparse_glyph_rgb(w, h, hmm_origin.0, hmm_origin.1, 20, 170);
+        let ai = sparse_glyph_rgb(w, h, ai_origin.0, ai_origin.1, 20, 170);
+        let box_for = |(ox, oy): (u32, u32)| {
+            TextBox::new(
+                ox as f32 / w as f32,
+                oy as f32 / h as f32,
+                48.0 / w as f32,
+                48.0 / h as f32,
+                0.95,
+            )
+        };
+        let hmm_box = box_for(hmm_origin);
+        let ai_box = box_for(ai_origin);
+
+        let mut frames: Vec<(u64, Vec<u8>, Vec<TextBox>)> = Vec::new();
+        for i in 0..3u64 {
+            frames.push((i * 500, bg.clone(), Vec::new()));
+        }
+        for i in 0..2u64 {
+            frames.push(((3 + i) * 500, hmm.clone(), vec![hmm_box]));
+        }
+        for i in 0..3u64 {
+            frames.push(((5 + i) * 500, bg.clone(), Vec::new()));
+        }
+        for i in 0..2u64 {
+            frames.push(((8 + i) * 500, ai.clone(), vec![ai_box]));
+        }
+        for i in 0..3u64 {
+            frames.push(((10 + i) * 500, bg.clone(), Vec::new()));
+        }
+
+        let params = ExtractEngineParams {
+            mode: ExtractMode::Free,
+            vad_windows: None,
+            pixel_diff_thresh: 25,
+            min_duration_ms: 0,
+            end_time_mode: EndTimeMode::NextFrame,
+            video_duration_ms: 10_000,
+            tail_ms: 500,
+            text_det_dedup: true,
+        };
+        let mut engine = ExtractEngine::new(params, DedupConfig::default());
+        let mut closed = Vec::new();
+        for (ts, rgb, boxes) in &frames {
+            let outcome = engine
+                .process_frame(
+                    *ts,
+                    rgb,
+                    w,
+                    h,
+                    |_: &[u8], _: u32, _: u32| Ok(boxes.to_vec()),
+                )
+                .expect("处理 1080p 2fps 稀疏单字帧");
+            closed.extend(outcome.closed);
+        }
+        let (tail, _) = engine.finish();
+        closed.extend(tail);
+        let ranges: Vec<(u64, u64)> = closed
+            .iter()
+            .map(|seg| (seg.start_ms, seg.end_ms))
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![(1500, 2500), (4000, 5000)],
+            "两条独立单字字幕段（各占 2 帧）都应被完整检出，实际 {ranges:?}"
+        );
+    }
+
+    type SegmentRanges = Vec<(u64, u64)>;
+
+    fn run_low_contrast_lifecycle(
+        anchor_mode: bool,
+        with_second_glyph: bool,
+    ) -> (SegmentRanges, SegmentRanges) {
+        let (w, h) = (1920u32, 160u32);
+        let bg = solid_rgb(w, h, 100);
+        let glyph1 = sparse_glyph_pattern_rgb(w, h, 152, 56, 100, 105, (20, 4));
+        let glyph2 = sparse_glyph_pattern_rgb(w, h, 152, 56, 100, 105, (10, 20));
+        let glyph_box = TextBox::new(
+            152.0 / w as f32,
+            56.0 / h as f32,
+            48.0 / w as f32,
+            48.0 / h as f32,
+            0.95,
+        );
+        let mut frames: Vec<(u64, Vec<u8>, Vec<TextBox>)> = vec![
+            (0, bg.clone(), Vec::new()),
+            (500, glyph1.clone(), vec![glyph_box]),
+            (1000, glyph1, vec![glyph_box]),
+            (1500, bg.clone(), Vec::new()),
+            (2000, bg.clone(), Vec::new()),
+            (2500, bg.clone(), Vec::new()),
+        ];
+        if with_second_glyph {
+            frames.extend([
+                (3000, glyph2.clone(), vec![glyph_box]),
+                (3500, glyph2, vec![glyph_box]),
+                (4000, bg.clone(), Vec::new()),
+                (4500, bg, Vec::new()),
+            ]);
+        }
+
+        let params = if anchor_mode {
+            let mut anchor = test_anchor();
+            anchor.cx = 176.0 / w as f64;
+            anchor.cy = 0.5;
+            anchor.height = 0.3;
+            let band = Roi::new(0.0, 0.0, 1.0, 1.0);
+            ExtractEngineParams {
+                mode: ExtractMode::Anchor {
+                    anchor,
+                    band_roi: band,
+                    source_roi: band,
+                },
+                vad_windows: None,
+                pixel_diff_thresh: 25,
+                min_duration_ms: 0,
+                end_time_mode: EndTimeMode::NextFrame,
+                video_duration_ms: 10_000,
+                tail_ms: 500,
+                text_det_dedup: true,
+            }
+        } else {
+            ExtractEngineParams {
+                mode: ExtractMode::Free,
+                vad_windows: None,
+                pixel_diff_thresh: 25,
+                min_duration_ms: 0,
+                end_time_mode: EndTimeMode::NextFrame,
+                video_duration_ms: 10_000,
+                tail_ms: 500,
+                text_det_dedup: true,
+            }
+        };
+        let mut engine = ExtractEngine::new(params, DedupConfig::default());
+        let mut closed = Vec::new();
+        for (ts, rgb, boxes) in &frames {
+            let outcome = engine
+                .process_frame(
+                    *ts,
+                    rgb,
+                    w,
+                    h,
+                    |_: &[u8], _: u32, _: u32| Ok(boxes.to_vec()),
+                )
+                .expect("处理低对比单字生命周期帧");
+            closed.extend(outcome.closed);
+        }
+        let ranges = |segments: &[TimelineSegment]| -> SegmentRanges {
+            segments
+                .iter()
+                .map(|seg| (seg.start_ms, seg.end_ms))
+                .collect()
+        };
+        let before_finish = ranges(&closed);
+        let (tail, _) = engine.finish();
+        closed.extend(tail);
+        (before_finish, ranges(&closed))
+    }
+
+    fn assert_low_contrast_lifecycle(anchor_mode: bool) {
+        let (before_finish, final_ranges) = run_low_contrast_lifecycle(anchor_mode, false);
+        assert_eq!(
+            before_finish,
+            vec![(1000, 1500)],
+            "低对比单字恢复空白首帧应在 finish() 之前收出 [(1000, 1500)]"
+        );
+        assert_eq!(
+            final_ranges,
+            vec![(1000, 1500)],
+            "finish() 不得吐出被持续空白延长的尾段"
+        );
+
+        let (before_full, final_full) = run_low_contrast_lifecycle(anchor_mode, true);
+        assert_eq!(
+            final_full.len(),
+            2,
+            "两个低对比单字应形成恰两条独立段，实际 {final_full:?}"
+        );
+        assert_eq!(
+            final_full[0],
+            (1000, 1500),
+            "第一段不得被后续空白或第二单字延长/合并，实际 {final_full:?}"
+        );
+        assert!(
+            final_full[1].0 >= 3000 && final_full[1].1 <= 4000 && final_full[1].0 < final_full[1].1,
+            "第二段应独立收口于第二单字区间，实际 {final_full:?}"
+        );
+        assert_eq!(
+            before_full, final_full,
+            "两条低对比单字段均应在 finish() 前收口"
+        );
+    }
+
+    #[test]
+    fn free_prefilter_recheck_captures_low_contrast_two_frame_glyph_at_2fps() {
+        let (w, h) = (1920u32, 160u32);
+        let bg = solid_rgb(w, h, 100);
+        let glyph = sparse_glyph_rgb(w, h, 152, 56, 100, 105);
+        let glyph_box = TextBox::new(
+            152.0 / w as f32,
+            56.0 / h as f32,
+            48.0 / w as f32,
+            48.0 / h as f32,
+            0.95,
+        );
+        let params = ExtractEngineParams {
+            mode: ExtractMode::Free,
+            vad_windows: None,
+            pixel_diff_thresh: 25,
+            min_duration_ms: 0,
+            end_time_mode: EndTimeMode::NextFrame,
+            video_duration_ms: 10_000,
+            tail_ms: 500,
+            text_det_dedup: true,
+        };
+        let mut engine = ExtractEngine::new(params, DedupConfig::default());
+        let mut detect_calls = 0usize;
+        let mut closed = Vec::new();
+        // 首帧空白触发检测后重置跳过计数；随后低对比单字仅占 2 帧（500ms、1000ms），
+        // 1500ms 恢复空白必须立刻走真实收段路径。
+        let frames = [
+            (0u64, bg.clone(), Vec::new()),
+            (500, glyph.clone(), vec![glyph_box]),
+            (1000, glyph, vec![glyph_box]),
+            (1500, bg, Vec::new()),
+        ];
+        for (ts, rgb, boxes) in &frames {
+            let outcome = engine
+                .process_frame(*ts, rgb, w, h, |_: &[u8], _: u32, _: u32| {
+                    detect_calls += 1;
+                    Ok(boxes.to_vec())
+                })
+                .expect("处理低对比孤立单字帧");
+            closed.extend(outcome.closed);
+        }
+        assert_eq!(
+            detect_calls, 3,
+            "首帧空白检测 1 次；低对比单字第 2 帧强制复检 1 次；恢复空白首帧立即复检 1 次"
+        );
+        let ranges: Vec<(u64, u64)> = closed
+            .iter()
+            .map(|seg| (seg.start_ms, seg.end_ms))
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![(1000, 1500)],
+            "极低对比度单字在 finish() 前就必须正常收段"
+        );
+        let (tail, _) = engine.finish();
+        assert!(tail.is_empty(), "收段后 finish() 不得再吐尾段");
+    }
+
+    #[test]
+    fn free_low_contrast_lifecycle_closes_and_isolates_second_glyph() {
+        assert_low_contrast_lifecycle(false);
+    }
+
+    #[test]
+    fn anchor_low_contrast_lifecycle_closes_and_isolates_second_glyph() {
+        assert_low_contrast_lifecycle(true);
+    }
+
+    #[test]
+    fn free_clear_glyph_keeps_fast_path_and_fade_to_low_contrast_closes_on_blank() {
+        let (w, h) = (1920u32, 160u32);
+        let bg = solid_rgb(w, h, 100);
+        let clear = sparse_glyph_rgb(w, h, 152, 56, 100, 180);
+        let faint = sparse_glyph_rgb(w, h, 152, 56, 100, 105);
+        let glyph_box = TextBox::new(
+            152.0 / w as f32,
+            56.0 / h as f32,
+            48.0 / w as f32,
+            48.0 / h as f32,
+            0.95,
+        );
+        let make_params = || ExtractEngineParams {
+            mode: ExtractMode::Free,
+            vad_windows: None,
+            pixel_diff_thresh: 25,
+            min_duration_ms: 0,
+            end_time_mode: EndTimeMode::NextFrame,
+            video_duration_ms: 10_000,
+            tail_ms: 500,
+            text_det_dedup: true,
+        };
+
+        // 高对比清晰字幕连续静止：应稳定复用快速路径，仅首帧进入检测。
+        let mut static_engine = ExtractEngine::new(make_params(), DedupConfig::default());
+        let mut calls = 0usize;
+        for ts in [0u64, 500, 1000] {
+            static_engine
+                .process_frame(ts, &clear, w, h, |_: &[u8], _: u32, _: u32| {
+                    calls += 1;
+                    Ok(vec![glyph_box])
+                })
+                .expect("静态清晰字幕帧");
+        }
+        assert_eq!(calls, 1, "高对比静止字幕应保持快速跳过路径");
+
+        // 清晰大字切到极淡单字后恢复空白：像素预筛未达阈值也必须立即复检收段。
+        let mut engine = ExtractEngine::new(make_params(), DedupConfig::default());
+        let mut closed = Vec::new();
+        for (ts, rgb, boxes) in [
+            (0u64, clear, vec![glyph_box]),
+            (500, faint, vec![glyph_box]),
+            (1000, bg, Vec::new()),
+        ] {
+            let outcome = engine
+                .process_frame(
+                    ts,
+                    &rgb,
+                    w,
+                    h,
+                    |_: &[u8], _: u32, _: u32| Ok(boxes.to_vec()),
+                )
+                .expect("清晰到淡字再空白帧");
+            closed.extend(outcome.closed);
+        }
+        assert!(
+            closed.iter().any(|seg| seg.end_ms == 1000),
+            "恢复空白首帧必须立即收段，实际 {:?}",
+            closed
+                .iter()
+                .map(|seg| (seg.start_ms, seg.end_ms))
+                .collect::<Vec<_>>()
+        );
+        let (tail, _) = engine.finish();
+        assert!(tail.is_empty(), "已收段后 finish() 不得再吐尾段");
+    }
+
+    fn run_low_contrast_static_bright_spot_lifecycle(
+        anchor_mode: bool,
+    ) -> (usize, SegmentRanges, SegmentRanges) {
+        let (w, h) = (1920u32, 160u32);
+        let bg = solid_rgb(w, h, 100);
+        let mut clear = sparse_glyph_rgb(w, h, 152, 56, 100, 180);
+        let mut faint = sparse_glyph_rgb(w, h, 152, 56, 100, 105);
+        let mut blank = bg;
+        // 静态亮斑位于字框内且不与笔画重叠，三帧完全不变。
+        for frame in [&mut clear, &mut faint, &mut blank] {
+            fill_gray_rect_rgb(frame, w, h, (156, 70, 6, 6), 180);
+        }
+        let glyph_box = TextBox::new(
+            152.0 / w as f32,
+            56.0 / h as f32,
+            48.0 / w as f32,
+            48.0 / h as f32,
+            0.95,
+        );
+        let params = if anchor_mode {
+            let mut anchor = test_anchor();
+            anchor.cx = 176.0 / w as f64;
+            anchor.cy = 0.5;
+            anchor.height = 0.3;
+            ExtractEngineParams {
+                mode: ExtractMode::Anchor {
+                    anchor,
+                    band_roi: Roi::new(0.0, 0.25, 1.0, 0.5),
+                    source_roi: Roi::new(0.0, 0.0, 1.0, 1.0),
+                },
+                vad_windows: None,
+                pixel_diff_thresh: 25,
+                min_duration_ms: 0,
+                end_time_mode: EndTimeMode::NextFrame,
+                video_duration_ms: 10_000,
+                tail_ms: 500,
+                text_det_dedup: true,
+            }
+        } else {
+            ExtractEngineParams {
+                mode: ExtractMode::Free,
+                vad_windows: None,
+                pixel_diff_thresh: 25,
+                min_duration_ms: 0,
+                end_time_mode: EndTimeMode::NextFrame,
+                video_duration_ms: 10_000,
+                tail_ms: 500,
+                text_det_dedup: true,
+            }
+        };
+        let mut engine = ExtractEngine::new(params, DedupConfig::default());
+        let mut detect_calls = 0usize;
+        let mut closed = Vec::new();
+        for (ts, rgb) in [(0u64, clear), (500, faint), (1000, blank)] {
+            let outcome = engine
+                .process_frame(ts, &rgb, w, h, |_: &[u8], _: u32, _: u32| {
+                    detect_calls += 1;
+                    if detect_calls <= 2 {
+                        Ok(vec![glyph_box])
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+                .expect("处理静态亮斑遮蔽淡字生命周期帧");
+            closed.extend(outcome.closed);
+        }
+        let ranges = |segments: &[TimelineSegment]| -> SegmentRanges {
+            segments
+                .iter()
+                .map(|seg| (seg.start_ms, seg.end_ms))
+                .collect()
+        };
+        let before_finish = ranges(&closed);
+        let (tail, _) = engine.finish();
+        closed.extend(tail);
+        (detect_calls, before_finish, ranges(&closed))
+    }
+
+    #[test]
+    fn free_low_contrast_static_bright_spot_still_closes_on_blank() {
+        let (detect_calls, before_finish, final_ranges) =
+            run_low_contrast_static_bright_spot_lifecycle(false);
+        assert_eq!(
+            detect_calls, 3,
+            "1000ms 恢复无笔画帧时即使有静态亮斑也必须当帧进入检测"
+        );
+        assert_eq!(
+            before_finish.last().map(|&(_, end)| end),
+            Some(1000),
+            "1000ms 检测到空框后应立即收段，实际 {before_finish:?}"
+        );
+        assert!(
+            before_finish
+                .iter()
+                .all(|&(start, end)| start < end && end <= 1000),
+            "finish() 前所有已收段都不得越过 1000ms：{before_finish:?}"
+        );
+        assert_eq!(
+            final_ranges, before_finish,
+            "finish() 不得再吐尾段，实际 {final_ranges:?}"
+        );
+    }
+
+    #[test]
+    fn anchor_low_contrast_static_bright_spot_still_closes_on_blank() {
+        let (detect_calls, before_finish, final_ranges) =
+            run_low_contrast_static_bright_spot_lifecycle(true);
+        assert_eq!(
+            detect_calls, 3,
+            "非恒等行带下 1000ms 静态亮斑帧也必须当帧进入检测"
+        );
+        assert_eq!(
+            before_finish.last().map(|&(_, end)| end),
+            Some(1000),
+            "1000ms 检测到空框后应立即收段，实际 {before_finish:?}"
+        );
+        assert!(
+            before_finish
+                .iter()
+                .all(|&(start, end)| start < end && end <= 1000),
+            "finish() 前所有已收段都不得越过 1000ms：{before_finish:?}"
+        );
+        assert_eq!(
+            final_ranges, before_finish,
+            "finish() 不得再吐尾段，实际 {final_ranges:?}"
+        );
+    }
+
+    #[test]
+    fn free_low_contrast_rank_stat_regression_closes_small_block_on_blank() {
+        let (w, h) = (64u32, 8u32);
+        let bg = solid_rgb(w, h, 0);
+        let mut glyph = bg.clone();
+        // 4×4 白色块完全落在首个 16×8 区域内。
+        fill_gray_rect_rgb(&mut glyph, w, h, (4, 2, 4, 4), 255);
+        let glyph_gray = GrayFrame::from_rgb24(&glyph, w, h).expect("构造白色块灰度图");
+        let bg_gray = GrayFrame::from_rgb24(&bg, w, h).expect("构造纯黑灰度图");
+        assert!(
+            frame_local_pixel_diff(&glyph_gray, &bg_gray) < 25,
+            "64×8 夹具的主预筛局部差值应低于阈值 25"
+        );
+
+        let make_params = || ExtractEngineParams {
+            mode: ExtractMode::Free,
+            vad_windows: None,
+            pixel_diff_thresh: 25,
+            min_duration_ms: 0,
+            end_time_mode: EndTimeMode::NextFrame,
+            video_duration_ms: 10_000,
+            tail_ms: 500,
+            text_det_dedup: true,
+        };
+
+        let covering_box = TextBox::new(0.0, 0.0, 0.5, 1.0, 0.95);
+        let out_of_bounds_box = TextBox::new(1.1, 0.0, 0.1, 1.0, 0.95);
+        let zero_width_box = TextBox::new(0.1, 0.0, 0.0, 1.0, 0.95);
+
+        for (label, first_box) in [
+            ("有效覆盖框", covering_box),
+            ("越界无效框", out_of_bounds_box),
+            ("零宽无效框", zero_width_box),
+        ] {
+            let mut engine = ExtractEngine::new(make_params(), DedupConfig::default());
+            let mut detect_calls = 0usize;
+            let mut closed = engine
+                .process_frame(0, &glyph, w, h, |_: &[u8], _: u32, _: u32| {
+                    detect_calls += 1;
+                    Ok(vec![first_box])
+                })
+                .expect("处理 64×8 白色块首帧")
+                .closed;
+            let outcome = engine
+                .process_frame(500, &bg, w, h, |_: &[u8], _: u32, _: u32| {
+                    detect_calls += 1;
+                    Ok(Vec::new())
+                })
+                .expect("处理 64×8 白色块消失帧");
+            closed.extend(outcome.closed);
+            assert_eq!(
+                detect_calls, 2,
+                "[{label}] 白色块消失帧虽未过顺序统计量门槛，仍必须进入检测确认空框"
+            );
+            let ranges: SegmentRanges = closed
+                .iter()
+                .map(|seg| (seg.start_ms, seg.end_ms))
+                .collect();
+            assert_eq!(
+                ranges,
+                vec![(0, 500)],
+                "[{label}] 64×8 场景 500ms 当帧应收出 [(0, 500)]"
+            );
+            let (tail, _) = engine.finish();
+            assert!(tail.is_empty(), "[{label}] 收段后 finish() 不得再吐尾段");
+        }
+
+        // 坏框与有效框混合且画面静止时，仍应按有效框判定并保留快速路径。
+        let mut mixed_engine = ExtractEngine::new(make_params(), DedupConfig::default());
+        let mut mixed_detect_calls = 0usize;
+        let first = mixed_engine
+            .process_frame(0, &glyph, w, h, |_: &[u8], _: u32, _: u32| {
+                mixed_detect_calls += 1;
+                Ok(vec![
+                    out_of_bounds_box,
+                    zero_width_box,
+                    TextBox::new(f32::NAN, 0.0, 0.1, 0.1, 0.95),
+                    covering_box,
+                ])
+            })
+            .expect("处理混合框首帧");
+        let second = mixed_engine
+            .process_frame(500, &glyph, w, h, |_: &[u8], _: u32, _: u32| {
+                mixed_detect_calls += 1;
+                Ok(vec![covering_box])
+            })
+            .expect("处理混合框静止第二帧");
+        assert_eq!(first.verdict, FrameVerdict::NewSegment);
+        assert_eq!(second.verdict, FrameVerdict::Duplicate);
+        assert_eq!(
+            mixed_detect_calls, 1,
+            "坏框与有效框混合且画面静止时仍必须走快速路径跳过检测"
+        );
+    }
+
+    #[test]
+    fn free_static_subtitle_fast_path_survives_drift_and_isolated_hot_pixels() {
+        let (w, h) = (1920u32, 160u32);
+        let clear = sparse_glyph_rgb(w, h, 152, 56, 100, 180);
+        let drifted: Vec<u8> = clear.iter().map(|v| v.saturating_add(12)).collect();
+        let mut hot = clear.clone();
+        for (x, y) in [(156u32, 70u32), (162, 70), (168, 70), (156, 76)] {
+            fill_gray_rect_rgb(&mut hot, w, h, (x, y, 1, 1), 255);
+        }
+        let glyph_box = TextBox::new(
+            152.0 / w as f32,
+            56.0 / h as f32,
+            48.0 / w as f32,
+            48.0 / h as f32,
+            0.95,
+        );
+        let params = ExtractEngineParams {
+            mode: ExtractMode::Free,
+            vad_windows: None,
+            pixel_diff_thresh: 25,
+            min_duration_ms: 0,
+            end_time_mode: EndTimeMode::NextFrame,
+            video_duration_ms: 10_000,
+            tail_ms: 500,
+            text_det_dedup: true,
+        };
+        let mut engine = ExtractEngine::new(params, DedupConfig::default());
+        let mut detect_calls = 0usize;
+        let mut verdicts = Vec::new();
+        for (ts, rgb) in [(0u64, clear), (500, drifted), (1000, hot)] {
+            let outcome = engine
+                .process_frame(ts, &rgb, w, h, |_: &[u8], _: u32, _: u32| {
+                    detect_calls += 1;
+                    Ok(vec![glyph_box])
+                })
+                .expect("处理静态清晰字幕加噪声帧");
+            verdicts.push(outcome.verdict);
+        }
+        assert_eq!(
+            detect_calls, 1,
+            "全框均匀漂移 12 与 4 个孤立坏点都不得破坏静态字幕快速路径"
+        );
+        assert_eq!(
+            verdicts,
+            vec![
+                FrameVerdict::NewSegment,
+                FrameVerdict::Duplicate,
+                FrameVerdict::Duplicate
+            ]
+        );
     }
 
     #[test]
