@@ -1,12 +1,26 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-18 15:25 收工（**字幕引擎 v2 升级 Phase 2 收尾 + Phase 3 全量 + 防线 2/3 全部代码完成**，今日新增 11 个代码提交，连同昨日未推 4 个提交与文档提交 `dc56e32`（`8a5c495..dc56e32` 共 16 个提交）**已全部推送同步至 `origin/main`**；GitHub 远端已重定向至 `https://github.com/jialin4567/ocr-subtitle-extractor.git`；最新全仓自动化测试基线：Rust **529 passed / 0 failed** / 前端 **45 个测试文件 552 passed**，全仓合计 **1,081 passed / 0 failed**）
+> 更新时间：2026-12-18 15:36 收工（**`v1.0.9` 已正式提交、打标并推送**；字幕引擎 v2 升级 Phase 2 收尾 + Phase 3 全量 + 防线 2/3 全部代码完成，今日新增 11 个代码提交，连同昨日未推 4 个提交与文档提交 `dc56e32`（`8a5c495..dc56e32` 共 16 个提交）**已全部推送同步至 `origin/main`**；GitHub 远端已重定向至 `https://github.com/jialin4567/ocr-subtitle-extractor.git`；最新全仓自动化测试基线：Rust **529 passed / 0 failed** / 前端 **45 个测试文件 552 passed**，全仓合计 **1,081 passed / 0 failed**）
 
-## 2026-12-18 v1.0.9 发版准备
+## 固定发版与日志收工 SOP（每次开工必读，严禁遗漏）
+
+1. **推送 GitHub 必须连带打客户端安装包（除非用户明确说“只推代码不发版”）**：
+   - 普通 `git push origin main` 只会触发 `.github/workflows/ci.yml`（仅跑检查，**不会生成 Windows/macOS 客户端安装包**），用户无法下载测试。
+   - 凡是完成功能/修复并经用户同意推送 GitHub 时，**直接查上一个 `v*` tag（`git tag --sort=-v:refname | head -n 5`），默认自动自增修订位一位**（如 `v1.0.8` → `v1.0.9` → `v1.0.10`，无需反问用户版本号），一次性完成以下全部动作：
+     1. 同步 5 个版本文件：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json`；
+     2. 在 `CHANGELOG.md` 顶部补充 `## [vX.Y.Z] - YYYY-MM-DD`（严格匹配 `.github/workflows/release.yml` 提取正则）；
+     3. 同步更新 `PROGRESS.md` 与当日 `docs/worklog/YYYY-MM-DD.md`；
+     4. 快速自检（`cargo check --workspace` + 前端 `npm run build`）并通过审查后，提交 `chore(release): vX.Y.Z`，打 annotated tag `git tag -a vX.Y.Z -m "Release vX.Y.Z"`，并执行 **`git push origin main vX.Y.Z`**，自动触发 `release.yml` 打包全平台客户端安装包并发布至 GitHub Releases。
+2. **每日开工与收工日志闭环**：
+   - 开工先读 `PROGRESS.md` 与最新一份 `docs/worklog/*.md`；
+   - 收工必须记录最新版本号/tag、提交哈希、全仓测试基线、Release 打包状态与下次接手入口，并同步提交推送保持 `main` 干净。
+
+## 2026-12-18 v1.0.9 正式发布
 
 - **版本同步（`1.0.8` → `1.0.9`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-core` / `ocr-cli` / `ocr-desktop`，未升级第三方依赖）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包 `ocr-desktop`）、`apps/desktop/src-tauri/tauri.conf.json`。
 - **更新日志**：`CHANGELOG.md` 新增 `## [v1.0.9] - 2026-12-18`（匹配 `.github/workflows/release.yml` 自动提取正则），汇总 PGS 零成本直出（Phase 1）、Silero VAD 语音引导与工字锚点交互（Phase 2）、字幕引擎 v2 精准时间轴与两级双轨去重（Phase 3）、自然场景/道具文字拒识强化与绑定语种输出后过滤（防线 2/3）。
-- **发版校验**：版本 JSON（`tauri.conf.json` / `package.json` / `package-lock.json`）均为 `1.0.9`、`CHANGELOG.md` 命中发布工作流提取正则；`CARGO_TARGET_DIR=/home/wxkk/.cache/ocr-cargo-target cargo check --workspace` 通过；`apps/desktop` `npm run build` 通过。本记录仅发版准备，未执行 `git commit` / 打 tag / 推送。
+- **发版校验**：版本 JSON（`tauri.conf.json` / `package.json` / `package-lock.json`）均为 `1.0.9`、`CHANGELOG.md` 命中发布工作流提取正则；`CARGO_TARGET_DIR=/home/wxkk/.cache/ocr-cargo-target cargo check --workspace` 通过；`apps/desktop` `npm run build` 通过。
+- **正式发布**：已提交 `a203e33` `chore(release): v1.0.9`，标签 `v1.0.9` 已推送至 `origin`；已触发 GitHub Actions `release.yml` 自动打包 Windows `.exe`/`.msi`/绿色便携 `.zip`、macOS Apple Silicon/Intel `.dmg` 及全平台 CLI 并发布至 GitHub Releases。
 - **工作日志**：详见 `docs/worklog/2026-12-18.md`。
 
 ## 2026-12-18 收工交接（Phase 2 收尾 + Phase 3 全量 + 防线 2/3 完成）
@@ -302,7 +316,7 @@
 
 ## 版本状态（最新）
 
-- **`v1.0.9`（2026-12-18，发版准备中，未提交/未打标）**：PGS 蓝光图形字幕零成本直出（Phase 1）、Silero VAD 语音引导与工字字幕行锚点分析及前端交互（Phase 2）、字幕引擎 v2 精准时间轴与两级双轨去重（Phase 3）、自然场景/道具文字拒识强化与绑定语种输出后过滤（防线 2/3）；自动化测试基线 Rust **529 passed** / 前端 **45 文件 552 passed**。
+- **`v1.0.9`（2026-12-18，最新，`a203e33` `chore(release): v1.0.9`，标签 `v1.0.9` 已推送至 `origin`，GitHub Actions `release.yml` 自动打包发布至 GitHub Releases）**：PGS 蓝光图形字幕零成本直出（Phase 1）、Silero VAD 语音引导与工字字幕行锚点分析及前端交互（Phase 2）、字幕引擎 v2 精准时间轴与两级双轨去重（Phase 3）、自然场景/道具文字拒识强化与绑定语种输出后过滤（防线 2/3）；自动化测试基线 Rust **529 passed** / 前端 **45 文件 552 passed**。
 - **`v1.0.8`（2026-12-16，`fcb4367`，标签已推送）**：极轻量本地行级语种分类（`PP-OCRv6_tiny_rec` + `tract-onnx`）与识别模式联动自动框选、字幕对照框宽修复、27 项全仓代码审查 Bug 修复；基线 Rust **342 passed** / 前端 **43 文件 434 passed**。
 - **`v1.0.7`（2026-12-15，`ea01bfe`，标签已推送）**：DBNet 连通域后处理新增 PCA 倾角过滤与极稀疏大空框填充率过滤；修复「+ 补框当前帧」巨框挤掉底部主字幕、误框右下角极小水印以及设置页识别模式说明文字写死问题；微调高清单帧检测阈值 `box_thresh = 0.42`；基线 Rust **298 passed** / 前端 **42 文件 402 passed**。
 - **`v1.0.6`（2026-12-15，已交付并推送，`4d976a7`，标签已推送）**：修复 `text_detector` 整帧 letterbox 换算、全片自动框选底部主字幕截断与画面中央误框/左上角混聚、单帧补框漏检、空白状态幽灵 `框1` 与区域工具栏「重置」不彻底；优化按钮文案与单帧非居中框右侧边距；基线 Rust **295 passed** / 前端 **42 文件 401 passed**。
