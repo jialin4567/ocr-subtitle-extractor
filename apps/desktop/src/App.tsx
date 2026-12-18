@@ -10,6 +10,7 @@ import { ProofWorkbench } from "./components/proof/ProofWorkbench";
 import { UnsavedConfirmDialog } from "./components/proof/UnsavedConfirmDialog";
 import { QueuePanel, type QueuePanelTab } from "./components/queue/QueuePanel";
 import { TopBar, type WorkbenchView } from "./components/TopBar";
+import { AnchorControlsBar } from "./components/preview/AnchorControlsBar";
 import { PreviewCanvas } from "./components/preview/PreviewCanvas";
 import { PreviewOcrBar } from "./components/preview/PreviewOcrBar";
 import { RegionSettingsBar } from "./components/preview/RegionSettingsBar";
@@ -19,9 +20,23 @@ import { VideoInfoBar } from "./components/preview/VideoInfoBar";
 import { SettingsDrawer } from "./components/settings/SettingsDrawer";
 import { ToastViewport } from "./components/ui/Toast";
 import { useHotkeys } from "./hooks/useHotkeys";
-import { autoDetectRoi, detectFrameRois, isTauriRuntime } from "./ipc/commands";
+import {
+  analyzeSubtitleAnchors,
+  autoDetectRoi,
+  detectFrameRois,
+  isTauriRuntime,
+  probeFrameAnchors,
+} from "./ipc/commands";
 import { subscribeTaskEvents } from "./ipc/events";
-import type { Appearance, OcrMode, SubtitleCueDto, TaskDto, TaskStatus } from "./ipc/types";
+import type {
+  Appearance,
+  OcrMode,
+  RoiDto,
+  SubtitleAnchorLineDto,
+  SubtitleCueDto,
+  TaskDto,
+  TaskStatus,
+} from "./ipc/types";
 import {
   computeActualUsage,
   estimateEpisodeCost,
@@ -37,14 +52,16 @@ import {
   createRegion,
   nextFreeSlot,
   roiOverlapRatio,
+  type RegionLanguage,
   type RegionSlot,
+  type SubtitleRegion,
 } from "./lib/regions";
-import { hasRoi } from "./lib/roi";
+import { clampRoi, hasRoi, MIN_ROI } from "./lib/roi";
 import { baseFileName, saveProofWithGuard } from "./lib/proofSave";
 import { firstMissingApiField, validateRun } from "./lib/settings";
 import { formatDuration } from "./lib/format";
 import { useLog } from "./store/useLog";
-import { useProject } from "./store/useProject";
+import { useProject, type SelectionMode } from "./store/useProject";
 import { useProof, type OpenFileOptions } from "./store/useProof";
 import { useQueue } from "./store/useQueue";
 import { useSettings } from "./store/useSettings";
@@ -100,6 +117,54 @@ function formatModeEmptyDetails(
   return fallbackHint ?? defaultDetail;
 }
 
+const REGION_LANGUAGES: RegionLanguage[] = ["auto", "zh", "zh-tw", "en", "ja", "ko"];
+
+function normalizeAnchorLanguage(language: string | null | undefined): RegionLanguage {
+  if (!language) return "auto";
+  const normalized = language.trim().toLowerCase();
+  return (REGION_LANGUAGES as string[]).includes(normalized)
+    ? (normalized as RegionLanguage)
+    : "auto";
+}
+
+/**
+ * 工字锚点行 → 兼容提取区域：优先使用合法的 vlm_safe_roi，
+ * 缺失/退化时按锚点纵坐标与行高构造全宽安全水平带。
+ */
+export function anchorLinesToRegions(lines: SubtitleAnchorLineDto[]): SubtitleRegion[] {
+  return lines.slice(0, MAX_REGIONS).map((line, index) => {
+    const slot = (index + 1) as RegionSlot;
+    const safe = line.vlm_safe_roi ? clampRoi(line.vlm_safe_roi) : undefined;
+    let roi: RoiDto;
+    if (safe && hasRoi(safe)) {
+      roi = safe;
+    } else {
+      const cy = Number.isFinite(line.cy) ? Math.min(1, Math.max(0, line.cy)) : 0.9;
+      const height = Number.isFinite(line.height)
+        ? Math.min(1, Math.max(0.01, line.height))
+        : 0.06;
+      const half = height * 0.65;
+      const y0 = Math.min(1, Math.max(0, cy - half));
+      const y1 = Math.min(1, Math.max(0, cy + half));
+      if (y1 - y0 < MIN_ROI) {
+        // 最小行高或贴边锚点不足 MIN_ROI 时，直接确定最终高度再约束起点，
+        // 避免用 y1 - y0 反算高度时因浮点舍入略低于 MIN_ROI。
+        const top = Math.min(1 - MIN_ROI, Math.max(0, cy - MIN_ROI / 2));
+        roi = { x: 0, y: top, w: 1, h: MIN_ROI };
+      } else {
+        roi = { x: 0, y: y0, w: 1, h: y1 - y0 };
+      }
+    }
+    return createRegion({
+      id: `anchor-${line.id}`,
+      slot,
+      roi,
+      language: normalizeAnchorLanguage(line.language),
+      origin: "auto",
+    });
+  });
+}
+
 export default function App() {
   const settings = useSettings((s) => s.settings);
   const loadSettings = useSettings((s) => s.load);
@@ -138,6 +203,21 @@ export default function App() {
   const selectRegion = useProject((s) => s.selectRegion);
   const updateRegion = useProject((s) => s.updateRegion);
   const resetRegions = useProject((s) => s.resetRegions);
+  const replaceRegions = useProject((s) => s.replaceRegions);
+  const selectionMode = useProject((s) => s.selectionMode);
+  const anchorLines = useProject((s) => s.anchorLines);
+  const activeAnchorId = useProject((s) => s.activeAnchorId);
+  const frameAnchorProbes = useProject((s) => s.frameAnchorProbes);
+  const hideAnchorDetections = useProject((s) => s.hideAnchorDetections);
+  const anchorProbeGeneration = useProject((s) => s.anchorProbeGeneration);
+  const setSelectionMode = useProject((s) => s.setSelectionMode);
+  const replaceAnchorLines = useProject((s) => s.replaceAnchorLines);
+  const addAnchorLine = useProject((s) => s.addAnchorLine);
+  const updateAnchorLine = useProject((s) => s.updateAnchorLine);
+  const removeAnchorLine = useProject((s) => s.removeAnchorLine);
+  const selectAnchorLine = useProject((s) => s.selectAnchorLine);
+  const setFrameAnchorProbes = useProject((s) => s.setFrameAnchorProbes);
+  const setHideAnchorDetections = useProject((s) => s.setHideAnchorDetections);
   const addVideos = useProject((s) => s.addVideos);
   const selectVideo = useProject((s) => s.selectVideo);
   const seek = useProject((s) => s.seek);
@@ -156,6 +236,12 @@ export default function App() {
   const [view, setView] = useState<WorkbenchView>("extract");
   const [autoDetecting, setAutoDetecting] = useState(false);
   const [frameDetecting, setFrameDetecting] = useState(false);
+  const [analyzingAnchors, setAnalyzingAnchors] = useState(false);
+  const [probingAnchors, setProbingAnchors] = useState(false);
+  const anchorProbeSeqRef = useRef(0);
+  const anchorAnalyzeSeqRef = useRef(0);
+  const anchorProbeTimerRef = useRef<number | undefined>(undefined);
+  const lastAnchorProbeKeyRef = useRef<string | undefined>(undefined);
   const [rightTab, setRightTab] = useState<QueuePanelTab>("queue");
   const openProofFile = useProof((s) => s.openFile);
   const proofFilePath = useProof((s) => s.filePath);
@@ -380,16 +466,28 @@ export default function App() {
     });
   }, [videos]);
 
+  const effectiveRegions = useMemo(
+    () =>
+      selectionMode === "anchor"
+        ? anchorLines.length > 0
+          ? anchorLinesToRegions(anchorLines)
+          : []
+        : regions,
+    [anchorLines, regions, selectionMode],
+  );
   const selectedRegion = useMemo(
     () => regions.find((region) => region.id === activeRegionId) ?? regions[0],
     [activeRegionId, regions],
   );
   const validRegions = useMemo(
-    () => regions.filter((region) => hasRoi(region.roi)),
-    [regions],
+    () => effectiveRegions.filter((region) => hasRoi(region.roi)),
+    [effectiveRegions],
   );
   const ffmpegReady = Boolean(ffmpeg?.ok);
-  const roiReady = validRegions.length > 0 || (regions.length === 0 && hasRoi(roi));
+  const roiReady =
+    selectionMode === "anchor"
+      ? validRegions.length > 0
+      : validRegions.length > 0 || (regions.length === 0 && hasRoi(roi));
   const pgsSubtitleIndex = video ? pgsTracks[video.path] : undefined;
   // 仅对未选择 PGS 轨的视频需要 ROI；全部走 PGS 直出时可直接开始。
   const roiNeeded = videos.some((v) => pgsTracks[v.path] === undefined);
@@ -484,7 +582,9 @@ export default function App() {
     : videos.length === 0
       ? "请先添加视频"
       : roiNeeded && !roiReady
-        ? "请先框选字幕区域（或为所有视频开启 PGS 直出）"
+        ? selectionMode === "anchor" && anchorLines.length === 0
+          ? "请先分析字幕行或手动添加字幕行（或为所有视频开启 PGS 直出）"
+          : "请先框选字幕区域（或为所有视频开启 PGS 直出）"
         : undefined;
 
   const pricing = resolvePricing(settings);
@@ -701,6 +801,293 @@ export default function App() {
       setFrameDetecting(false);
     }
   }, [frameDetecting, settings.run.mode, timeMs, video]);
+
+  // 分析/探测请求在切视频与卸载时立即失效，避免跨视频锁按钮与过期响应。
+  // 订阅 store 同步感知路径切换，覆盖同一批次内 A→B→A 合并为一次提交的情况。
+  useEffect(() => {
+    const invalidate = () => {
+      anchorAnalyzeSeqRef.current += 1;
+      anchorProbeSeqRef.current += 1;
+      if (anchorProbeTimerRef.current !== undefined) {
+        window.clearTimeout(anchorProbeTimerRef.current);
+        anchorProbeTimerRef.current = undefined;
+      }
+      lastAnchorProbeKeyRef.current = undefined;
+      setAnalyzingAnchors(false);
+      setProbingAnchors(false);
+    };
+    let lastPath = useProject.getState().video?.path;
+    const unsubscribe = useProject.subscribe((state) => {
+      const nextPath = state.video?.path;
+      if (nextPath === lastPath) return;
+      lastPath = nextPath;
+      invalidate();
+    });
+    return () => {
+      unsubscribe();
+      invalidate();
+    };
+  }, []);
+
+  const handleProbeFrameAnchors = useCallback(
+    async (options?: { silent?: boolean; anchorsOverride?: SubtitleAnchorLineDto[] }) => {
+      const current = useProject.getState();
+      const targetPath = current.video?.path;
+      if (!targetPath) return;
+      const targetAnchors = options?.anchorsOverride ?? current.anchorLines;
+      if (targetAnchors.length === 0) return;
+      const expectedGen = current.anchorProbeGeneration;
+      const targetTimeMs = Math.round(current.timeMs);
+      lastAnchorProbeKeyRef.current = `${targetPath}|${targetTimeMs}|${expectedGen}`;
+      const seq = anchorProbeSeqRef.current + 1;
+      anchorProbeSeqRef.current = seq;
+      setProbingAnchors(true);
+      try {
+        const result = await probeFrameAnchors({
+          path: targetPath,
+          time_ms: targetTimeMs,
+          anchors: targetAnchors,
+        });
+        const latest = useProject.getState();
+        if (
+          anchorProbeSeqRef.current !== seq ||
+          latest.video?.path !== targetPath ||
+          latest.anchorProbeGeneration !== expectedGen
+        ) {
+          return;
+        }
+        setFrameAnchorProbes(result.items, expectedGen);
+      } catch (err) {
+        const latest = useProject.getState();
+        if (
+          anchorProbeSeqRef.current !== seq ||
+          latest.video?.path !== targetPath ||
+          latest.anchorProbeGeneration !== expectedGen
+        ) {
+          return;
+        }
+        const e = err as { message?: string; hint?: string };
+        const detail = e?.hint
+          ? `${e.message ?? "探测当前帧失败"}（${e.hint}）`
+          : String(e?.message ?? err);
+        if (!options?.silent) toast.error("探测当前帧失败", detail);
+      } finally {
+        if (anchorProbeSeqRef.current === seq) setProbingAnchors(false);
+      }
+    },
+    [setFrameAnchorProbes],
+  );
+
+  const handleAnalyzeAnchors = useCallback(async () => {
+    if (analyzingAnchors) return;
+    const targetPath = useProject.getState().video?.path;
+    if (!targetPath) return;
+    const mode = settings.run.mode;
+    const seq = anchorAnalyzeSeqRef.current + 1;
+    anchorAnalyzeSeqRef.current = seq;
+    setAnalyzingAnchors(true);
+    try {
+      const result = await analyzeSubtitleAnchors({ path: targetPath, mode });
+      if (
+        anchorAnalyzeSeqRef.current !== seq ||
+        useProject.getState().video?.path !== targetPath
+      ) {
+        return;
+      }
+      let normalizedLines: SubtitleAnchorLineDto[] = [];
+      if (result.lines.length > 0) {
+        replaceAnchorLines(result.lines);
+        const latest = useProject.getState();
+        normalizedLines = latest.anchorLines;
+        // 分析期间若已切回自由框，只保留锚点数据，不覆盖自由框与选中态，也不触发锚点探测。
+        if (normalizedLines.length > 0 && latest.selectionMode === "anchor") {
+          replaceRegions(
+            result.regions.length > 0
+              ? result.regions
+              : anchorLinesToRegions(normalizedLines),
+          );
+          const firstRegion = useProject.getState().regions[0];
+          if (firstRegion) selectRegion(firstRegion.id);
+          void handleProbeFrameAnchors({
+            silent: true,
+            anchorsOverride: normalizedLines,
+          });
+        }
+      }
+      if (normalizedLines.length === 0) {
+        toast.info(
+          "分析字幕行未检测到字幕行",
+          result.fallback_hint ?? "请点击「添加字幕行」手动放置工字锚点",
+        );
+      } else {
+        const summary = `分析字幕行完成：${normalizedLines.length} 行`;
+        const extras: string[] = [];
+        if (result.fallback_hint) extras.push(result.fallback_hint);
+        if (result.used_vad_guidance) extras.push("已使用 VAD 引导");
+        if (result.truncated_line_count > 0) {
+          extras.push(`超出上限已截断 ${result.truncated_line_count} 条`);
+        }
+        if (result.fallback_hint || result.truncated_line_count > 0) {
+          toast.info(summary, extras.join(" · "));
+        } else {
+          toast.success(
+            summary,
+            result.used_vad_guidance ? "已使用 VAD 引导" : undefined,
+          );
+        }
+      }
+    } catch (err) {
+      if (
+        anchorAnalyzeSeqRef.current !== seq ||
+        useProject.getState().video?.path !== targetPath
+      ) {
+        return;
+      }
+      const e = err as { message?: string; hint?: string };
+      const detail = e?.hint
+        ? `${e.message ?? "分析字幕行失败"}（${e.hint}）`
+        : String(e?.message ?? err);
+      toast.error("分析字幕行失败", detail);
+    } finally {
+      if (anchorAnalyzeSeqRef.current === seq) setAnalyzingAnchors(false);
+    }
+  }, [
+    analyzingAnchors,
+    handleProbeFrameAnchors,
+    replaceAnchorLines,
+    replaceRegions,
+    selectRegion,
+    settings.run.mode,
+  ]);
+
+  const handleSelectionModeChange = useCallback(
+    (mode: SelectionMode) => {
+      if (mode === "anchor") {
+        const current = useProject.getState();
+        // 工字锚点模式以 anchorLines 为权威真源；空锚点不覆盖自由框数据。
+        if (current.anchorLines.length > 0) {
+          replaceRegions(anchorLinesToRegions(current.anchorLines));
+        }
+      }
+      setSelectionMode(mode);
+    },
+    [replaceRegions, setSelectionMode],
+  );
+
+  const handleAddAnchor = useCallback(() => {
+    const id = addAnchorLine();
+    if (id === null) return;
+    const current = useProject.getState();
+    if (current.selectionMode === "anchor" && current.anchorLines.length > 0) {
+      replaceRegions(anchorLinesToRegions(current.anchorLines));
+    }
+  }, [addAnchorLine, replaceRegions]);
+
+  const handleUpdateAnchor = useCallback(
+    (id: number, patch: Partial<Omit<SubtitleAnchorLineDto, "id">>) => {
+      const current = useProject.getState();
+      const existing = current.anchorLines.find((line) => line.id === id);
+      let nextPatch = patch;
+      if (
+        existing &&
+        patch.vlm_safe_roi === undefined &&
+        existing.vlm_safe_roi != null &&
+        ((patch.cy !== undefined &&
+          Number.isFinite(patch.cy) &&
+          patch.cy !== existing.cy) ||
+          (patch.height !== undefined &&
+            Number.isFinite(patch.height) &&
+            patch.height !== existing.height))
+      ) {
+        // 纵坐标/行高变化后旧安全带不再贴合，清空以让提取区域跟随新位置。
+        nextPatch = { ...patch, vlm_safe_roi: null };
+      }
+      updateAnchorLine(id, nextPatch);
+      const latest = useProject.getState();
+      if (latest.selectionMode === "anchor" && latest.anchorLines.length > 0) {
+        replaceRegions(anchorLinesToRegions(latest.anchorLines));
+      }
+    },
+    [replaceRegions, updateAnchorLine],
+  );
+
+  const handleRemoveAnchor = useCallback(
+    (id: number) => {
+      removeAnchorLine(id);
+      const latest = useProject.getState();
+      if (latest.selectionMode === "anchor") {
+        if (latest.anchorLines.length > 0) {
+          replaceRegions(anchorLinesToRegions(latest.anchorLines));
+        } else {
+          // 删空锚点时清掉同步区域，避免残留幽灵框并错误放行开始提取。
+          resetRegions();
+        }
+      }
+    },
+    [removeAnchorLine, replaceRegions, resetRegions],
+  );
+
+  const handleCommitAnchor = useCallback(
+    (_id: number) => {
+      if (anchorProbeTimerRef.current !== undefined) {
+        window.clearTimeout(anchorProbeTimerRef.current);
+        anchorProbeTimerRef.current = undefined;
+      }
+      const current = useProject.getState();
+      const currentPath = current.video?.path;
+      if (!currentPath) return;
+      const key = `${currentPath}|${Math.round(current.timeMs)}|${current.anchorProbeGeneration}`;
+      // 拖拽停顿已由防抖探测过同一状态时，松手不再重复发送。
+      if (lastAnchorProbeKeyRef.current === key) return;
+      void handleProbeFrameAnchors({ silent: true });
+    },
+    [handleProbeFrameAnchors],
+  );
+
+  // 工字锚点模式下：切帧/切视频/锚点变化后 200ms 防抖静默探测当前帧。
+  useEffect(() => {
+    if (
+      selectionMode !== "anchor" ||
+      !video?.path ||
+      anchorLines.length === 0 ||
+      analyzingAnchors
+    ) {
+      return;
+    }
+    const key = `${video.path}|${Math.round(timeMs)}|${anchorProbeGeneration}`;
+    if (lastAnchorProbeKeyRef.current === key) return;
+    if (anchorProbeTimerRef.current !== undefined) {
+      window.clearTimeout(anchorProbeTimerRef.current);
+    }
+    anchorProbeTimerRef.current = window.setTimeout(() => {
+      anchorProbeTimerRef.current = undefined;
+      const current = useProject.getState();
+      if (
+        current.selectionMode !== "anchor" ||
+        !current.video?.path ||
+        current.anchorLines.length === 0
+      ) {
+        return;
+      }
+      const currentKey = `${current.video.path}|${Math.round(current.timeMs)}|${current.anchorProbeGeneration}`;
+      if (lastAnchorProbeKeyRef.current === currentKey) return;
+      void handleProbeFrameAnchors({ silent: true });
+    }, 200);
+    return () => {
+      if (anchorProbeTimerRef.current !== undefined) {
+        window.clearTimeout(anchorProbeTimerRef.current);
+        anchorProbeTimerRef.current = undefined;
+      }
+    };
+  }, [
+    selectionMode,
+    video?.path,
+    timeMs,
+    anchorProbeGeneration,
+    anchorLines.length,
+    analyzingAnchors,
+    handleProbeFrameAnchors,
+  ]);
 
   const start = useCallback(async () => {
     if (startingRef.current || starting || busy || useQueue.getState().busy) return;
@@ -1012,24 +1399,45 @@ export default function App() {
                     ffmpegPath={settings.ffmpeg_path}
                     ffprobePath={settings.ffprobe_path}
                   />
-                  {pgsSubtitleIndex === undefined && (
-                    <RegionSettingsBar
-                      video={video}
-                      regions={regions}
-                      selectedRegionId={selectedRegion?.id}
-                      onSelectRegion={selectRegion}
-                      onAddRegion={() => {
-                        addRegion();
-                      }}
-                      onRemoveRegion={removeRegion}
-                      onUpdateRegion={updateRegion}
-                      onResetRegions={resetRegions}
-                      onAutoDetect={() => void handleAutoDetect()}
-                      autoDetecting={autoDetecting}
-                      onDetectFrame={() => void handleDetectFrame()}
-                      frameDetecting={frameDetecting}
-                    />
-                  )}
+                  {pgsSubtitleIndex === undefined &&
+                    (selectionMode === "anchor" ? (
+                      <AnchorControlsBar
+                        anchors={anchorLines}
+                        activeAnchorId={activeAnchorId}
+                        videoWidth={video.width}
+                        videoHeight={video.height}
+                        hideDetections={hideAnchorDetections}
+                        analyzing={analyzingAnchors}
+                        probing={probingAnchors}
+                        onSelectMode={handleSelectionModeChange}
+                        onAnalyzeAnchors={() => void handleAnalyzeAnchors()}
+                        onAddAnchor={handleAddAnchor}
+                        onProbeFrame={() => void handleProbeFrameAnchors()}
+                        onToggleHideDetections={setHideAnchorDetections}
+                        onSelectAnchor={selectAnchorLine}
+                        onUpdateAnchor={handleUpdateAnchor}
+                        onRemoveAnchor={handleRemoveAnchor}
+                      />
+                    ) : (
+                      <RegionSettingsBar
+                        video={video}
+                        regions={regions}
+                        selectedRegionId={selectedRegion?.id}
+                        onSelectRegion={selectRegion}
+                        onAddRegion={() => {
+                          addRegion();
+                        }}
+                        onRemoveRegion={removeRegion}
+                        onUpdateRegion={updateRegion}
+                        onResetRegions={resetRegions}
+                        onAutoDetect={() => void handleAutoDetect()}
+                        autoDetecting={autoDetecting}
+                        onDetectFrame={() => void handleDetectFrame()}
+                        frameDetecting={frameDetecting}
+                        selectionMode={selectionMode}
+                        onSelectionModeChange={handleSelectionModeChange}
+                      />
+                    ))}
                   <PreviewCanvas
                     preview={preview}
                     video={video}
@@ -1051,6 +1459,14 @@ export default function App() {
                     selectedRegionId={selectedRegion?.id}
                     onSelectRegion={selectRegion}
                     onRegionChange={(id, nextRoi) => updateRegion(id, { roi: nextRoi })}
+                    selectionMode={selectionMode}
+                    anchorLines={anchorLines}
+                    activeAnchorId={activeAnchorId}
+                    frameAnchorProbes={frameAnchorProbes}
+                    hideAnchorDetections={hideAnchorDetections}
+                    onSelectAnchor={selectAnchorLine}
+                    onUpdateAnchor={handleUpdateAnchor}
+                    onCommitAnchor={handleCommitAnchor}
                     onRetry={() => void retryPreview()}
                   />
                   <div className={styles.controls}>

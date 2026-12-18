@@ -50,6 +50,8 @@ vi.mock("./ipc/commands", async (importOriginal) => {
     saveSubtitleFile: vi.fn(),
     autoDetectRoi: vi.fn(),
     detectFrameRois: vi.fn(),
+    analyzeSubtitleAnchors: vi.fn(),
+    probeFrameAnchors: vi.fn(),
   };
 });
 
@@ -60,15 +62,21 @@ vi.mock("./ipc/events", () => ({
 
 import * as ipc from "./ipc/commands";
 import * as events from "./ipc/events";
-import type { TaskDto, VideoMetaDto } from "./ipc/types";
-import { createRegion } from "./lib/regions";
+import type {
+  AnalyzeSubtitleAnchorsResult,
+  ProbeFrameAnchorsResult,
+  SubtitleAnchorLineDto,
+  TaskDto,
+  VideoMetaDto,
+} from "./ipc/types";
+import { createRegion, type RegionSlot } from "./lib/regions";
 import { hasRoi } from "./lib/roi";
 import { useProject } from "./store/useProject";
 import { useProof } from "./store/useProof";
 import { useQueue } from "./store/useQueue";
 import { DEFAULT_SETTINGS, useSettings } from "./store/useSettings";
 import { useToastStore } from "./store/useToast";
-import App from "./App";
+import App, { anchorLinesToRegions } from "./App";
 
 function doneTask(patch: Partial<TaskDto> = {}): TaskDto {
   return {
@@ -1422,5 +1430,982 @@ describe("App 窗口关闭未保存校对保护 (BUG-11)", () => {
     fireEvent.click(screen.getByRole("button", { name: "放弃修改并关闭" }));
     await waitFor(() => expect(windowMocks.close).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(windowMocks.destroy).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe("App 工字锚点模式端到端", () => {
+  const video: VideoMetaDto = {
+    path: "/videos/ep1.mkv",
+    width: 1920,
+    height: 1080,
+    duration_ms: 600_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
+  const video2: VideoMetaDto = { ...video, path: "/videos/ep2.mkv" };
+
+  function makeAnchor(
+    id: number,
+    patch: Partial<Omit<SubtitleAnchorLineDto, "id">> = {},
+  ): SubtitleAnchorLineDto {
+    return {
+      id,
+      cx: 0.5,
+      cy: 0.9,
+      height: 0.06,
+      language: "zh",
+      dedup_expand_x: 0.1,
+      dedup_expand_y: 0,
+      ...patch,
+    };
+  }
+
+  function analysisResult(
+    lines: SubtitleAnchorLineDto[],
+    patch: Partial<AnalyzeSubtitleAnchorsResult> = {},
+  ): AnalyzeSubtitleAnchorsResult {
+    return {
+      lines,
+      regions: lines.map((line, index) =>
+        createRegion({
+          id: `anchor-${line.id}`,
+          slot: (index + 1) as RegionSlot,
+          roi: { x: 0, y: line.cy - line.height * 0.65, w: 1, h: line.height * 1.3 },
+          language: line.language === "en" ? "en" : "zh",
+          alignment: "an2",
+          origin: "auto",
+        }),
+      ),
+      truncated_line_count: 0,
+      sampled_frames: 8,
+      used_vad_guidance: false,
+      used_high_recall_fallback: false,
+      low_confidence: false,
+      elapsed_ms: 20,
+      fallback_hint: null,
+      ...patch,
+    };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(ipc.isTauriRuntime).mockReturnValue(false);
+    windowMocks.onCloseRequested.mockResolvedValue(() => {});
+    windowMocks.close.mockResolvedValue(undefined);
+    windowMocks.destroy.mockResolvedValue(undefined);
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+    vi.mocked(events.subscribeTaskEvents).mockResolvedValue(() => {});
+    vi.mocked(ipc.listTasks).mockResolvedValue([]);
+    vi.mocked(ipc.listResumableTasks).mockResolvedValue([]);
+    vi.mocked(ipc.analyzeSubtitleAnchors).mockResolvedValue(analysisResult([]));
+    vi.mocked(ipc.probeFrameAnchors).mockResolvedValue({
+      time_ms: 6000,
+      items: [],
+      elapsed_ms: 5,
+    });
+    useToastStore.setState({ items: [] });
+    useProject.setState(
+      {
+        ...useProject.getInitialState(),
+        videos: [video, video2],
+        video,
+        preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 6000 },
+        timeMs: 6000,
+      },
+      true,
+    );
+    useProof.setState(useProof.getInitialState(), true);
+    useQueue.setState({ tasks: [], selectedId: undefined, busy: false });
+    useSettings.setState({
+      settings: DEFAULT_SETTINGS,
+      loaded: true,
+      loadFailed: false,
+      saving: false,
+      error: undefined,
+    });
+    vi.mocked(ipc.loadSettings).mockImplementation(async () => useSettings.getState().settings);
+  });
+
+  afterEach(cleanup);
+
+  function enterAnchorMode() {
+    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
+    expect(screen.getByRole("region", { name: "工字锚点" })).toBeInTheDocument();
+  }
+
+  it("切换到工字锚点模式后分析字幕行：同步锚点与区域并自动探测当前帧紧贴框", async () => {
+    const lines = [
+      makeAnchor(1, { language: "zh", cy: 0.9, height: 0.06 }),
+      makeAnchor(2, { language: "en", cy: 0.82, height: 0.06 }),
+    ];
+    const analysis = analysisResult(lines, {
+      used_vad_guidance: true,
+    });
+    const probe: ProbeFrameAnchorsResult = {
+      time_ms: 6000,
+      items: [
+        {
+          anchor_id: 1,
+          matched: true,
+          dedup_roi: { x: 0.2, y: 0.88, w: 0.6, h: 0.05 },
+          ocr_roi: { x: 0.1, y: 0.87, w: 0.8, h: 0.07 },
+          matched_boxes: [],
+        },
+        {
+          anchor_id: 2,
+          matched: true,
+          dedup_roi: { x: 0.25, y: 0.8, w: 0.5, h: 0.05 },
+          ocr_roi: { x: 0.15, y: 0.79, w: 0.7, h: 0.07 },
+          matched_boxes: [],
+        },
+      ],
+      elapsed_ms: 12,
+    };
+    vi.mocked(ipc.analyzeSubtitleAnchors).mockResolvedValue(analysis);
+    vi.mocked(ipc.probeFrameAnchors).mockResolvedValue(probe);
+
+    render(<App />);
+    enterAnchorMode();
+    fireEvent.click(screen.getByRole("button", { name: "分析字幕行" }));
+
+    await waitFor(() =>
+      expect(ipc.analyzeSubtitleAnchors).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        mode: "auto",
+      }),
+    );
+    await waitFor(() => expect(useProject.getState().anchorLines).toEqual(lines));
+    expect(useProject.getState().regions.map((region) => region.id)).toEqual([
+      "anchor-1",
+      "anchor-2",
+    ]);
+    expect(useProject.getState().activeAnchorId).toBe(1);
+    expect(useProject.getState().activeRegionId).toBe("anchor-1");
+
+    // 分析完成后立即静默探测当前帧，红/蓝工字锚点与紧贴框同屏渲染。
+    await waitFor(() =>
+      expect(ipc.probeFrameAnchors).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        time_ms: 6000,
+        anchors: lines,
+      }),
+    );
+    await waitFor(() =>
+      expect(useProject.getState().frameAnchorProbes).toEqual(probe.items),
+    );
+    expect(screen.getByTestId("anchor-1")).toBeInTheDocument();
+    expect(screen.getByTestId("anchor-2")).toBeInTheDocument();
+    expect(screen.getByTestId("anchor-dedup-box-1")).toBeInTheDocument();
+    expect(screen.getByTestId("anchor-ocr-box-2")).toBeInTheDocument();
+    expect(
+      useToastStore
+        .getState()
+        .items.some(
+          (item) =>
+            item.message === "分析字幕行完成：2 行" &&
+            item.details?.includes("VAD"),
+        ),
+    ).toBe(true);
+  });
+
+  it("切换视频后旧视频的延迟分析响应被丢弃，不污染新视频锚点与区域", async () => {
+    let resolveAnalysis!: (value: AnalyzeSubtitleAnchorsResult) => void;
+    vi.mocked(ipc.analyzeSubtitleAnchors).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAnalysis = resolve;
+        }),
+    );
+    const staleLines = [
+      makeAnchor(1, { cy: 0.9 }),
+      makeAnchor(2, { cy: 0.82 }),
+    ];
+
+    render(<App />);
+    enterAnchorMode();
+    fireEvent.click(screen.getByRole("button", { name: "分析字幕行" }));
+    await waitFor(() => expect(ipc.analyzeSubtitleAnchors).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await useProject.getState().selectVideo("/videos/ep2.mkv");
+    });
+    expect(useProject.getState().video?.path).toBe("/videos/ep2.mkv");
+    const ep2Regions = useProject.getState().regions;
+    expect(useProject.getState().anchorLines).toEqual([]);
+
+    await act(async () => {
+      resolveAnalysis(analysisResult(staleLines));
+      await Promise.resolve();
+    });
+
+    expect(useProject.getState().video?.path).toBe("/videos/ep2.mkv");
+    expect(useProject.getState().anchorLines).toEqual([]);
+    expect(useProject.getState().regions).toEqual(ep2Regions);
+    expect(useProject.getState().activeAnchorId).toBeNull();
+    expect(ipc.probeFrameAnchors).not.toHaveBeenCalled();
+  });
+
+  it("切换视频后旧视频的延迟探测响应被丢弃，不污染新视频探针状态", async () => {
+    let resolveProbe!: (value: ProbeFrameAnchorsResult) => void;
+    vi.mocked(ipc.probeFrameAnchors).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+    const ep1Anchor = makeAnchor(1);
+    useProject.setState({
+      selectionMode: "anchor",
+      anchorLines: [ep1Anchor],
+      anchorLinesByVideo: { [video.path]: [ep1Anchor] },
+      activeAnchorId: 1,
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "探测当前帧" }));
+    await waitFor(() => expect(ipc.probeFrameAnchors).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await useProject.getState().selectVideo("/videos/ep2.mkv");
+    });
+    expect(useProject.getState().video?.path).toBe("/videos/ep2.mkv");
+
+    await act(async () => {
+      resolveProbe({
+        time_ms: 6000,
+        items: [
+          {
+            anchor_id: 1,
+            matched: true,
+            dedup_roi: { x: 0.2, y: 0.88, w: 0.6, h: 0.05 },
+            ocr_roi: { x: 0.1, y: 0.87, w: 0.8, h: 0.07 },
+            matched_boxes: [],
+          },
+        ],
+        elapsed_ms: 10,
+      });
+      await Promise.resolve();
+    });
+
+    expect(useProject.getState().video?.path).toBe("/videos/ep2.mkv");
+    expect(useProject.getState().frameAnchorProbes).toEqual([]);
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message === "探测当前帧失败"),
+    ).toBe(false);
+  });
+
+  it("添加与删除字幕行同步更新 anchorLines 与提取 regions", async () => {
+    render(<App />);
+    enterAnchorMode();
+
+    fireEvent.click(screen.getByRole("button", { name: "添加字幕行 (0/6)" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加字幕行 (1/6)" }));
+
+    let state = useProject.getState();
+    expect(state.anchorLines.map((line) => line.id)).toEqual([1, 2]);
+    expect(state.regions.map((region) => region.id)).toEqual(["anchor-1", "anchor-2"]);
+    expect(state.regions.map((region) => region.slot)).toEqual([1, 2]);
+    expect(state.regions[0].roi.x).toBe(0);
+    expect(state.regions[0].roi.w).toBe(1);
+    expect(state.regions[0].roi.y).toBeCloseTo(0.9 - 0.06 * 0.65);
+    expect(state.regions[0].roi.h).toBeCloseTo(0.06 * 1.3);
+
+    fireEvent.click(screen.getByRole("button", { name: "删除字幕行 2" }));
+    state = useProject.getState();
+    expect(state.anchorLines.map((line) => line.id)).toEqual([1]);
+    expect(state.regions.map((region) => region.id)).toEqual(["anchor-1"]);
+
+    // 删除最后一条锚点不崩溃，页面保持可用。
+    fireEvent.click(screen.getByRole("button", { name: "删除字幕行 1" }));
+    expect(useProject.getState().anchorLines).toEqual([]);
+    expect(screen.getByRole("button", { name: "添加字幕行 (0/6)" })).toBeEnabled();
+  });
+
+  it("修改锚点纵坐标后清空旧 vlm_safe_roi，提取区域跟随锚点新位置", async () => {
+    const anchorWithSafe = makeAnchor(1, {
+      cy: 0.9,
+      height: 0.06,
+      vlm_safe_roi: { x: 0.1, y: 0.85, w: 0.8, h: 0.1 },
+    });
+    useProject.setState({
+      selectionMode: "anchor",
+      anchorLines: [anchorWithSafe],
+      anchorLinesByVideo: { [video.path]: [anchorWithSafe] },
+      activeAnchorId: 1,
+      regions: [
+        createRegion({
+          id: "anchor-1",
+          slot: 1,
+          roi: { x: 0.1, y: 0.85, w: 0.8, h: 0.1 },
+          language: "zh",
+          alignment: "an2",
+          origin: "auto",
+        }),
+      ],
+    });
+
+    render(<App />);
+    const yInput = screen.getByLabelText("字幕行 1 Y (px)");
+    fireEvent.focus(yInput);
+    fireEvent.change(yInput, { target: { value: "540" } });
+
+    const state = useProject.getState();
+    expect(state.anchorLines[0].vlm_safe_roi).toBeNull();
+    expect(state.anchorLines[0].cy).toBeCloseTo(0.5);
+    expect(state.regions[0].id).toBe("anchor-1");
+    expect(state.regions[0].roi.x).toBe(0);
+    expect(state.regions[0].roi.w).toBe(1);
+    expect(state.regions[0].roi.y).toBeCloseTo(0.5 - 0.06 * 0.65);
+    expect(state.regions[0].roi.h).toBeCloseTo(0.06 * 1.3);
+  });
+
+  it("勾选隐藏检测框只隐藏画布探测框，工字锚点仍保留显示", async () => {
+    vi.mocked(ipc.probeFrameAnchors).mockResolvedValue({
+      time_ms: 6000,
+      items: [
+        {
+          anchor_id: 1,
+          matched: true,
+          dedup_roi: { x: 0.2, y: 0.88, w: 0.6, h: 0.05 },
+          ocr_roi: { x: 0.1, y: 0.87, w: 0.8, h: 0.07 },
+          matched_boxes: [],
+        },
+      ],
+      elapsed_ms: 8,
+    });
+    const ep1Anchor = makeAnchor(1);
+    useProject.setState({
+      selectionMode: "anchor",
+      anchorLines: [ep1Anchor],
+      anchorLinesByVideo: { [video.path]: [ep1Anchor] },
+      activeAnchorId: 1,
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "探测当前帧" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("anchor-dedup-box-1")).toBeInTheDocument(),
+    );
+    expect(screen.getByTestId("anchor-ocr-box-1")).toBeInTheDocument();
+    expect(screen.getByTestId("anchor-1")).toBeInTheDocument();
+
+    const checkbox = screen.getByRole("checkbox", { name: "隐藏检测框" });
+    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
+    expect(useProject.getState().hideAnchorDetections).toBe(true);
+    await waitFor(() =>
+      expect(screen.queryByTestId("anchor-dedup-box-1")).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("anchor-ocr-box-1")).not.toBeInTheDocument();
+    expect(screen.getByTestId("anchor-1")).toBeInTheDocument();
+
+    fireEvent.click(checkbox);
+    await waitFor(() =>
+      expect(screen.getByTestId("anchor-dedup-box-1")).toBeInTheDocument(),
+    );
+  });
+
+  it("H1 反例1：切视频立即解锁分析按钮，旧分析失败静默且不干扰新视频加载态", async () => {
+    let rejectFirst!: (reason?: unknown) => void;
+    let resolveSecond!: (value: AnalyzeSubtitleAnchorsResult) => void;
+    vi.mocked(ipc.analyzeSubtitleAnchors)
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    render(<App />);
+    enterAnchorMode();
+    fireEvent.click(screen.getByRole("button", { name: "分析字幕行" }));
+    await waitFor(() => expect(ipc.analyzeSubtitleAnchors).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "分析中…" })).toBeDisabled();
+
+    await act(async () => {
+      await useProject.getState().selectVideo("/videos/ep2.mkv");
+    });
+    expect(useProject.getState().video?.path).toBe("/videos/ep2.mkv");
+    const analyzeBtn = screen.getByRole("button", { name: "分析字幕行" });
+    expect(analyzeBtn).toBeEnabled();
+
+    fireEvent.click(analyzeBtn);
+    await waitFor(() => expect(ipc.analyzeSubtitleAnchors).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("button", { name: "分析中…" })).toBeDisabled();
+
+    await act(async () => {
+      rejectFirst(new Error("旧视频分析失败"));
+      await Promise.resolve();
+    });
+
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message === "分析字幕行失败"),
+    ).toBe(false);
+    // 旧请求结束不得把视频 B 正在进行的分析加载态关掉。
+    expect(screen.getByRole("button", { name: "分析中…" })).toBeDisabled();
+
+    await act(async () => {
+      resolveSecond(analysisResult([]));
+      await Promise.resolve();
+    });
+  });
+
+  it("H1 反例2：同批次 ABA 切去再切回后旧分析响应不覆盖手动新增锚点", async () => {
+    let resolveStale!: (value: AnalyzeSubtitleAnchorsResult) => void;
+    vi.mocked(ipc.analyzeSubtitleAnchors).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStale = resolve;
+        }),
+    );
+    const oldLines = [
+      makeAnchor(5, { cy: 0.85 }),
+      makeAnchor(6, { cy: 0.75 }),
+    ];
+
+    render(<App />);
+    enterAnchorMode();
+    fireEvent.click(screen.getByRole("button", { name: "分析字幕行" }));
+    await waitFor(() => expect(ipc.analyzeSubtitleAnchors).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      const toB = useProject.getState().selectVideo("/videos/ep2.mkv");
+      const backToA = useProject.getState().selectVideo("/videos/ep1.mkv");
+      await Promise.all([toB, backToA]);
+    });
+    expect(useProject.getState().video?.path).toBe("/videos/ep1.mkv");
+
+    fireEvent.click(screen.getByRole("button", { name: "添加字幕行 (0/6)" }));
+    expect(useProject.getState().anchorLines).toHaveLength(1);
+    const manualLines = useProject.getState().anchorLines;
+    const manualRegions = useProject.getState().regions;
+    const probeCallsBeforeStale = vi.mocked(ipc.probeFrameAnchors).mock.calls.length;
+
+    await act(async () => {
+      resolveStale(analysisResult(oldLines));
+      await Promise.resolve();
+    });
+
+    expect(useProject.getState().anchorLines).toEqual(manualLines);
+    expect(useProject.getState().regions).toEqual(manualRegions);
+    expect(ipc.probeFrameAnchors).toHaveBeenCalledTimes(probeCallsBeforeStale);
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message.startsWith("分析字幕行完成")),
+    ).toBe(false);
+  });
+
+  it("H1 反例3：候选行规范化后为空时不探测且不显示完成行数", async () => {
+    let resolveAnalysis!: (value: AnalyzeSubtitleAnchorsResult) => void;
+    vi.mocked(ipc.analyzeSubtitleAnchors).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAnalysis = resolve;
+        }),
+    );
+
+    render(<App />);
+    enterAnchorMode();
+    fireEvent.click(screen.getByRole("button", { name: "分析字幕行" }));
+    await waitFor(() => expect(ipc.analyzeSubtitleAnchors).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      resolveAnalysis(analysisResult([makeAnchor(0)], { regions: [] }));
+      await Promise.resolve();
+    });
+
+    expect(useProject.getState().anchorLines).toEqual([]);
+    expect(ipc.probeFrameAnchors).not.toHaveBeenCalled();
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message === "分析字幕行完成：1 行"),
+    ).toBe(false);
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message === "分析字幕行未检测到字幕行"),
+    ).toBe(true);
+  });
+
+  it("H2 反例1：同代次并发探测乱序返回时保留最新请求结果", async () => {
+    let resolveP1!: (value: ProbeFrameAnchorsResult) => void;
+    let resolveP2!: (value: ProbeFrameAnchorsResult) => void;
+    const ep1Anchor = makeAnchor(1);
+    useProject.setState({
+      selectionMode: "anchor",
+      anchorLines: [ep1Anchor],
+      anchorLinesByVideo: { [video.path]: [ep1Anchor] },
+      activeAnchorId: 1,
+    });
+    vi.mocked(ipc.probeFrameAnchors)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveP1 = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveP2 = resolve;
+          }),
+      );
+
+    render(<App />);
+    const probeBtn = screen.getByRole("button", {
+      name: "探测当前帧",
+    }) as HTMLButtonElement;
+    act(() => {
+      probeBtn.click();
+      probeBtn.click();
+    });
+    await waitFor(() => expect(ipc.probeFrameAnchors).toHaveBeenCalledTimes(2));
+
+    const probeResult = (x: number): ProbeFrameAnchorsResult => ({
+      time_ms: 6000,
+      items: [
+        {
+          anchor_id: 1,
+          matched: true,
+          dedup_roi: { x, y: 0.88, w: 0.6, h: 0.05 },
+          ocr_roi: { x, y: 0.87, w: 0.8, h: 0.07 },
+          matched_boxes: [],
+        },
+      ],
+      elapsed_ms: 8,
+    });
+
+    await act(async () => {
+      resolveP2(probeResult(0.3));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      resolveP1(probeResult(0.1));
+      await Promise.resolve();
+    });
+
+    expect(useProject.getState().frameAnchorProbes[0]?.dedup_roi?.x).toBe(0.3);
+  });
+
+  it("H2 反例2：切视频立即解锁探测按钮，旧探测失败静默", async () => {
+    let rejectP1!: (reason?: unknown) => void;
+    vi.mocked(ipc.probeFrameAnchors).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectP1 = reject;
+        }),
+    );
+    const ep1Anchor = makeAnchor(1);
+    const ep2Anchor = makeAnchor(2, { cy: 0.8 });
+    useProject.setState({
+      selectionMode: "anchor",
+      anchorLines: [ep1Anchor],
+      anchorLinesByVideo: {
+        [video.path]: [ep1Anchor],
+        [video2.path]: [ep2Anchor],
+      },
+      activeAnchorId: 1,
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "探测当前帧" }));
+    await waitFor(() => expect(ipc.probeFrameAnchors).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "探测中…" })).toBeDisabled();
+
+    await act(async () => {
+      await useProject.getState().selectVideo("/videos/ep2.mkv");
+    });
+    expect(useProject.getState().video?.path).toBe("/videos/ep2.mkv");
+    expect(screen.getByRole("button", { name: "探测当前帧" })).toBeEnabled();
+
+    await act(async () => {
+      rejectP1(new Error("旧视频探测失败"));
+      await Promise.resolve();
+    });
+
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message === "探测当前帧失败"),
+    ).toBe(false);
+  });
+
+  it("H2 反例3：切帧后旧探测失败不弹 Toast 且不锁死探测按钮", async () => {
+    let rejectP1!: (reason?: unknown) => void;
+    const ep1Anchor = makeAnchor(1);
+    useProject.setState({
+      selectionMode: "anchor",
+      anchorLines: [ep1Anchor],
+      anchorLinesByVideo: { [video.path]: [ep1Anchor] },
+      activeAnchorId: 1,
+    });
+    vi.mocked(ipc.probeFrameAnchors).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectP1 = reject;
+        }),
+    );
+
+    vi.useFakeTimers();
+    try {
+      render(<App />);
+      fireEvent.click(screen.getByRole("button", { name: "探测当前帧" }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(ipc.probeFrameAnchors).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "探测中…" })).toBeDisabled();
+
+      await act(async () => {
+        await useProject.getState().seek(7000);
+      });
+      expect(useProject.getState().timeMs).toBe(7000);
+
+      // 尚未推进 200ms 防抖，新请求未发出；拒绝旧请求。
+      await act(async () => {
+        rejectP1(new Error("旧帧探测失败"));
+        await Promise.resolve();
+      });
+
+      expect(
+        useToastStore
+          .getState()
+          .items.some((item) => item.message === "探测当前帧失败"),
+      ).toBe(false);
+      expect(screen.getByRole("button", { name: "探测当前帧" })).toBeEnabled();
+      expect(ipc.probeFrameAnchors).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("H2 反例4：防抖已探测后松手不重复发送，手动点击可强制重测", async () => {
+    const ep1Anchor = makeAnchor(1);
+    useProject.setState({
+      selectionMode: "anchor",
+      anchorLines: [ep1Anchor],
+      anchorLinesByVideo: { [video.path]: [ep1Anchor] },
+      activeAnchorId: 1,
+    });
+    const originalPointerEvent = window.PointerEvent;
+    class TestPointerEvent extends MouseEvent {
+      pointerId: number;
+
+      constructor(type: string, init: PointerEventInit = {}) {
+        super(type, init);
+        this.pointerId = init.pointerId ?? 0;
+      }
+    }
+    Object.defineProperty(window, "PointerEvent", {
+      configurable: true,
+      writable: true,
+      value: TestPointerEvent,
+    });
+
+    vi.useFakeTimers();
+    try {
+      render(<App />);
+      const layer = screen.getByTestId("anchor-layer");
+      layer.getBoundingClientRect = () =>
+        ({
+          left: 0,
+          top: 0,
+          width: 1000,
+          height: 1000,
+          right: 1000,
+          bottom: 1000,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      const center = screen.getByTestId("anchor-center-handle-1");
+      fireEvent.pointerDown(center, {
+        button: 0,
+        pointerId: 7,
+        clientX: 500,
+        clientY: 250,
+      });
+      fireEvent.pointerMove(layer, {
+        pointerId: 7,
+        clientX: 600,
+        clientY: 300,
+      });
+      expect(useProject.getState().anchorLines[0]?.cx).toBeCloseTo(0.6);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+        await Promise.resolve();
+      });
+      expect(ipc.probeFrameAnchors).toHaveBeenCalledTimes(1);
+
+      fireEvent.pointerUp(layer, {
+        pointerId: 7,
+        clientX: 600,
+        clientY: 300,
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(ipc.probeFrameAnchors).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByRole("button", { name: "探测当前帧" }));
+      expect(ipc.probeFrameAnchors).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+      if (originalPointerEvent === undefined) {
+        delete (window as unknown as { PointerEvent?: unknown }).PointerEvent;
+      } else {
+        Object.defineProperty(window, "PointerEvent", {
+          configurable: true,
+          writable: true,
+          value: originalPointerEvent,
+        });
+      }
+    }
+  });
+
+  function configureApi() {
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        api: {
+          ...DEFAULT_SETTINGS.api,
+          base_url: "https://api.example/v1",
+          model: "test-model",
+          api_key: "sk-test",
+        },
+      },
+      loaded: true,
+      loadFailed: false,
+      saving: false,
+      error: undefined,
+    });
+    vi.mocked(ipc.loadSettings).mockImplementation(async () => useSettings.getState().settings);
+  }
+
+  it("H3 反例1：删空最后一条锚点后清除幽灵区域并禁用开始提取", async () => {
+    render(<App />);
+    enterAnchorMode();
+
+    fireEvent.click(screen.getByRole("button", { name: "添加字幕行 (0/6)" }));
+    expect(useProject.getState().anchorLines).toHaveLength(1);
+    const startBtn = screen.getByRole("button", { name: /开始提取/ });
+    await waitFor(() => expect(startBtn).toBeEnabled());
+
+    fireEvent.click(screen.getByRole("button", { name: "删除字幕行 1" }));
+    expect(useProject.getState().anchorLines).toEqual([]);
+    expect(
+      useProject.getState().regions.filter((region) => hasRoi(region.roi)),
+    ).toEqual([]);
+    expect(screen.getByRole("button", { name: /开始提取/ })).toBeDisabled();
+  });
+
+  it("H3 反例2：自由框改动后切回工字锚点开始提取走最新锚点区域", async () => {
+    configureApi();
+    const anchor = makeAnchor(1, { cy: 0.85, height: 0.06 });
+    useProject.setState({
+      selectionMode: "anchor",
+      anchorLines: [anchor],
+      anchorLinesByVideo: { [video.path]: [anchor] },
+      activeAnchorId: 1,
+      regions: anchorLinesToRegions([anchor]),
+      activeRegionId: "anchor-1",
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("radio", { name: "自由框" }));
+    act(() => {
+      useProject.getState().updateRegion("anchor-1", {
+        roi: { x: 0.1, y: 0.15, w: 0.3, h: 0.1 },
+      });
+    });
+    expect(useProject.getState().regions[0]?.roi.y).toBeCloseTo(0.15);
+
+    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
+    const startBtn = screen.getByRole("button", { name: /开始提取/ });
+    await waitFor(() => expect(startBtn).toBeEnabled());
+    fireEvent.click(startBtn);
+
+    await waitFor(() => expect(ipc.startTask).toHaveBeenCalledTimes(1));
+    const req = vi.mocked(ipc.startTask).mock.calls[0][0];
+    expect(req.regions).toHaveLength(1);
+    expect(req.regions?.[0]?.id).toBe("anchor-1");
+    expect(req.regions?.[0]?.roi.y).toBeCloseTo(0.85 - 0.06 * 0.65);
+  });
+
+  it("H3 反例3：空锚点模式不可开始提取且切回自由框保留自定义 ROI", async () => {
+    configureApi();
+    const custom = createRegion({
+      slot: 1,
+      roi: { x: 0.1, y: 0.7, w: 0.8, h: 0.15 },
+      origin: "manual",
+    });
+    useProject.setState({
+      selectionMode: "box",
+      regions: [custom],
+      defaultRegions: [custom],
+      activeRegionId: custom.id,
+      roi: custom.roi,
+      dualRoi: false,
+      anchorLines: [],
+      anchorLinesByVideo: { [video.path]: [] },
+    });
+
+    render(<App />);
+    const boxStartBtn = screen.getByRole("button", { name: /开始提取/ });
+    await waitFor(() => expect(boxStartBtn).toBeEnabled());
+
+    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
+    expect(screen.getByRole("button", { name: /开始提取/ })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("radio", { name: "自由框" }));
+    expect(useProject.getState().regions).toEqual([custom]);
+    expect(screen.getByRole("button", { name: /开始提取/ })).toBeEnabled();
+  });
+
+  it("H3 反例4：切回自由框后延迟分析不覆盖自定义框且入队使用自由框 ROI", async () => {
+    configureApi();
+    let resolveAnalysis!: (value: AnalyzeSubtitleAnchorsResult) => void;
+    vi.mocked(ipc.analyzeSubtitleAnchors).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAnalysis = resolve;
+        }),
+    );
+    const custom = createRegion({
+      slot: 1,
+      roi: { x: 0.1, y: 0.7, w: 0.8, h: 0.15 },
+      origin: "manual",
+    });
+    useProject.setState({
+      selectionMode: "box",
+      regions: [custom],
+      defaultRegions: [custom],
+      activeRegionId: custom.id,
+      roi: custom.roi,
+      dualRoi: false,
+      anchorLines: [],
+      anchorLinesByVideo: { [video.path]: [] },
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
+    fireEvent.click(screen.getByRole("button", { name: "分析字幕行" }));
+    await waitFor(() => expect(ipc.analyzeSubtitleAnchors).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("radio", { name: "自由框" }));
+    act(() => {
+      useProject.getState().updateRegion(custom.id, {
+        roi: { ...custom.roi, y: 0.2 },
+      });
+    });
+    expect(useProject.getState().regions[0]?.roi.y).toBeCloseTo(0.2);
+
+    await act(async () => {
+      resolveAnalysis(analysisResult([makeAnchor(5, { cy: 0.9 })]));
+      await Promise.resolve();
+    });
+
+    const state = useProject.getState();
+    expect(state.regions).toHaveLength(1);
+    expect(state.regions[0]?.id).toBe(custom.id);
+    expect(state.regions[0]?.roi).toEqual({ ...custom.roi, y: 0.2 });
+    expect(ipc.probeFrameAnchors).not.toHaveBeenCalled();
+
+    const startBtn = screen.getByRole("button", { name: /开始提取/ });
+    await waitFor(() => expect(startBtn).toBeEnabled());
+    fireEvent.click(startBtn);
+    await waitFor(() => expect(ipc.startTask).toHaveBeenCalledTimes(1));
+    const req = vi.mocked(ipc.startTask).mock.calls[0][0];
+    expect(req.regions).toHaveLength(1);
+    expect(req.regions?.[0]?.id).toBe(custom.id);
+    expect(req.regions?.[0]?.roi).toEqual({ ...custom.roi, y: 0.2 });
+  });
+
+  it("H3 反例5：空锚点模式禁用提取与试识别并提示分析或添加字幕行", async () => {
+    const custom = createRegion({
+      slot: 1,
+      roi: { x: 0.1, y: 0.7, w: 0.8, h: 0.15 },
+      origin: "manual",
+    });
+    useProject.setState({
+      selectionMode: "box",
+      regions: [custom],
+      defaultRegions: [custom],
+      activeRegionId: custom.id,
+      roi: custom.roi,
+      dualRoi: false,
+      anchorLines: [],
+      anchorLinesByVideo: { [video.path]: [] },
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /开始提取/ })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
+
+    const startBtn = screen.getByRole("button", { name: /开始提取/ });
+    expect(startBtn).toBeDisabled();
+    expect(screen.getByRole("button", { name: "试识别当前帧" })).toBeDisabled();
+    const hint = startBtn.closest("[data-tip]")?.getAttribute("data-tip") ?? "";
+    expect(hint).toMatch(/分析字幕行/);
+    expect(hint).toMatch(/添加字幕行/);
+  });
+
+  it("H4 反例1：最小行高偏下锚点生成满足 MIN_ROI 的合法区域", () => {
+    const regions = anchorLinesToRegions([
+      makeAnchor(1, { cy: 0.2, height: 0.01 }),
+    ]);
+    expect(regions).toHaveLength(1);
+    expect(hasRoi(regions[0].roi)).toBe(true);
+    expect(regions[0].roi.h).toBeGreaterThanOrEqual(0.02);
+    expect(regions[0].roi.y).toBeGreaterThanOrEqual(0);
+    expect(regions[0].roi.y + regions[0].roi.h).toBeLessThanOrEqual(1);
+  });
+
+  it("H4 反例2：贴顶贴底与异常参数锚点均生成合法区域且不越界", () => {
+    const cases: Array<[number, number]> = [
+      [0, 0.01],
+      [1, 0.01],
+      [Number.NaN, Number.POSITIVE_INFINITY],
+    ];
+    for (const [cy, height] of cases) {
+      const regions = anchorLinesToRegions([makeAnchor(1, { cy, height })]);
+      expect(regions).toHaveLength(1);
+      const { roi } = regions[0];
+      expect(Number.isFinite(roi.x)).toBe(true);
+      expect(Number.isFinite(roi.y)).toBe(true);
+      expect(Number.isFinite(roi.w)).toBe(true);
+      expect(Number.isFinite(roi.h)).toBe(true);
+      expect(hasRoi(roi)).toBe(true);
+      expect(roi.y).toBeGreaterThanOrEqual(0);
+      expect(roi.y + roi.h).toBeLessThanOrEqual(1);
+    }
   });
 });
