@@ -3845,6 +3845,7 @@ mod tests {
                 mode: None,
                 alignment: SubtitleAlignment::An2,
                 wrap: SubtitleWrap::default(),
+                anchor: None,
             })
             .collect();
         assert_eq!(many.effective_regions().len(), 6);
@@ -3970,6 +3971,7 @@ mod tests {
                 mode: Some(OcrMode::Bilingual),
                 alignment: SubtitleAlignment::An2,
                 wrap: SubtitleWrap::default(),
+                anchor: None,
             },
             SubtitleRegionConfig {
                 slot: 2,
@@ -3977,6 +3979,7 @@ mod tests {
                 mode: Some(OcrMode::Bilingual),
                 alignment: SubtitleAlignment::An8,
                 wrap: SubtitleWrap::new("(", ")"),
+                anchor: None,
             },
             SubtitleRegionConfig {
                 slot: 3,
@@ -3984,6 +3987,7 @@ mod tests {
                 mode: Some(OcrMode::Bilingual),
                 alignment: SubtitleAlignment::An5,
                 wrap: SubtitleWrap::default(),
+                anchor: None,
             },
         ];
         let cfg = RunConfig {

@@ -577,6 +577,7 @@ fn resolve_effective_regions(
         mode: Some(manifest.mode),
         alignment: primary_alignment,
         wrap: primary_wrap,
+        anchor: None,
     }];
 
     let secondary_dir = task_dir.join("secondary");
@@ -606,6 +607,7 @@ fn resolve_effective_regions(
             mode: Some(manifest.mode),
             alignment,
             wrap,
+            anchor: None,
         });
     }
     regions

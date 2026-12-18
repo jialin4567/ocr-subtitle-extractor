@@ -120,6 +120,7 @@ pub fn build_run_config(
         pgs_subtitle_index,
         dry_run: false,
         vad: Default::default(),
+        ..RunConfig::default()
     }
 }
 

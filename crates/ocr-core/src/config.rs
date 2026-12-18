@@ -5,10 +5,21 @@ use serde::{Deserialize, Serialize};
 use crate::error::{OcrError, Result};
 use crate::types::{
     DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleRegionConfig,
-    SubtitleWrap, MAX_SUBTITLE_REGIONS,
+    SubtitleWrap, MAX_ANCHOR_EXPAND_RATIO, MAX_SUBTITLE_REGIONS,
 };
 use crate::vad::VadConfig;
 use crate::vlm::redact_proxy_url;
+
+/// 每个关键帧结束时间的判定模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndTimeMode {
+    /// 最后一帧的下一采样帧时间戳（末段按视频总时长截断）
+    #[default]
+    NextFrame,
+    /// 最后一帧自身时间戳
+    LastFrame,
+}
 
 /// OpenAI 兼容接口配置。
 ///
@@ -218,6 +229,24 @@ pub struct RunConfig {
     /// 是否使用文本检测器驱动抽帧去重（默认开启）。
     #[serde(default = "default_true")]
     pub text_det_dedup: bool,
+    /// 一级像素差预筛阈值（0 表示关闭预筛，每帧进入二级检测）。
+    #[serde(default = "default_pixel_diff_thresh")]
+    pub pixel_diff_thresh: u8,
+    /// 最短字幕时长（毫秒）。
+    #[serde(default = "default_min_duration_ms")]
+    pub min_duration_ms: u64,
+    /// 关键帧结束时间判定模式。
+    #[serde(default)]
+    pub end_time_mode: EndTimeMode,
+    /// 相邻字幕最小间隔（毫秒）。
+    #[serde(default = "default_min_gap_ms")]
+    pub min_gap_ms: u64,
+    /// 去重检测框横向拓展系数（相对字幕行高）。
+    #[serde(default = "default_anchor_expand_x")]
+    pub anchor_expand_x: f32,
+    /// 去重检测框纵向拓展系数（相对字幕行高）。
+    #[serde(default = "default_anchor_expand_y")]
+    pub anchor_expand_y: f32,
     pub dedup_mode: DedupMode,
     /// 覆盖去重阈值（None 使用引擎默认：IoU 0.80 / MAD 0.02）。
     pub dedup_iou_threshold: Option<f32>,
@@ -261,6 +290,12 @@ impl std::fmt::Debug for RunConfig {
             .field("target_language", &self.target_language)
             .field("fps", &self.fps)
             .field("text_det_dedup", &self.text_det_dedup)
+            .field("pixel_diff_thresh", &self.pixel_diff_thresh)
+            .field("min_duration_ms", &self.min_duration_ms)
+            .field("end_time_mode", &self.end_time_mode)
+            .field("min_gap_ms", &self.min_gap_ms)
+            .field("anchor_expand_x", &self.anchor_expand_x)
+            .field("anchor_expand_y", &self.anchor_expand_y)
             .field("dedup_mode", &self.dedup_mode)
             .field("dedup_iou_threshold", &self.dedup_iou_threshold)
             .field("dedup_mad_threshold", &self.dedup_mad_threshold)
@@ -293,6 +328,26 @@ fn default_true() -> bool {
     true
 }
 
+fn default_pixel_diff_thresh() -> u8 {
+    25
+}
+
+fn default_min_duration_ms() -> u64 {
+    100
+}
+
+fn default_min_gap_ms() -> u64 {
+    1
+}
+
+fn default_anchor_expand_x() -> f32 {
+    crate::types::DEFAULT_ANCHOR_EXPAND_X as f32
+}
+
+fn default_anchor_expand_y() -> f32 {
+    crate::types::DEFAULT_ANCHOR_EXPAND_Y as f32
+}
+
 impl Default for RunConfig {
     fn default() -> Self {
         Self {
@@ -308,6 +363,12 @@ impl Default for RunConfig {
             target_language: None,
             fps: 2.0,
             text_det_dedup: true,
+            pixel_diff_thresh: 25,
+            min_duration_ms: 100,
+            end_time_mode: EndTimeMode::NextFrame,
+            min_gap_ms: 1,
+            anchor_expand_x: crate::types::DEFAULT_ANCHOR_EXPAND_X as f32,
+            anchor_expand_y: crate::types::DEFAULT_ANCHOR_EXPAND_Y as f32,
             dedup_mode: DedupMode::Iou,
             dedup_iou_threshold: None,
             dedup_mad_threshold: None,
@@ -379,6 +440,7 @@ impl RunConfig {
         let mut seen_slots = std::collections::HashSet::with_capacity(self.regions.len());
         for (index, region) in self.regions.iter().enumerate() {
             region.roi.validate()?;
+            region.validate()?;
             if !(1..=MAX_SUBTITLE_REGIONS).contains(&(region.slot as usize)) {
                 return Err(OcrError::Config(format!(
                     "第 {} 个字幕区域 slot 应在 1~{MAX_SUBTITLE_REGIONS}，实际 {}",
@@ -395,10 +457,33 @@ impl RunConfig {
             }
         }
 
-        if !(1.0..=5.0).contains(&self.fps) {
+        if !(1.0..=10.0).contains(&self.fps) {
             return Err(OcrError::Config(format!(
-                "--fps 应在 1~5，实际 {}",
+                "--fps 应在 1~10，实际 {}",
                 self.fps
+            )));
+        }
+        if self.min_duration_ms > 10_000 {
+            return Err(OcrError::Config(format!(
+                "最短字幕时长应在 0~10000 ms，实际 {}",
+                self.min_duration_ms
+            )));
+        }
+        if self.min_gap_ms > 5_000 {
+            return Err(OcrError::Config(format!(
+                "相邻字幕最小间隔应在 0~5000 ms，实际 {}",
+                self.min_gap_ms
+            )));
+        }
+        let max_expand = MAX_ANCHOR_EXPAND_RATIO as f32;
+        if !self.anchor_expand_x.is_finite()
+            || !(0.0..=max_expand).contains(&self.anchor_expand_x)
+            || !self.anchor_expand_y.is_finite()
+            || !(0.0..=max_expand).contains(&self.anchor_expand_y)
+        {
+            return Err(OcrError::Config(format!(
+                "锚点拓展系数应为 [0.0, {max_expand}] 内有限值，实际 x={}, y={}",
+                self.anchor_expand_x, self.anchor_expand_y
             )));
         }
         if !(4..=30).contains(&self.batch_size) {
@@ -468,6 +553,7 @@ impl RunConfig {
                 mode: Some(self.mode),
                 alignment: self.primary_alignment,
                 wrap: self.primary_wrap.clone(),
+                anchor: None,
             });
         }
         if let Some(roi) = self.secondary_roi {
@@ -477,6 +563,7 @@ impl RunConfig {
                 mode: Some(self.mode),
                 alignment: self.secondary_alignment,
                 wrap: self.secondary_wrap.clone(),
+                anchor: None,
             });
         }
         out
@@ -919,5 +1006,126 @@ mod tests {
             cfg.validate().is_err(),
             "vad.enabled=false 时显式非法 vad.threshold=0.01 仍应返回 Err"
         );
+    }
+
+    fn valid_resume_cfg() -> RunConfig {
+        RunConfig {
+            resume_dir: Some(std::env::temp_dir()),
+            api: ApiConfig {
+                base_url: "https://example.com/v1".into(),
+                api_key: "k".into(),
+                model: "m".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn phase3_defaults_and_legacy_json_compat() {
+        let cfg = RunConfig::default();
+        assert_eq!(cfg.pixel_diff_thresh, 25);
+        assert_eq!(cfg.min_duration_ms, 100);
+        assert_eq!(cfg.end_time_mode, EndTimeMode::NextFrame);
+        assert_eq!(cfg.min_gap_ms, 1);
+        assert_eq!(cfg.anchor_expand_x, 0.10_f32);
+        assert_eq!(cfg.anchor_expand_y, 0.0_f32);
+
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for key in [
+            "pixel_diff_thresh",
+            "min_duration_ms",
+            "end_time_mode",
+            "min_gap_ms",
+            "anchor_expand_x",
+            "anchor_expand_y",
+        ] {
+            object.remove(key);
+        }
+        let restored: RunConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.pixel_diff_thresh, 25);
+        assert_eq!(restored.min_duration_ms, 100);
+        assert_eq!(restored.end_time_mode, EndTimeMode::NextFrame);
+        assert_eq!(restored.min_gap_ms, 1);
+        assert_eq!(restored.anchor_expand_x, 0.10_f32);
+        assert_eq!(restored.anchor_expand_y, 0.0_f32);
+    }
+
+    #[test]
+    fn end_time_mode_serde_roundtrip() {
+        assert_eq!(
+            serde_json::to_string(&EndTimeMode::NextFrame).unwrap(),
+            "\"next_frame\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EndTimeMode::LastFrame).unwrap(),
+            "\"last_frame\""
+        );
+        assert_eq!(
+            serde_json::from_str::<EndTimeMode>("\"next_frame\"").unwrap(),
+            EndTimeMode::NextFrame
+        );
+        assert_eq!(
+            serde_json::from_str::<EndTimeMode>("\"last_frame\"").unwrap(),
+            EndTimeMode::LastFrame
+        );
+        assert_eq!(EndTimeMode::default(), EndTimeMode::NextFrame);
+    }
+
+    #[test]
+    fn validate_accepts_extended_fps_range() {
+        let mut cfg = valid_resume_cfg();
+        for valid in [1.0_f32, 2.0, 5.0, 6.0, 10.0] {
+            cfg.fps = valid;
+            assert!(cfg.validate().is_ok(), "fps={valid} 应合法");
+        }
+        for invalid in [0.99_f32, 10.5, f32::NAN] {
+            cfg.fps = invalid;
+            assert!(cfg.validate().is_err(), "fps={invalid} 应非法");
+        }
+    }
+
+    #[test]
+    fn validate_checks_phase3_timeline_and_expand_bounds() {
+        let mut cfg = valid_resume_cfg();
+        cfg.min_duration_ms = 10_000;
+        cfg.min_gap_ms = 5_000;
+        cfg.anchor_expand_x = MAX_ANCHOR_EXPAND_RATIO as f32;
+        cfg.anchor_expand_y = 0.0;
+        assert!(cfg.validate().is_ok());
+
+        cfg.min_duration_ms = 10_001;
+        assert!(cfg.validate().is_err());
+        cfg.min_duration_ms = 100;
+        cfg.min_gap_ms = 5_001;
+        assert!(cfg.validate().is_err());
+        cfg.min_gap_ms = 1;
+
+        for bad in [-0.01_f32, 5.01, f32::INFINITY, f32::NAN] {
+            cfg.anchor_expand_x = bad;
+            cfg.anchor_expand_y = 0.0;
+            assert!(cfg.validate().is_err(), "anchor_expand_x={bad} 应非法");
+            cfg.anchor_expand_x = 0.0;
+            cfg.anchor_expand_y = bad;
+            assert!(cfg.validate().is_err(), "anchor_expand_y={bad} 应非法");
+        }
+    }
+
+    #[test]
+    fn validate_checks_region_anchor_config() {
+        let mut cfg = valid_resume_cfg();
+        let roi = Roi::new(0.1, 0.8, 0.8, 0.1);
+        let mut region = SubtitleRegionConfig::new(1, roi, SubtitleAlignment::An2);
+        region.anchor = Some(crate::types::SubtitleAnchorLine::default());
+        cfg.regions = vec![region];
+        assert!(cfg.validate().is_ok());
+
+        let bad_anchor = crate::types::SubtitleAnchorLine {
+            id: 0,
+            ..Default::default()
+        };
+        cfg.regions[0].anchor = Some(bad_anchor);
+        assert!(cfg.validate().is_err());
     }
 }

@@ -6,8 +6,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::auto_roi::TextBox;
+use crate::config::EndTimeMode;
 use crate::error::{OcrError, Result};
-use crate::types::{DedupAction, DedupDecision, DedupMode, FrameEntry};
+use crate::types::{DedupAction, DedupDecision, DedupMode, FrameEntry, Roi};
 
 /// 去重内部相似度计算的降采样目标高度上限（仅用于比较，落盘仍用原分辨率）。
 ///
@@ -109,6 +110,10 @@ pub struct DedupConfig {
     pub min_fg_ratio: f32,
     /// 连续多少帧空白才确认字幕结束（防单帧闪烁把一句拆碎）。
     pub blank_hold: u32,
+    /// 时间轴后处理：最短字幕时长（毫秒）。
+    pub min_duration_ms: u64,
+    /// 时间轴后处理：关键帧结束时间判定模式。
+    pub end_time_mode: EndTimeMode,
 }
 
 impl Default for DedupConfig {
@@ -119,6 +124,8 @@ impl Default for DedupConfig {
             mad_threshold: 0.02,
             min_fg_ratio: DEFAULT_MIN_FG_RATIO,
             blank_hold: DEFAULT_BLANK_HOLD,
+            min_duration_ms: 100,
+            end_time_mode: EndTimeMode::NextFrame,
         }
     }
 }
@@ -205,6 +212,244 @@ impl DedupStats {
             self.elapsed_ms
         )
     }
+}
+
+/// 一级轻量像素差预筛：计算两帧灰度图（需同尺寸）的局部最大显著像素差（0..=255）。
+///
+/// 将行带沿水平方向切分为若干局部块（块宽约 `max(height, 16)`，最多约 32 块），
+/// 全像素遍历（256 桶直方图、零分配），在每个块内取绝对像素差 Top-10% 的均值并取
+/// 各块最大值；过窄的尾部块并入前一个块，避免单点因分母骤减而过线。
+/// 这样可以避免全图平均 MAD 被大片静止背景稀释而漏检短字，同时不会因单像素孤立
+/// 噪点或均匀压缩噪声触发。尺寸不一致、空帧或数据长度非法时返回 `u8::MAX`。
+pub fn frame_local_pixel_diff(prev: &GrayFrame, cur: &GrayFrame) -> u8 {
+    let (width, height) = (prev.width as usize, prev.height as usize);
+    if width == 0 || height == 0 || prev.width != cur.width || prev.height != cur.height {
+        return u8::MAX;
+    }
+    let Some(total) = width.checked_mul(height) else {
+        return u8::MAX;
+    };
+    if prev.data.len() != total || cur.data.len() != total {
+        return u8::MAX;
+    }
+
+    let min_block_w = width.div_ceil(32).max(1);
+    let block_w = height.max(16).max(min_block_w);
+    let mut max_local: u8 = 0;
+
+    let mut block_x = 0usize;
+    while block_x < width {
+        let mut block_end = (block_x + block_w).min(width);
+        let tail = width - block_end;
+        if tail > 0 && tail < block_w / 2 {
+            block_end = width;
+        }
+        let mut hist = [0u64; 256];
+        let mut samples: u64 = 0;
+        for y in 0..height {
+            let row = y * width;
+            for x in block_x..block_end {
+                let idx = row + x;
+                let d = prev.data[idx].abs_diff(cur.data[idx]);
+                hist[d as usize] += 1;
+                samples += 1;
+            }
+        }
+
+        if samples > 0 {
+            let top_k = ((samples as f64 * 0.10).ceil() as u64).max(1);
+            let mut remaining = top_k;
+            let mut sum: u64 = 0;
+            for value in (0..=255u16).rev() {
+                let count = hist[value as usize].min(remaining);
+                if count > 0 {
+                    sum += u64::from(value) * count;
+                    remaining -= count;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            let mean = ((sum as f64 / top_k as f64).round() as u32).min(255) as u8;
+            max_local = max_local.max(mean);
+        }
+
+        block_x = block_end;
+    }
+
+    max_local
+}
+
+/// 将单个 ROI 裁到图像 `[0, 1]` 内；非法、无正面积或完全不可见时返回 `None`。
+fn visible_roi_rect(roi: Roi) -> Option<(f64, f64, f64, f64)> {
+    let vals = [roi.x, roi.y, roi.w, roi.h];
+    if !vals.iter().all(|v| v.is_finite()) || roi.w <= 0.0 || roi.h <= 0.0 {
+        return None;
+    }
+    let x = f64::from(roi.x);
+    let y = f64::from(roi.y);
+    let x0 = x.clamp(0.0, 1.0);
+    let y0 = y.clamp(0.0, 1.0);
+    let x1 = (x + f64::from(roi.w)).clamp(0.0, 1.0);
+    let y1 = (y + f64::from(roi.h)).clamp(0.0, 1.0);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((x0, y0, x1, y1))
+}
+
+fn roi_from_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Roi {
+    let x = x0.clamp(0.0, 1.0) as f32;
+    let y = y0.clamp(0.0, 1.0) as f32;
+    let w = ((x1 - x0) as f32).min(1.0 - x).max(0.0);
+    let h = ((y1 - y0) as f32).min(1.0 - y).max(0.0);
+    Roi::new(x, y, w, h)
+}
+
+/// 计算两个归一化 ROI 的最小包围并集，并 clamp 到 `[0, 1]`。
+///
+/// 先独立剔除非法（非有限 / 宽高非正）及裁边后无面积的输入，只对剩余可见矩形求并；
+/// 仅一项有效时返回该可见矩形；两项均无效时返回 `None`。
+pub fn union_roi(a: Roi, b: Roi) -> Option<Roi> {
+    match (visible_roi_rect(a), visible_roi_rect(b)) {
+        (None, None) => None,
+        (Some(rect), None) | (None, Some(rect)) => {
+            let (x0, y0, x1, y1) = rect;
+            Some(roi_from_rect(x0, y0, x1, y1))
+        }
+        (Some(ra), Some(rb)) => {
+            let x0 = ra.0.min(rb.0);
+            let y0 = ra.1.min(rb.1);
+            let x1 = ra.2.max(rb.2);
+            let y1 = ra.3.max(rb.3);
+            Some(roi_from_rect(x0, y0, x1, y1))
+        }
+    }
+}
+
+/// 将全图归一化 ROI 映射为水平窄行带 `band` 内部的归一化坐标 `[0, 1]`。
+///
+/// 映射前先将 `target` 与 `band` 求交；端点加法、求交与归一化均以 `f64` 中间值
+/// 计算，避免正跨度被提前舍入成零。无交集或行带非法时返回 `None`。
+pub fn relative_roi_in_band(target: Roi, band: Roi) -> Option<Roi> {
+    let band_vals = [band.x, band.y, band.w, band.h];
+    if !band_vals.iter().all(|v| v.is_finite()) || band.w <= 0.0 || band.h <= 0.0 {
+        return None;
+    }
+    let bx = f64::from(band.x);
+    let by = f64::from(band.y);
+    let band_x0 = bx.clamp(0.0, 1.0);
+    let band_y0 = by.clamp(0.0, 1.0);
+    let band_x1 = (bx + f64::from(band.w)).clamp(0.0, 1.0);
+    let band_y1 = (by + f64::from(band.h)).clamp(0.0, 1.0);
+    let band_w = band_x1 - band_x0;
+    let band_h = band_y1 - band_y0;
+    if band_w <= 0.0 || band_h <= 0.0 {
+        return None;
+    }
+
+    let t_vals = [target.x, target.y, target.w, target.h];
+    if !t_vals.iter().all(|v| v.is_finite()) || target.w <= 0.0 || target.h <= 0.0 {
+        return None;
+    }
+    let tx = f64::from(target.x);
+    let ty = f64::from(target.y);
+    let tx0 = tx.clamp(0.0, 1.0);
+    let ty0 = ty.clamp(0.0, 1.0);
+    let tx1 = (tx + f64::from(target.w)).clamp(0.0, 1.0);
+    let ty1 = (ty + f64::from(target.h)).clamp(0.0, 1.0);
+
+    let ix0 = tx0.max(band_x0);
+    let iy0 = ty0.max(band_y0);
+    let ix1 = tx1.min(band_x1);
+    let iy1 = ty1.min(band_y1);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return None;
+    }
+
+    let x = ((ix0 - band_x0) / band_w).clamp(0.0, 1.0);
+    let y = ((iy0 - band_y0) / band_h).clamp(0.0, 1.0);
+    let w = ((ix1 - ix0) / band_w).clamp(0.0, 1.0 - x);
+    let h = ((iy1 - iy0) / band_h).clamp(0.0, 1.0 - y);
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let xf = x as f32;
+    let yf = y as f32;
+    let wf = (w as f32).min(1.0 - xf).max(0.0);
+    let hf = (h as f32).min(1.0 - yf).max(0.0);
+    if wf <= 0.0 || hf <= 0.0 {
+        return None;
+    }
+    Some(Roi::new(xf, yf, wf, hf))
+}
+
+/// 从带内 RGB24 缓冲区按相对 ROI 精确裁出子矩形。
+///
+/// 返回 `(rgb, width, height)`；端点加法与像素缩放使用 `f64` 中间值并以向外取整
+/// 约束到整数图像边界，保证输出宽高均 ≥ 2 且不丢失已覆盖像素；输入缓冲区长度
+/// 不符、ROI 非法或原图任一边小于 2 时返回 `None`。
+pub fn crop_rgb24_subrect(
+    rgb: &[u8],
+    img_w: u32,
+    img_h: u32,
+    rel_roi: Roi,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let expected = (img_w as usize)
+        .checked_mul(img_h as usize)?
+        .checked_mul(3)?;
+    if rgb.len() != expected || img_w < 2 || img_h < 2 {
+        return None;
+    }
+    let vals = [rel_roi.x, rel_roi.y, rel_roi.w, rel_roi.h];
+    if !vals.iter().all(|v| v.is_finite()) || rel_roi.w <= 0.0 || rel_roi.h <= 0.0 {
+        return None;
+    }
+    let rx = f64::from(rel_roi.x);
+    let ry = f64::from(rel_roi.y);
+    let rx0 = rx.clamp(0.0, 1.0);
+    let ry0 = ry.clamp(0.0, 1.0);
+    let rx1 = (rx + f64::from(rel_roi.w)).clamp(0.0, 1.0);
+    let ry1 = (ry + f64::from(rel_roi.h)).clamp(0.0, 1.0);
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return None;
+    }
+
+    let clamp_axis = |start_f: f64, end_f: f64, len: u32| -> Option<(u32, u32)> {
+        let scale = f64::from(len);
+        let mut start = (start_f * scale).floor().clamp(0.0, scale) as u32;
+        let mut end = (end_f * scale).ceil().clamp(0.0, scale) as u32;
+        if end < start {
+            std::mem::swap(&mut start, &mut end);
+        }
+        if end - start < 2 {
+            if start + 2 <= len {
+                end = start + 2;
+            } else if len >= 2 {
+                start = len - 2;
+                end = len;
+            } else {
+                return None;
+            }
+        }
+        if start >= end || end > len {
+            return None;
+        }
+        Some((start, end))
+    };
+
+    let (x0, x1) = clamp_axis(rx0, rx1, img_w)?;
+    let (y0, y1) = clamp_axis(ry0, ry1, img_h)?;
+    let crop_w = x1 - x0;
+    let crop_h = y1 - y0;
+    let row_bytes = crop_w as usize * 3;
+    let mut out = Vec::with_capacity(row_bytes * crop_h as usize);
+    for y in y0..y1 {
+        let row_start = (y as usize * img_w as usize + x0 as usize) * 3;
+        let row_end = row_start + row_bytes;
+        out.extend_from_slice(&rgb[row_start..row_end]);
+    }
+    Some((out, crop_w, crop_h))
 }
 
 /// Otsu 自适应阈值，返回使类间方差最大的阈值（0~255）。
@@ -2626,5 +2871,259 @@ mod tests {
     #[should_panic]
     fn gray_frame_new_panics_on_length_mismatch() {
         let _ = GrayFrame::new(4, 4, vec![0u8; 15]);
+    }
+
+    #[test]
+    fn dedup_config_phase3_defaults_are_backward_compatible() {
+        let cfg = DedupConfig::default();
+        assert_eq!(cfg.min_duration_ms, 100);
+        assert_eq!(cfg.end_time_mode, EndTimeMode::NextFrame);
+        let custom = DedupConfig {
+            min_duration_ms: 250,
+            end_time_mode: EndTimeMode::LastFrame,
+            ..Default::default()
+        };
+        assert_eq!(custom.min_duration_ms, 250);
+        assert_eq!(custom.end_time_mode, EndTimeMode::LastFrame);
+    }
+
+    #[test]
+    fn local_pixel_diff_identical_is_zero_and_bad_inputs_are_max() {
+        let frame = GrayFrame::new(640, 48, vec![120; 640 * 48]);
+        assert_eq!(frame_local_pixel_diff(&frame, &frame), 0);
+
+        let mismatched = GrayFrame::new(320, 48, vec![120; 320 * 48]);
+        assert_eq!(frame_local_pixel_diff(&frame, &mismatched), u8::MAX);
+        let empty = GrayFrame::new(0, 0, Vec::new());
+        assert_eq!(frame_local_pixel_diff(&empty, &empty), u8::MAX);
+        let empty_w = GrayFrame::new(0, 4, Vec::new());
+        assert_eq!(frame_local_pixel_diff(&empty_w, &empty_w), u8::MAX);
+    }
+
+    #[test]
+    fn local_pixel_diff_uniform_compression_noise_below_default_threshold() {
+        let (w, h) = (640u32, 48u32);
+        let n = (w * h) as usize;
+        let mut prev = vec![128u8; n];
+        let mut cur = vec![128u8; n];
+        for (index, (p, c)) in prev.iter_mut().zip(cur.iter_mut()).enumerate() {
+            let n1 = (glyph_hash(0x1111 ^ index as u32) % 9) as i16 - 4;
+            let n2 = (glyph_hash(0x2222 ^ index as u32) % 9) as i16 - 4;
+            *p = (128 + n1).clamp(0, 255) as u8;
+            *c = (128 + n2).clamp(0, 255) as u8;
+        }
+        let prev = GrayFrame::new(w, h, prev);
+        let cur = GrayFrame::new(w, h, cur);
+        assert!(
+            frame_local_pixel_diff(&prev, &cur) < 25,
+            "±4 均匀压缩噪点不应触发默认阈值 25"
+        );
+    }
+
+    #[test]
+    fn local_pixel_diff_single_hot_pixel_below_default_threshold() {
+        let (w, h) = (640u32, 48u32);
+        let base = vec![128u8; (w * h) as usize];
+        let mut cur = base.clone();
+        cur[(24 * w + 320) as usize] = 255;
+        let prev = GrayFrame::new(w, h, base);
+        let cur = GrayFrame::new(w, h, cur);
+        assert!(
+            frame_local_pixel_diff(&prev, &cur) < 25,
+            "单个坏点不应触发默认阈值 25"
+        );
+    }
+
+    #[test]
+    fn local_pixel_diff_detects_small_text_block_in_wide_band() {
+        let (w, h) = (640u32, 48u32);
+        let base = vec![20u8; (w * h) as usize];
+        let mut cur = base.clone();
+        fill_rect(&mut cur, (w, h), 300, 12, 24, 24, 220);
+        let area_ratio = (24.0 * 24.0) / (640.0 * 48.0);
+        assert!(area_ratio < 0.02);
+        let prev = GrayFrame::new(w, h, base);
+        let cur = GrayFrame::new(w, h, cur);
+        assert!(
+            frame_local_pixel_diff(&prev, &cur) >= 25,
+            "宽行带内 24x24 短字块绝不能漏检"
+        );
+    }
+
+    #[test]
+    fn local_pixel_diff_ungridded_strokes_are_detected() {
+        let (w, h) = (33u32, 17u32);
+        let prev_data = vec![20u8; (w * h) as usize];
+        let mut cur_data = prev_data.clone();
+        for y in (1..h).step_by(2) {
+            for x in 4..11 {
+                cur_data[(y * w + x) as usize] = 220;
+            }
+        }
+        let prev = GrayFrame::new(w, h, prev_data);
+        let cur = GrayFrame::new(w, h, cur_data);
+        assert!(
+            frame_local_pixel_diff(&prev, &cur) >= 25,
+            "未落在旧采样网格上的笔画必须被检测"
+        );
+
+        let prev = GrayFrame::new(2, 2, vec![0; 4]);
+        let cur = GrayFrame::new(2, 2, vec![0, 0, 255, 255]);
+        assert!(
+            frame_local_pixel_diff(&prev, &cur) >= 25,
+            "2x2 仅底行变化必须被检测"
+        );
+    }
+
+    #[test]
+    fn local_pixel_diff_narrow_tail_single_pixel_is_ignored() {
+        let (w, h) = (625u32, 48u32);
+        let prev_data = vec![128u8; (w * h) as usize];
+        let mut cur_data = prev_data.clone();
+        cur_data[(24 * w + 624) as usize] = 255;
+        let prev = GrayFrame::new(w, h, prev_data);
+        let cur = GrayFrame::new(w, h, cur_data);
+        assert!(
+            frame_local_pixel_diff(&prev, &cur) < 25,
+            "窄尾块单点坏点不得因分母骤减而过线"
+        );
+    }
+
+    #[test]
+    fn union_roi_ignores_invalid_and_invisible_inputs() {
+        let b = Roi::new(0.25, 0.25, 0.25, 0.25);
+        let nan = union_roi(Roi::new(f32::NAN, 0.25, 0.25, 0.25), b).unwrap();
+        assert!((nan.x - b.x).abs() < 1e-6, "{nan:?}");
+        assert!((nan.x + nan.w - (b.x + b.w)).abs() < 1e-6, "{nan:?}");
+        let out = union_roi(Roi::new(1.25, 0.25, 0.25, 0.25), b).unwrap();
+        assert!((out.x - b.x).abs() < 1e-6, "{out:?}");
+        assert!((out.x + out.w - (b.x + b.w)).abs() < 1e-6, "{out:?}");
+
+        assert!(union_roi(Roi::new(f32::NAN, 0.25, 0.25, 0.25), b).is_some());
+        assert!(union_roi(Roi::new(0.25, 0.25, 0.0, 0.25), b).is_some());
+        assert!(union_roi(
+            Roi::new(f32::NAN, 0.25, 0.25, 0.25),
+            Roi::new(1.25, 0.25, 0.25, 0.25)
+        )
+        .is_none());
+        assert!(union_roi(
+            Roi::new(0.25, 0.25, -0.1, 0.25),
+            Roi::new(-1.0, 0.25, 0.25, 0.25)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn relative_roi_in_band_preserves_tiny_span() {
+        let band = Roi::new(0.0, 0.0, 1.0, 1.0);
+        let target = Roi::new(0.5, 0.25, 1.0 / 67_108_864.0, 0.5);
+        let rel = relative_roi_in_band(target, band).expect("极小正跨度不应被舍入成零");
+        assert_eq!(rel, target);
+    }
+
+    #[test]
+    fn crop_rgb24_subrect_outward_rounding_includes_right_edge() {
+        let (w, h) = (10u32, 2u32);
+        let mut rgb = Vec::new();
+        for _y in 0..h {
+            for x in 0..w {
+                rgb.extend_from_slice(&[x as u8, 0, 0]);
+            }
+        }
+        let (out, cw, ch) =
+            crop_rgb24_subrect(&rgb, w, h, Roi::new(0.5, 0.0, 0.2, 1.0)).expect("裁剪应成功");
+        assert_eq!((cw, ch), (3, 2));
+        assert_eq!(out.len(), 18);
+        assert_eq!(&out[0..3], &[5, 0, 0]);
+        assert_eq!(&out[3..6], &[6, 0, 0]);
+        assert_eq!(&out[6..9], &[7, 0, 0]);
+    }
+
+    #[test]
+    fn union_roi_merges_and_clamps() {
+        let a = Roi::new(0.1, 0.2, 0.2, 0.1);
+        let b = Roi::new(0.5, 0.6, 0.2, 0.2);
+        let merged = union_roi(a, b).unwrap();
+        assert!((merged.x - 0.1).abs() < 1e-6);
+        assert!((merged.y - 0.2).abs() < 1e-6);
+        assert!((merged.x + merged.w - 0.7).abs() < 1e-6);
+        assert!((merged.y + merged.h - 0.8).abs() < 1e-6);
+        merged.validate().unwrap();
+
+        let clamped =
+            union_roi(Roi::new(-0.2, -0.1, 0.4, 0.3), Roi::new(0.8, 0.9, 0.5, 0.5)).unwrap();
+        clamped.validate().unwrap();
+        assert_eq!(clamped.x, 0.0);
+        assert_eq!(clamped.y, 0.0);
+        assert!((clamped.x + clamped.w - 1.0).abs() < 1e-6);
+        assert!((clamped.y + clamped.h - 1.0).abs() < 1e-6);
+
+        let same = union_roi(a, a).unwrap();
+        assert!((same.x - a.x).abs() < 1e-6);
+        assert!((same.w - a.w).abs() < 1e-6);
+    }
+
+    #[test]
+    fn relative_roi_in_band_maps_intersects_and_rejects_no_overlap() {
+        let band = Roi::new(0.0, 0.80, 1.0, 0.10);
+        let target = Roi::new(0.2, 0.85, 0.5, 0.05);
+        let rel = relative_roi_in_band(target, band).unwrap();
+        assert!((rel.x - 0.2).abs() < 1e-6, "{rel:?}");
+        assert!((rel.y - 0.5).abs() < 1e-6, "{rel:?}");
+        assert!((rel.w - 0.5).abs() < 1e-6, "{rel:?}");
+        assert!((rel.h - 0.5).abs() < 1e-6, "{rel:?}");
+
+        let clipped = relative_roi_in_band(Roi::new(0.1, 0.75, 0.8, 0.2), band).unwrap();
+        assert!((clipped.y - 0.0).abs() < 1e-6, "{clipped:?}");
+        assert!((clipped.h - 1.0).abs() < 1e-6, "{clipped:?}");
+        assert!((clipped.x - 0.1).abs() < 1e-6, "{clipped:?}");
+        assert!((clipped.w - 0.8).abs() < 1e-6, "{clipped:?}");
+
+        let full = relative_roi_in_band(band, band).unwrap();
+        assert!((full.x).abs() < 1e-6 && (full.y).abs() < 1e-6);
+        assert!((full.w - 1.0).abs() < 1e-6 && (full.h - 1.0).abs() < 1e-6);
+
+        assert!(relative_roi_in_band(Roi::new(0.1, 0.5, 0.8, 0.1), band).is_none());
+        assert!(relative_roi_in_band(Roi::new(0.1, 0.7, 0.8, 0.1), band).is_none());
+        assert!(relative_roi_in_band(target, Roi::new(0.0, 0.8, 0.0, 0.1)).is_none());
+        assert!(relative_roi_in_band(target, Roi::new(f32::NAN, 0.8, 1.0, 0.1)).is_none());
+        assert!(relative_roi_in_band(Roi::new(0.0, 0.8, 0.0, 0.1), band).is_none());
+    }
+
+    #[test]
+    fn crop_rgb24_subrect_crops_exactly_and_guards_bounds() {
+        let (w, h) = (4u32, 4u32);
+        let mut rgb = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                rgb.extend_from_slice(&[(x * 10) as u8, (y * 10) as u8, (x + y) as u8]);
+            }
+        }
+        let (out, cw, ch) = crop_rgb24_subrect(&rgb, w, h, Roi::new(0.25, 0.25, 0.5, 0.5))
+            .expect("2x2 中心裁剪应成功");
+        assert_eq!((cw, ch), (2, 2));
+        assert_eq!(out.len(), 2 * 2 * 3);
+        assert_eq!(&out[0..3], &[10, 10, 2]);
+        assert_eq!(&out[3..6], &[20, 10, 3]);
+
+        let (full, fw, fh) =
+            crop_rgb24_subrect(&rgb, w, h, Roi::new(0.0, 0.0, 1.0, 1.0)).expect("全幅裁剪应成功");
+        assert_eq!((fw, fh), (w, h));
+        assert_eq!(full, rgb);
+
+        // 极小 ROI 与越界 ROI 均保证至少 2px 且不越界。
+        let (_, tw, th) = crop_rgb24_subrect(&rgb, w, h, Roi::new(0.49, 0.49, 0.02, 0.02))
+            .expect("极小 ROI 应扩展至 2x2");
+        assert!(tw >= 2 && th >= 2);
+        let (_, cw2, ch2) = crop_rgb24_subrect(&rgb, w, h, Roi::new(0.9, 0.9, 0.5, 0.5))
+            .expect("越界 ROI 应 clamp 到边界内");
+        assert!(cw2 >= 2 && ch2 >= 2 && cw2 <= w && ch2 <= h);
+
+        assert!(crop_rgb24_subrect(&rgb, w, h, Roi::new(0.0, 0.0, 0.0, 0.5)).is_none());
+        assert!(crop_rgb24_subrect(&rgb, w, h, Roi::new(f32::NAN, 0.0, 0.5, 0.5)).is_none());
+        assert!(
+            crop_rgb24_subrect(&rgb[..rgb.len() - 1], w, h, Roi::new(0.0, 0.0, 1.0, 1.0)).is_none()
+        );
+        assert!(crop_rgb24_subrect(&[0u8; 12], 1, 4, Roi::new(0.0, 0.0, 1.0, 1.0)).is_none());
     }
 }

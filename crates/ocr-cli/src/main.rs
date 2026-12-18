@@ -123,6 +123,7 @@ fn cmd_run(
         pgs_subtitle_index: args.pgs_track,
         dry_run: args.dry_run,
         vad: Default::default(),
+        ..RunConfig::default()
     };
 
     cfg.validate()?;

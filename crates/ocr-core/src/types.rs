@@ -659,6 +659,9 @@ pub struct SubtitleRegionConfig {
     pub alignment: SubtitleAlignment,
     #[serde(default)]
     pub wrap: SubtitleWrap,
+    /// 可选工字字幕锚点行（Phase 2/3）；旧配置缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<SubtitleAnchorLine>,
 }
 
 impl SubtitleRegionConfig {
@@ -669,7 +672,16 @@ impl SubtitleRegionConfig {
             mode: None,
             alignment,
             wrap: SubtitleWrap::default(),
+            anchor: None,
         }
+    }
+
+    /// 校验区域内的可选锚点配置（ROI 本身仍由调用方独立校验）。
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ref anchor) = self.anchor {
+            anchor.validate()?;
+        }
+        Ok(())
     }
 
     /// 区域自己的模式优先，缺省回退到任务级模式。
@@ -696,6 +708,7 @@ fn legacy_regions(
             mode: Some(mode),
             alignment: primary_alignment,
             wrap: primary_wrap.clone(),
+            anchor: None,
         });
     }
     if let Some(roi) = secondary {
@@ -705,6 +718,7 @@ fn legacy_regions(
             mode: Some(mode),
             alignment: secondary_alignment,
             wrap: secondary_wrap.clone(),
+            anchor: None,
         });
     }
     out
@@ -808,6 +822,18 @@ pub struct Manifest {
     /// 若本任务来自内封 PGS 图形字幕轨直出，记录其 0-based 字幕轨序号，供续跑识别。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgs_subtitle_index: Option<usize>,
+    /// Phase 3 续跑安全预留：是否启用 VAD 预筛；旧清单缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vad_enabled: Option<bool>,
+    /// Phase 3 续跑安全预留：像素差预筛阈值；旧清单缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_diff_thresh: Option<u8>,
+    /// Phase 3 续跑安全预留：最短字幕时长（ms）；旧清单缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_duration_ms: Option<u64>,
+    /// Phase 3 续跑安全预留：结束时间判定模式；旧清单缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time_mode: Option<String>,
     pub frames: Vec<FrameEntry>,
 }
 
@@ -847,6 +873,10 @@ impl Manifest {
             stitch_width,
             batch_size,
             pgs_subtitle_index: None,
+            vad_enabled: None,
+            pixel_diff_thresh: None,
+            min_duration_ms: None,
+            end_time_mode: None,
             frames,
         }
     }
@@ -1532,5 +1562,60 @@ mod tests {
         assert_eq!(roundtrip.primary_wrap, SubtitleWrap::new("【", "】"));
         assert_eq!(roundtrip.secondary_wrap, SubtitleWrap::new("(", ")"));
         assert_eq!(roundtrip.target_language.as_deref(), Some("韩语"));
+    }
+
+    #[test]
+    fn region_anchor_defaults_and_validation_are_backward_compatible() {
+        let legacy: SubtitleRegionConfig =
+            serde_json::from_str(r#"{"slot":1,"roi":{"x":0.1,"y":0.8,"w":0.8,"h":0.1}}"#).unwrap();
+        assert!(legacy.anchor.is_none());
+        legacy.validate().unwrap();
+
+        let mut region = SubtitleRegionConfig::new(1, legacy.roi, SubtitleAlignment::An2);
+        assert!(region.anchor.is_none());
+        region.anchor = Some(SubtitleAnchorLine::default());
+        region.validate().unwrap();
+        let json = serde_json::to_string(&region).unwrap();
+        let roundtrip: SubtitleRegionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.anchor, region.anchor);
+
+        let bad = SubtitleAnchorLine {
+            id: 0,
+            ..Default::default()
+        };
+        region.anchor = Some(bad);
+        assert!(region.validate().is_err());
+    }
+
+    #[test]
+    fn manifest_phase3_compat_fields_default_and_roundtrip() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "tool_version": "0.1.0",
+            "video": {"path":"a.mp4","width":1920,"height":1080,"duration_ms":1000,"fps":24.0},
+            "roi": {"x":0.1,"y":0.8,"w":0.8,"h":0.1},
+            "mode": "bilingual",
+            "fps": 2.0,
+            "dedup_mode": "iou",
+            "stitch_width": 1280,
+            "batch_size": 18,
+            "frames": []
+        }"#;
+        let mut manifest: Manifest = serde_json::from_str(legacy_json).unwrap();
+        assert!(manifest.vad_enabled.is_none());
+        assert!(manifest.pixel_diff_thresh.is_none());
+        assert!(manifest.min_duration_ms.is_none());
+        assert!(manifest.end_time_mode.is_none());
+
+        manifest.vad_enabled = Some(true);
+        manifest.pixel_diff_thresh = Some(25);
+        manifest.min_duration_ms = Some(100);
+        manifest.end_time_mode = Some("next_frame".into());
+        let roundtrip: Manifest =
+            serde_json::from_str(&serde_json::to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(roundtrip.vad_enabled, Some(true));
+        assert_eq!(roundtrip.pixel_diff_thresh, Some(25));
+        assert_eq!(roundtrip.min_duration_ms, Some(100));
+        assert_eq!(roundtrip.end_time_mode.as_deref(), Some("next_frame"));
     }
 }

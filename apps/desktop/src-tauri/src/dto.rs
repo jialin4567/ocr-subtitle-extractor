@@ -223,6 +223,7 @@ impl SubtitleRegionDto {
             mode: None,
             alignment: self.alignment,
             wrap: self.wrap.clone(),
+            anchor: None,
         }
     }
 

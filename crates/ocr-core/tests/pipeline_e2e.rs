@@ -159,6 +159,7 @@ fn run_cfg(api: ApiConfig, video: Option<PathBuf>, task_dir: PathBuf) -> RunConf
         pgs_subtitle_index: None,
         dry_run: false,
         vad: Default::default(),
+        ..RunConfig::default()
     }
 }
 
