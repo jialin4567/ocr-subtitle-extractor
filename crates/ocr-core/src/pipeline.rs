@@ -15,6 +15,10 @@ use crate::dedup::{
 };
 use crate::error::{OcrError, Result};
 use crate::ffmpeg::{self, FfmpegTools, FramePipeSpec, FrameReader};
+use crate::lang_classifier::{
+    is_mismatched_isolated_scene_text, is_ocr_failed_marker, normalize_bound_language,
+    BoundLanguage,
+};
 use crate::srt;
 use crate::srt::AlignedSegment;
 use crate::stitch::{SpriteRow, StitchConfig};
@@ -32,6 +36,91 @@ use crate::vlm::{FailedRow, RecognizedSegment, RetryConfig, Usage, VlmClient};
 pub const VAD_SCAN_GUARD_MS: u64 = 500;
 /// 工字锚点窄水平行带的纵向扩展比例（相对行高）。
 pub const ANCHOR_BAND_VERTICAL_PADDING: f64 = 0.65;
+
+// ---------------------------------------------------------------------------
+// 防线 3：绑定语种孤立自然场景文字误识拦截
+// ---------------------------------------------------------------------------
+
+/// 解析当前轨道实际绑定的语种。
+///
+/// 显式锚点三态：
+/// - 可识别的显式绑定直接使用；
+/// - 非空、非 `auto` 但不支持的显式绑定返回 `None` 并关闭过滤，绝不按模式回退误删；
+/// - 缺失、空白或 `auto` 才按模式回退：`zh` 模式 > `en` 模式的可归一化
+///   `target_language`；`auto` / `bilingual` 无有效锚点时返回 `None`，不误杀双语字幕。
+///
+/// `en` 且未指定目标语言时不强行绑定 `En`（`en` 兼任通用外语槽位，兼容韩/日等单语外语提取）。
+pub fn effective_bound_language(
+    anchor_lang: Option<&str>,
+    mode: crate::types::OcrMode,
+    target_language: Option<&str>,
+) -> Option<BoundLanguage> {
+    if let Some(raw_anchor) = anchor_lang {
+        let trimmed = raw_anchor.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+            return normalize_bound_language(trimmed);
+        }
+    }
+    match mode {
+        crate::types::OcrMode::Zh => Some(BoundLanguage::Zh),
+        crate::types::OcrMode::En => target_language.and_then(normalize_bound_language),
+        crate::types::OcrMode::Auto | crate::types::OcrMode::Bilingual => None,
+    }
+}
+
+fn is_standalone_failure_segment(segment: &Segment) -> bool {
+    let zh_fail = is_ocr_failed_marker(&segment.zh);
+    let en_fail = is_ocr_failed_marker(&segment.en);
+    let zh_empty = segment.zh.trim().is_empty();
+    let en_empty = segment.en.trim().is_empty();
+    (zh_fail && (en_empty || en_fail)) || (en_fail && zh_empty)
+}
+
+/// 过滤与绑定语种不一致的孤立自然场景文字段，并返回实际发生清空的段数。
+///
+/// - 独立 `[OCR_FAILED]` 失败占位段（一槽恰为失败标记且另一槽为空白，或两槽均为失败标记）
+///   原样保留，永不清空/丢弃；
+/// - 普通段仅豁免含完整失败标记的槽位，另一槽位仍独立判断；
+/// - `zh` 与 `en` 槽位分别判定，命中则仅清空该槽位；
+/// - 两槽位均为空白时丢弃整段；计数按至少清空一个槽位的段统计。
+pub fn filter_mismatched_scene_segments_with_count(
+    segments: Vec<Segment>,
+    bound_lang: BoundLanguage,
+) -> (Vec<Segment>, usize) {
+    let mut filtered = Vec::with_capacity(segments.len());
+    let mut cleared_count = 0usize;
+    for mut segment in segments {
+        if is_standalone_failure_segment(&segment) {
+            filtered.push(segment);
+            continue;
+        }
+        let mut cleared_this_segment = false;
+        if is_mismatched_isolated_scene_text(&segment.zh, bound_lang) {
+            segment.zh.clear();
+            cleared_this_segment = true;
+        }
+        if is_mismatched_isolated_scene_text(&segment.en, bound_lang) {
+            segment.en.clear();
+            cleared_this_segment = true;
+        }
+        if cleared_this_segment {
+            cleared_count += 1;
+        }
+        if segment.is_empty() {
+            continue;
+        }
+        filtered.push(segment);
+    }
+    (filtered, cleared_count)
+}
+
+/// 过滤与绑定语种不一致的孤立自然场景文字段。
+pub fn filter_mismatched_scene_segments(
+    segments: Vec<Segment>,
+    bound_lang: BoundLanguage,
+) -> Vec<Segment> {
+    filter_mismatched_scene_segments_with_count(segments, bound_lang).0
+}
 
 // ---------------------------------------------------------------------------
 // Phase 3-A2：VAD 扫描窗口 / 锚点双轨状态机 / 关键帧时间轴收口
@@ -2183,7 +2272,24 @@ async fn run_single(
 
     // ---- 阶段四：合并 → <300ms 归并 → 时间轴收口 → 位置标签 → SRT 导出 ----
     let started_export = Instant::now();
-    let raw_segments = build_segments(&frames, &records, &mut report);
+    let mut raw_segments = build_segments(&frames, &records, &mut report);
+    // 防线 3：仅非 PGS 普通 OCR 轨道启用，过滤与绑定语种不一致的孤立场景文字。
+    if !pgs_mode {
+        let anchor_lang = anchor.as_ref().and_then(|a| a.language.as_deref());
+        if let Some(bound_lang) =
+            effective_bound_language(anchor_lang, mode, manifest.target_language.as_deref())
+        {
+            let (filtered_segments, intercepted) =
+                filter_mismatched_scene_segments_with_count(raw_segments, bound_lang);
+            raw_segments = filtered_segments;
+            tracing::debug!(
+                ?bound_lang,
+                intercepted,
+                remaining = raw_segments.len(),
+                "自然场景文字误识拦截完成"
+            );
+        }
+    }
     // 先按导出模式投影/过滤空条目，再做 <300ms 合并，条数按实际导出计算。
     let mut segments = srt::project_for_export(&raw_segments, cfg.export);
     // 时间轴收口按单轨道独立执行：多框区各自完成本区收口后再跨区域合并排序，
@@ -4016,6 +4122,250 @@ mod tests {
         assert_eq!(segments[1].zh, OCR_FAILED_MARKER);
     }
 
+    fn segment_at(start_ms: u64, zh: &str, en: &str) -> Segment {
+        Segment {
+            start_ms,
+            end_ms: start_ms + 900,
+            zh: zh.to_string(),
+            en: en.to_string(),
+        }
+    }
+
+    #[test]
+    fn effective_bound_language_prioritizes_anchor_and_respects_modes() {
+        assert_eq!(
+            effective_bound_language(Some("ko"), OcrMode::Zh, None),
+            Some(BoundLanguage::Ko)
+        );
+        assert_eq!(
+            effective_bound_language(Some("中文"), OcrMode::Auto, None),
+            Some(BoundLanguage::Zh)
+        );
+        assert_eq!(
+            effective_bound_language(Some("ja"), OcrMode::Bilingual, None),
+            Some(BoundLanguage::Ja)
+        );
+        assert_eq!(
+            effective_bound_language(Some("auto"), OcrMode::Auto, None),
+            None
+        );
+        assert_eq!(
+            effective_bound_language(Some("泰语"), OcrMode::Auto, None),
+            None
+        );
+        // 显式但不支持的锚点关闭过滤，绝不回退到模式或目标语言误删整轨。
+        assert_eq!(
+            effective_bound_language(Some(" FR "), OcrMode::Zh, None),
+            None
+        );
+        assert_eq!(
+            effective_bound_language(Some("fr"), OcrMode::En, Some("ko")),
+            None
+        );
+        assert_eq!(
+            effective_bound_language(Some("en/garbage"), OcrMode::Zh, None),
+            None
+        );
+        assert_eq!(
+            effective_bound_language(Some("zh-"), OcrMode::Zh, None),
+            None
+        );
+        assert_eq!(
+            effective_bound_language(Some("en-\u{212A}R"), OcrMode::Zh, None),
+            None
+        );
+        // 缺失/空白/auto 才允许按模式回退。
+        assert_eq!(
+            effective_bound_language(None, OcrMode::Zh, None),
+            Some(BoundLanguage::Zh)
+        );
+        assert_eq!(
+            effective_bound_language(Some("  "), OcrMode::Zh, None),
+            Some(BoundLanguage::Zh)
+        );
+        assert_eq!(
+            effective_bound_language(Some(" AUTO "), OcrMode::Zh, None),
+            Some(BoundLanguage::Zh)
+        );
+        assert_eq!(
+            effective_bound_language(Some("zho"), OcrMode::Auto, None),
+            Some(BoundLanguage::Zh)
+        );
+        assert_eq!(
+            effective_bound_language(Some("en_US"), OcrMode::Auto, None),
+            Some(BoundLanguage::En)
+        );
+        assert_eq!(effective_bound_language(None, OcrMode::En, None), None);
+        assert_eq!(
+            effective_bound_language(None, OcrMode::En, Some("韩语")),
+            Some(BoundLanguage::Ko)
+        );
+        assert_eq!(
+            effective_bound_language(None, OcrMode::En, Some("ja")),
+            Some(BoundLanguage::Ja)
+        );
+        assert_eq!(
+            effective_bound_language(None, OcrMode::En, Some("泰语")),
+            None
+        );
+        assert_eq!(effective_bound_language(None, OcrMode::Auto, None), None);
+        assert_eq!(
+            effective_bound_language(None, OcrMode::Bilingual, None),
+            None
+        );
+    }
+
+    #[test]
+    fn filter_mismatched_scene_segments_blocks_props_and_keeps_dialogue() {
+        let filtered = filter_mismatched_scene_segments(
+            vec![
+                segment_at(1000, "我去了 KFC", ""),
+                segment_at(2000, "THEY", ""),
+                segment_at(3000, "NIKE", ""),
+                segment_at(4000, "OK", ""),
+                segment_at(5000, OCR_FAILED_MARKER, ""),
+                segment_at(6000, "THEY", "NIKE"),
+                segment_at(7000, "THEY", "好的"),
+                segment_at(8000, "好的", "hello"),
+                segment_at(9000, "", "hello"),
+            ],
+            BoundLanguage::Zh,
+        );
+        let texts: Vec<(&str, &str)> = filtered
+            .iter()
+            .map(|s| (s.zh.as_str(), s.en.as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                ("我去了 KFC", ""),
+                ("OK", ""),
+                (OCR_FAILED_MARKER, ""),
+                ("", "好的"),
+                ("好的", ""),
+            ]
+        );
+
+        let en_filtered = filter_mismatched_scene_segments(
+            vec![
+                segment_at(1000, "你好", "hello"),
+                segment_at(2000, "你好", ""),
+                segment_at(3000, "", "THEY"),
+            ],
+            BoundLanguage::En,
+        );
+        let en_texts: Vec<(&str, &str)> = en_filtered
+            .iter()
+            .map(|s| (s.zh.as_str(), s.en.as_str()))
+            .collect();
+        assert_eq!(en_texts, vec![("", "hello"), ("", "THEY")]);
+    }
+
+    #[test]
+    fn filter_mismatched_scene_segments_marker_substring_and_clear_count() {
+        let (filtered, intercepted) = filter_mismatched_scene_segments_with_count(
+            vec![
+                segment_at(1000, "[ocr_failed]", ""),
+                segment_at(1500, "[ocr_failed]", "NIKE"),
+                segment_at(2000, "prefix[OcR_FaIlEd]suffix", "NIKE"),
+                segment_at(3000, OCR_FAILED_MARKER, "NIKE"),
+                segment_at(4000, "好的 OK", ""),
+            ],
+            BoundLanguage::Zh,
+        );
+        let texts: Vec<(&str, &str)> = filtered
+            .iter()
+            .map(|s| (s.zh.as_str(), s.en.as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                ("[ocr_failed]", ""),
+                ("[ocr_failed]", ""),
+                ("prefix[OcR_FaIlEd]suffix", ""),
+                (OCR_FAILED_MARKER, ""),
+                ("好的 OK", ""),
+            ],
+            "无论失败标记大小写，普通双槽段仅豁免所在槽位，另一槽位独立清空"
+        );
+        assert_eq!(intercepted, 3, "仅统计实际发生清空的段");
+
+        // 单槽失败标记（含大小写变体与规范大写）且另一槽为空，或双槽均为空失败标记：原样保留，拦截计数为 0。
+        let (filtered, intercepted) = filter_mismatched_scene_segments_with_count(
+            vec![
+                segment_at(1000, "[ocr_failed]", ""),
+                segment_at(2000, OCR_FAILED_MARKER, ""),
+                segment_at(3000, OCR_FAILED_MARKER, OCR_FAILED_MARKER),
+            ],
+            BoundLanguage::Zh,
+        );
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|s| (s.zh.as_str(), s.en.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("[ocr_failed]", ""),
+                (OCR_FAILED_MARKER, ""),
+                (OCR_FAILED_MARKER, OCR_FAILED_MARKER),
+            ]
+        );
+        assert_eq!(intercepted, 0);
+        // 显式核对单个规范双槽反例计数 == 1。
+        let (single_filtered, single_intercepted) = filter_mismatched_scene_segments_with_count(
+            vec![segment_at(3000, OCR_FAILED_MARKER, "NIKE")],
+            BoundLanguage::Zh,
+        );
+        assert_eq!(
+            single_filtered
+                .iter()
+                .map(|s| (s.zh.as_str(), s.en.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(OCR_FAILED_MARKER, "")]
+        );
+        assert_eq!(single_intercepted, 1);
+    }
+
+    #[test]
+    fn anchor_bound_zh_and_ko_tracks_each_filter_foreign_scene_text() {
+        let zh_bound = effective_bound_language(Some("zh"), OcrMode::Auto, None).expect("zh 锚点");
+        let ko_bound = effective_bound_language(Some("ko"), OcrMode::Auto, None).expect("ko 锚点");
+
+        let zh_filtered = filter_mismatched_scene_segments(
+            vec![
+                segment_at(1000, "好的 OK", ""),
+                segment_at(2000, "THEY", ""),
+                segment_at(3000, "EXIT", ""),
+                segment_at(4000, "안녕", ""),
+            ],
+            zh_bound,
+        );
+        assert_eq!(
+            zh_filtered
+                .iter()
+                .map(|s| s.zh.as_str())
+                .collect::<Vec<_>>(),
+            vec!["好的 OK"]
+        );
+
+        let ko_filtered = filter_mismatched_scene_segments(
+            vec![
+                segment_at(1000, "안녕하세요", ""),
+                segment_at(2000, "招牌", ""),
+                segment_at(3000, "NIKE", ""),
+                segment_at(4000, "OK", ""),
+            ],
+            ko_bound,
+        );
+        assert_eq!(
+            ko_filtered
+                .iter()
+                .map(|s| s.zh.as_str())
+                .collect::<Vec<_>>(),
+            vec!["안녕하세요", "OK"]
+        );
+    }
+
     #[test]
     fn record_validation_rejects_misaligned_batches() {
         let frames: Vec<FrameEntry> = (1..=40).map(frame).collect();
@@ -4773,6 +5123,256 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("out.srt")).unwrap();
         assert!(text.contains("00:00:01,000 --> 00:00:03,000"), "{text}");
         assert!(text.contains("00:00:04,460 --> 00:00:05,200"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_pgs_export_filters_mismatched_scene_segments() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-scene-filter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let task_dir = dir.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        let entries = vec![
+            FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: "frames/000001.jpg".into(),
+            },
+            FrameEntry {
+                id: 2,
+                start_ms: 2100,
+                end_ms: 3000,
+                image: "frames/000002.jpg".into(),
+            },
+            FrameEntry {
+                id: 3,
+                start_ms: 3100,
+                end_ms: 4000,
+                image: "frames/000003.jpg".into(),
+            },
+        ];
+        for entry in &entries {
+            std::fs::write(task_dir.join(&entry.image), b"stub").unwrap();
+        }
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mkv"),
+                width: 100,
+                height: 100,
+                duration_ms: 5000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.0, 0.0, 1.0, 1.0),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            entries,
+        );
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 3,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![
+                    SubtitleItem {
+                        id: 1,
+                        zh: "THEY".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 2,
+                        zh: "好的 OK".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 3,
+                        zh: "OK".into(),
+                        en: String::new(),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(dir.join("out.srt")),
+            api: test_api(),
+            ..Default::default()
+        };
+        let report = run(&cfg).await.expect("普通 OCR 续跑导出");
+        assert_eq!(report.segments_exported, 2, "孤立场景词 THEY 应被拦截");
+        let text = std::fs::read_to_string(dir.join("out.srt")).unwrap();
+        assert!(!text.contains("THEY"), "{text}");
+        assert!(text.contains("好的 OK"), "{text}");
+        assert!(text.contains("OK"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 显式但不支持的锚点语种（fr）不得回退到 Zh 误删法语字幕。
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-scene-filter-unsupported-anchor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let task_dir = dir.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        let entries = vec![FrameEntry {
+            id: 1,
+            start_ms: 1000,
+            end_ms: 2000,
+            image: "frames/000001.jpg".into(),
+        }];
+        for entry in &entries {
+            std::fs::write(task_dir.join(&entry.image), b"stub").unwrap();
+        }
+        let mut anchor = test_anchor();
+        anchor.language = Some("fr".into());
+        let mut region = crate::types::SubtitleRegionConfig::new(
+            1,
+            Roi::new(0.0, 0.0, 1.0, 1.0),
+            SubtitleAlignment::default(),
+        );
+        region.mode = Some(OcrMode::Zh);
+        region.anchor = Some(anchor);
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mkv"),
+                width: 100,
+                height: 100,
+                duration_ms: 4000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.0, 0.0, 1.0, 1.0),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            entries,
+        )
+        .with_regions(vec![region]);
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "Bonjour".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+        let cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(dir.join("out.srt")),
+            api: test_api(),
+            ..Default::default()
+        };
+        let report = run(&cfg).await.expect("不支持锚点的普通 OCR 续跑导出");
+        assert_eq!(report.segments_exported, 1);
+        let text = std::fs::read_to_string(dir.join("out.srt")).unwrap();
+        assert!(text.contains("Bonjour"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pgs_export_is_exempt_from_mismatched_scene_text_filter() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-pgs-scene-filter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let task_dir = dir.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        let entries = vec![FrameEntry {
+            id: 1,
+            start_ms: 1000,
+            end_ms: 2000,
+            image: "frames/000001.jpg".into(),
+        }];
+        std::fs::write(task_dir.join("frames/000001.jpg"), b"stub").unwrap();
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mkv"),
+                width: 100,
+                height: 100,
+                duration_ms: 4000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.0, 0.0, 1.0, 1.0),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            entries,
+        )
+        .with_pgs_subtitle_index(Some(0));
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "THEY".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        let cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(dir.join("out.srt")),
+            api: test_api(),
+            ..Default::default()
+        };
+        let report = run(&cfg).await.expect("PGS 续跑导出");
+        assert_eq!(report.segments_exported, 1, "PGS 轨道应豁免场景文字过滤");
+        let text = std::fs::read_to_string(dir.join("out.srt")).unwrap();
+        assert!(text.contains("THEY"), "PGS 原文应保留：{text}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

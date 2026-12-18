@@ -63,6 +63,7 @@ pub fn user_message_with_language(
         },
         OcrMode::Bilingual | OcrMode::Zh => {}
     }
+    msg.push_str("严禁识别衣服印花、招牌、路牌、屏幕/书本等自然场景或道具文字，仅有场景文字时 zh 与 en 均填 \"\"。\n");
     msg.push_str("请按系统规则输出 JSON。");
     msg
 }
@@ -206,6 +207,23 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("画面内自然场景或道具文字"));
         assert!(SYSTEM_PROMPT.contains("若某格仅有场景/道具文字而无后期字幕"));
         assert!(SYSTEM_PROMPT.contains(r#"zh 与 en 均填 """#));
+    }
+
+    #[test]
+    fn user_message_rejects_scene_and_prop_text() {
+        let expected = "严禁识别衣服印花、招牌、路牌、屏幕/书本等自然场景或道具文字，仅有场景文字时 zh 与 en 均填 \"\"。";
+        for mode in [OcrMode::Auto, OcrMode::Bilingual, OcrMode::Zh, OcrMode::En] {
+            let msg = user_message_with_language(6, mode, None);
+            assert!(msg.contains(expected), "{mode:?}: {msg}");
+            let reject_pos = msg.find(expected).expect("拒识强化句应存在");
+            let output_pos = msg.find("请按系统规则输出 JSON。").expect("输出指令应存在");
+            assert!(
+                reject_pos < output_pos,
+                "{mode:?}: 拒识强化应位于输出指令之前"
+            );
+        }
+        let en_targeted = user_message_with_language(6, OcrMode::En, Some("韩语"));
+        assert!(en_targeted.contains(expected), "{en_targeted}");
     }
 
     #[test]

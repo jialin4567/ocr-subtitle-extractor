@@ -14,7 +14,7 @@ use tract_onnx::prelude::*;
 use crate::auto_roi::TextBox;
 use crate::error::{OcrError, Result};
 use crate::text_detector::validate_rgb;
-use crate::types::OcrMode;
+use crate::types::{OcrMode, OCR_FAILED_MARKER};
 
 /// 内嵌的轻量识别模型（`PaddlePaddle/PP-OCRv6_tiny_rec_onnx`，4,462,639 bytes）。
 const DEFAULT_REC_MODEL_BYTES: &[u8] = include_bytes!("../assets/models/ppocrv6_tiny_rec.onnx");
@@ -594,6 +594,457 @@ pub fn aggregate_band_script(samples: &[LineScriptResult]) -> (LineScript, f32) 
     (best_script, best_weight / best_frames as f32)
 }
 
+/// 防线 3：当前字幕轨道绑定的目标语种（来自锚点语种 / 模式 / 目标语言）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundLanguage {
+    Zh,
+    En,
+    Ko,
+    Ja,
+}
+
+/// 校验 `-` / `_` 分隔的 BCP-47 风格标签后缀：只接受 4 位字母脚本或
+/// 2 位字母 / 3 位数字区域，拒绝空段、非 ASCII 段与其它非法余串。
+fn is_valid_bcp47_suffix(segment: &str) -> bool {
+    match segment.len() {
+        2 | 4 => segment.bytes().all(|b| b.is_ascii_alphabetic()),
+        3 => segment.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// 将语种标签（trim + 对合法别名做 ASCII 大小写归一化，兼容 `zh-CN` / `en_US` 等合法区域/脚本后缀）归一化为
+/// [`BoundLanguage`]；接受项目 ROI 语种归一化已支持的中英韩日常见别名，
+/// 未知、空串与 `auto` 等未显式列举语种返回 `None`，避免误杀。
+pub fn normalize_bound_language(raw: &str) -> Option<BoundLanguage> {
+    let trimmed = raw.trim();
+    let mut segments = trimmed.split(['-', '_']);
+    let primary = segments.next()?;
+    let bound = if primary.is_ascii() {
+        match primary.to_ascii_lowercase().as_str() {
+            "zh" | "cn" | "chs" | "cht" | "chi" | "zho" | "cmn" | "chinese" => BoundLanguage::Zh,
+            "ko" | "kor" | "korean" => BoundLanguage::Ko,
+            "ja" | "jp" | "jpn" | "japanese" => BoundLanguage::Ja,
+            "en" | "eng" | "english" => BoundLanguage::En,
+            _ => return None,
+        }
+    } else {
+        match primary {
+            "中文" | "简体中文" | "繁体中文" => BoundLanguage::Zh,
+            "韩语" | "韩文" | "한국어" => BoundLanguage::Ko,
+            "日语" | "日文" | "日本語" => BoundLanguage::Ja,
+            "英语" | "英文" => BoundLanguage::En,
+            _ => return None,
+        }
+    };
+    if segments.all(is_valid_bcp47_suffix) {
+        Some(bound)
+    } else {
+        None
+    }
+}
+
+/// 防线 3 专用汉字判定：在旧 `is_zh_char` 基础上补齐补充平面扩展区，
+/// 不改动旧 OCR 行分类逻辑。
+fn is_scene_zh_char(ch: char) -> bool {
+    is_zh_char(ch)
+        || matches!(
+            ch,
+            '\u{20000}'..='\u{2A6DF}'
+                | '\u{2A700}'..='\u{2EBEF}'
+                | '\u{2EBF0}'..='\u{2EE5F}'
+                | '\u{2F800}'..='\u{2FA1F}'
+                | '\u{30000}'..='\u{323AF}'
+        )
+}
+
+fn is_ko_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{AC00}'..='\u{D7AF}'
+            | '\u{1100}'..='\u{11FF}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{A960}'..='\u{A97F}'
+            | '\u{D7B0}'..='\u{D7FF}'
+    )
+}
+
+fn is_kana_char(ch: char) -> bool {
+    // 排除假名块内夹杂的标点与组合记号（如 U+30A0、U+30FB `・`），
+    // 补充平面仅匹配已分配且可作假名证据的子区间，避免未分配码位成为脚本证据。
+    ch.is_alphabetic()
+        && matches!(
+            ch,
+            '\u{3041}'..='\u{3096}'
+                | '\u{309D}'..='\u{309F}'
+                | '\u{30A1}'..='\u{30FA}'
+                | '\u{30FC}'..='\u{30FF}'
+                | '\u{31F0}'..='\u{31FF}'
+                | '\u{FF66}'..='\u{FF9F}'
+                | '\u{1AFF0}'..='\u{1AFF3}'
+                | '\u{1AFF5}'..='\u{1AFFB}'
+                | '\u{1AFFD}'..='\u{1AFFE}'
+                | '\u{1B000}'..='\u{1B122}'
+                | '\u{1B132}'
+                | '\u{1B150}'..='\u{1B152}'
+                | '\u{1B155}'
+                | '\u{1B164}'..='\u{1B167}'
+        )
+}
+
+fn is_latin_letter(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+        || matches!(ch, '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}')
+        || (matches!(
+            ch,
+            '\u{00C0}'..='\u{024F}'
+                | '\u{1E00}'..='\u{1EFF}'
+                | '\u{2C60}'..='\u{2C7F}'
+                | '\u{A720}'..='\u{A7FF}'
+                | '\u{AB30}'..='\u{AB6F}'
+                | '\u{FB00}'..='\u{FB06}'
+        ) && ch.is_alphabetic())
+}
+
+fn is_target_script_char(ch: char, bound_lang: BoundLanguage) -> bool {
+    match bound_lang {
+        BoundLanguage::Zh => is_scene_zh_char(ch),
+        BoundLanguage::En => is_latin_letter(ch),
+        BoundLanguage::Ko => is_ko_char(ch),
+        BoundLanguage::Ja => is_scene_zh_char(ch) || is_kana_char(ch),
+    }
+}
+
+fn is_foreign_script_char(ch: char, bound_lang: BoundLanguage) -> bool {
+    if is_target_script_char(ch, bound_lang) {
+        return false;
+    }
+    is_scene_zh_char(ch)
+        || is_ko_char(ch)
+        || is_kana_char(ch)
+        || is_latin_letter(ch)
+        || ch.is_alphabetic()
+}
+
+/// Unicode 17.0 General Category `P`（Pc/Pd/Ps/Pe/Pi/Pf/Po）的完整有序闭区间表。
+/// 依据 Unicode 17.0.0 UCD（`DerivedGeneralCategory-17.0.0.txt` 与 `UnicodeData.txt` 交叉校验，
+/// 共 856 个码点、199 个闭区间），严格排除 `U+2044`、`$` 等 `S` 符号。
+const UNICODE_PUNCTUATION_RANGES: &[(u32, u32)] = &[
+    (0x0021, 0x0023),
+    (0x0025, 0x002A),
+    (0x002C, 0x002F),
+    (0x003A, 0x003B),
+    (0x003F, 0x0040),
+    (0x005B, 0x005D),
+    (0x005F, 0x005F),
+    (0x007B, 0x007B),
+    (0x007D, 0x007D),
+    (0x00A1, 0x00A1),
+    (0x00A7, 0x00A7),
+    (0x00AB, 0x00AB),
+    (0x00B6, 0x00B7),
+    (0x00BB, 0x00BB),
+    (0x00BF, 0x00BF),
+    (0x037E, 0x037E),
+    (0x0387, 0x0387),
+    (0x055A, 0x055F),
+    (0x0589, 0x058A),
+    (0x05BE, 0x05BE),
+    (0x05C0, 0x05C0),
+    (0x05C3, 0x05C3),
+    (0x05C6, 0x05C6),
+    (0x05F3, 0x05F4),
+    (0x0609, 0x060A),
+    (0x060C, 0x060D),
+    (0x061B, 0x061B),
+    (0x061D, 0x061F),
+    (0x066A, 0x066D),
+    (0x06D4, 0x06D4),
+    (0x0700, 0x070D),
+    (0x07F7, 0x07F9),
+    (0x0830, 0x083E),
+    (0x085E, 0x085E),
+    (0x0964, 0x0965),
+    (0x0970, 0x0970),
+    (0x09FD, 0x09FD),
+    (0x0A76, 0x0A76),
+    (0x0AF0, 0x0AF0),
+    (0x0C77, 0x0C77),
+    (0x0C84, 0x0C84),
+    (0x0DF4, 0x0DF4),
+    (0x0E4F, 0x0E4F),
+    (0x0E5A, 0x0E5B),
+    (0x0F04, 0x0F12),
+    (0x0F14, 0x0F14),
+    (0x0F3A, 0x0F3D),
+    (0x0F85, 0x0F85),
+    (0x0FD0, 0x0FD4),
+    (0x0FD9, 0x0FDA),
+    (0x104A, 0x104F),
+    (0x10FB, 0x10FB),
+    (0x1360, 0x1368),
+    (0x1400, 0x1400),
+    (0x166E, 0x166E),
+    (0x169B, 0x169C),
+    (0x16EB, 0x16ED),
+    (0x1735, 0x1736),
+    (0x17D4, 0x17D6),
+    (0x17D8, 0x17DA),
+    (0x1800, 0x180A),
+    (0x1944, 0x1945),
+    (0x1A1E, 0x1A1F),
+    (0x1AA0, 0x1AA6),
+    (0x1AA8, 0x1AAD),
+    (0x1B4E, 0x1B4F),
+    (0x1B5A, 0x1B60),
+    (0x1B7D, 0x1B7F),
+    (0x1BFC, 0x1BFF),
+    (0x1C3B, 0x1C3F),
+    (0x1C7E, 0x1C7F),
+    (0x1CC0, 0x1CC7),
+    (0x1CD3, 0x1CD3),
+    (0x2010, 0x2027),
+    (0x2030, 0x2043),
+    (0x2045, 0x2051),
+    (0x2053, 0x205E),
+    (0x207D, 0x207E),
+    (0x208D, 0x208E),
+    (0x2308, 0x230B),
+    (0x2329, 0x232A),
+    (0x2768, 0x2775),
+    (0x27C5, 0x27C6),
+    (0x27E6, 0x27EF),
+    (0x2983, 0x2998),
+    (0x29D8, 0x29DB),
+    (0x29FC, 0x29FD),
+    (0x2CF9, 0x2CFC),
+    (0x2CFE, 0x2CFF),
+    (0x2D70, 0x2D70),
+    (0x2E00, 0x2E2E),
+    (0x2E30, 0x2E4F),
+    (0x2E52, 0x2E5D),
+    (0x3001, 0x3003),
+    (0x3008, 0x3011),
+    (0x3014, 0x301F),
+    (0x3030, 0x3030),
+    (0x303D, 0x303D),
+    (0x30A0, 0x30A0),
+    (0x30FB, 0x30FB),
+    (0xA4FE, 0xA4FF),
+    (0xA60D, 0xA60F),
+    (0xA673, 0xA673),
+    (0xA67E, 0xA67E),
+    (0xA6F2, 0xA6F7),
+    (0xA874, 0xA877),
+    (0xA8CE, 0xA8CF),
+    (0xA8F8, 0xA8FA),
+    (0xA8FC, 0xA8FC),
+    (0xA92E, 0xA92F),
+    (0xA95F, 0xA95F),
+    (0xA9C1, 0xA9CD),
+    (0xA9DE, 0xA9DF),
+    (0xAA5C, 0xAA5F),
+    (0xAADE, 0xAADF),
+    (0xAAF0, 0xAAF1),
+    (0xABEB, 0xABEB),
+    (0xFD3E, 0xFD3F),
+    (0xFE10, 0xFE19),
+    (0xFE30, 0xFE52),
+    (0xFE54, 0xFE61),
+    (0xFE63, 0xFE63),
+    (0xFE68, 0xFE68),
+    (0xFE6A, 0xFE6B),
+    (0xFF01, 0xFF03),
+    (0xFF05, 0xFF0A),
+    (0xFF0C, 0xFF0F),
+    (0xFF1A, 0xFF1B),
+    (0xFF1F, 0xFF20),
+    (0xFF3B, 0xFF3D),
+    (0xFF3F, 0xFF3F),
+    (0xFF5B, 0xFF5B),
+    (0xFF5D, 0xFF5D),
+    (0xFF5F, 0xFF65),
+    (0x10100, 0x10102),
+    (0x1039F, 0x1039F),
+    (0x103D0, 0x103D0),
+    (0x1056F, 0x1056F),
+    (0x10857, 0x10857),
+    (0x1091F, 0x1091F),
+    (0x1093F, 0x1093F),
+    (0x10A50, 0x10A58),
+    (0x10A7F, 0x10A7F),
+    (0x10AF0, 0x10AF6),
+    (0x10B39, 0x10B3F),
+    (0x10B99, 0x10B9C),
+    (0x10D6E, 0x10D6E),
+    (0x10EAD, 0x10EAD),
+    (0x10ED0, 0x10ED0),
+    (0x10F55, 0x10F59),
+    (0x10F86, 0x10F89),
+    (0x11047, 0x1104D),
+    (0x110BB, 0x110BC),
+    (0x110BE, 0x110C1),
+    (0x11140, 0x11143),
+    (0x11174, 0x11175),
+    (0x111C5, 0x111C8),
+    (0x111CD, 0x111CD),
+    (0x111DB, 0x111DB),
+    (0x111DD, 0x111DF),
+    (0x11238, 0x1123D),
+    (0x112A9, 0x112A9),
+    (0x113D4, 0x113D5),
+    (0x113D7, 0x113D8),
+    (0x1144B, 0x1144F),
+    (0x1145A, 0x1145B),
+    (0x1145D, 0x1145D),
+    (0x114C6, 0x114C6),
+    (0x115C1, 0x115D7),
+    (0x11641, 0x11643),
+    (0x11660, 0x1166C),
+    (0x116B9, 0x116B9),
+    (0x1173C, 0x1173E),
+    (0x1183B, 0x1183B),
+    (0x11944, 0x11946),
+    (0x119E2, 0x119E2),
+    (0x11A3F, 0x11A46),
+    (0x11A9A, 0x11A9C),
+    (0x11A9E, 0x11AA2),
+    (0x11B00, 0x11B09),
+    (0x11BE1, 0x11BE1),
+    (0x11C41, 0x11C45),
+    (0x11C70, 0x11C71),
+    (0x11EF7, 0x11EF8),
+    (0x11F43, 0x11F4F),
+    (0x11FFF, 0x11FFF),
+    (0x12470, 0x12474),
+    (0x12FF1, 0x12FF2),
+    (0x16A6E, 0x16A6F),
+    (0x16AF5, 0x16AF5),
+    (0x16B37, 0x16B3B),
+    (0x16B44, 0x16B44),
+    (0x16D6D, 0x16D6F),
+    (0x16E97, 0x16E9A),
+    (0x16FE2, 0x16FE2),
+    (0x1BC9F, 0x1BC9F),
+    (0x1DA87, 0x1DA8B),
+    (0x1E5FF, 0x1E5FF),
+    (0x1E95E, 0x1E95F),
+];
+
+fn is_unicode_punctuation(ch: char) -> bool {
+    let cp = ch as u32;
+    let index = UNICODE_PUNCTUATION_RANGES.partition_point(|&(_, end)| end < cp);
+    UNICODE_PUNCTUATION_RANGES
+        .get(index)
+        .is_some_and(|&(start, end)| start <= cp && cp <= end)
+}
+
+/// 白名单匹配前可清理的首尾 Unicode 标点/空白（精确按 General Category P，
+/// 排除 `$`、`U+2044` 等不应当作标点的符号）。
+fn is_scene_punct_or_space(ch: char) -> bool {
+    ch.is_whitespace() || is_unicode_punctuation(ch)
+}
+
+fn is_interjection_separator(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '-' | '\u{2010}'
+                ..='\u{2015}'
+                    | ','
+                    | '.'
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | '\u{2026}'
+                    | '\u{3001}'
+                    | '\u{3002}'
+                    | '\u{FF0C}'
+                    | '\u{FF0E}'
+                    | '\u{FF01}'
+                    | '\u{FF1F}'
+        )
+}
+
+/// 极短常见对话叹词白名单：绑定语种行中出现时按正常对白放行。
+const DIALOGUE_INTERJECTIONS: &[&str] = &[
+    "ok", "okay", "no", "yes", "hi", "hey", "bye", "omg", "wow", "ah", "oh", "ha", "haha", "hm",
+    "hmm",
+];
+
+/// 仅当整个短表达式只由白名单叹词与允许的分隔符构成时放行，
+/// 支持 `Ha-ha`、`Oh, wow!` 等常见复合叹词，禁止因局部子串命中而放行。
+fn matches_dialogue_interjection_expression(normalized: &str) -> bool {
+    let mut chars = normalized.chars().peekable();
+    let mut matched_any = false;
+    loop {
+        let mut word = String::new();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_ascii_alphabetic() {
+                word.push(ch);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if !word.is_empty() {
+            if !DIALOGUE_INTERJECTIONS.contains(&word.as_str()) {
+                return false;
+            }
+            matched_any = true;
+        }
+        match chars.next() {
+            None => break,
+            Some(ch) if is_interjection_separator(ch) => continue,
+            Some(_) => return false,
+        }
+    }
+    matched_any
+}
+
+/// 是否包含完整的 `[OCR_FAILED]` 失败标记（ASCII 大小写不敏感，允许标记前后有文字）。
+pub fn contains_ocr_failed_marker(text: &str) -> bool {
+    let marker = OCR_FAILED_MARKER.as_bytes();
+    text.as_bytes()
+        .windows(marker.len())
+        .any(|window| window.eq_ignore_ascii_case(marker))
+}
+
+/// 去首尾空白后是否恰为完整的 `[OCR_FAILED]` 失败占位标记（ASCII 大小写不敏感）。
+pub fn is_ocr_failed_marker(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case(OCR_FAILED_MARKER)
+}
+
+/// 判断一段文本是否为与绑定语种不一致的孤立自然场景/道具文字。
+///
+/// 防误杀不变式：
+/// - 空文本、纯空白/数字/标点、含完整 `[OCR_FAILED]` 失败标记（ASCII 大小写不敏感）
+///   一律放行；
+/// - 只要包含 ≥ 1 个目标语种脚本字符即放行（中英混排等）；
+/// - 仅当目标脚本字符数为 0、存在异语种字母/脚本且不在常见对话叹词白名单中时拦截。
+pub fn is_mismatched_isolated_scene_text(text: &str, bound_lang: BoundLanguage) -> bool {
+    if contains_ocr_failed_marker(text) || text.trim().is_empty() {
+        return false;
+    }
+
+    let mut has_foreign = false;
+    for ch in text.chars() {
+        if is_target_script_char(ch, bound_lang) {
+            return false;
+        }
+        if is_foreign_script_char(ch, bound_lang) {
+            has_foreign = true;
+        }
+    }
+    if !has_foreign {
+        return false;
+    }
+
+    let normalized = text.trim_matches(is_scene_punct_or_space).to_lowercase();
+    !matches_dialogue_interjection_expression(&normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -854,6 +1305,361 @@ mod tests {
         let (s, c) = aggregate_band_script(&en_dominant);
         assert_eq!(s, LineScript::En);
         assert!((c - 0.90).abs() < 1e-5);
+    }
+
+    #[test]
+    fn normalize_bound_language_maps_aliases_and_rejects_unknown() {
+        for raw in [
+            "zh",
+            " ZH-CN ",
+            "zh-tw",
+            "zh-hans",
+            "zh-hant",
+            "zh_CN",
+            "ZH-Hans-CN",
+            "cn",
+            "chs",
+            "cht",
+            "chi",
+            " ZHO ",
+            "cmn",
+            "Chinese",
+            "中文",
+            "简体中文",
+            "繁体中文",
+        ] {
+            assert_eq!(
+                normalize_bound_language(raw),
+                Some(BoundLanguage::Zh),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "ko",
+            "KOR",
+            "Korean",
+            "ko-KR",
+            "kor-KR",
+            "韩语",
+            "韩文",
+            "한국어",
+        ] {
+            assert_eq!(
+                normalize_bound_language(raw),
+                Some(BoundLanguage::Ko),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "ja",
+            "JP",
+            "jpn",
+            "Japanese",
+            "ja-JP",
+            "jp-JP",
+            "日语",
+            "日文",
+            "日本語",
+        ] {
+            assert_eq!(
+                normalize_bound_language(raw),
+                Some(BoundLanguage::Ja),
+                "{raw}"
+            );
+        }
+        for raw in ["en", "ENG", "English", " en_US ", "en-GB", "英语", "英文"] {
+            assert_eq!(
+                normalize_bound_language(raw),
+                Some(BoundLanguage::En),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "",
+            "   ",
+            "auto",
+            "AUTO",
+            "thai",
+            "泰语",
+            "fr",
+            "FR",
+            "fr-FR",
+            "ru",
+            "foreign",
+            "xx",
+            "zh-",
+            "zh--cn",
+            "zh-中文",
+            "en/garbage",
+            "en.",
+            "en-us-extra",
+            "en-\u{212A}R",
+            "\u{212A}O",
+            "zh-\u{212A}R",
+            "e\u{0130}",
+        ] {
+            assert_eq!(normalize_bound_language(raw), None, "{raw}");
+        }
+        assert_eq!(normalize_bound_language("zh-"), None);
+        assert_eq!(normalize_bound_language("en/garbage"), None);
+        assert_eq!(normalize_bound_language("en-\u{212A}R"), None);
+    }
+
+    #[test]
+    fn mismatched_isolated_scene_text_respects_whitelist_and_mixed_text() {
+        let all = [
+            BoundLanguage::Zh,
+            BoundLanguage::En,
+            BoundLanguage::Ko,
+            BoundLanguage::Ja,
+        ];
+        // 空/纯空白/纯数字标点/失败标记必放行。
+        for text in [
+            "",
+            "   ",
+            "123",
+            "123!!!",
+            "１２３",
+            "！？",
+            "...",
+            "[OCR_FAILED]",
+            "prefix [OCR_FAILED] suffix",
+            "[ocr_failed]",
+            "prefix[OcR_FaIlEd]suffix",
+            "  [oCr_FaIlEd]  ",
+        ] {
+            for bound in all {
+                assert!(
+                    !is_mismatched_isolated_scene_text(text, bound),
+                    "{text:?} {bound:?}"
+                );
+            }
+        }
+        // 仅完整带方括号标记享受豁免，裸词或残缺括号仍按异常文本处理。
+        assert!(is_mismatched_isolated_scene_text(
+            "OCR_FAILED",
+            BoundLanguage::Zh
+        ));
+        assert!(is_mismatched_isolated_scene_text(
+            "[OCR_FAILED",
+            BoundLanguage::Zh
+        ));
+
+        // 含目标脚本字符必放行。
+        assert!(!is_mismatched_isolated_scene_text(
+            "我去了 KFC",
+            BoundLanguage::Zh
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "好的 OK",
+            BoundLanguage::Zh
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "了解",
+            BoundLanguage::Zh
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "hello",
+            BoundLanguage::En
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "Café",
+            BoundLanguage::En
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "안녕하세요",
+            BoundLanguage::Ko
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "コーヒー",
+            BoundLanguage::Ja
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "了解",
+            BoundLanguage::Ja
+        ));
+
+        // 极短常见对话叹词白名单放行。
+        for text in [
+            "OK",
+            "ok",
+            "  Okay!! ",
+            "no",
+            "Yes!",
+            "hi",
+            "hey",
+            "bye",
+            "omg",
+            "wow",
+            "ah",
+            "oh",
+            "ha",
+            "haha",
+            "hm",
+            "hmm",
+            "“OK”",
+        ] {
+            for bound in all {
+                assert!(
+                    !is_mismatched_isolated_scene_text(text, bound),
+                    "{text:?} {bound:?}"
+                );
+            }
+        }
+
+        // 异语种孤立场景词/印花/招牌拦截。
+        for text in ["THEY", "NIKE", "NEW YORK", "EXIT"] {
+            for bound in [BoundLanguage::Zh, BoundLanguage::Ko, BoundLanguage::Ja] {
+                assert!(
+                    is_mismatched_isolated_scene_text(text, bound),
+                    "{text:?} {bound:?}"
+                );
+            }
+        }
+        assert!(!is_mismatched_isolated_scene_text(
+            "THEY",
+            BoundLanguage::En
+        ));
+        assert!(is_mismatched_isolated_scene_text("你好", BoundLanguage::En));
+        assert!(is_mismatched_isolated_scene_text("안녕", BoundLanguage::En));
+        assert!(is_mismatched_isolated_scene_text("招牌", BoundLanguage::Ko));
+        assert!(is_mismatched_isolated_scene_text("안녕", BoundLanguage::Zh));
+        assert!(is_mismatched_isolated_scene_text("안녕", BoundLanguage::Ja));
+    }
+
+    #[test]
+    fn mismatched_isolated_scene_text_script_ranges_and_dialogue_expressions() {
+        let all = [
+            BoundLanguage::Zh,
+            BoundLanguage::En,
+            BoundLanguage::Ko,
+            BoundLanguage::Ja,
+        ];
+
+        // 有效字幕脚本扩展区不得落入异语种兜底。
+        assert!(!is_mismatched_isolated_scene_text("𠮷", BoundLanguage::Zh));
+        assert!(!is_mismatched_isolated_scene_text("𠮷", BoundLanguage::Ja));
+        assert!(!is_mismatched_isolated_scene_text(
+            "\u{A960}",
+            BoundLanguage::Ko
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "\u{D7B0}",
+            BoundLanguage::Ko
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "ＯＣＲ",
+            BoundLanguage::En
+        ));
+
+        // 假名块内标点、数字与普通 emoji 不应成为脚本证据。
+        for text in ["・", "123", "！？", "😀"] {
+            for bound in all {
+                assert!(
+                    !is_mismatched_isolated_scene_text(text, bound),
+                    "{text:?} {bound:?}"
+                );
+            }
+        }
+        assert!(is_mismatched_isolated_scene_text(
+            "・EXIT",
+            BoundLanguage::Ja
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "コーヒー・EXIT",
+            BoundLanguage::Ja
+        ));
+        // 有效补充假名命中，未分配码位不得作为日文脚本证据。
+        assert!(!is_mismatched_isolated_scene_text(
+            "\u{1B001}",
+            BoundLanguage::Ja
+        ));
+        assert!(is_mismatched_isolated_scene_text(
+            "\u{1AFF4}EXIT",
+            BoundLanguage::Ja
+        ));
+
+        // 常见复合叹词与 Unicode 标点包裹放行，但不得只因子串命中就放行。
+        for text in ["OK!", "Oh...", "Ha-ha", "Oh, wow!", "«OK»"] {
+            assert!(
+                !is_mismatched_isolated_scene_text(text, BoundLanguage::Zh),
+                "{text:?}"
+            );
+        }
+        assert!(is_mismatched_isolated_scene_text(
+            "OK, EXIT",
+            BoundLanguage::Zh
+        ));
+        assert!(is_mismatched_isolated_scene_text("$OK", BoundLanguage::Zh));
+        assert!(!is_mismatched_isolated_scene_text("$", BoundLanguage::Zh));
+        // Unicode 符号（Sm）不得当作首尾标点剥离，Unicode 标点（Po）需正确清理。
+        assert!(is_mismatched_isolated_scene_text(
+            "\u{2044}OK",
+            BoundLanguage::Zh
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "\u{055A}OK\u{055A}",
+            BoundLanguage::Zh
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "\u{1B4E}OK",
+            BoundLanguage::Zh
+        ));
+        assert!(!is_mismatched_isolated_scene_text(
+            "OK\u{10ED0}",
+            BoundLanguage::Zh
+        ));
+    }
+
+    #[test]
+    fn unicode_punctuation_ranges_are_sorted_disjoint_and_cover_unicode_17() {
+        let mut total_codepoints = 0u32;
+        let mut prev_end: Option<u32> = None;
+        for &(start, end) in UNICODE_PUNCTUATION_RANGES {
+            assert!(start <= end, "区间起止倒置: ({start:#X}, {end:#X})");
+            if let Some(pe) = prev_end {
+                assert!(
+                    pe + 1 < start,
+                    "区间未严格递增或未合并相邻区间: prev_end={pe:#X}, start={start:#X}"
+                );
+            }
+            prev_end = Some(end);
+            total_codepoints += end - start + 1;
+        }
+        assert_eq!(UNICODE_PUNCTUATION_RANGES.len(), 199);
+        assert_eq!(total_codepoints, 856);
+
+        // Unicode 16.0 / 17.0 新增的 14 个 General Category P 码点均须命中。
+        for ch in [
+            '\u{1B4E}',
+            '\u{1B4F}',
+            '\u{1B7F}',
+            '\u{10D6E}',
+            '\u{10ED0}',
+            '\u{113D4}',
+            '\u{113D5}',
+            '\u{113D7}',
+            '\u{113D8}',
+            '\u{11BE1}',
+            '\u{16D6D}',
+            '\u{16D6E}',
+            '\u{16D6F}',
+            '\u{1E5FF}',
+        ] {
+            assert!(
+                is_unicode_punctuation(ch),
+                "Unicode 16.0/17.0 标点 U+{:04X} 应命中",
+                ch as u32
+            );
+        }
+        // S 类符号不得混入标点区间表。
+        for ch in ['$', '\u{2044}'] {
+            assert!(
+                !is_unicode_punctuation(ch),
+                "符号 U+{:04X} 不得判为标点",
+                ch as u32
+            );
+        }
     }
 
     #[test]
