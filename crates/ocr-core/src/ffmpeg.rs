@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -862,13 +864,114 @@ impl FramePipeSpec {
     }
 }
 
+/// 从 FFmpeg `showinfo` 滤镜日志行中解析 `(frame_index_n, pts_time_secs)`。
+/// 示例行：`[Parsed_showinfo_2 @ ...] n:  12 pts:  12345 pts_time:1.2345 ...`
+/// 忽略不含 `showinfo` 特征或 `pts_time` 为 `N/A`/非有限值/缺失 `n:` 的行。
+pub(crate) fn parse_showinfo_pts_line(line: &str) -> Option<(u64, f64)> {
+    for segment in line.split('\r') {
+        let Some(rest) = segment.trim_start().strip_prefix('[') else {
+            continue;
+        };
+        let Some(close) = rest.find(']') else {
+            continue;
+        };
+        let source = &rest[..close];
+        if !is_showinfo_log_source(source) {
+            continue;
+        }
+        if let Some(parsed) = parse_showinfo_payload(&rest[close + 1..]) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+/// 判断方括号内的日志源是否明确为 `showinfo` 滤镜。
+fn is_showinfo_log_source(source: &str) -> bool {
+    let source = source.trim_start();
+    if let Some(rest) = source.strip_prefix("Parsed_showinfo_") {
+        let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len == 0 {
+            return false;
+        }
+        let after = &rest[digit_len..];
+        return after.is_empty()
+            || after.starts_with(char::is_whitespace)
+            || after.starts_with('@');
+    }
+    let Some(rest) = source.strip_prefix("showinfo") else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with('@')
+}
+
+/// 仅在日志源 `[...]` 之后的载荷中解析 `n:` 与 `pts_time:`。
+/// 已成功解析的值不会被后续无效的同名 token 覆盖。
+fn parse_showinfo_payload(payload: &str) -> Option<(u64, f64)> {
+    let mut tokens = payload.split_whitespace();
+    let mut frame_index: Option<u64> = None;
+    let mut pts_time: Option<f64> = None;
+    while let Some(token) = tokens.next() {
+        if frame_index.is_none() {
+            if let Some(rest) = token.strip_prefix("n:") {
+                let raw = if rest.is_empty() {
+                    tokens.next().unwrap_or("")
+                } else {
+                    rest
+                };
+                if let Ok(value) = raw.parse::<u64>() {
+                    frame_index = Some(value);
+                }
+            }
+        }
+        if pts_time.is_none() {
+            if let Some(rest) = token.strip_prefix("pts_time:") {
+                let raw = if rest.is_empty() {
+                    tokens.next().unwrap_or("")
+                } else {
+                    rest
+                };
+                if let Ok(value) = raw.parse::<f64>() {
+                    if value.is_finite() {
+                        pts_time = Some(value);
+                    }
+                }
+            }
+        }
+    }
+    match (frame_index, pts_time) {
+        (Some(n), Some(t)) => Some((n, t)),
+        _ => None,
+    }
+}
+
+/// 将 `showinfo` 的秒级 PTS 换算为非负毫秒时间戳（负值 clamp 到 0，超大值饱和到 `u64::MAX`）。
+fn pts_secs_to_ms(secs: f64) -> u64 {
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0;
+    }
+    let max_secs = u64::MAX as f64 / 1000.0;
+    if secs >= max_secs {
+        return u64::MAX;
+    }
+    let ms = (secs * 1000.0).round();
+    if !ms.is_finite() || ms >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        ms as u64
+    }
+}
+
 /// 生成 ffmpeg 参数（不含可执行文件）；使用 `OsString` 保留非 UTF-8 路径。
 pub fn build_frame_pipe_args(spec: &FramePipeSpec) -> Vec<OsString> {
     let (x, y, w, h) = spec.crop;
-    let mut args: Vec<OsString> = Vec::new();
-    args.push("-nostdin".into());
-    args.push("-loglevel".into());
-    args.push("error".into());
+    let mut args: Vec<OsString> = vec![
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-loglevel".into(),
+        "info".into(),
+    ];
     if let Some(hw) = spec.hwaccel.flag() {
         args.push("-hwaccel".into());
         args.push(hw.into());
@@ -880,11 +983,14 @@ pub fn build_frame_pipe_args(spec: &FramePipeSpec) -> Vec<OsString> {
     args.push("-vf".into());
     args.push(
         format!(
-            "fps={},crop={w}:{h}:{x}:{y},format=rgb24",
+            "fps={},crop={w}:{h}:{x}:{y},showinfo,format=rgb24",
             format_fps(spec.fps)
         )
         .into(),
     );
+    // 禁止输出端按 CFR 补帧，保证 stdout 帧与 showinfo 日志逐帧一一对应。
+    args.push("-fps_mode".into());
+    args.push("passthrough".into());
     args.push("-f".into());
     args.push("rawvideo".into());
     args.push("-pix_fmt".into());
@@ -917,11 +1023,30 @@ pub struct TimedFrame {
     pub data: Vec<u8>,
 }
 
+/// stderr 线程发布给主读帧线程的 `showinfo` PTS 状态。
+#[derive(Default)]
+struct PtsState {
+    /// 尚未消费的 `showinfo` 帧时间戳：`frame_index -> pts_time_secs`。
+    frames: BTreeMap<u64, f64>,
+    /// stderr 已到 EOF，不会再有新的 PTS 行。
+    eof: bool,
+    /// 是否至少解析到过一条有效 `showinfo` 行。
+    seen_showinfo: bool,
+    /// 解析到过的最大 `showinfo` 帧序号。
+    max_seen_index: Option<u64>,
+    /// 主读帧线程已处理到的帧序号，用于丢弃延迟到达的过期 PTS。
+    consumed_through: Option<u64>,
+}
+
+/// 读取 `showinfo` PTS 的等待上限（避免 fake ffmpeg 等无 `showinfo` 输出时卡顿）。
+const PTS_WAIT_WINDOW: Duration = Duration::from_millis(50);
+
 /// 抽帧管道读取器：按定长 `read_exact` 读帧，独立线程排空 stderr 防死锁。
 pub struct FrameReader {
     child: Child,
     stdout: Option<ChildStdout>,
     stderr_thread: Option<JoinHandle<String>>,
+    pts: Arc<(Mutex<PtsState>, Condvar)>,
     spec: FramePipeSpec,
     hwaccel: HwAccel,
     /// 调用方请求的解码器（可能是平台首选，最终可能已回退 CPU）。
@@ -929,6 +1054,10 @@ pub struct FrameReader {
     /// 回退到当前解码器前最后一个失败原因（用于日志）。
     fallback_reason: Option<String>,
     next_index: u64,
+    /// 最近一帧输出的时间戳，用于保证单调非递减。
+    last_timestamp_ms: u64,
+    /// 无 `showinfo` 输出时已连续等待超时的次数，用于快速切换到非阻塞回退。
+    consecutive_no_showinfo_timeouts: u32,
     pending: Option<Vec<u8>>,
     /// 输入流已到 EOF（不一定正常退出）。
     eof: bool,
@@ -1015,23 +1144,31 @@ impl FrameReader {
             .stdout
             .take()
             .ok_or_else(|| OcrError::Media("无法获取 ffmpeg stdout".into()))?;
-        let stderr_thread = child.stderr.take().map(|mut stderr| {
-            std::thread::spawn(move || {
-                let mut buf = String::new();
-                let _ = stderr.read_to_string(&mut buf);
-                buf
-            })
+        let pts: Arc<(Mutex<PtsState>, Condvar)> =
+            Arc::new((Mutex::new(PtsState::default()), Condvar::new()));
+        let stderr_thread = child.stderr.take().map(|stderr| {
+            let pts_for_thread = Arc::clone(&pts);
+            std::thread::spawn(move || drain_stderr_with_pts(stderr, pts_for_thread))
         });
+        if stderr_thread.is_none() {
+            let (lock, cv) = &*pts;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.eof = true;
+            cv.notify_all();
+        }
 
         Ok(Self {
             child,
             stdout: Some(stdout),
             stderr_thread,
+            pts,
             spec: spec.clone(),
             hwaccel: spec.hwaccel,
             requested: spec.hwaccel,
             fallback_reason: None,
             next_index: 0,
+            last_timestamp_ms: 0,
+            consecutive_no_showinfo_timeouts: 0,
             pending: None,
             eof: false,
             reaped: false,
@@ -1097,12 +1234,77 @@ impl FrameReader {
         Ok(Some(self.timed_frame(data)))
     }
 
+    /// 等待并取出第 `index` 帧的 `showinfo` PTS（最多等 `PTS_WAIT_WINDOW` 直到到达或 stderr EOF）。
+    ///
+    /// 无 `showinfo` 输出且连续超时 2 次后，后续帧改为非阻塞查表直接回退公式；
+    /// 任意时刻重新看到 `showinfo` 后自动恢复正常等待窗口。
+    fn wait_showinfo_pts(&mut self, index: u64) -> Option<f64> {
+        let (lock, cv) = &*self.pts;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let fast_fallback = !state.seen_showinfo && self.consecutive_no_showinfo_timeouts >= 2;
+        let mut timed_out = false;
+        let result = if fast_fallback {
+            state.frames.get(&index).copied()
+        } else {
+            let deadline = Instant::now() + PTS_WAIT_WINDOW;
+            loop {
+                if let Some(pts) = state.frames.get(&index).copied() {
+                    break Some(pts);
+                }
+                if state.max_seen_index.is_some_and(|max| max > index) {
+                    break None;
+                }
+                if state.eof {
+                    break None;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    break None;
+                }
+                let (next_state, wait_result) = cv
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next_state;
+                if wait_result.timed_out()
+                    && !state.frames.contains_key(&index)
+                    && !state.max_seen_index.is_some_and(|max| max > index)
+                    && !state.eof
+                {
+                    timed_out = true;
+                    break None;
+                }
+            }
+        };
+        state.consumed_through = Some(index);
+        while state
+            .frames
+            .first_key_value()
+            .is_some_and(|(key, _)| *key <= index)
+        {
+            state.frames.pop_first();
+        }
+        if state.seen_showinfo || result.is_some() {
+            self.consecutive_no_showinfo_timeouts = 0;
+        } else if timed_out {
+            self.consecutive_no_showinfo_timeouts =
+                self.consecutive_no_showinfo_timeouts.saturating_add(1);
+        }
+        result
+    }
+
     fn timed_frame(&mut self, data: Vec<u8>) -> TimedFrame {
         let index = self.next_index;
         self.next_index += 1;
+        let timestamp_ms = match self.wait_showinfo_pts(index) {
+            Some(pts_secs) => pts_secs_to_ms(pts_secs),
+            None => self.spec.timestamp_ms(index),
+        };
+        let timestamp_ms = timestamp_ms.max(self.last_timestamp_ms);
+        self.last_timestamp_ms = timestamp_ms;
         TimedFrame {
             index,
-            timestamp_ms: self.spec.timestamp_ms(index),
+            timestamp_ms,
             width: self.spec.crop.2,
             height: self.spec.crop.3,
             data,
@@ -1220,6 +1422,21 @@ pub fn build_audio_pcm_args(input: &Path, sample_rate: u32, start_time_secs: f64
 /// stderr 尾部诊断缓冲上限（字节）：持续排空全部输出，仅保留末尾部分。
 const STDERR_TAIL_LIMIT: usize = 8192;
 
+/// 将 `incoming` 追加到有界尾部缓冲，仅保留末尾最多 `STDERR_TAIL_LIMIT` 字节。
+fn append_tail_limited(tail: &mut Vec<u8>, incoming: &[u8]) {
+    if incoming.len() >= STDERR_TAIL_LIMIT {
+        tail.clear();
+        tail.extend_from_slice(&incoming[incoming.len() - STDERR_TAIL_LIMIT..]);
+        return;
+    }
+    let overflow = (tail.len() + incoming.len()).saturating_sub(STDERR_TAIL_LIMIT);
+    if overflow > 0 {
+        tail.copy_within(overflow.., 0);
+        tail.truncate(tail.len() - overflow);
+    }
+    tail.extend_from_slice(incoming);
+}
+
 /// 持续读取 `reader` 直到 EOF，仅在内存中保留末尾最多 `STDERR_TAIL_LIMIT` 字节。
 fn read_stderr_tail<R: Read>(mut reader: R) -> Vec<u8> {
     let mut tail: Vec<u8> = Vec::new();
@@ -1227,25 +1444,56 @@ fn read_stderr_tail<R: Read>(mut reader: R) -> Vec<u8> {
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => {
-                let incoming = &chunk[..n];
-                if incoming.len() >= STDERR_TAIL_LIMIT {
-                    tail.clear();
-                    tail.extend_from_slice(&incoming[incoming.len() - STDERR_TAIL_LIMIT..]);
-                } else {
-                    let overflow = (tail.len() + incoming.len()).saturating_sub(STDERR_TAIL_LIMIT);
-                    if overflow > 0 {
-                        tail.copy_within(overflow.., 0);
-                        tail.truncate(tail.len() - overflow);
+            Ok(n) => append_tail_limited(&mut tail, &chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    tail
+}
+
+/// 按行持续排空抽帧子进程 stderr：
+/// - 解析 `showinfo` 行并发布 `(frame_index, pts_time)` 给主读帧线程；
+/// - 诊断缓冲仅保留末尾 `STDERR_TAIL_LIMIT` 字节，避免长视频撑爆内存；
+/// - 到 EOF 时标记并唤醒等待中的读帧线程。
+fn drain_stderr_with_pts<R: Read>(reader: R, pts: Arc<(Mutex<PtsState>, Condvar)>) -> String {
+    let mut reader = BufReader::new(reader);
+    let mut tail: Vec<u8> = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                append_tail_limited(&mut tail, &line);
+                let text = String::from_utf8_lossy(&line);
+                if let Some((frame_index, pts_time)) = parse_showinfo_pts_line(&text) {
+                    let (lock, cv) = &*pts;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.seen_showinfo = true;
+                    state.max_seen_index = Some(
+                        state
+                            .max_seen_index
+                            .map_or(frame_index, |max| max.max(frame_index)),
+                    );
+                    let stale = state
+                        .consumed_through
+                        .is_some_and(|consumed| frame_index <= consumed);
+                    if !stale {
+                        state.frames.insert(frame_index, pts_time);
                     }
-                    tail.extend_from_slice(incoming);
+                    cv.notify_all();
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    tail
+    let (lock, cv) = &*pts;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    state.eof = true;
+    cv.notify_all();
+    String::from_utf8_lossy(&tail).into_owned()
 }
 
 /// 从纯 `Read` 读取至多 `out.len()` 个 f32 小端样本；复用 `raw_buf` 避免逐块分配。
@@ -1458,9 +1706,291 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         let args = args.join(" ");
-        assert!(args.contains("fps=2,crop=1920:200:10:20,format=rgb24"));
+        assert!(
+            args.contains("fps=2,crop=1920:200:10:20,showinfo,format=rgb24"),
+            "{args}"
+        );
+        assert!(args.contains("-hide_banner"), "{args}");
+        assert!(args.contains("-nostats"), "{args}");
+        assert!(args.contains("-loglevel info"), "{args}");
         assert!(args.contains("-an"));
+        assert!(args.contains("-fps_mode passthrough"), "{args}");
         assert!(args.contains("rawvideo"));
+    }
+
+    #[test]
+    fn parse_showinfo_pts_line_handles_spacing_negative_scientific_and_invalid() {
+        // 常规行
+        let line = "[Parsed_showinfo_2 @ 0x55d] n:  12 pts:  12345 pts_time:1.2345 duration:0.04";
+        let (n, t) = parse_showinfo_pts_line(line).expect("应解析常规 showinfo 行");
+        assert_eq!(n, 12);
+        assert!((t - 1.2345).abs() < 1e-12);
+        assert_eq!(pts_secs_to_ms(t), 1235);
+
+        // n:0 紧凑写法 + pts_time 冒号后空格
+        let (n, t) = parse_showinfo_pts_line(
+            "[Parsed_showinfo_1 @ 0x1] n:0 pts:0 pts_time:  0.5 checksum:0",
+        )
+        .expect("应兼容 n:0 与冒号后空格");
+        assert_eq!(n, 0);
+        assert!((t - 0.5).abs() < 1e-12);
+        assert_eq!(pts_secs_to_ms(t), 500);
+
+        // 负 pts_time：解析保留负值，换算毫秒时 clamp 到 0
+        let (_, t) = parse_showinfo_pts_line(
+            "[Parsed_showinfo_0 @ 0x1] n: 3 pts: -10 pts_time:-0.25 checksum:0",
+        )
+        .expect("应解析负 pts_time");
+        assert!((t + 0.25).abs() < 1e-12);
+        assert_eq!(pts_secs_to_ms(t), 0);
+
+        // 科学计数法
+        let (n, t) = parse_showinfo_pts_line(
+            "[Parsed_showinfo_2 @ 0x1] n: 7 pts: 1234 pts_time:1.25e-1 checksum:0",
+        )
+        .expect("应解析科学计数法");
+        assert_eq!(n, 7);
+        assert!((t - 0.125).abs() < 1e-12);
+
+        // 非法行：N/A、缺 n:、缺 pts_time、非 showinfo 杂行、非有限值
+        for bad in [
+            "[Parsed_showinfo_2 @ 0x1] n: 1 pts: 0 pts_time:N/A checksum:0",
+            "[Parsed_showinfo_2 @ 0x1] pts: 0 pts_time:1.0 checksum:0",
+            "[Parsed_showinfo_2 @ 0x1] n: 1 pts: 0 checksum:0",
+            "some unrelated stderr line n: 1 pts_time:1.0",
+            "[Parsed_showinfo_2 @ 0x1] n: 1 pts: 0 pts_time:inf checksum:0",
+            "[Parsed_showinfo_2 @ 0x1] n: 1 pts: 0 pts_time:NaN checksum:0",
+        ] {
+            assert!(
+                parse_showinfo_pts_line(bad).is_none(),
+                "不应解析非法行：{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_showinfo_rejects_non_source_and_saturates_large_pts() {
+        assert_eq!(
+            parse_showinfo_pts_line("    title           : showinfo demo n:0 pts_time:999.5"),
+            None
+        );
+        assert_eq!(
+            parse_showinfo_pts_line(
+                "[matroska,webm @ 0x55d] showinfo tag n: 0 pts: 0 pts_time: 99.0"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_showinfo_pts_line("[showinfox @ 0x1] n: 0 pts: 0 pts_time:1.0 checksum:0"),
+            None
+        );
+        assert_eq!(
+            parse_showinfo_pts_line("[Parsed_showinfox @ 0x1] n:0 pts_time:999.5"),
+            None
+        );
+        assert_eq!(
+            parse_showinfo_pts_line("[Parsed_showinfo_ @ 0x1] n:0 pts_time:999.5"),
+            None
+        );
+        let (n, t) = parse_showinfo_pts_line("[Parsed_showinfo_2 @ 0x1] n:0 pts_time:0.25")
+            .expect("应解析带数字后缀的 Parsed_showinfo_<n> 来源");
+        assert_eq!(n, 0);
+        assert!((t - 0.25).abs() < 1e-12);
+        let cr_line = "frame=   1 fps=0.0 speed=1.0x\r[Parsed_showinfo_2 @ 0x55d] n:  1 pts: 100 pts_time:0.25 checksum:0";
+        let (n, t) = parse_showinfo_pts_line(cr_line).expect("应解析 \\r 后的 showinfo 行");
+        assert_eq!(n, 1);
+        assert!((t - 0.25).abs() < 1e-12);
+
+        // 已解析成功的值不被后续无效同名 token 覆写。
+        let (n, t) = parse_showinfo_pts_line(
+            "[showinfo @ 0x1] n: 5 pts_time:1.0 n:bad pts_time:N/A checksum:0",
+        )
+        .expect("已解析成功的字段应保留");
+        assert_eq!(n, 5);
+        assert!((t - 1.0).abs() < 1e-12);
+
+        assert_eq!(pts_secs_to_ms(f64::MAX), u64::MAX);
+        assert_eq!(pts_secs_to_ms(1e308), u64::MAX);
+        assert_eq!(pts_secs_to_ms(1e20), u64::MAX);
+        assert_eq!(pts_secs_to_ms(f64::NAN), 0);
+        assert_eq!(pts_secs_to_ms(f64::NEG_INFINITY), 0);
+        assert_eq!(pts_secs_to_ms(f64::INFINITY), 0);
+        assert_eq!(pts_secs_to_ms(-0.25), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frame_reader_uses_showinfo_pts_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("showinfo-e2e");
+        let script = dir.join("fake-showinfo.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat >&2 <<'EOF'\n\
+[Parsed_showinfo_2 @ 0x1] n:   0 pts:  750 pts_time:0.75    checksum:0\n\
+[Parsed_showinfo_2 @ 0x1] n:   1 pts: -200 pts_time:-0.2    checksum:0\n\
+[Parsed_showinfo_2 @ 0x1] n:   2 pts: 1900 pts_time:1.9     checksum:0\n\
+[Parsed_showinfo_2 @ 0x1] n:   3 pts: 1400 pts_time:1.4     checksum:0\n\
+EOF\n\
+head -c 144 /dev/zero\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = FfmpegTools {
+            ffmpeg: script,
+            ffprobe: PathBuf::from("/bin/true"),
+        };
+        let spec = FramePipeSpec {
+            input: PathBuf::from("in.mkv"),
+            fps: 2.0,
+            crop: (0, 0, 3, 4),
+            hwaccel: HwAccel::None,
+        };
+        let mut reader = FrameReader::open(&tools, &spec).unwrap();
+        let mut timestamps = Vec::new();
+        while let Some(frame) = reader.read_frame().unwrap() {
+            timestamps.push(frame.timestamp_ms);
+        }
+        reader.finish().unwrap();
+        assert_eq!(timestamps, vec![750, 750, 1900, 1900]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frame_reader_no_showinfo_long_stream_does_not_block_per_frame() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("no-showinfo-long");
+        let script = dir.join("fake-no-showinfo-long.sh");
+        // 3x4 RGB24 = 36 字节每帧，输出 40 帧且 stderr 保持打开不退出。
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'plain log line\\n' >&2\nhead -c 1440 /dev/zero\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = FfmpegTools {
+            ffmpeg: script,
+            ffprobe: PathBuf::from("/bin/true"),
+        };
+        let spec = FramePipeSpec {
+            input: PathBuf::from("in.mkv"),
+            fps: 2.0,
+            crop: (0, 0, 3, 4),
+            hwaccel: HwAccel::None,
+        };
+        let started = Instant::now();
+        let mut reader = FrameReader::open(&tools, &spec).unwrap();
+        for index in 0..40u64 {
+            let frame = reader.read_frame().unwrap().expect("应读取到第 40 帧之前");
+            assert_eq!(frame.timestamp_ms, index * 500);
+        }
+        let elapsed = started.elapsed();
+        drop(reader);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "无 showinfo 长流不应每帧阻塞 50ms：{elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drain_stderr_drops_showinfo_lines_older_than_consumed_through() {
+        let pts: Arc<(Mutex<PtsState>, Condvar)> =
+            Arc::new((Mutex::new(PtsState::default()), Condvar::new()));
+        {
+            let (lock, _) = &*pts;
+            let mut state = lock.lock().unwrap();
+            for index in 0..=100u64 {
+                state.consumed_through = Some(index);
+            }
+        }
+        let mut input = String::new();
+        for index in 0..=100u64 {
+            input.push_str(&format!(
+                "[Parsed_showinfo_0 @ 0x1] n: {index} pts: {index} pts_time:{} checksum:0\n",
+                index as f64 * 0.1
+            ));
+        }
+        let tail =
+            drain_stderr_with_pts(std::io::Cursor::new(input.into_bytes()), Arc::clone(&pts));
+        assert!(tail.contains("Parsed_showinfo"));
+        let state = pts.0.lock().unwrap();
+        assert!(state.eof);
+        assert!(state.seen_showinfo);
+        assert_eq!(state.max_seen_index, Some(100));
+        assert_eq!(state.consumed_through, Some(100));
+        assert!(
+            state.frames.is_empty(),
+            "早于 consumed_through 的延迟行不得入表：{:?}",
+            state.frames
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frame_reader_without_showinfo_falls_back_to_formula_quickly() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("no-showinfo");
+        let script = dir.join("fake-no-showinfo.sh");
+        // 3x4 RGB24 = 36 字节每帧，输出 3 帧；stderr 不输出任何 showinfo 行。
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'plain stderr noise\\n' >&2\nhead -c 108 /dev/zero\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = FfmpegTools {
+            ffmpeg: script,
+            ffprobe: PathBuf::from("/bin/true"),
+        };
+        let spec = FramePipeSpec {
+            input: PathBuf::from("in.mkv"),
+            fps: 2.0,
+            crop: (0, 0, 3, 4),
+            hwaccel: HwAccel::None,
+        };
+        let started = Instant::now();
+        let mut reader = FrameReader::open(&tools, &spec).unwrap();
+        let f0 = reader.read_frame().unwrap().unwrap();
+        let f1 = reader.read_frame().unwrap().unwrap();
+        let f2 = reader.read_frame().unwrap().unwrap();
+        assert!(reader.read_frame().unwrap().is_none());
+        reader.finish().unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "无 showinfo 时不应长时间等待：{elapsed:?}"
+        );
+        assert_eq!(
+            [f0.timestamp_ms, f1.timestamp_ms, f2.timestamp_ms],
+            [0, 500, 1000]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_and_monotonic_clamp_for_showinfo_pts() {
+        let parsed = [
+            "[Parsed_showinfo_0 @ 0x1] n: 0 pts: 0 pts_time:1.5 checksum:0",
+            "[Parsed_showinfo_0 @ 0x1] n: 1 pts: 0 pts_time:-0.2 checksum:0",
+            "[Parsed_showinfo_0 @ 0x1] n: 2 pts: 0 pts_time:1.0 checksum:0",
+        ]
+        .map(|line| parse_showinfo_pts_line(line).expect("应解析"));
+        assert_eq!(parsed.map(|(n, _)| n), [0, 1, 2]);
+
+        let mut last = 0u64;
+        let mut timestamps = Vec::new();
+        for (_, secs) in parsed {
+            let ts = pts_secs_to_ms(secs).max(last);
+            last = ts;
+            timestamps.push(ts);
+        }
+        assert_eq!(
+            timestamps,
+            vec![1500, 1500, 1500],
+            "应单调非递减且负值 clamp 0"
+        );
     }
 
     #[test]

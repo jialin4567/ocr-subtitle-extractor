@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use ocr_core::dedup::{DedupConfig, DedupStream, FrameVerdict, GrayFrame, KeyframeCollector};
 use ocr_core::ffmpeg::{
@@ -278,6 +279,172 @@ fn frame_pipe_yields_exact_rgb_frames() {
     assert_eq!(reader.hwaccel(), HwAccel::None);
     assert!(reader.read_frame().unwrap().is_some());
     drop(reader);
+}
+
+#[test]
+fn frame_pipe_calibrates_timestamps_from_real_showinfo_pts_on_vfr_video() {
+    let Some(tools) = tools() else {
+        eprintln!("跳过：本机未安装 ffmpeg");
+        return;
+    };
+    let dir = TempDir::new("vfr-pts");
+    let video = dir.join("vfr_concat.mkv");
+
+    // 两段 5fps 素材拼接并在第二段前插入 0.5s 空档（首段止于 0.8s，次段从 1.3s 起），
+    // 形成真实 VFR 时间戳；帧间隔明显不均匀，用于验证抽帧管道按 showinfo 真实 PTS 输出。
+    let mut args = str_args(&[
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=160x120:r=5:d=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=white:s=160x120:r=5:d=1",
+        "-filter_complex",
+        "[0:v]setpts=PTS-STARTPTS[a];[1:v]setpts=PTS-STARTPTS+1.3/TB[b];[a][b]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-fps_mode",
+        "vfr",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-bf",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+    ]);
+    args.push(path_arg(&video));
+    run_ffmpeg_ok(&tools, &args);
+
+    let spec = FramePipeSpec {
+        input: video,
+        fps: 5.0,
+        crop: (0, 0, 160, 120),
+        hwaccel: HwAccel::None,
+    };
+    let started = Instant::now();
+    let mut reader = FrameReader::open(&tools, &spec).expect("打开 VFR 抽帧管道");
+    let mut frames = Vec::new();
+    while let Some(frame) = reader.read_frame().expect("读取 VFR 帧") {
+        assert_eq!(frame.data.len(), spec.frame_bytes());
+        frames.push(frame);
+    }
+    reader.finish().expect("VFR 抽帧管道应正常结束");
+    let elapsed = started.elapsed();
+
+    assert!(!frames.is_empty(), "应读取到 VFR 抽帧结果");
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "抽帧与回收不应死锁或长时间阻塞：{elapsed:?}"
+    );
+    let timestamps: Vec<u64> = frames.iter().map(|f| f.timestamp_ms).collect();
+    assert!(timestamps[0] <= 100, "时间戳起点应接近 0：{timestamps:?}");
+    for pair in timestamps.windows(2) {
+        assert!(
+            pair[1] > pair[0],
+            "5fps 抽帧时间戳应严格递增：{timestamps:?}"
+        );
+    }
+    for (i, frame) in frames.iter().enumerate() {
+        let expected = (i as f64 * 1000.0 / 5.0).round() as u64;
+        assert!(
+            frame.timestamp_ms.abs_diff(expected) <= 25,
+            "第 {i} 帧应贴近真实 PTS（约 {expected}ms），实际 {}ms：{timestamps:?}",
+            frame.timestamp_ms
+        );
+    }
+    // 拼接素材真实末帧位于 3.0s，按 5fps 重采样应覆盖到该区间。
+    let last_ts = *timestamps.last().unwrap();
+    assert!(
+        (2_800..=3_200).contains(&last_ts),
+        "末帧时间戳应与真实末段 PTS 一致：{last_ts}ms（{timestamps:?}）"
+    );
+    assert!(
+        (14..=17).contains(&frames.len()),
+        "帧数应与真实 PTS 覆盖范围一致：{}",
+        frames.len()
+    );
+
+    // 提前 drop 路径同样回收子进程与 stderr 线程，不留下泄漏进程。
+    let mut early = FrameReader::open(&tools, &spec).expect("重开 VFR 抽帧管道");
+    assert!(early.read_frame().expect("读取首帧").is_some());
+    drop(early);
+
+    // 构造真实 showinfo PTS 与 index*1000/fps 回退公式显著偏离的 MKV：
+    // 音频从 0s 起、视频轨 -itsoffset 1.0 从 1.0s 起，ffmpeg 保留相对偏移，
+    // fps=5 的 showinfo 首帧 pts_time≈1.0s，而回退公式首帧为 0ms。
+    let offset_video = dir.join("offset_pts.mkv");
+    let mut offset_args = str_args(&[
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=16000:duration=2",
+        "-itsoffset",
+        "1.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=160x120:r=10:d=1",
+        "-map",
+        "1:v:0",
+        "-map",
+        "0:a:0",
+        "-c:v",
+        "mpeg4",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+    ]);
+    offset_args.push(path_arg(&offset_video));
+    run_ffmpeg_ok(&tools, &offset_args);
+
+    let offset_spec = FramePipeSpec {
+        input: offset_video,
+        fps: 5.0,
+        crop: (0, 0, 160, 120),
+        hwaccel: HwAccel::None,
+    };
+    let offset_frames = collect_frames(&tools, &offset_spec).expect("读取偏移 PTS 抽帧结果");
+    assert!(!offset_frames.is_empty(), "应读取到偏移 PTS 抽帧结果");
+    let offset_timestamps: Vec<u64> = offset_frames.iter().map(|f| f.timestamp_ms).collect();
+    let first_ts = offset_timestamps[0];
+    assert!(
+        (900..=1_100).contains(&first_ts),
+        "真实 showinfo 首帧 PTS 应位于约 1.0s：{offset_timestamps:?}"
+    );
+    assert!(
+        first_ts.abs_diff(offset_spec.timestamp_ms(0)) >= 500,
+        "真实 PTS 必须显著偏离回退公式首帧 0ms：{offset_timestamps:?}"
+    );
+    for pair in offset_timestamps.windows(2) {
+        assert!(
+            pair[1] >= pair[0],
+            "偏移素材抽帧时间戳应单调非递减：{offset_timestamps:?}"
+        );
+    }
+    assert_eq!(
+        offset_frames.len(),
+        5,
+        "偏移素材 1s@5fps 应恰好输出 5 帧：{offset_timestamps:?}"
+    );
+    let expected_timestamps = [1_000u64, 1_200, 1_400, 1_600, 1_800];
+    for (i, (frame, expected)) in offset_frames.iter().zip(expected_timestamps).enumerate() {
+        assert!(
+            frame.timestamp_ms.abs_diff(expected) <= 25,
+            "第 {i} 帧应贴近 showinfo 真实 PTS（约 {expected}ms），实际 {}ms：{offset_timestamps:?}",
+            frame.timestamp_ms
+        );
+    }
 }
 
 #[test]
