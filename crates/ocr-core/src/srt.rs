@@ -145,6 +145,68 @@ pub fn merge_adjacent_pgs(segments: &mut Vec<Segment>) {
     merge_adjacent_inner(segments, PGS_MERGE_GAP_MS, true);
 }
 
+/// 对同一字幕轨道的已合并段落依次执行精细时间轴收口：
+/// 1) 已知视频总时长（video_duration_ms > 0）时：丢弃 start_ms >= video_duration_ms 的片外段，
+///    并将 end_ms 截断到 video_duration_ms（保证 start_ms <= end_ms <= video_duration_ms）。
+/// 2) 过滤非失败占位且持续时长 end_ms - start_ms < min_duration_ms 的瞬时闪现段
+///    （保留 `[OCR_FAILED]` 失败占位以便用户感知接口报错，但仍确保其 start_ms <= end_ms <= video_duration_ms）。
+/// 3) 当 min_gap_ms > 0 时，按 (start_ms, end_ms) 稳定排序后从后往前扫描：
+///    对当前段与已保留的下一段，若 prev.end_ms > next.start_ms.saturating_sub(min_gap_ms)，
+///    将 prev.end_ms 退让至该安全结束上限，同时严防倒挂：不低于 prev.start_ms，
+///    绝不产生 end_ms < start_ms。
+/// 4) 按退让后的最终时长过滤普通短段；被丢弃的当前段不得参与裁剪更前一段，
+///    保留 `[OCR_FAILED]` 占位的最短时长豁免。
+///
+/// 注意：min_gap_ms 退让仅应由调用方按单轨道执行，避免上下双语多轨道互相裁剪。
+pub fn apply_timeline_rules(
+    segments: Vec<Segment>,
+    min_duration_ms: u64,
+    min_gap_ms: u64,
+    video_duration_ms: u64,
+) -> Vec<Segment> {
+    let mut candidates: Vec<Segment> = Vec::with_capacity(segments.len());
+    for mut seg in segments {
+        if seg.start_ms > seg.end_ms {
+            continue;
+        }
+        if video_duration_ms > 0 {
+            if seg.start_ms >= video_duration_ms {
+                continue;
+            }
+            seg.end_ms = seg.end_ms.min(video_duration_ms);
+        }
+        if seg.start_ms > seg.end_ms {
+            continue;
+        }
+        candidates.push(seg);
+    }
+    if min_gap_ms > 0 {
+        candidates.sort_by_key(|seg| (seg.start_ms, seg.end_ms));
+    }
+    let mut kept_rev: Vec<Segment> = Vec::with_capacity(candidates.len());
+    let mut next_start_ms: Option<u64> = None;
+    for mut seg in candidates.into_iter().rev() {
+        if min_gap_ms > 0 {
+            if let Some(next_start) = next_start_ms {
+                let max_end = next_start.saturating_sub(min_gap_ms);
+                if seg.end_ms > max_end {
+                    seg.end_ms = max_end.max(seg.start_ms);
+                }
+            }
+        }
+        if !seg.is_failure()
+            && min_duration_ms > 0
+            && seg.end_ms.saturating_sub(seg.start_ms) < min_duration_ms
+        {
+            continue;
+        }
+        next_start_ms = Some(seg.start_ms);
+        kept_rev.push(seg);
+    }
+    kept_rev.reverse();
+    kept_rev
+}
+
 /// 依据导出模式组装单条字幕正文（双语：中文在上、英文在下；空侧不留空行）。
 fn compose_body(seg: &Segment, mode: ExportMode) -> Option<String> {
     // 任意导出模式下失败占位都保留时间轴与标记。
@@ -889,5 +951,135 @@ mod tests {
             .collect();
         assert_eq!(files.len(), 2, "不应残留临时文件：{files:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn seg(start_ms: u64, end_ms: u64, zh: &str) -> Segment {
+        Segment {
+            start_ms,
+            end_ms,
+            zh: zh.into(),
+            en: String::new(),
+        }
+    }
+
+    #[test]
+    fn timeline_rules_trim_adjacent_same_track_gap() {
+        let out = apply_timeline_rules(vec![seg(1000, 2000, "A"), seg(2000, 3000, "B")], 0, 1, 0);
+        assert_eq!(out, vec![seg(1000, 1999, "A"), seg(2000, 3000, "B")]);
+    }
+
+    #[test]
+    fn timeline_rules_overlap_never_inverts_times() {
+        let out = apply_timeline_rules(vec![seg(1000, 1500, "A"), seg(1000, 2000, "B")], 0, 1, 0);
+        assert_eq!(out, vec![seg(1000, 1000, "A"), seg(1000, 2000, "B")]);
+        assert!(out.iter().all(|s| s.start_ms <= s.end_ms));
+
+        // 输入乱序时先按 (start_ms, end_ms) 稳定排序再执行退让。
+        let out = apply_timeline_rules(vec![seg(2000, 3000, "B"), seg(1000, 2000, "A")], 0, 1, 0);
+        assert_eq!(out, vec![seg(1000, 1999, "A"), seg(2000, 3000, "B")]);
+    }
+
+    #[test]
+    fn timeline_rules_drop_shrunk_segments_below_min_duration() {
+        // A 原本恰好 100ms，退让 1ms 后仅 99ms，应整体丢弃，只保留 B。
+        let out = apply_timeline_rules(vec![seg(1000, 1100, "A"), seg(1100, 1300, "B")], 100, 1, 0);
+        assert_eq!(out, vec![seg(1100, 1300, "B")]);
+    }
+
+    #[test]
+    fn timeline_rules_discarded_next_does_not_trim_previous() {
+        // B 与 C 退让后仅剩 99ms 应被丢弃，A 只能按 C 的起点退让到 1199，不得被 B 裁到 1099。
+        let out = apply_timeline_rules(
+            vec![
+                seg(1200, 1500, "C"),
+                seg(1000, 1230, "A"),
+                seg(1100, 1350, "B"),
+            ],
+            100,
+            1,
+            0,
+        );
+        assert_eq!(out, vec![seg(1000, 1199, "A"), seg(1200, 1500, "C")]);
+    }
+
+    #[test]
+    fn timeline_rules_filter_short_segments_but_keep_failure_marker() {
+        let out = apply_timeline_rules(
+            vec![
+                seg(0, 80, "闪现"),
+                seg(100, 200, "边界"),
+                seg(300, 340, OCR_FAILED_MARKER),
+            ],
+            100,
+            0,
+            0,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].start_ms, out[0].end_ms), (100, 200));
+        assert_eq!(out[1].zh, OCR_FAILED_MARKER);
+        assert_eq!((out[1].start_ms, out[1].end_ms), (300, 340));
+    }
+
+    #[test]
+    fn timeline_rules_clip_to_video_duration_and_guard_overflow() {
+        let out = apply_timeline_rules(
+            vec![
+                seg(100, 200, "保留"),
+                seg(2500, 3000, "截断"),
+                seg(5000, 5500, "片外"),
+            ],
+            0,
+            0,
+            2600,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].start_ms, out[0].end_ms), (100, 200));
+        assert_eq!((out[1].start_ms, out[1].end_ms), (2500, 2600));
+
+        // 片外失败占位同样丢弃；片内失败占位保留并截断到视频总时长。
+        let out = apply_timeline_rules(
+            vec![
+                seg(2600, 2700, OCR_FAILED_MARKER),
+                seg(2500, 2900, OCR_FAILED_MARKER),
+            ],
+            100,
+            0,
+            2600,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].start_ms, out[0].end_ms), (2500, 2600));
+
+        // u64::MAX 饱和运算不溢出。
+        let out = apply_timeline_rules(
+            vec![
+                seg(0, u64::MAX, "极大"),
+                seg(u64::MAX - 5, u64::MAX, "尾段"),
+            ],
+            0,
+            10,
+            0,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].end_ms, u64::MAX - 15);
+        assert!(out.iter().all(|s| s.start_ms <= s.end_ms));
+
+        // 下一段起点为 u64::MAX 时，饱和加法不得漏判间隔不足。
+        let out = apply_timeline_rules(
+            vec![
+                seg(u64::MAX - 10, u64::MAX - 1, "A"),
+                seg(u64::MAX, u64::MAX, "B"),
+            ],
+            0,
+            2,
+            0,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].end_ms, u64::MAX - 2);
+        assert_eq!((out[1].start_ms, out[1].end_ms), (u64::MAX, u64::MAX));
+
+        // min_gap_ms == 0 时完全不退让。
+        let input = vec![seg(1000, 2000, "A"), seg(2000, 3000, "B")];
+        let out = apply_timeline_rules(input.clone(), 0, 0, 0);
+        assert_eq!(out, input);
     }
 }

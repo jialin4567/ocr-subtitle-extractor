@@ -2140,16 +2140,28 @@ async fn run_single(
         ..Default::default()
     });
 
-    // ---- 阶段四：合并 → <300ms 归并 → 位置标签 → SRT 导出 ----
+    // ---- 阶段四：合并 → <300ms 归并 → 时间轴收口 → 位置标签 → SRT 导出 ----
     let started_export = Instant::now();
     let raw_segments = build_segments(&frames, &records, &mut report);
     // 先按导出模式投影/过滤空条目，再做 <300ms 合并，条数按实际导出计算。
     let mut segments = srt::project_for_export(&raw_segments, cfg.export);
-    // PGS 仅合并 <= 50ms 且文本完全相同的相邻帧，保留真实间隔重复台词。
+    // 时间轴收口按单轨道独立执行：多框区各自完成本区收口后再跨区域合并排序，
+    // 避免双语上下行同时出现时被 min_gap_ms 互相裁剪。
+    let video_duration_ms = manifest.video.duration_ms;
     if pgs_mode {
+        // PGS 仅合并 <= 50ms 且文本完全相同的相邻帧，保留真实间隔重复台词。
         srt::merge_adjacent_pgs(&mut segments);
+        // PGS 自带精确轨道时间戳：豁免最短时长过滤与普通 OCR 轨的间隔退让，
+        // 只保留已知片长下的合法性裁断。
+        segments = srt::apply_timeline_rules(segments, 0, 0, video_duration_ms);
     } else {
         srt::merge_adjacent(&mut segments);
+        segments = srt::apply_timeline_rules(
+            segments,
+            cfg.min_duration_ms,
+            cfg.min_gap_ms,
+            video_duration_ms,
+        );
     }
     let merged_count = segments.len();
     // 先按行套壳，再注入 `{\anN}`，保证最终形如 `{\an8}(文本)`。
@@ -4477,6 +4489,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pgs_native_timestamps_are_exported_without_merging_adjacent_boundaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-pgs-adjacent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let task_dir = dir.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        for id in 1..=2u32 {
+            std::fs::write(task_dir.join(format!("frames/{id:06}.jpg")), b"stub").unwrap();
+        }
+        let entries = vec![
+            FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 1050,
+                image: "frames/000001.jpg".into(),
+            },
+            FrameEntry {
+                id: 2,
+                start_ms: 1050,
+                end_ms: 1200,
+                image: "frames/000002.jpg".into(),
+            },
+        ];
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mkv"),
+                width: 100,
+                height: 100,
+                duration_ms: 4000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+            },
+            Roi::new(0.0, 0.0, 1.0, 1.0),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            entries,
+        )
+        .with_pgs_subtitle_index(Some(0));
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 2,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![
+                    SubtitleItem {
+                        id: 1,
+                        zh: "第一句".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 2,
+                        zh: "第二句".into(),
+                        en: String::new(),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(dir.join("out.srt")),
+            api: test_api(),
+            min_duration_ms: 100,
+            min_gap_ms: 1,
+            ..Default::default()
+        };
+        let report = run(&cfg).await.expect("PGS 续跑导出");
+        assert_eq!(report.segments_exported, 2);
+        let text = std::fs::read_to_string(dir.join("out.srt")).unwrap();
+        assert!(
+            text.contains("00:00:01,000 --> 00:00:01,050"),
+            "PGS 首条原生结束时间不得被 min_gap_ms 改写：{text}"
+        );
+        assert!(
+            text.contains("00:00:01,050 --> 00:00:01,200"),
+            "PGS 第二条原生时间轴应保留：{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn pgs_export_merges_50ms_gap_only_and_keeps_1460ms_repeat() {
         let dir = std::env::temp_dir().join(format!(
             "ocr-pipeline-pgs-merge-{}-{}",
@@ -5100,6 +5208,139 @@ mod tests {
             "缺失副框 manifest 时不应按续跑缺文件报错，实际：{msg}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_region_export_applies_per_track_timeline_rules_independently() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-multi-track-timeline-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let primary_frames_dir = dir.join("frames");
+        let secondary_dir = dir.join("secondary");
+        let secondary_frames_dir = secondary_dir.join("frames");
+        std::fs::create_dir_all(&primary_frames_dir).unwrap();
+        std::fs::create_dir_all(&secondary_frames_dir).unwrap();
+
+        let write_frame = |base: &Path, id: u32, start_ms: u64, end_ms: u64| {
+            let rel = PathBuf::from(format!("frames/{id:06}.jpg"));
+            std::fs::write(base.join(&rel), b"stub").unwrap();
+            FrameEntry {
+                id,
+                start_ms,
+                end_ms,
+                image: rel,
+            }
+        };
+        let video_meta = VideoMeta {
+            path: dir.join("dummy.mp4"),
+            width: 320,
+            height: 240,
+            duration_ms: 10_000,
+            fps: 24.0,
+            bit_depth: None,
+            codec: None,
+            pix_fmt: None,
+            subtitle_streams: Vec::new(),
+        };
+        // 主轨同轨道连续字幕 [1000,2000]、[2000,3000]；副轨双语行 [1000,3000] 横跨二者。
+        let primary_store = TaskStore::open(&dir).unwrap();
+        let primary_manifest = Manifest::new(
+            video_meta.clone(),
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            2,
+            vec![
+                write_frame(&dir, 1, 1000, 2000),
+                write_frame(&dir, 2, 2000, 3000),
+            ],
+        )
+        .with_dual_roi(
+            SubtitleAlignment::An2,
+            Some(Roi::new(0.1, 0.05, 0.8, 0.1)),
+            SubtitleAlignment::An8,
+        );
+        primary_store.save_manifest(&primary_manifest).unwrap();
+        primary_store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 2,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![
+                    SubtitleItem {
+                        id: 1,
+                        zh: "上行一".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 2,
+                        zh: "上行二".into(),
+                        en: String::new(),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let secondary_store = TaskStore::open(&secondary_dir).unwrap();
+        let secondary_manifest = Manifest::new(
+            video_meta,
+            Roi::new(0.1, 0.05, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            1,
+            vec![write_frame(&secondary_dir, 1, 1000, 3000)],
+        );
+        secondary_store.save_manifest(&secondary_manifest).unwrap();
+        secondary_store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "下行一".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        let output = dir.join("out.srt");
+        let cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(output.clone()),
+            api: test_api(),
+            ..Default::default()
+        };
+        let report = run(&cfg).await.expect("多框区续跑导出应成功");
+        assert_eq!(report.segments_exported, 3);
+        let srt = std::fs::read_to_string(&output).unwrap();
+        assert!(
+            srt.contains("1\n00:00:01,000 --> 00:00:01,999\n上行一\n\n"),
+            "主轨相邻同轨段应退让 1ms：{srt}"
+        );
+        assert!(
+            srt.contains("2\n00:00:01,000 --> 00:00:03,000\n{\\an8}下行一\n\n"),
+            "副轨双语行不得被主轨相邻段误裁剪：{srt}"
+        );
+        assert!(
+            srt.contains("3\n00:00:02,000 --> 00:00:03,000\n上行二\n\n"),
+            "主轨第二段不得被跨轨重叠裁剪：{srt}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
