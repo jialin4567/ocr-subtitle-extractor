@@ -1,7 +1,28 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ocr_core::config::EndTimeMode;
 use ocr_core::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment};
+
+/// CLI 侧关键帧结束时间判定模式（映射到 `ocr_core::config::EndTimeMode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum EndTimeModeArg {
+    /// 最后一帧的下一采样帧时间戳（末段按视频总时长截断）
+    #[default]
+    NextFrame,
+    /// 最后一帧自身时间戳
+    LastFrame,
+}
+
+impl From<EndTimeModeArg> for EndTimeMode {
+    fn from(value: EndTimeModeArg) -> Self {
+        match value {
+            EndTimeModeArg::NextFrame => EndTimeMode::NextFrame,
+            EndTimeModeArg::LastFrame => EndTimeMode::LastFrame,
+        }
+    }
+}
 
 /// 跨平台长视频硬字幕 OCR 提取工具（阶段 1 CLI 原型）。
 ///
@@ -130,12 +151,35 @@ pub struct RunArgs {
     /// 仅 en 单语模式生效的目标语言（如 韩语/日语/英语）；省略表示仅外文（自动）
     #[arg(long, value_name = "LANG")]
     pub target_language: Option<String>,
-    /// 抽帧率（1~5）
-    #[arg(long, default_value_t = 2.0, value_name = "FPS")]
+    /// 抽帧率（1.0–10.0）
+    #[arg(
+        long,
+        default_value_t = 2.0,
+        value_name = "FPS",
+        allow_negative_numbers = true
+    )]
     pub fps: f32,
     /// 关闭本地小模型前置文字检测去重（默认开启）
     #[arg(long)]
     pub no_text_det_dedup: bool,
+    /// 一级像素差预筛阈值（0 表示关闭一级像素预筛）
+    #[arg(long, default_value_t = 25, value_name = "THRESH")]
+    pub pixel_diff_thresh: u8,
+    /// 最短字幕时长（毫秒；新跑默认 100，续跑未指定时沿用 manifest）
+    #[arg(long, value_name = "MS")]
+    pub min_duration_ms: Option<u64>,
+    /// 关键帧结束时间判定模式
+    #[arg(long, default_value = "next_frame", value_name = "MODE")]
+    pub end_time_mode: EndTimeModeArg,
+    /// 相邻字幕最小间隔（毫秒）
+    #[arg(long, default_value_t = 1, value_name = "MS")]
+    pub min_gap_ms: u64,
+    /// 去重检测框横向拓展系数（仅适用于锚点模式）
+    #[arg(long, value_name = "RATIO", allow_negative_numbers = true)]
+    pub anchor_expand_x: Option<f32>,
+    /// 去重检测框纵向拓展系数（仅适用于锚点模式）
+    #[arg(long, value_name = "RATIO", allow_negative_numbers = true)]
+    pub anchor_expand_y: Option<f32>,
     /// 去重算法
     #[arg(long, default_value = "iou", value_name = "MODE")]
     pub dedup_mode: DedupMode,
@@ -169,6 +213,34 @@ pub struct RunArgs {
     /// 仅校验参数并打印执行计划，不触碰媒体与网络
     #[arg(long)]
     pub dry_run: bool,
+    /// 开启任务前 Silero VAD 人声预筛（默认关闭）
+    #[arg(long)]
+    pub vad: bool,
+    /// VAD 进入语音的概率阈值（[0.05, 1.0]）
+    #[arg(
+        long,
+        default_value_t = 0.50,
+        value_name = "PROB",
+        allow_negative_numbers = true
+    )]
+    pub vad_threshold: f32,
+    /// VAD 迟滞宽度（[0, 1]）
+    #[arg(
+        long,
+        default_value_t = 0.15,
+        value_name = "PROB",
+        allow_negative_numbers = true
+    )]
+    pub vad_hysteresis: f32,
+    /// VAD 最短语音时长（毫秒）
+    #[arg(long, default_value_t = 250, value_name = "MS")]
+    pub vad_min_speech_ms: u64,
+    /// VAD 最短静音时长（毫秒）
+    #[arg(long, default_value_t = 100, value_name = "MS")]
+    pub vad_min_silence_ms: u64,
+    /// VAD 语音段前后扩展留白（毫秒）
+    #[arg(long, default_value_t = 30, value_name = "MS")]
+    pub vad_pad_ms: u64,
     #[command(flatten)]
     pub api: ApiArgs,
 }
@@ -181,6 +253,159 @@ pub struct ProbeArgs {
     /// 以 JSON 输出
     #[arg(long)]
     pub json: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocr_core::vad::VadConfig;
+
+    fn parse_run(extra: &[&str]) -> RunArgs {
+        let mut argv = vec!["ocr", "run"];
+        argv.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(argv).expect("CLI 参数应合法");
+        match cli.command {
+            Command::Run(args) => *args,
+            other => panic!("期望 Run 子命令，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_args_phase3_and_vad_defaults_match_core() {
+        let args = parse_run(&[]);
+        let cfg = ocr_core::config::RunConfig::default();
+        let vad = VadConfig::default();
+
+        assert_eq!(args.fps, cfg.fps);
+        assert_eq!(args.fps, 2.0);
+        assert_eq!(args.pixel_diff_thresh, cfg.pixel_diff_thresh);
+        assert_eq!(args.pixel_diff_thresh, 25);
+        assert_eq!(
+            args.min_duration_ms, None,
+            "缺省时不应固化 CLI 值，续跑需沿用 manifest"
+        );
+        assert_eq!(cfg.min_duration_ms, 100);
+        assert_eq!(EndTimeMode::from(args.end_time_mode), cfg.end_time_mode);
+        assert_eq!(
+            EndTimeMode::from(args.end_time_mode),
+            EndTimeMode::NextFrame
+        );
+        assert_eq!(args.min_gap_ms, cfg.min_gap_ms);
+        assert_eq!(args.min_gap_ms, 1);
+        assert_eq!(args.anchor_expand_x, None);
+        assert_eq!(args.anchor_expand_y, None);
+        assert_eq!(cfg.anchor_expand_x, 0.10_f32);
+        assert_eq!(cfg.anchor_expand_y, 0.0_f32);
+
+        assert!(!args.vad);
+        assert_eq!(args.vad_threshold, vad.threshold);
+        assert_eq!(args.vad_threshold, 0.50_f32);
+        assert_eq!(args.vad_hysteresis, vad.hysteresis);
+        assert_eq!(args.vad_hysteresis, 0.15_f32);
+        assert_eq!(args.vad_min_speech_ms, vad.min_speech_ms);
+        assert_eq!(args.vad_min_speech_ms, 250);
+        assert_eq!(args.vad_min_silence_ms, vad.min_silence_ms);
+        assert_eq!(args.vad_min_silence_ms, 100);
+        assert_eq!(args.vad_pad_ms, vad.pad_ms);
+        assert_eq!(args.vad_pad_ms, 30);
+    }
+
+    #[test]
+    fn run_args_parses_explicit_phase3_and_vad_values() {
+        let args = parse_run(&[
+            "--fps",
+            "10",
+            "--pixel-diff-thresh",
+            "0",
+            "--min-duration-ms",
+            "333",
+            "--end-time-mode",
+            "last_frame",
+            "--min-gap-ms",
+            "42",
+            "--anchor-expand-x",
+            "0.25",
+            "--anchor-expand-y",
+            "0.5",
+            "--vad",
+            "--vad-threshold",
+            "0.70",
+            "--vad-hysteresis",
+            "0.20",
+            "--vad-min-speech-ms",
+            "400",
+            "--vad-min-silence-ms",
+            "150",
+            "--vad-pad-ms",
+            "60",
+        ]);
+
+        assert_eq!(args.fps, 10.0);
+        assert_eq!(args.pixel_diff_thresh, 0);
+        assert_eq!(args.min_duration_ms, Some(333));
+        assert_eq!(
+            EndTimeMode::from(args.end_time_mode),
+            EndTimeMode::LastFrame
+        );
+        assert_eq!(args.min_gap_ms, 42);
+        assert_eq!(args.anchor_expand_x, Some(0.25));
+        assert_eq!(args.anchor_expand_y, Some(0.5));
+        assert!(args.vad);
+        assert_eq!(args.vad_threshold, 0.70);
+        assert_eq!(args.vad_hysteresis, 0.20);
+        assert_eq!(args.vad_min_speech_ms, 400);
+        assert_eq!(args.vad_min_silence_ms, 150);
+        assert_eq!(args.vad_pad_ms, 60);
+    }
+
+    #[test]
+    fn run_args_accepts_next_frame_end_time_mode() {
+        let args = parse_run(&["--end-time-mode", "next_frame"]);
+        assert_eq!(
+            EndTimeMode::from(args.end_time_mode),
+            EndTimeMode::NextFrame
+        );
+    }
+
+    #[test]
+    fn run_args_parses_negative_and_signed_zero_floats() {
+        let args = parse_run(&[
+            "--fps",
+            "-1",
+            "--vad-threshold",
+            "-0.1",
+            "--vad-hysteresis",
+            "-0",
+            "--anchor-expand-x",
+            "-0",
+            "--anchor-expand-y=-0",
+        ]);
+        assert_eq!(args.fps, -1.0);
+        assert_eq!(args.vad_threshold, -0.1);
+        assert_eq!(args.vad_hysteresis, 0.0);
+        assert!(args.vad_hysteresis.is_sign_negative());
+        assert_eq!(args.anchor_expand_x, Some(0.0));
+        assert!(args
+            .anchor_expand_x
+            .is_some_and(|v| v == 0.0 && v.is_sign_negative()));
+        assert_eq!(args.anchor_expand_y, Some(0.0));
+        assert!(args
+            .anchor_expand_y
+            .is_some_and(|v| v == 0.0 && v.is_sign_negative()));
+
+        let args = parse_run(&["--anchor-expand-x", "-1"]);
+        assert_eq!(args.anchor_expand_x, Some(-1.0));
+    }
+
+    #[test]
+    fn run_args_rejects_unknown_end_time_mode() {
+        let err = Cli::try_parse_from(["ocr", "run", "--end-time-mode", "bogus"]).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("bogus") || text.contains("invalid value"),
+            "错误信息应说明非法取值：{text}"
+        );
+    }
 }
 
 #[derive(Debug, Args, Clone)]

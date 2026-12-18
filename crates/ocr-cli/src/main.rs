@@ -6,6 +6,7 @@ use ocr_core::config::{ApiConfig, RunConfig};
 use ocr_core::error::{OcrError, Result};
 use ocr_core::stitch::StitchConfig;
 use ocr_core::store::TaskStore;
+use ocr_core::vad::VadConfig;
 use ocr_core::vlm::{RetryConfig, VlmClient};
 use ocr_core::{ffmpeg, pipeline, prompt, vlm};
 
@@ -80,75 +81,151 @@ fn merge_api(args: &ApiArgs) -> Result<ApiConfig> {
     Ok(api)
 }
 
-fn cmd_run(
+fn build_run_config(
     args: RunArgs,
     ffmpeg_path: Option<std::path::PathBuf>,
     ffprobe_path: Option<std::path::PathBuf>,
-) -> Result<()> {
-    let mut cfg = RunConfig {
-        input: args.input,
-        roi: args.roi,
-        primary_alignment: args.primary_alignment,
-        secondary_roi: args.secondary_roi,
-        secondary_alignment: args.secondary_alignment,
-        primary_wrap: ocr_core::types::SubtitleWrap::new(args.primary_prefix, args.primary_suffix),
-        secondary_wrap: ocr_core::types::SubtitleWrap::new(
-            args.secondary_prefix,
-            args.secondary_suffix,
-        ),
+) -> Result<RunConfig> {
+    let RunArgs {
+        input,
+        roi,
+        primary_alignment,
+        secondary_roi,
+        secondary_alignment,
+        primary_prefix,
+        primary_suffix,
+        secondary_prefix,
+        secondary_suffix,
+        mode,
+        target_language,
+        fps,
+        no_text_det_dedup,
+        pixel_diff_thresh,
+        min_duration_ms,
+        end_time_mode,
+        min_gap_ms,
+        anchor_expand_x,
+        anchor_expand_y,
+        dedup_mode,
+        stitch_width,
+        batch_size,
+        export,
+        encoding,
+        output,
+        resume,
+        task_dir,
+        pgs_track,
+        proxy,
+        dry_run,
+        vad,
+        vad_threshold,
+        vad_hysteresis,
+        vad_min_speech_ms,
+        vad_min_silence_ms,
+        vad_pad_ms,
+        api,
+    } = args;
+    if anchor_expand_x.is_some() || anchor_expand_y.is_some() {
+        return Err(OcrError::Config(
+            "当前未配置锚点，无法使用锚点拓展系数（--anchor-expand-x / --anchor-expand-y）".into(),
+        ));
+    }
+    let defaults = RunConfig::default();
+    Ok(RunConfig {
+        input,
+        roi,
+        primary_alignment,
+        secondary_roi,
+        secondary_alignment,
+        primary_wrap: ocr_core::types::SubtitleWrap::new(primary_prefix, primary_suffix),
+        secondary_wrap: ocr_core::types::SubtitleWrap::new(secondary_prefix, secondary_suffix),
         regions: Vec::new(),
-        mode: args.mode,
-        target_language: args.target_language,
-        fps: args.fps,
-        text_det_dedup: !args.no_text_det_dedup,
-        dedup_mode: args.dedup_mode,
+        mode,
+        target_language,
+        fps,
+        text_det_dedup: !no_text_det_dedup,
+        pixel_diff_thresh,
+        min_duration_ms: min_duration_ms.unwrap_or(defaults.min_duration_ms),
+        end_time_mode: end_time_mode.into(),
+        min_gap_ms,
+        anchor_expand_x: anchor_expand_x.unwrap_or(defaults.anchor_expand_x),
+        anchor_expand_y: anchor_expand_y.unwrap_or(defaults.anchor_expand_y),
+        dedup_mode,
         dedup_iou_threshold: None,
         dedup_mad_threshold: None,
-        stitch_width: args.stitch_width,
-        batch_size: args.batch_size,
-        export: args.export,
-        encoding: args.encoding,
-        output: args.output,
-        resume_dir: args.resume,
-        task_dir: args.task_dir,
-        api: merge_api(&args.api)?,
-        proxy_url: args
-            .proxy
+        stitch_width,
+        batch_size,
+        export,
+        encoding,
+        output,
+        resume_dir: resume,
+        task_dir,
+        api: merge_api(&api)?,
+        proxy_url: proxy
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         ffmpeg_path,
         ffprobe_path,
-        pgs_subtitle_index: args.pgs_track,
-        dry_run: args.dry_run,
-        vad: Default::default(),
-        ..RunConfig::default()
-    };
+        pgs_subtitle_index: pgs_track,
+        dry_run,
+        vad: VadConfig {
+            enabled: vad,
+            threshold: vad_threshold,
+            hysteresis: vad_hysteresis,
+            min_speech_ms: vad_min_speech_ms,
+            min_silence_ms: vad_min_silence_ms,
+            pad_ms: vad_pad_ms,
+        },
+    })
+}
 
-    cfg.validate()?;
+fn apply_resume_manifest(
+    cfg: &mut RunConfig,
+    manifest: &ocr_core::types::Manifest,
+    min_duration_explicit: bool,
+) {
+    cfg.mode = manifest.mode;
+    cfg.target_language = manifest.target_language.clone();
+    cfg.fps = manifest.fps;
+    cfg.dedup_mode = manifest.dedup_mode;
+    cfg.stitch_width = manifest.stitch_width;
+    cfg.batch_size = manifest.batch_size;
+    // 最短字幕时长：CLI 未显式指定时沿用 manifest；旧 manifest 缺字段回退默认值。
+    if !min_duration_explicit {
+        cfg.min_duration_ms = manifest
+            .min_duration_ms
+            .unwrap_or_else(|| RunConfig::default().min_duration_ms);
+    }
+    // 包装：CLI 未显式指定时沿用 manifest 持久化的配置。
+    if cfg.primary_wrap.is_empty() {
+        cfg.primary_wrap = manifest.primary_wrap.clone();
+    }
+    if cfg.secondary_wrap.is_empty() {
+        cfg.secondary_wrap = manifest.secondary_wrap.clone();
+    }
+    // PGS 任务续跑：以 manifest 记录的轨道为准，避免丢失直出模式。
+    cfg.pgs_subtitle_index = manifest.pgs_subtitle_index.or(cfg.pgs_subtitle_index);
+}
+
+fn cmd_run(
+    args: RunArgs,
+    ffmpeg_path: Option<std::path::PathBuf>,
+    ffprobe_path: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let min_duration_explicit = args.min_duration_ms.is_some();
+    let mut cfg = build_run_config(args, ffmpeg_path, ffprobe_path)?;
     // 续跑：执行计划必须展示 manifest.json 中实际生效的参数，而非 CLI 默认值。
     if let Some(dir) = cfg.resume_dir.clone() {
         let store = TaskStore::open(&dir)?;
         if store.has_manifest() {
             let manifest = pipeline::load_and_validate_manifest(&store, &dir)?;
-            cfg.mode = manifest.mode;
-            cfg.target_language = manifest.target_language.clone();
-            cfg.fps = manifest.fps;
-            cfg.dedup_mode = manifest.dedup_mode;
-            cfg.stitch_width = manifest.stitch_width;
-            cfg.batch_size = manifest.batch_size;
-            // 包装：CLI 未显式指定时沿用 manifest 持久化的配置。
-            if cfg.primary_wrap.is_empty() {
-                cfg.primary_wrap = manifest.primary_wrap.clone();
-            }
-            if cfg.secondary_wrap.is_empty() {
-                cfg.secondary_wrap = manifest.secondary_wrap.clone();
-            }
-            // PGS 任务续跑：以 manifest 记录的轨道为准，避免丢失直出模式。
-            cfg.pgs_subtitle_index = manifest.pgs_subtitle_index.or(cfg.pgs_subtitle_index);
+            apply_resume_manifest(&mut cfg, &manifest, min_duration_explicit);
         }
     }
+    // 对最终生效参数（含 manifest 恢复值与显式覆盖值）统一校验。
+    cfg.validate()?;
     println!("执行计划：\n{}", cfg.plan_text());
 
     if cfg.dry_run {
@@ -456,4 +533,340 @@ fn cmd_smoke(args: SmokeArgs) -> Result<()> {
     );
     println!("\n提示    : 本命令只做本地渲染与校验，不发网络请求。");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocr_core::config::EndTimeMode;
+    use ocr_core::vad::VadConfig;
+
+    fn parse_run_args(extra: &[&str]) -> RunArgs {
+        let mut argv = vec!["ocr", "run"];
+        argv.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(argv).expect("CLI 参数应合法");
+        match cli.command {
+            Command::Run(args) => *args,
+            other => panic!("期望 Run 子命令，实际 {other:?}"),
+        }
+    }
+
+    fn build_cfg(extra: &[&str]) -> RunConfig {
+        build_run_config(parse_run_args(extra), None, None).expect("构建 RunConfig 应成功")
+    }
+
+    #[test]
+    fn build_run_config_defaults_match_run_config_default() {
+        let cfg = build_cfg(&[]);
+        let default = RunConfig::default();
+
+        assert_eq!(cfg.fps, default.fps);
+        assert_eq!(cfg.pixel_diff_thresh, default.pixel_diff_thresh);
+        assert_eq!(cfg.min_duration_ms, default.min_duration_ms);
+        assert_eq!(cfg.end_time_mode, default.end_time_mode);
+        assert_eq!(cfg.min_gap_ms, default.min_gap_ms);
+        assert_eq!(cfg.anchor_expand_x, default.anchor_expand_x);
+        assert_eq!(cfg.anchor_expand_y, default.anchor_expand_y);
+        assert_eq!(cfg.vad, default.vad);
+        assert_eq!(cfg.vad, VadConfig::default());
+    }
+
+    #[test]
+    fn build_run_config_passes_through_explicit_phase3_and_vad_values() {
+        let cfg = build_cfg(&[
+            "--fps",
+            "6.5",
+            "--pixel-diff-thresh",
+            "0",
+            "--min-duration-ms",
+            "333",
+            "--end-time-mode",
+            "last_frame",
+            "--min-gap-ms",
+            "42",
+            "--vad",
+            "--vad-threshold",
+            "0.70",
+            "--vad-hysteresis",
+            "0.20",
+            "--vad-min-speech-ms",
+            "400",
+            "--vad-min-silence-ms",
+            "150",
+            "--vad-pad-ms",
+            "60",
+        ]);
+
+        assert_eq!(cfg.fps, 6.5);
+        assert_eq!(cfg.pixel_diff_thresh, 0);
+        assert_eq!(cfg.min_duration_ms, 333);
+        assert_eq!(cfg.end_time_mode, EndTimeMode::LastFrame);
+        assert_eq!(cfg.min_gap_ms, 42);
+        assert_eq!(
+            cfg.vad,
+            VadConfig {
+                enabled: true,
+                threshold: 0.70,
+                hysteresis: 0.20,
+                min_speech_ms: 400,
+                min_silence_ms: 150,
+                pad_ms: 60,
+            }
+        );
+    }
+
+    #[test]
+    fn phase3_dedup_options() {
+        // 普通 ROI 无锚点，显式传入任一锚点拓展系数必须明确报配置错误而非静默接受。
+        for args in [
+            vec![
+                "ocr",
+                "run",
+                "video.mp4",
+                "--roi",
+                "0,0.8,1,0.2",
+                "--anchor-expand-x",
+                "0.25",
+                "--anchor-expand-y",
+                "0.5",
+            ],
+            vec![
+                "ocr",
+                "run",
+                "video.mp4",
+                "--roi",
+                "0,0.8,1,0.2",
+                "--anchor-expand-x",
+                "0.25",
+            ],
+            vec![
+                "ocr",
+                "run",
+                "video.mp4",
+                "--roi",
+                "0,0.8,1,0.2",
+                "--anchor-expand-y",
+                "0.5",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).expect("clap 解析应成功");
+            let Command::Run(run_args) = cli.command else {
+                panic!("期望 Run 子命令");
+            };
+            let err = build_run_config(*run_args, None, None)
+                .expect_err("无锚点路径显式传拓展系数必须报错");
+            let text = err.to_string();
+            assert!(
+                text.contains("锚点") && text.contains("anchor-expand"),
+                "错误应说明缺少锚点与拓展系数：{text}"
+            );
+        }
+
+        // 缺省不传拓展系数时保持 RunConfig 默认值，build_run_config 成功。
+        let default = build_cfg(&[]);
+        assert_eq!(default.anchor_expand_x, 0.10_f32);
+        assert_eq!(default.anchor_expand_y, 0.0_f32);
+    }
+
+    #[test]
+    fn build_run_config_validates_boundary_and_invalid_values() {
+        let dir = std::env::temp_dir();
+        let dir_s = dir.display().to_string();
+
+        // 合法边界：--fps 10、--end-time-mode last_frame。
+        let ok = build_cfg(&[
+            "--resume",
+            &dir_s,
+            "--dry-run",
+            "--fps",
+            "10",
+            "--end-time-mode",
+            "last_frame",
+        ]);
+        assert!(ok.validate().is_ok());
+
+        // 合法 -0：clap 应解析成功，validate 应接受（-0.0 在范围内）。
+        for extra in [vec!["--vad-hysteresis", "-0"], vec!["--vad-hysteresis=-0"]] {
+            let mut argv = vec!["--resume", &dir_s, "--dry-run"];
+            argv.extend_from_slice(&extra);
+            let cfg = build_cfg(&argv);
+            assert!(
+                cfg.vad.hysteresis == 0.0 && cfg.vad.hysteresis.is_sign_negative(),
+                "-0 应解析为负零"
+            );
+            assert!(cfg.validate().is_ok(), "--vad-hysteresis -0 应合法");
+        }
+
+        // --fps 11 / -1 超出 validate 区间，错误必须指向 --fps。
+        for bad_fps in ["11", "-1"] {
+            let fps = build_cfg(&["--resume", &dir_s, "--dry-run", "--fps", bad_fps]);
+            let err = fps.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("--fps"),
+                "fps={bad_fps} 错误应对应 --fps：{err}"
+            );
+        }
+
+        // --vad-threshold -0.1 经 clap 解析成功，由 validate 按 VAD threshold 报错。
+        let vad = build_cfg(&["--resume", &dir_s, "--dry-run", "--vad-threshold", "-0.1"]);
+        let err = vad.validate().unwrap_err().to_string();
+        assert!(err.contains("VAD threshold"), "{err}");
+
+        let vad = build_cfg(&["--resume", &dir_s, "--dry-run", "--vad-threshold", "2.0"]);
+        assert!(vad
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("VAD threshold"));
+
+        // --vad-hysteresis -0.1 由 validate 按 VAD hysteresis 报错。
+        let hysteresis = build_cfg(&["--resume", &dir_s, "--dry-run", "--vad-hysteresis", "-0.1"]);
+        let err = hysteresis.validate().unwrap_err().to_string();
+        assert!(err.contains("VAD hysteresis"), "{err}");
+
+        // 最短字幕时长超出上限。
+        let duration = build_cfg(&[
+            "--resume",
+            &dir_s,
+            "--dry-run",
+            "--min-duration-ms",
+            "99999",
+        ]);
+        assert!(duration
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("最短字幕时长"));
+
+        // --anchor-expand-x -1 / -0 经 clap 解析成功；无锚点路径在 build 阶段明确报缺少锚点。
+        let parsed = parse_run_args(&["--anchor-expand-x", "-1"]);
+        assert_eq!(parsed.anchor_expand_x, Some(-1.0));
+        let err = build_run_config(parsed, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("锚点"), "{err}");
+
+        let parsed = parse_run_args(&["--anchor-expand-x", "-0"]);
+        assert_eq!(parsed.anchor_expand_x, Some(-0.0));
+        assert!(parsed
+            .anchor_expand_x
+            .is_some_and(|v| v == 0.0 && v.is_sign_negative()));
+        assert!(build_run_config(parsed, None, None)
+            .unwrap_err()
+            .to_string()
+            .contains("锚点"));
+
+        // 直接校验 RunConfig 范围：负拓展系数应由 core validate 按锚点拓展系数报错。
+        let mut bad_expand = RunConfig {
+            resume_dir: Some(dir),
+            dry_run: true,
+            anchor_expand_x: -1.0,
+            ..RunConfig::default()
+        };
+        let err = bad_expand.validate().unwrap_err().to_string();
+        assert!(err.contains("锚点拓展系数"), "{err}");
+        bad_expand.anchor_expand_x = -0.0;
+        bad_expand.anchor_expand_y = 0.0;
+        assert!(bad_expand.validate().is_ok(), "-0.0 应在合法范围内");
+    }
+
+    #[tokio::test]
+    async fn resume_preserves_min_duration() {
+        use ocr_core::types::{
+            BatchRecord, DedupMode, FrameEntry, Manifest, OcrMode, Roi, SubtitleItem, VideoMeta,
+        };
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for (legacy, expect_kept) in [(false, true), (true, false)] {
+            let dir = std::env::temp_dir().join(format!(
+                "ocr-cli-resume-min-duration-{}-{unique}-{legacy}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("frames")).unwrap();
+            std::fs::write(dir.join("frames/000001.jpg"), b"fake-jpeg").unwrap();
+
+            let manifest = {
+                let mut manifest = Manifest::new(
+                    VideoMeta {
+                        path: dir.join("dummy.mp4"),
+                        width: 320,
+                        height: 240,
+                        duration_ms: 10_000,
+                        fps: 10.0,
+                        bit_depth: None,
+                        codec: None,
+                        pix_fmt: None,
+                        subtitle_streams: Vec::new(),
+                    },
+                    Roi::new(0.0, 0.8, 1.0, 0.2),
+                    OcrMode::Bilingual,
+                    2.0,
+                    DedupMode::Iou,
+                    512,
+                    8,
+                    vec![FrameEntry {
+                        id: 1,
+                        start_ms: 0,
+                        end_ms: 80,
+                        image: "frames/000001.jpg".into(),
+                    }],
+                );
+                manifest.min_duration_ms = if legacy { None } else { Some(0) };
+                manifest
+            };
+            let store = TaskStore::open(&dir).unwrap();
+            store.save_manifest(&manifest).unwrap();
+            store
+                .append_result(&BatchRecord {
+                    batch_index: 0,
+                    first_id: 1,
+                    last_id: 1,
+                    mode: OcrMode::Bilingual,
+                    attempts: 1,
+                    items: vec![SubtitleItem {
+                        id: 1,
+                        zh: "八十毫秒".into(),
+                        en: String::new(),
+                    }],
+                })
+                .unwrap();
+
+            let out = dir.join("out.srt");
+            let mut cfg = RunConfig {
+                resume_dir: Some(dir.clone()),
+                output: Some(out.clone()),
+                api: ApiConfig {
+                    base_url: "http://127.0.0.1:9/v1".into(),
+                    api_key: "k".into(),
+                    model: "m".into(),
+                    ..Default::default()
+                },
+                ..RunConfig::default()
+            };
+            apply_resume_manifest(&mut cfg, &manifest, false);
+            assert_eq!(cfg.min_duration_ms, if legacy { 100 } else { 0 });
+            cfg.validate().unwrap();
+
+            pipeline::run_with(&cfg, pipeline::PipelineHooks::default())
+                .await
+                .expect("仅导出续跑应成功");
+            let srt = std::fs::read_to_string(&out).unwrap_or_default();
+            if expect_kept {
+                assert!(
+                    srt.contains("八十毫秒"),
+                    "manifest min_duration_ms=0 续跑应保留 80ms 字幕：{srt:?}"
+                );
+            } else {
+                assert!(
+                    !srt.contains("八十毫秒"),
+                    "旧 manifest 缺失 min_duration_ms 应回退 100ms 过滤 80ms 字幕：{srt:?}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

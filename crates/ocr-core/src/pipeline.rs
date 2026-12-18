@@ -438,7 +438,16 @@ impl ExtractEngine {
     where
         F: FnMut(&[u8], u32, u32) -> Result<Vec<TextBox>>,
     {
+        let vad_window = self.current_speech_window(timestamp_ms);
+        if vad_window != self.last_vad_window {
+            self.last_vad_window = vad_window;
+            self.last_checked_gray = None;
+            self.prefilter_skipped_unconfirmed = 0;
+        }
+
         if self.vad_skipped(timestamp_ms) {
+            self.last_checked_gray = None;
+            self.prefilter_skipped_unconfirmed = 0;
             let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
             let closed = self.apply_verdict(verdict, rgb, width, height, None);
             return Ok(FrameOutcome {
@@ -447,10 +456,42 @@ impl ExtractEngine {
                 score: verdict.score,
             });
         }
+
+        if self.det_active
+            && !pixel_diff_triggers_stage2(
+                self.last_checked_gray.as_ref(),
+                &gray,
+                self.params.pixel_diff_thresh,
+            )
+        {
+            if let Some(pending) = &mut self.pending {
+                pending.last_member_ts = timestamp_ms;
+                return Ok(FrameOutcome {
+                    closed: Vec::new(),
+                    verdict: FrameVerdict::Duplicate,
+                    score: 1.0,
+                });
+            }
+            // 无活跃字幕段：未确认有字时避免把每次未命中的检测帧当成永久静态基准，
+            // 有界复检强制阶段二重新观察（已确认字幕段仍走上方快速路径）。
+            if self.prefilter_skipped_unconfirmed < PREFILTER_UNCONFIRMED_RECHECK_FRAMES {
+                self.prefilter_skipped_unconfirmed += 1;
+                let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
+                let closed = self.apply_verdict(verdict, rgb, width, height, None);
+                return Ok(FrameOutcome {
+                    closed,
+                    verdict: verdict.verdict,
+                    score: verdict.score,
+                });
+            }
+        }
+
         let verdict = if self.det_active {
             match detect(rgb, width, height) {
                 Ok(boxes) => {
                     self.det_consecutive_failures = 0;
+                    self.prefilter_skipped_unconfirmed = 0;
+                    self.last_checked_gray = Some(gray.clone());
                     self.stream.push_with_text_boxes(gray, timestamp_ms, &boxes)
                 }
                 Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
@@ -3609,15 +3650,17 @@ mod tests {
         let box_b = TextBox::new(0.2, 0.25, 0.5, 0.5, 0.95);
         let frames: Vec<(u64, Vec<u8>, Vec<TextBox>)> = vec![
             (0, solid_rgb(w, h, 80), vec![box_a]),
+            // 与首帧像素完全相同：在 pixel_diff_thresh=25 下跳过二级检测并延续上一段。
             (500, solid_rgb(w, h, 80), vec![box_a]),
-            (1000, solid_rgb(w, h, 80), Vec::new()),
+            // 画面变化（空帧）：触发检测并收口上一段。
+            (1000, solid_rgb(w, h, 180), Vec::new()),
             // 瞬态闪现：时长 100ms，应被 min_duration_ms=200 过滤。
             (
                 1200,
                 solid_rgb(w, h, 100),
                 vec![TextBox::new(0.2, 0.25, 0.3, 0.5, 0.95)],
             ),
-            (1300, solid_rgb(w, h, 100), Vec::new()),
+            (1300, solid_rgb(w, h, 60), Vec::new()),
             (2000, solid_rgb(w, h, 140), vec![box_b]),
             (2500, solid_rgb(w, h, 140), vec![box_b]),
         ];
@@ -3687,6 +3730,54 @@ mod tests {
     }
 
     #[test]
+    fn phase3_dedup_options() {
+        let (w, h) = (64u32, 16u32);
+        let rgb = solid_rgb(w, h, 80);
+        let box_in_roi = TextBox::new(0.2, 0.25, 0.5, 0.5, 0.95);
+
+        let run = |pixel_diff_thresh: u8| -> (usize, FrameVerdict, FrameVerdict) {
+            let params = ExtractEngineParams {
+                mode: ExtractMode::Free,
+                vad_windows: None,
+                pixel_diff_thresh,
+                min_duration_ms: 0,
+                end_time_mode: EndTimeMode::NextFrame,
+                video_duration_ms: 10_000,
+                tail_ms: 500,
+                text_det_dedup: true,
+            };
+            let mut engine = ExtractEngine::new(params, DedupConfig::default());
+            let mut calls = 0usize;
+            let first = engine
+                .process_frame(0, &rgb, w, h, |_: &[u8], _: u32, _: u32| {
+                    calls += 1;
+                    Ok(vec![box_in_roi])
+                })
+                .expect("首帧");
+            let second = engine
+                .process_frame(100, &rgb, w, h, |_: &[u8], _: u32, _: u32| {
+                    calls += 1;
+                    Ok(vec![box_in_roi])
+                })
+                .expect("相同连续帧");
+            (calls, first.verdict, second.verdict)
+        };
+
+        let (calls, first, second) = run(0);
+        assert_eq!(calls, 2, "pixel_diff_thresh=0 应关闭预筛，每帧进二级检测");
+        assert_eq!(first, FrameVerdict::NewSegment);
+        assert_eq!(second, FrameVerdict::Duplicate);
+
+        let (calls, first, second) = run(25);
+        assert_eq!(
+            calls, 1,
+            "相同连续帧在 pixel_diff_thresh=25 时应跳过第二次检测"
+        );
+        assert_eq!(first, FrameVerdict::NewSegment);
+        assert_eq!(second, FrameVerdict::Duplicate);
+    }
+
+    #[test]
     fn free_rectangle_mode_matches_legacy_single_roi_pipeline() {
         let (w, h) = (24u32, 12u32);
         let box_c = TextBox::new(0.2, 0.25, 0.2, 0.5, 0.95);
@@ -3694,12 +3785,12 @@ mod tests {
         let frames: Vec<(u64, Vec<u8>, Vec<TextBox>)> = vec![
             (0, solid_rgb(w, h, 70), vec![box_c]),
             (500, solid_rgb(w, h, 70), vec![box_c]),
-            (1000, solid_rgb(w, h, 70), Vec::new()),
+            (1000, solid_rgb(w, h, 20), Vec::new()),
             (1500, solid_rgb(w, h, 120), vec![box_c]),
-            (2000, solid_rgb(w, h, 120), Vec::new()),
+            (2000, solid_rgb(w, h, 30), Vec::new()),
             (2500, solid_rgb(w, h, 170), vec![box_c]),
-            (3000, solid_rgb(w, h, 170), vec![box_d]),
-            (3500, solid_rgb(w, h, 170), vec![box_d]),
+            (3000, solid_rgb(w, h, 200), vec![box_d]),
+            (3500, solid_rgb(w, h, 200), vec![box_d]),
         ];
         let video_duration_ms = 10_000u64;
         let tail_ms = 500u64;
