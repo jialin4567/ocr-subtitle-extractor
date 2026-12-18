@@ -1,8 +1,91 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-17（完成 **VLM 拼图防串行错位修复**：强化拼图视觉分隔、默认 `batch_size` 调为 `8`，新增单层有界二分防串行复核；最新全仓测试基线：Rust **356 passed / 0 failed** / 前端 **43 个测试文件 434 passed**）
+> 更新时间：2026-12-18 收工（**字幕引擎 v2 升级 Phase 2 收尾 + Phase 3 全量 + 防线 2/3 全部代码完成**，今日新增 11 个本地提交，累计领先 `origin/main` 15 个提交暂未 push；最新全仓自动化测试基线：Rust **529 passed / 0 failed** / 前端 **45 个测试文件 552 passed**，全仓合计 **1,081 passed / 0 failed**）
 
-## 2026-12-17 VLM 拼图防串行修复
+## 2026-12-18 收工交接（Phase 2 收尾 + Phase 3 全量 + 防线 2/3 完成）
+
+### 一、今日已完成并本地提交（11 commits ahead of `origin/main`，累计领先 15 个提交，暂未 push）
+
+| 阶段 | Commit | 内容 |
+| :--- | :--- | :--- |
+| **Phase 2-C3b-2** | `b1e3059` | `apps/desktop/src/{App.tsx,App.test.tsx}` 完成工字锚点全链路接线与边界防御（收口 H1–H4） |
+| **Phase 3-A1** | `7628f30` | `crates/ocr-core/src/{types.rs,config.rs,dedup.rs}` 新增 `EndTimeMode`、`pixel_diff_thresh=25`、`min_duration_ms=100`、`min_gap_ms=1`、`anchor_expand_x/y`、`fps` 扩展至 `1..=10`、`SubtitleRegionConfig.anchor`、`Manifest` Phase 3 字段、一级像素差分 `frame_local_pixel_diff`、`union_roi`、`f64` 精度子框裁切 |
+| **Phase 3-A2** | `c78536e` | `crates/ocr-core/src/{pipeline.rs,dedup.rs,vad.rs,ffmpeg.rs}` 接入任务前共享 Silero VAD 预筛（500ms 保护、无音轨/报错优雅降级、可取消 `detect_speech_in_video_with_cancel` 与 FFmpeg 进程回收）、锚点两级双轨去重（`dedup_roi` 外扩 + `ocr_roi` 跨帧最大包络、像素↔文本恢复、慢渐入重检与跨 VAD 窗口重置） |
+| **Phase 3-B1a** | `5fe5598` | `crates/ocr-core/src/{srt.rs,pipeline.rs}` 实现单轨道精细时间轴规则 `srt::apply_timeline_rules`（逆序扫描防误裁、保护 `[OCR_FAILED]`、按轨独立执行不互裁、PGS 豁免） |
+| **Phase 3-B1b** | `e10c471` | `crates/ocr-core/src/ffmpeg.rs` + `crates/ocr-core/tests/ffmpeg_media.rs` 实现 `FrameReader` 基于 `showinfo` + `-fps_mode passthrough` 的真实帧 PTS 校准与 `-itsoffset`/VFR 真实 FFmpeg 集成测试 |
+| **Phase 3-B2a** | `4fe8c00` | `apps/desktop/src-tauri/src/{dto.rs,runner.rs,config_store.rs,commands.rs,state.rs}` 打通 Phase 3 参数、`VadConfig` 与 `RegionAnchorLineDto` 透传、校验与重启续跑原子快照 `task_run_settings.json` |
+| **Phase 3-B2b** | `b00c3e4` | `crates/ocr-cli/src/{cli.rs,main.rs}` + `crates/ocr-core/src/pipeline.rs` 对齐 Phase 3 & VAD 全量 CLI 参数、自由框一级像素差分预筛及续跑 `min_duration_ms` 恢复 |
+| **Phase 3-B3a** | `582d93d` | `apps/desktop/src/{ipc/types.ts,store/useSettings.ts,lib/settings.ts}` 对齐前端请求/Store 类型、VAD 深合并与 `Math.fround()` Rust `f32` 精度一致校验 |
+| **Phase 3-B3b** | `11df5a5` | `apps/desktop/src/components/settings/{RunSection.tsx,AdvancedSection.tsx,settings.module.css}` 设置页全量对齐 `1/2/3/5/10 fps` + 小数自定义帧率、草稿态防误存、时间轴规则、外扩比例与 VAD 开关及 5 项参数 |
+| **Phase 3-B3c** | `0375130` | `apps/desktop/src/{App.tsx,App.test.tsx,store/useProject.ts}` 统一按视频独立 `buildEnqueuePlan`、探测去重键与快照校验、VAD 草稿回退、合法微高锚点 `RUST_ROI_MAX_END` 保护 |
+| **防线 2/3** | `6d7a807` | `crates/ocr-core/src/{prompt.rs,lang_classifier.rs,pipeline.rs}` 补齐用户侧自然场景/道具文字拒识强化与绑定语种输出后过滤（三态显式锚点、原始 ASCII BCP-47 校验、Unicode 17.0 完整 `P` 标点表 856 码点 / 199 区间、独立失败占位段与双槽独立过滤、PGS 豁免） |
+
+### 二、最新全仓自动化验收结果（2026-12-18）
+- **Rust 工作区**（`CARGO_TARGET_DIR=/home/wxkk/.cache/ocr-cargo-target`）：
+  - `cargo fmt --all -- --check`：通过；
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通过（0 警告）；
+  - `cargo test --workspace`：**529 passed / 0 failed / 0 ignored**（`ocr-core` 375 lib + 11 `ffmpeg_media` + 5 `pipeline_e2e`；`ocr-cli` 10 lib + 2 `cli_e2e`；`ocr-desktop` 126 lib）。
+- **前端桌面端（`apps/desktop`）**：
+  - `npx tsc --noEmit`：通过；
+  - `npx vitest run`：**45 test files / 552 passed, 0 failed**；
+  - `npm run build`：通过（`vite build` 正常产出）。
+- **全仓自动化测试合计**：**1,081 passed / 0 failed**。
+
+### 三、下一步待办
+1. **真机实片端到端验收**：中韩双语、纯中文、PGS 蓝光、VFR、无音轨、自然场景文字（如衣服印花/招牌干扰）实测。
+2. **确认后统一 `git push`**：当前本地领先 `origin/main` 15 个代码提交（+ 待提交的进度/日志文档）。
+- **工作日志**：详见 `docs/worklog/2026-12-18.md`。
+
+---
+
+## 2026-12-17 17:02 收工交接（字幕引擎 v2 升级 Phase 1 + Phase 2）
+
+### 一、今日已推送至 `origin/main`（上午基线）
+- `7ce7a11`：`fix(ocr): 强化 VLM 拼图视觉分隔、默认批大小调为 8 并新增单层防串行复核`
+- `8a5c495`：`docs: 更新 2026-12-17 工作日志与 VLM 防串行修复进度`（已推送至 `origin/main`）
+
+### 二、今日已完成并本地提交（6 commits ahead of `origin/main`，均已通过交叉审查，暂未 push）
+1. **Phase 1（`a965b01`）**：`feat(vad): 集成 Silero VAD v6.3 ONNX 引擎与音视频对齐流式音频管道`
+   - 内嵌官方 MIT `silero_vad_16k_op15.onnx`（v6.3，1,250,932 B，SHA256 已登记 `SHA256SUMS` 与 `README.md`）。
+   - 新增 `crates/ocr-core/src/vad.rs`（`SileroVadModel::global()`、`VadConfig`、`SpeechSegment`、流式推理与后处理、语音段采样 `sample_timestamps_in_speech`、`detect_speech_in_video`）。
+   - 更新 `ffmpeg.rs`（两级 `aresample` 音视频首帧 PTS 精确对齐，48kHz 与非零起点实测 0.000s 误差）与 `config.rs`（`RunConfig.vad`）；`tests/ffmpeg_media.rs` 10/10 全绿。
+2. **Phase 2-A + 2-B（`c311748`）**：`feat(ocr): 修复 DBNet 有效区映射、新增工字锚点探测与 VAD 引导字幕行分析`
+   - `text_detector.rs`：修复 letterbox 有效区整数边界 `V` 与浮点归一化分母 `L` 混淆。
+   - `prompt.rs`：新增第 5 条拒识衣服印花/标牌/书页等自然场景文字规则，保留真实特效字幕。
+   - `types.rs` / `auto_roi.rs`：新增工字锚点模型 `SubtitleAnchorLine`、左右连通域探测与**双轨防截断**（去重用紧凑 `dedup_roi`、喂给 VLM 用防截断安全宽带 `ocr_roi`）、VAD 引导独立字幕行分析与双语分行。
+   - 全仓 Rust 验证通过：`cargo fmt` / `clippy -D warnings` 0 警告 / `cargo test --workspace` **438 passed / 0 failed**。
+3. **Phase 2-C1（`b616790`）**：`feat(desktop): 新增 Tauri 工字锚点分析与单帧实时探测命令`（`analyze_subtitle_anchors`、`probe_frame_anchors`，`ocr-desktop` 117/117 通过）。
+4. **Phase 2-C2（`b9c6478`）**：`feat(desktop): 对接前端工字锚点 IPC 与按视频隔离的锚点状态管理`（`anchorLinesByVideo`、代次保护 `expectedGeneration`，前端 450/450 通过）。
+5. **Phase 2-C3a（`02a8262`）**：`feat(desktop): 新增可拖拽彩色工字锚点画布层 AnchorLayer 与实时探测框预览`（彩色工字手柄 + 实线 `dedup_roi` + 虚线 `ocr_roi`，经 `code-test` 加固与终审放行，前端 476/476 通过）。
+6. **Phase 2-C3b-1（`e52970b`）**：`feat(desktop): 新增字幕行控制栏 AnchorControlsBar 与框选模式切换`（`X/Y/高度` 像素微调、语种选择、模式切换，前端 489/489 通过）。
+
+### 三、当前断点（Phase 2 最后一步 `Phase 2-C3b-2`，工作区未提交）
+- **改动文件**：`apps/desktop/src/App.tsx`、`apps/desktop/src/App.test.tsx`（全链路接线 + 一审 H1–H4 修复完成，当前前端 `tsc` 0 错误、`vitest` **45 文件 504/504 通过**、`npm run build` 通过）。
+- **二审结论（`opencode/acp/gpt-6.2-sol`，`mcp:542e9dab-dcaf-464f-9409-7be836868c28`）**：不通过，路由建议「**可继续细化指导由 `code-exec` 二次收敛**」，剩余 4 项更深层边界收敛点（L1/L2 已核销）：
+  1. **High · H1**：同一次 React 批量更新内同步 `A→B→A` 时 `[video?.path]` effect 不会触发，需在 store `selectVideo` 变更时同步失效请求序号；且成功/空结果 Toast 需按规范化后的 `sanitized.length` 判断。
+  2. **Medium · H2**：`handleProbeFrameAnchors` 的 `catch` 分支需补充校验 `anchorProbeGeneration`（切帧/改锚点推进代次后，旧手动探测在新防抖发出前失败不得弹错 Toast），并补齐松手同态去重 + 手动强制重测用例。
+  3. **Medium · H3**：`handleAnalyzeAnchors` 异步返回时需读取最新 `selectionMode`，若用户已切回自由框并修改自定义 ROI，仅更新锚点数据不得覆盖自由框；空锚点时 `startHint` 改为引导分析或添加字幕行。
+  4. **High · H4**：`anchorLinesToRegions` 补高分支禁止用 `y1 - y0` 浮点减法回算高度（`cy=0.2, height=0.01` 时 `0.21 - 0.19 = 0.01999999999999999 < MIN_ROI` 会被 `hasRoi` 过滤），需直接确定最终 `h >= MIN_ROI` 再按高度约束起点 `y`。
+
+### 四、明日优先待办清单（按顺序执行）
+1. **收口 Phase 2-C3b-2**：将上述二审 4 项边界收敛点派发 `code-exec` 二次收敛（带齐反例单测，全量 `vitest` + `tsc` + `build`）→ 终审核销 → 本地 commit `Phase 2-C3b-2`（至此 Phase 2 彻底结项）。
+2. **确认是否推送**：征得用户同意后将 Phase 1 + Phase 2 本地提交统一 `git push`。
+3. **启动 Phase 3-A（后端高 FPS 两级去重 + 任务前 VAD 预筛）**：
+   - 轻量像素/梯度差预筛（`pixel_diff_thresh` 默认 25）跳过 90%+ 静态帧，变化帧再跑 DBNet + `probe_anchor_line_box`，支撑 5–10fps 高帧率；
+   - 去重用紧凑 `dedup_roi`，喂给 VLM 识别用安全宽带 `ocr_roi`（含跨帧时序并集）；
+   - `pipeline.rs` 接入可选任务前 Silero VAD 语音段预筛，过滤静音画面道具杂字并提速。
+4. **启动 Phase 3-B（时间轴精度规则 + 桌面端设置页对齐）**：
+   - `dedup.rs` / `srt.rs` / `ffmpeg.rs` 落地 `min_duration_ms = 100`、`end_time_mode = next_frame`（含 EOF 截断与 VFR PTS 校准）、`min_gap_ms = 1`；
+   - 设置页补齐并与后端贯通：检测 FPS、最短时间、结束时间判定、1ms 间隔、VAD 开关与 5 项参数（阈值/迟滞/最短语音/最短静音/段前后留白）、检测框横向/纵向拓展系数、检测像素阈值。
+- **工作日志**：详见 `docs/worklog/2026-12-17.md`。
+
+### 最新全仓测试基线（2026-12-17 收工）
+- **Rust（`e52970b` 基线）**：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` **0 警告**；`cargo test --workspace` **438 passed / 0 failed**（含 `ocr-desktop` 117 passed、`ffmpeg_media` 10 passed）。
+- **前端（含当前工作区）**：`npx tsc --noEmit` **0 错误**；`npx vitest run` **45 文件 504 passed / 0 failed**；`npm run build` 通过。
+
+---
+
+## 2026-12-17 VLM 拼图防串行修复（上午已完成并推送 `8a5c495`）
 
 ### 已完成项
 1. **拼图视觉分隔强化**：`stitch.rs` 左右双侧对称 `[NN]` 编号栏 + 6px 黑-黄-黑三层分隔带 + 极窄/零 `label_width` 裁剪防护；默认 `batch_size` 由 `12` 统一调优为 `8`（`config.rs`、`cli.rs`、`dto.rs`、`useSettings.ts` 及对应单测/断言）。
