@@ -7,6 +7,7 @@ vi.mock("../ipc/commands", () => ({
 
 import * as ipc from "../ipc/commands";
 import type { Settings } from "../ipc/types";
+import { validateRun } from "../lib/settings";
 import { DEFAULT_SETTINGS, useSettings } from "./useSettings";
 
 function deferred<T>() {
@@ -193,9 +194,221 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     expect(DEFAULT_SETTINGS.run.stitch_width).toBe(1024);
     expect(DEFAULT_SETTINGS.run.mode).toBe("auto");
     expect(DEFAULT_SETTINGS.run.target_language).toBeUndefined();
+    expect(DEFAULT_SETTINGS.run.pixel_diff_thresh).toBe(25);
+    expect(DEFAULT_SETTINGS.run.min_duration_ms).toBe(100);
+    expect(DEFAULT_SETTINGS.run.end_time_mode).toBe("next_frame");
+    expect(DEFAULT_SETTINGS.run.min_gap_ms).toBe(1);
+    expect(DEFAULT_SETTINGS.run.anchor_expand_x).toBe(0.1);
+    expect(DEFAULT_SETTINGS.run.anchor_expand_y).toBe(0);
+    expect(DEFAULT_SETTINGS.run.vad).toEqual({
+      enabled: false,
+      threshold: 0.5,
+      hysteresis: 0.15,
+      min_speech_ms: 250,
+      min_silence_ms: 100,
+      pad_ms: 30,
+    });
     expect(DEFAULT_SETTINGS.review_concurrency).toBe(6);
     expect(DEFAULT_SETTINGS.review_batch_size).toBe(20);
     expect(DEFAULT_SETTINGS.preview_comparison_font_size).toBe(20);
+  });
+
+  it("旧 settings.json 缺少全部 Phase 3 字段时补齐默认值", async () => {
+    const legacyRun = {
+      fps: 2,
+      dedup_mode: "iou",
+      iou_threshold: 0.8,
+      mad_threshold: 0.02,
+      stitch_width: 1024,
+      batch_size: 8,
+      mode: "auto",
+    };
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      run: legacyRun,
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    const loaded = useSettings.getState().settings;
+    expect(loaded.run).toEqual({
+      ...DEFAULT_SETTINGS.run,
+      ...legacyRun,
+      target_language: undefined,
+      vad: { ...DEFAULT_SETTINGS.run.vad },
+    });
+  });
+
+  it("旧 settings.json 仅含局部 vad 字段时深度合并剩余默认值", async () => {
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      run: {
+        ...DEFAULT_SETTINGS.run,
+        vad: { enabled: true, threshold: 0.7 },
+      },
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    expect(useSettings.getState().settings.run.vad).toEqual({
+      ...DEFAULT_SETTINGS.run.vad,
+      enabled: true,
+      threshold: 0.7,
+    });
+  });
+
+  it("旧快照 vad 成员 undefined 回退默认值，显式 false/0 保留", async () => {
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      run: {
+        ...DEFAULT_SETTINGS.run,
+        vad: { enabled: true, threshold: undefined, pad_ms: 0 },
+      },
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    expect(useSettings.getState().settings.run.vad).toEqual({
+      ...DEFAULT_SETTINGS.run.vad,
+      enabled: true,
+      pad_ms: 0,
+    });
+  });
+
+  it("setRun / setVad 更新局部 vad 时不丢失其他字段", async () => {
+    vi.mocked(ipc.loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    await useSettings.getState().load();
+    useSettings.getState().setRun({ vad: { enabled: true } });
+    expect(useSettings.getState().settings.run.vad).toEqual({
+      ...DEFAULT_SETTINGS.run.vad,
+      enabled: true,
+    });
+
+    useSettings.getState().setVad({ threshold: 0.8, pad_ms: 50 });
+    expect(useSettings.getState().settings.run.vad).toEqual({
+      ...DEFAULT_SETTINGS.run.vad,
+      enabled: true,
+      threshold: 0.8,
+      pad_ms: 50,
+    });
+  });
+
+  it("setRun 忽略顶层 undefined 字段，不覆盖 fps 且正常落盘 VAD 变更", async () => {
+    vi.mocked(ipc.loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    vi.mocked(ipc.saveSettings).mockImplementation(async (s) => s);
+    await useSettings.getState().load();
+
+    useSettings.getState().setRun({ fps: undefined, vad: { pad_ms: 0 } });
+    expect(useSettings.getState().settings.run.fps).toBe(DEFAULT_SETTINGS.run.fps);
+    expect(useSettings.getState().settings.run.vad.pad_ms).toBe(0);
+
+    await useSettings.getState().flushSave();
+    expect(ipc.saveSettings).toHaveBeenCalledTimes(1);
+    const saved = vi.mocked(ipc.saveSettings).mock.calls[0][0];
+    expect(saved.run.fps).toBe(DEFAULT_SETTINGS.run.fps);
+    expect(saved.run.vad.pad_ms).toBe(0);
+  });
+
+  it("setRun 保留显式 target_language: undefined 的清空语义并在落盘快照中省略字段", async () => {
+    const loaded: Settings = {
+      ...DEFAULT_SETTINGS,
+      run: { ...DEFAULT_SETTINGS.run, mode: "en", target_language: "韩语" },
+    };
+    vi.mocked(ipc.loadSettings).mockResolvedValue(loaded);
+    vi.mocked(ipc.saveSettings).mockImplementation(async (s) => s);
+    await useSettings.getState().load();
+
+    useSettings.getState().setRun({ target_language: undefined });
+    expect(useSettings.getState().settings.run.target_language).toBeUndefined();
+
+    await useSettings.getState().flushSave();
+    expect(ipc.saveSettings).toHaveBeenCalledTimes(1);
+    const saved = vi.mocked(ipc.saveSettings).mock.calls[0][0];
+    expect(saved.run.target_language).toBeUndefined();
+    expect(JSON.stringify(saved)).not.toContain('"target_language"');
+  });
+
+  it("setVad 对空对象与 undefined 成员安全，显式成员 null 仍被校验拦截", async () => {
+    vi.useFakeTimers();
+    const loaded: Settings = {
+      ...DEFAULT_SETTINGS,
+      run: {
+        ...DEFAULT_SETTINGS.run,
+        vad: { ...DEFAULT_SETTINGS.run.vad, threshold: 0.8 },
+      },
+    };
+    vi.mocked(ipc.loadSettings).mockResolvedValue(loaded);
+    vi.mocked(ipc.saveSettings).mockImplementation(async (s) => s);
+    await useSettings.getState().load();
+    const before = useSettings.getState().settings;
+
+    useSettings.getState().setVad(null as unknown as Partial<typeof DEFAULT_SETTINGS.run.vad>);
+    expect(useSettings.getState().settings).toEqual(before);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+
+    useSettings.getState().setVad(
+      undefined as unknown as Partial<typeof DEFAULT_SETTINGS.run.vad>,
+    );
+    useSettings.getState().setRun({
+      vad: null as unknown as Partial<typeof DEFAULT_SETTINGS.run.vad>,
+    });
+    useSettings.getState().setVad({ threshold: undefined });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+    expect(useSettings.getState().settings.run.vad.threshold).toBe(0.8);
+
+    useSettings.getState().setVad({ threshold: null as unknown as number });
+    expect(validateRun(useSettings.getState().settings.run).vad).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("resetRun 恢复默认 VAD 且创建独立对象", async () => {
+    const loaded: Settings = {
+      ...DEFAULT_SETTINGS,
+      run: {
+        ...DEFAULT_SETTINGS.run,
+        vad: { ...DEFAULT_SETTINGS.run.vad, threshold: 0.8 },
+      },
+    };
+    vi.mocked(ipc.loadSettings).mockResolvedValue(loaded);
+    await useSettings.getState().load();
+
+    useSettings.getState().resetRun();
+    expect(useSettings.getState().settings.run.vad).toEqual(DEFAULT_SETTINGS.run.vad);
+    expect(useSettings.getState().settings.run.vad).not.toBe(DEFAULT_SETTINGS.run.vad);
+  });
+
+  it("防抖、flushSave 与 save 对非法 run 拒绝落盘，修正后恢复保存", async () => {
+    vi.useFakeTimers();
+    vi.mocked(ipc.loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    vi.mocked(ipc.saveSettings).mockImplementation(async (s) => s);
+    await useSettings.getState().load();
+
+    useSettings.getState().setRun({ fps: 3 });
+    useSettings.getState().setVad({ threshold: 0.04 });
+    await vi.advanceTimersByTimeAsync(300);
+    await useSettings.getState().flushSave();
+    await useSettings.getState().save();
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+
+    useSettings.getState().setVad({ threshold: 0.05 });
+    await useSettings.getState().flushSave();
+    expect(ipc.saveSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("save(next) 对显式非法快照拒绝调用 IPC", async () => {
+    vi.mocked(ipc.loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    vi.mocked(ipc.saveSettings).mockImplementation(async (s) => s);
+    await useSettings.getState().load();
+    const current = useSettings.getState().settings;
+
+    await useSettings.getState().save({
+      ...current,
+      run: { ...current.run, anchor_expand_y: Infinity },
+    });
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
   });
 
   it("旧 settings.json 缺少 AI 审阅并发/每批条数时回退 6 / 20", async () => {

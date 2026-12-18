@@ -94,23 +94,82 @@ export function targetLanguageLabel(value?: string): string {
 
 export type FieldErrors = Partial<Record<keyof RunSettings | keyof ApiSettings, string>>;
 
+/** 按 Rust `f32` 舍入精度校验有限数值是否落在闭区间 `[min, max]` 内。 */
+function finiteF32InRange(value: unknown, min: number, max: number): boolean {
+  if (typeof value !== "number" || !Number.isFinite(value)) return false;
+  const rounded = Math.fround(value);
+  return rounded >= Math.fround(min) && rounded <= Math.fround(max);
+}
+
 /** 与后端 RunSettings::validate 对齐的前端即时校验。 */
 export function validateRun(run: RunSettings): FieldErrors {
   const errors: FieldErrors = {};
-  if (!Number.isFinite(run.fps) || run.fps < 1 || run.fps > 5) {
-    errors.fps = "fps 应在 1~5";
+  if (!finiteF32InRange(run.fps, 1, 10)) {
+    errors.fps = "fps 应在 1~10";
   }
   if (!Number.isInteger(run.batch_size) || run.batch_size < 4 || run.batch_size > 30) {
     errors.batch_size = "每批行数应在 4~30";
   }
-  if (!Number.isFinite(run.iou_threshold) || run.iou_threshold < 0.5 || run.iou_threshold > 0.99) {
+  if (!finiteF32InRange(run.iou_threshold, 0.5, 0.99)) {
     errors.iou_threshold = "IoU 阈值应在 0.50~0.99";
   }
-  if (!Number.isFinite(run.mad_threshold) || run.mad_threshold < 0 || run.mad_threshold > 0.1) {
+  if (!finiteF32InRange(run.mad_threshold, 0, 0.1)) {
     errors.mad_threshold = "MAD 阈值应在 0.000~0.100";
   }
   if (!Number.isInteger(run.stitch_width) || run.stitch_width < 512 || run.stitch_width > 4096) {
     errors.stitch_width = "拼图宽度应在 512~4096";
+  }
+  if (
+    !Number.isInteger(run.pixel_diff_thresh) ||
+    run.pixel_diff_thresh < 0 ||
+    run.pixel_diff_thresh > 255
+  ) {
+    errors.pixel_diff_thresh = "像素差阈值应在 0~255";
+  }
+  if (
+    !Number.isInteger(run.min_duration_ms) ||
+    run.min_duration_ms < 0 ||
+    run.min_duration_ms > 10000
+  ) {
+    errors.min_duration_ms = "最短字幕时长应在 0~10000 ms";
+  }
+  if (run.end_time_mode !== "next_frame" && run.end_time_mode !== "last_frame") {
+    errors.end_time_mode = "结束时间模式必须为 next_frame 或 last_frame";
+  }
+  if (!Number.isInteger(run.min_gap_ms) || run.min_gap_ms < 0 || run.min_gap_ms > 5000) {
+    errors.min_gap_ms = "相邻字幕最小间隔应在 0~5000 ms";
+  }
+  if (!finiteF32InRange(run.anchor_expand_x, 0, 5)) {
+    errors.anchor_expand_x = "锚点横向拓展系数应在 0~5";
+  }
+  if (!finiteF32InRange(run.anchor_expand_y, 0, 5)) {
+    errors.anchor_expand_y = "锚点纵向拓展系数应在 0~5";
+  }
+  const vad = run.vad;
+  if (!vad || typeof vad !== "object") {
+    errors.vad = "缺少 VAD 配置";
+  } else {
+    if (typeof vad.enabled !== "boolean") {
+      errors.vad = "VAD enabled 应为布尔值";
+    } else if (!finiteF32InRange(vad.threshold, 0.05, 1)) {
+      errors.vad = `VAD threshold 必须在 [0.05, 1.0] 范围内，当前为 ${vad.threshold}`;
+    } else if (!finiteF32InRange(vad.hysteresis, 0, 1)) {
+      errors.vad = `VAD hysteresis 必须在 [0, 1] 范围内，当前为 ${vad.hysteresis}`;
+    } else if (
+      !Number.isInteger(vad.min_speech_ms) ||
+      vad.min_speech_ms < 0 ||
+      vad.min_speech_ms > 60000
+    ) {
+      errors.vad = "VAD min_speech_ms 应在 0~60000";
+    } else if (
+      !Number.isInteger(vad.min_silence_ms) ||
+      vad.min_silence_ms < 0 ||
+      vad.min_silence_ms > 60000
+    ) {
+      errors.vad = "VAD min_silence_ms 应在 0~60000";
+    } else if (!Number.isInteger(vad.pad_ms) || vad.pad_ms < 0 || vad.pad_ms > 10000) {
+      errors.vad = "VAD pad_ms 应在 0~10000";
+    }
   }
   return errors;
 }

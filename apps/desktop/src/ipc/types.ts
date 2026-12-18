@@ -3,6 +3,8 @@
 import type { SubtitleRegion } from "../lib/regions";
 
 export type DedupMode = "iou" | "mad";
+/** 关键帧结束时间判定模式；与 Rust `EndTimeMode` 的 snake_case 序列化一致。 */
+export type EndTimeMode = "next_frame" | "last_frame";
 export type OcrMode = "auto" | "bilingual" | "zh" | "en";
 export type ExportMode = "bilingual" | "zh" | "en";
 export type Encoding = "utf8" | "utf8bom";
@@ -70,6 +72,64 @@ export interface RoiDto {
   h: number;
 }
 
+/** 区域锚点行 DTO（`RegionAnchorLineDto`）；缺省拓展系数回退全局设置。 */
+export interface RegionAnchorLineDto {
+  /** 1-based 锚点序号。 */
+  id: number;
+  /** 归一化水平中心点 `[0.0, 1.0]`。 */
+  cx: number;
+  /** 归一化行中心纵坐标 `[0.0, 1.0]`。 */
+  cy: number;
+  /** 归一化字幕行高 `(0.0, 1.0]`。 */
+  height: number;
+  /** 可选语种标签（如 `"zh"` / `"en"` / `"ja"` / `"ko"`）。 */
+  language?: string | null;
+  /** 去重紧贴横向拓展系数（相对行高）；缺省回退 `RunSettings.anchor_expand_x`。 */
+  dedup_expand_x?: number;
+  /** 去重纵向拓展系数（相对行高）；缺省回退 `RunSettings.anchor_expand_y`。 */
+  dedup_expand_y?: number;
+  /** 可选整行安全宽带（全片多帧并集产出）。 */
+  vlm_safe_roi?: RoiDto | null;
+}
+
+/**
+ * 区域锚点行请求入参（`RegionAnchorLineDto` 反序列化契约）。
+ * 字段均可缺省：缺省时由 Rust `#[serde(default)]` 补齐；`dedup_expand_x/y`
+ * 缺省回退全局系数、显式数值（含 `0`）保持，且禁止显式 `null`。
+ */
+export interface RegionAnchorLineInput {
+  id?: number;
+  cx?: number;
+  cy?: number;
+  height?: number;
+  language?: string | null;
+  dedup_expand_x?: number;
+  dedup_expand_y?: number;
+  vlm_safe_roi?: RoiDto | null;
+}
+
+/** 多字幕框配置 DTO（与 Rust `SubtitleRegionDto` 对齐，含可选锚点行）。 */
+export interface SubtitleRegionDto extends SubtitleRegion {
+  /** 可选工字字幕锚点行；旧请求缺省为空。 */
+  anchor?: RegionAnchorLineDto;
+}
+
+/**
+ * 多字幕框请求入参：外层保持 camelCase，缺省字段由 Rust 默认值补齐；
+ * `anchor` 允许缺省或显式 `null`（反序列化为 `None`）。
+ */
+export interface SubtitleRegionInput {
+  id?: string;
+  slot?: number;
+  roi: RoiDto;
+  language?: string;
+  detectedLanguage?: string | null;
+  alignment?: SubtitleAlignment;
+  wrap?: SubtitleWrap;
+  origin?: string | null;
+  anchor?: RegionAnchorLineInput | null;
+}
+
 export interface PreviewFrameDto {
   jpeg_base64: string;
   width: number;
@@ -121,6 +181,22 @@ export interface ProviderProfileDto {
   currency: Currency;
 }
 
+/** VAD 配置（与 Rust `VadConfig` / `RunSettings.vad` 对齐）。 */
+export interface VadSettings {
+  /** 是否启用 VAD（旧配置缺省为 false）。 */
+  enabled: boolean;
+  /** 进入语音的概率阈值，范围 `0.05..=1.0`。 */
+  threshold: number;
+  /** 迟滞宽度，范围 `0..=1.0`。 */
+  hysteresis: number;
+  /** 最短语音时长（ms），范围 `0..=60000`。 */
+  min_speech_ms: number;
+  /** 最短静音时长（ms），范围 `0..=60000`。 */
+  min_silence_ms: number;
+  /** 语音段前后扩展留白（ms），范围 `0..=10000`。 */
+  pad_ms: number;
+}
+
 export interface RunSettings {
   fps: number;
   dedup_mode: DedupMode;
@@ -133,6 +209,43 @@ export interface RunSettings {
   target_language?: string;
   /** 本地小模型辅助去重（过滤无字幕帧并在文字区局部去重）；缺省为 true。 */
   text_det_dedup?: boolean;
+  /** 一级像素差预筛阈值（0 表示关闭预筛，范围 0~255 整数）。 */
+  pixel_diff_thresh: number;
+  /** 最短字幕时长（毫秒，范围 0~10000 整数）。 */
+  min_duration_ms: number;
+  /** 关键帧结束时间判定模式。 */
+  end_time_mode: EndTimeMode;
+  /** 相邻字幕最小间隔（毫秒，范围 0~5000 整数）。 */
+  min_gap_ms: number;
+  /** 去重检测框横向拓展系数（相对字幕行高，范围 0~5）。 */
+  anchor_expand_x: number;
+  /** 去重检测框纵向拓展系数（相对字幕行高，范围 0~5）。 */
+  anchor_expand_y: number;
+  /** 人声检测（VAD）配置；旧配置缺省为关闭与默认参数。 */
+  vad: VadSettings;
+}
+
+/**
+ * 运行参数请求入参：旧版必填字段保持不变，Phase 3 新增字段均可缺省
+ * （由 Rust `RunSettings` 的 `serde(default)` 补齐）；`vad` 允许局部字段。
+ */
+export interface RunSettingsInput {
+  fps: number;
+  dedup_mode: DedupMode;
+  iou_threshold: number;
+  mad_threshold: number;
+  stitch_width: number;
+  batch_size: number;
+  mode: OcrMode;
+  target_language?: string;
+  text_det_dedup?: boolean;
+  pixel_diff_thresh?: number;
+  min_duration_ms?: number;
+  end_time_mode?: EndTimeMode;
+  min_gap_ms?: number;
+  anchor_expand_x?: number;
+  anchor_expand_y?: number;
+  vad?: Partial<VadSettings>;
 }
 
 export interface ExportSettings {
@@ -223,7 +336,7 @@ export interface TaskDto {
   /** 副框区字幕首尾包装。 */
   secondary_wrap: SubtitleWrap;
   /** 多字幕框配置；为空时后端按旧 `roi` / `secondary_roi` 回退。 */
-  regions?: SubtitleRegion[];
+  regions?: SubtitleRegionDto[];
   /** 内封 PGS 字幕轨序号（0-based）；存在时任务走 PGS 直出 OCR。 */
   pgs_subtitle_index?: number;
   run: RunSettings;
@@ -331,7 +444,7 @@ export interface ResumableTaskDto {
   /** 副框区字幕首尾包装。 */
   secondary_wrap: SubtitleWrap;
   /** 多字幕框配置；旧清单缺省时回退主/副框。 */
-  regions?: SubtitleRegion[];
+  regions?: SubtitleRegionDto[];
   /** 来自内封 PGS 直出任务时的字幕轨序号。 */
   pgs_subtitle_index?: number;
   batches_done: number;
@@ -370,7 +483,7 @@ export interface PreviewOcrFrameRequest {
   /** 试识别正文的首尾包装；后端同时兼容旧字段名 `wrap`。 */
   primary_wrap?: SubtitleWrap;
   /** 多字幕框配置；缺省时后端回退单框 `roi`。 */
-  regions?: SubtitleRegion[];
+  regions?: SubtitleRegionInput[];
   ffmpeg_path?: string;
   ffprobe_path?: string;
 }
@@ -437,7 +550,7 @@ export interface AutoRoiBandDto {
 
 /** 自动框选结果（`auto_detect_roi`）。 */
 export interface AutoDetectRoiResponse {
-  regions: SubtitleRegion[];
+  regions: SubtitleRegionDto[];
   bands: AutoRoiBandDto[];
   samples: AutoRoiSampleDto[];
   sampled_frames: number;
@@ -503,7 +616,7 @@ export interface AnalyzeSubtitleAnchorsRequest {
 export interface AnalyzeSubtitleAnchorsResult {
   lines: SubtitleAnchorLineDto[];
   /** 按 `lines` 同步映射出的兼容区域列表。 */
-  regions: SubtitleRegion[];
+  regions: SubtitleRegionDto[];
   /** 超过 `MAX_SUBTITLE_REGIONS` 被截断的锚点行数量。 */
   truncated_line_count: number;
   sampled_frames: number;
@@ -600,10 +713,10 @@ export interface EnqueueTasksRequest {
   /** 副框区字幕首尾包装。 */
   secondary_wrap: SubtitleWrap;
   /** 多字幕框配置（最多 6 个）；为空时后端回退 `roi` / `secondary_roi`。 */
-  regions?: SubtitleRegion[];
+  regions?: SubtitleRegionInput[];
   /** 该批视频统一使用内封 PGS 字幕轨直出 OCR（0-based）；缺省按硬字幕 ROI 提取。 */
   pgs_subtitle_index?: number;
-  run: RunSettings;
+  run: RunSettingsInput;
   export: ExportSettings;
 }
 

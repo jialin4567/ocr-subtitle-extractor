@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type { ApiSettings, RunSettings } from "../ipc/types";
+import type {
+  ApiSettings,
+  EnqueueTasksRequest,
+  PreviewOcrFrameRequest,
+  RunSettings,
+  RunSettingsInput,
+  SubtitleRegionInput,
+} from "../ipc/types";
 import {
   firstMissingApiField,
   formatExtraBody,
@@ -20,6 +27,20 @@ const run: RunSettings = {
   stitch_width: 1280,
   batch_size: 18,
   mode: "bilingual",
+  pixel_diff_thresh: 25,
+  min_duration_ms: 100,
+  end_time_mode: "next_frame",
+  min_gap_ms: 1,
+  anchor_expand_x: 0.1,
+  anchor_expand_y: 0,
+  vad: {
+    enabled: false,
+    threshold: 0.5,
+    hysteresis: 0.15,
+    min_speech_ms: 250,
+    min_silence_ms: 100,
+    pad_ms: 30,
+  },
 };
 
 const api: ApiSettings = {
@@ -40,7 +61,7 @@ describe("设置即时校验", () => {
   });
 
   it("范围外参数给出字段级错误", () => {
-    expect(validateRun({ ...run, fps: 9 }).fps).toMatch(/1~5/);
+    expect(validateRun({ ...run, fps: 11 }).fps).toMatch(/1~10/);
     expect(validateRun({ ...run, batch_size: 31 }).batch_size).toMatch(/4~30/);
     expect(validateRun({ ...run, batch_size: 3 }).batch_size).toMatch(/4~30/);
     expect(validateRun({ ...run, iou_threshold: 0.2 }).iou_threshold).toMatch(/0.50/);
@@ -53,8 +74,96 @@ describe("设置即时校验", () => {
   it("放宽后的上下限边界值合法", () => {
     expect(validateRun({ ...run, batch_size: 4 })).toEqual({});
     expect(validateRun({ ...run, batch_size: 30 })).toEqual({});
+    expect(validateRun({ ...run, fps: 1 })).toEqual({});
+    expect(validateRun({ ...run, fps: 10 })).toEqual({});
     expect(validateApi({ ...api, concurrency: 1 })).toEqual({});
     expect(validateApi({ ...api, concurrency: 32 })).toEqual({});
+  });
+
+  it("Phase 3 新字段边界值合法", () => {
+    expect(
+      validateRun({
+        ...run,
+        pixel_diff_thresh: 0,
+        min_duration_ms: 0,
+        end_time_mode: "last_frame",
+        min_gap_ms: 0,
+        anchor_expand_x: 0,
+        anchor_expand_y: 5,
+        vad: {
+          enabled: true,
+          threshold: 0.05,
+          hysteresis: 0,
+          min_speech_ms: 0,
+          min_silence_ms: 60000,
+          pad_ms: 10000,
+        },
+      }),
+    ).toEqual({});
+    expect(
+      validateRun({
+        ...run,
+        pixel_diff_thresh: 255,
+        min_duration_ms: 10000,
+        end_time_mode: "next_frame",
+        min_gap_ms: 5000,
+        anchor_expand_x: 5,
+        anchor_expand_y: 0,
+        vad: {
+          enabled: false,
+          threshold: 1,
+          hysteresis: 1,
+          min_speech_ms: 60000,
+          min_silence_ms: 0,
+          pad_ms: 0,
+        },
+      }),
+    ).toEqual({});
+  });
+
+  it("Phase 3 新字段非法值被拦截", () => {
+    expect(validateRun({ ...run, fps: 11 }).fps).toBeTruthy();
+    expect(validateRun({ ...run, pixel_diff_thresh: 256 }).pixel_diff_thresh).toBeTruthy();
+    expect(validateRun({ ...run, pixel_diff_thresh: 25.5 }).pixel_diff_thresh).toBeTruthy();
+    expect(validateRun({ ...run, min_duration_ms: 10001 }).min_duration_ms).toBeTruthy();
+    expect(validateRun({ ...run, min_gap_ms: 5001 }).min_gap_ms).toBeTruthy();
+    expect(
+      validateRun({ ...run, end_time_mode: "invalid" as RunSettings["end_time_mode"] })
+        .end_time_mode,
+    ).toBeTruthy();
+    expect(validateRun({ ...run, anchor_expand_x: -0.1 }).anchor_expand_x).toBeTruthy();
+    expect(validateRun({ ...run, anchor_expand_x: 5.01 }).anchor_expand_x).toBeTruthy();
+    expect(validateRun({ ...run, anchor_expand_y: -0.1 }).anchor_expand_y).toBeTruthy();
+    expect(validateRun({ ...run, anchor_expand_y: Number.NaN }).anchor_expand_y).toBeTruthy();
+  });
+
+  it("VAD 参数无论是否启用均做合法性校验", () => {
+    const withVad = (vad: Partial<RunSettings["vad"]>) =>
+      validateRun({ ...run, vad: { ...run.vad, ...vad } }).vad;
+
+    expect(withVad({ enabled: false, threshold: 0.04 })).toMatch(/0\.05/);
+    expect(withVad({ enabled: false, threshold: 1.01 })).toBeTruthy();
+    expect(withVad({ hysteresis: -0.01 })).toBeTruthy();
+    expect(withVad({ hysteresis: 1.01 })).toBeTruthy();
+    expect(withVad({ min_speech_ms: 60001 })).toBeTruthy();
+    expect(withVad({ min_speech_ms: -1 })).toBeTruthy();
+    expect(withVad({ min_silence_ms: 60001 })).toBeTruthy();
+    expect(withVad({ min_silence_ms: 1.5 })).toBeTruthy();
+    expect(withVad({ pad_ms: 10001 })).toBeTruthy();
+    expect(withVad({ pad_ms: Number.NaN })).toBeTruthy();
+  });
+
+  it("浮点边界按 Rust f32 精度比较", () => {
+    expect(validateRun({ ...run, fps: 10.0000001 })).toEqual({});
+    expect(validateRun({ ...run, fps: 10.00001 }).fps).toBeTruthy();
+    expect(validateRun({ ...run, anchor_expand_x: 5.0000001 })).toEqual({});
+    expect(validateRun({ ...run, anchor_expand_x: 5.00001 }).anchor_expand_x).toBeTruthy();
+    expect(
+      validateRun({ ...run, vad: { ...run.vad, enabled: false, threshold: 0.0499999999 } }),
+    ).toEqual({});
+    expect(
+      validateRun({ ...run, vad: { ...run.vad, enabled: false, threshold: 0.04999 } }).vad,
+    ).toBeTruthy();
   });
 
   it("AI 审阅并发与每批条数默认值、边界校验正确", () => {
@@ -123,5 +232,40 @@ describe("设置即时校验", () => {
     expect(targetLanguageLabel("   ")).toBe("自动外文（不限）");
     expect(targetLanguageLabel("韩语")).toBe("韩语");
     expect(targetLanguageLabel("自定义语言")).toBe("自定义语言");
+  });
+});
+
+describe("IPC 请求输入类型契约", () => {
+  it("请求类型允许缺省字段与 null 语义，同时 Store 类型保持完整", () => {
+    const roi = { x: 0.1, y: 0.8, w: 0.8, h: 0.1 };
+    const regions: NonNullable<PreviewOcrFrameRequest["regions"]> = [
+      { roi, anchor: {} },
+      { roi, anchor: null },
+      { roi, anchor: { dedup_expand_x: 0 } },
+    ];
+    const legacyRun: RunSettingsInput = {
+      fps: 2,
+      dedup_mode: "iou",
+      iou_threshold: 0.8,
+      mad_threshold: 0.02,
+      stitch_width: 1024,
+      batch_size: 8,
+      mode: "auto",
+    };
+    const runOmitted: EnqueueTasksRequest["run"] = legacyRun;
+    const runPartialVad: EnqueueTasksRequest["run"] = {
+      ...legacyRun,
+      vad: { enabled: true },
+    };
+    // @ts-expect-error 请求锚点显式 null 拓展系数应编译失败
+    const badAnchor: SubtitleRegionInput = { roi, anchor: { dedup_expand_x: null } };
+    // @ts-expect-error Store 中 run.vad 仍要求完整 6 项
+    const incompleteVad: RunSettings = { ...run, vad: { enabled: true } };
+
+    expect(regions).toHaveLength(3);
+    expect(runOmitted.fps).toBe(2);
+    expect(runPartialVad.vad?.enabled).toBe(true);
+    expect(badAnchor).toBeTruthy();
+    expect(incompleteVad).toBeTruthy();
   });
 });

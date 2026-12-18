@@ -14,6 +14,7 @@ import type {
   ProviderProfileDto,
   RunSettings,
   Settings,
+  VadSettings,
 } from "../ipc/types";
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -38,6 +39,20 @@ export const DEFAULT_SETTINGS: Settings = {
     mode: "auto",
     target_language: undefined,
     text_det_dedup: true,
+    pixel_diff_thresh: 25,
+    min_duration_ms: 100,
+    end_time_mode: "next_frame",
+    min_gap_ms: 1,
+    anchor_expand_x: 0.1,
+    anchor_expand_y: 0,
+    vad: {
+      enabled: false,
+      threshold: 0.5,
+      hysteresis: 0.15,
+      min_speech_ms: 250,
+      min_silence_ms: 100,
+      pad_ms: 30,
+    },
   },
   export: {
     mode: "bilingual",
@@ -66,7 +81,9 @@ interface SettingsState {
   /** 立即清空防抖并等待最新设置落盘；开始/继续/关闭抽屉前调用。 */
   flushSave: () => Promise<void>;
   setApi: (patch: Partial<ApiSettings>) => void;
-  setRun: (patch: Partial<RunSettings>) => void;
+  setRun: (patch: RunSettingsPatch) => void;
+  /** 仅更新 VAD 嵌套配置，缺省字段沿用当前值。 */
+  setVad: (patch: Partial<VadSettings>) => void;
   setExport: (patch: Partial<ExportSettings>) => void;
   setAppearance: (appearance: Settings["appearance"]) => void;
   setOutputPolicy: (policy: Settings["output_policy"]) => void;
@@ -98,14 +115,19 @@ interface SettingsState {
   resetRun: () => void;
 }
 
+type RunSettingsPatch = Partial<Omit<RunSettings, "vad">> & {
+  vad?: Partial<VadSettings>;
+};
+
 const SAVE_DEBOUNCE_MS = 300;
 
 function signature(settings: Settings): string {
   return JSON.stringify(settings);
 }
 
-/** 过滤 undefined 字段，避免旧配置/测试 mock 的空值覆盖默认值。 */
-function definedFields<T extends object>(value: T): Partial<T> {
+/** 过滤 undefined 字段，避免旧配置/测试 mock 的空值覆盖默认值；空对象/空值安全返回空 patch。 */
+function definedFields<T extends object>(value: T | null | undefined): Partial<T> {
+  if (!value || typeof value !== "object") return {};
   return Object.fromEntries(
     Object.entries(value).filter(([, v]) => v !== undefined),
   ) as Partial<T>;
@@ -184,6 +206,7 @@ export const useSettings = create<SettingsState>((set, get) => {
 
   const enqueueSave = (snapshot: Settings): Promise<void> => {
     if (!get().loaded) return saveChain;
+    if (hasRunErrors(snapshot)) return saveChain;
     const seq = ++saveSeq;
     saveChain = saveChain.then(async () => {
       if (!get().loaded) return;
@@ -240,7 +263,15 @@ export const useSettings = create<SettingsState>((set, get) => {
             ...DEFAULT_SETTINGS.api,
             ...definedFields(loaded.api),
           }),
-          run: { ...DEFAULT_SETTINGS.run, ...definedFields(loaded.run) },
+          run: {
+            ...DEFAULT_SETTINGS.run,
+            ...definedFields(loaded.run),
+            // 嵌套 vad 同样对旧配置/局部字段做深度合并。
+            vad: {
+              ...DEFAULT_SETTINGS.run.vad,
+              ...definedFields(loaded.run?.vad),
+            },
+          },
           export: { ...DEFAULT_SETTINGS.export, ...definedFields(loaded.export) },
         };
         base.run = {
@@ -316,6 +347,10 @@ export const useSettings = create<SettingsState>((set, get) => {
         return;
       }
       const snapshot = next ?? get().settings;
+      if (hasRunErrors(snapshot)) {
+        await saveChain;
+        return;
+      }
       await enqueueSave(snapshot);
     },
     flushSave: async () => {
@@ -343,7 +378,41 @@ export const useSettings = create<SettingsState>((set, get) => {
       scheduleSave();
     },
     setRun: (patch) => {
-      set((s) => ({ settings: { ...s.settings, run: { ...s.settings.run, ...patch } } }));
+      const source = patch ?? {};
+      const { vad: vadPatch, ...rest } = source;
+      const definedVad = definedFields(vadPatch);
+      // 顶层必填字段跳过 undefined；仅保留 target_language: undefined 的清空语义。
+      const definedRest = Object.fromEntries(
+        Object.entries(rest).filter(
+          ([key, value]) => value !== undefined || key === "target_language",
+        ),
+      ) as Partial<Omit<RunSettings, "vad">>;
+      const hasVadPatch = Object.keys(definedVad).length > 0;
+      const hasRestPatch = Object.keys(definedRest).length > 0;
+      if (!hasVadPatch && !hasRestPatch) return;
+      set((s) => {
+        const vad = hasVadPatch ? { ...s.settings.run.vad, ...definedVad } : s.settings.run.vad;
+        return {
+          settings: {
+            ...s.settings,
+            run: { ...s.settings.run, ...definedRest, vad },
+          },
+        };
+      });
+      scheduleSave();
+    },
+    setVad: (patch) => {
+      const definedPatch = definedFields(patch);
+      if (Object.keys(definedPatch).length === 0) return;
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          run: {
+            ...s.settings.run,
+            vad: { ...s.settings.run.vad, ...definedPatch },
+          },
+        },
+      }));
       scheduleSave();
     },
     setExport: (patch) => {
@@ -520,7 +589,12 @@ export const useSettings = create<SettingsState>((set, get) => {
       scheduleSave();
     },
     resetRun: () => {
-      set((s) => ({ settings: { ...s.settings, run: { ...DEFAULT_SETTINGS.run } } }));
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          run: { ...DEFAULT_SETTINGS.run, vad: { ...DEFAULT_SETTINGS.run.vad } },
+        },
+      }));
       scheduleSave();
     },
   };
