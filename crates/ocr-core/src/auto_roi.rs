@@ -4130,6 +4130,8 @@ mod tests {
                 codec: None,
                 pix_fmt: None,
                 subtitle_streams: Vec::new(),
+                container: None,
+                audio_codec: None,
             },
             primary,
             OcrMode::Bilingual,
@@ -4156,6 +4158,8 @@ mod tests {
                 codec: None,
                 pix_fmt: None,
                 subtitle_streams: Vec::new(),
+                container: None,
+                audio_codec: None,
             },
             primary,
             OcrMode::Bilingual,
@@ -4203,6 +4207,8 @@ mod tests {
                 codec: None,
                 pix_fmt: None,
                 subtitle_streams: Vec::new(),
+                container: None,
+                audio_codec: None,
             },
             Roi::new(0.08, 0.84, 0.84, 0.10),
             OcrMode::Bilingual,
@@ -5391,6 +5397,8 @@ mod tests {
             codec: None,
             pix_fmt: None,
             subtitle_streams: Vec::new(),
+            container: None,
+            audio_codec: None,
         }
     }
 

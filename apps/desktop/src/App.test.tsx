@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
@@ -52,6 +52,15 @@ vi.mock("./ipc/commands", async (importOriginal) => {
     detectFrameRois: vi.fn(),
     analyzeSubtitleAnchors: vi.fn(),
     probeFrameAnchors: vi.fn(),
+    prepareVideoPlayback: vi.fn().mockResolvedValue({
+      media_id: "media-default",
+      url: "http://127.0.0.1:1420/playback/default.mp4",
+      mode: "direct",
+      seekable: true,
+      stream_start_ms: 0,
+      duration_ms: 60_000,
+    }),
+    stopVideoPlayback: vi.fn().mockResolvedValue(undefined),
   };
 });
 
@@ -65,6 +74,7 @@ import * as events from "./ipc/events";
 import type {
   AnalyzeSubtitleAnchorsResult,
   AutoDetectRoiResponse,
+  PrepareVideoPlaybackResponse,
   ProbeFrameAnchorsResult,
   SubtitleAnchorLineDto,
   TaskDto,
@@ -3971,5 +3981,860 @@ describe("App Bug2 代表帧跳转与望言式逐帧白框", () => {
       vi.clearAllTimers();
       vi.useRealTimers();
     }
+  });
+});
+
+describe("App 内置音画同步播放器", () => {
+  const video: VideoMetaDto = {
+    path: "/videos/ep1.mkv",
+    width: 1920,
+    height: 1080,
+    duration_ms: 60_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
+  const directSession: PrepareVideoPlaybackResponse = {
+    media_id: "media-direct",
+    url: "http://127.0.0.1:1420/playback/direct.mp4",
+    mode: "direct",
+    seekable: true,
+    stream_start_ms: 0,
+    duration_ms: 60_000,
+  };
+  const remuxSession: PrepareVideoPlaybackResponse = {
+    media_id: "media-remux",
+    url: "http://127.0.0.1:1420/playback/remux.mp4",
+    mode: "remux",
+    seekable: false,
+    stream_start_ms: 0,
+    duration_ms: 60_000,
+  };
+
+  function emptyRoiResponse(
+    patch: Partial<AutoDetectRoiResponse> = {},
+  ): AutoDetectRoiResponse {
+    return {
+      regions: [],
+      bands: [],
+      samples: [],
+      sampled_frames: 1,
+      hit_frames: 0,
+      low_confidence: false,
+      backend: "tract",
+      elapsed_ms: 10,
+      fallback_hint: null,
+      ...patch,
+    };
+  }
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  let playMock: ReturnType<typeof vi.fn>;
+  let pauseMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(ipc.isTauriRuntime).mockReturnValue(false);
+    windowMocks.onCloseRequested.mockResolvedValue(() => {});
+    windowMocks.close.mockResolvedValue(undefined);
+    windowMocks.destroy.mockResolvedValue(undefined);
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+    vi.mocked(events.subscribeTaskEvents).mockResolvedValue(() => {});
+    vi.mocked(ipc.listTasks).mockResolvedValue([]);
+    vi.mocked(ipc.listResumableTasks).mockResolvedValue([]);
+    vi.mocked(ipc.loadSettings).mockImplementation(async () => useSettings.getState().settings);
+    vi.mocked(ipc.extractPreview)
+      .mockReset()
+      .mockResolvedValue({
+        jpeg_base64: "frame",
+        width: 1920,
+        height: 1080,
+        time_ms: 0,
+      });
+    vi.mocked(ipc.detectFrameRois).mockReset().mockResolvedValue(emptyRoiResponse());
+    vi.mocked(ipc.prepareVideoPlayback).mockReset().mockResolvedValue(directSession);
+    vi.mocked(ipc.stopVideoPlayback).mockReset().mockResolvedValue(undefined);
+
+    playMock = vi.fn().mockResolvedValue(undefined);
+    pauseMock = vi.fn();
+    Object.defineProperty(HTMLMediaElement.prototype, "play", {
+      configurable: true,
+      writable: true,
+      value: playMock,
+    });
+    Object.defineProperty(HTMLMediaElement.prototype, "pause", {
+      configurable: true,
+      writable: true,
+      value: pauseMock,
+    });
+
+    useToastStore.setState({ items: [] });
+    useProject.setState(
+      {
+        ...useProject.getInitialState(),
+        videos: [video],
+        video,
+        timeMs: 0,
+        preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 0 },
+      },
+      true,
+    );
+    useProof.setState(useProof.getInitialState(), true);
+    useQueue.setState({ tasks: [], selectedId: undefined, busy: false });
+    useSettings.setState({
+      settings: DEFAULT_SETTINGS,
+      loaded: true,
+      loadFailed: false,
+      saving: false,
+      error: undefined,
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("点击播放触发 prepareVideoPlayback 并进入播放态，timeupdate 更新 timeMs 且不探测；暂停同步精调帧", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() =>
+      expect(ipc.prepareVideoPlayback).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        start_ms: 0,
+        force_transcode: false,
+      }),
+    );
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    expect(videoEl).toHaveAttribute("src", directSession.url);
+    expect(useProject.getState().isPlaying).toBe(true);
+    expect(useProject.getState().playbackSession?.media_id).toBe("media-direct");
+
+    fireEvent.loadedMetadata(videoEl);
+    await waitFor(() => expect(playMock).toHaveBeenCalledTimes(1));
+
+    videoEl.currentTime = 1.5;
+    fireEvent.timeUpdate(videoEl);
+    expect(useProject.getState().timeMs).toBe(1500);
+    expect(ipc.extractPreview).not.toHaveBeenCalled();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    expect(ipc.detectFrameRois).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    expect(useProject.getState().isPlaying).toBe(false);
+    expect(pauseMock).toHaveBeenCalled();
+    expect(useProject.getState().timeMs).toBe(1500);
+    await waitFor(() =>
+      expect(ipc.extractPreview).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        time_ms: 1500,
+        max_width: 1280,
+      }),
+    );
+  });
+
+  it("播放期间画面字幕对照与右侧高亮随播放时间切换，不被旧 viewerIndex 钉死", async () => {
+    useProof.setState({
+      docGen: 1,
+      filePath: "/videos/ep1.srt",
+      videoPath: "/videos/ep1.mkv",
+      cues: [
+        { index: 1, start_ms: 0, end_ms: 1000, text: "第一句" },
+        { index: 2, start_ms: 2000, end_ms: 3000, text: "第二句" },
+      ],
+      comparisonEnabled: true,
+      viewerIndex: 1,
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    await waitFor(() => expect(useProject.getState().isPlaying).toBe(true));
+    fireEvent.loadedMetadata(videoEl);
+
+    videoEl.currentTime = 0.5;
+    fireEvent.timeUpdate(videoEl);
+    expect(screen.getByRole("note", { name: "框1 字幕对照" })).toHaveTextContent("第一句");
+    expect(
+      screen.getByRole("button", { name: "第 1 条字幕" }).closest("li"),
+    ).toHaveAttribute("data-playing-active", "true");
+    expect(
+      screen.getByRole("button", { name: "第 2 条字幕" }).closest("li"),
+    ).not.toHaveAttribute("data-playing-active", "true");
+
+    videoEl.currentTime = 2.5;
+    fireEvent.timeUpdate(videoEl);
+    const overlay = screen.getByRole("note", { name: "框1 字幕对照" });
+    expect(overlay).toHaveTextContent("第二句");
+    expect(overlay).not.toHaveTextContent("第一句");
+    expect(
+      screen.getByRole("button", { name: "第 1 条字幕" }).closest("li"),
+    ).not.toHaveAttribute("data-playing-active", "true");
+    expect(
+      screen.getByRole("button", { name: "第 2 条字幕" }).closest("li"),
+    ).toHaveAttribute("data-playing-active", "true");
+    expect(useProof.getState().viewerIndex).toBe(1);
+  });
+
+  it("播放中 direct 模式拖动时间轴直接更新 video.currentTime 与 timeMs，remux 模式按新 start_ms 重启流", async () => {
+    vi.mocked(ipc.prepareVideoPlayback)
+      .mockResolvedValueOnce(directSession)
+      .mockResolvedValueOnce({ ...remuxSession, stream_start_ms: 20_000 });
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1));
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    fireEvent.loadedMetadata(videoEl);
+    vi.mocked(ipc.extractPreview).mockClear();
+    vi.mocked(ipc.stopVideoPlayback).mockClear();
+
+    const scrubber = screen.getByLabelText("时间轴");
+    fireEvent.change(scrubber, { target: { value: "12000" } });
+    expect(videoEl.currentTime).toBe(12);
+    expect(useProject.getState().timeMs).toBe(12_000);
+    expect(useProject.getState().isPlaying).toBe(true);
+    expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1);
+    expect(ipc.extractPreview).not.toHaveBeenCalled();
+    expect(ipc.stopVideoPlayback).not.toHaveBeenCalled();
+
+    act(() => {
+      useProject.setState({
+        playbackSession: { ...remuxSession, stream_start_ms: 12_000 },
+      });
+    });
+    fireEvent.change(scrubber, { target: { value: "20000" } });
+    await waitFor(() =>
+      expect(ipc.prepareVideoPlayback).toHaveBeenLastCalledWith({
+        path: "/videos/ep1.mkv",
+        start_ms: 20_000,
+        force_transcode: false,
+      }),
+    );
+    await waitFor(() => expect(useProject.getState().timeMs).toBe(20_000));
+    expect(useProject.getState().playbackSession?.media_id).toBe("media-remux");
+    expect(useProject.getState().isPlaying).toBe(true);
+  });
+
+  it("全局 Space 切换播放/暂停，输入框内按 Space 不触发播放", async () => {
+    render(<App />);
+    fireEvent.keyDown(document.body, { key: " ", code: "Space" });
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(useProject.getState().isPlaying).toBe(true));
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    fireEvent.loadedMetadata(videoEl);
+
+    fireEvent.keyDown(document.body, { key: " ", code: "Space" });
+    expect(useProject.getState().isPlaying).toBe(false);
+    expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1);
+
+    const volumeInput = screen.getByLabelText("音量");
+    volumeInput.focus();
+    fireEvent.keyDown(volumeInput, { key: " ", code: "Space" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(useProject.getState().isPlaying).toBe(false);
+    expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1);
+  });
+
+  it("<video> error 自动尝试一次 force_transcode 兜底，再次失败回退抽帧并提示 toast", async () => {
+    const transcodeSession: PrepareVideoPlaybackResponse = {
+      media_id: "media-transcode",
+      url: "http://127.0.0.1:1420/playback/transcode.mp4",
+      mode: "transcode",
+      seekable: false,
+      stream_start_ms: 0,
+      duration_ms: 60_000,
+    };
+    vi.mocked(ipc.prepareVideoPlayback)
+      .mockResolvedValueOnce(directSession)
+      .mockResolvedValueOnce(transcodeSession);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1));
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    fireEvent.loadedMetadata(videoEl);
+
+    fireEvent.error(videoEl);
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(2));
+    expect(ipc.prepareVideoPlayback).toHaveBeenLastCalledWith({
+      path: "/videos/ep1.mkv",
+      start_ms: 0,
+      force_transcode: true,
+    });
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.mode).toBe("transcode"),
+    );
+    fireEvent.error(screen.getByTestId("preview-video"));
+    expect(useProject.getState().isPlaying).toBe(false);
+    expect(useProject.getState().playbackSession).toBeNull();
+    expect(useProject.getState().preview).toEqual({
+      jpeg_base64: "frame",
+      width: 1920,
+      height: 1080,
+      time_ms: 0,
+    });
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message === "当前视频播放失败，已保留抽帧预览"),
+    ).toBe(true);
+    expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(2);
+    expect(screen.getByAltText("视频预览帧")).toBeInTheDocument();
+  });
+
+  it("High1 反例1：同路径重选视频会使在途 prepare 失效并停止迟到 media_id", async () => {
+    const pending = deferred<PrepareVideoPlaybackResponse>();
+    vi.mocked(ipc.prepareVideoPlayback).mockImplementationOnce(() => pending.promise);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1));
+
+    const pendingList = screen.getByRole("region", { name: "待开始视频" });
+    fireEvent.click(within(pendingList).getByTitle("/videos/ep1.mkv"));
+    await waitFor(() => expect(useProject.getState().timeMs).toBe(6000));
+
+    pending.resolve({ ...directSession, media_id: "media-old" });
+    await waitFor(() =>
+      expect(ipc.stopVideoPlayback).toHaveBeenCalledWith({ media_id: "media-old" }),
+    );
+    expect(useProject.getState().timeMs).toBe(6000);
+    expect(useProject.getState().isPlaying).toBe(false);
+    expect(useProject.getState().playbackLoading).toBe(false);
+    expect(useProject.getState().playbackSession).toBeNull();
+  });
+
+  it("High1 反例2：卸载重挂载后旧 prepare 迟到成功只停止旧 media_id 且新会话可启动", async () => {
+    const old = deferred<PrepareVideoPlaybackResponse>();
+    const newSession = {
+      ...directSession,
+      media_id: "media-new",
+      url: "http://127.0.0.1:1420/playback/new.mp4",
+    };
+    vi.mocked(ipc.prepareVideoPlayback)
+      .mockImplementationOnce(() => old.promise)
+      .mockResolvedValueOnce(newSession);
+
+    const first = render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1));
+    expect(useProject.getState().playbackLoading).toBe(true);
+
+    first.unmount();
+    expect(useProject.getState().playbackLoading).toBe(false);
+
+    render(<App />);
+    const playButton = screen.getByRole("button", { name: "播放" });
+    expect(playButton).toBeEnabled();
+    fireEvent.click(playButton);
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-new"),
+    );
+    expect(useProject.getState().isPlaying).toBe(true);
+
+    old.resolve({ ...directSession, media_id: "media-old" });
+    await waitFor(() =>
+      expect(ipc.stopVideoPlayback).toHaveBeenCalledWith({ media_id: "media-old" }),
+    );
+    expect(useProject.getState().playbackSession?.media_id).toBe("media-new");
+    expect(useProject.getState().isPlaying).toBe(true);
+  });
+
+  it("High1 反例2：卸载重挂载后旧 prepare 迟到失败不污染新状态也不弹提示", async () => {
+    const old = deferred<PrepareVideoPlaybackResponse>();
+    const newSession = {
+      ...directSession,
+      media_id: "media-new",
+      url: "http://127.0.0.1:1420/playback/new.mp4",
+    };
+    vi.mocked(ipc.prepareVideoPlayback)
+      .mockImplementationOnce(() => old.promise)
+      .mockResolvedValueOnce(newSession);
+
+    const first = render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1));
+    first.unmount();
+    expect(useProject.getState().playbackLoading).toBe(false);
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-new"),
+    );
+    expect(useProject.getState().isPlaying).toBe(true);
+    useToastStore.setState({ items: [] });
+
+    old.reject(new Error("late prepare failure"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useProject.getState().playbackSession?.media_id).toBe("media-new");
+    expect(useProject.getState().isPlaying).toBe(true);
+    expect(useProject.getState().playbackError).toBeNull();
+    expect(useToastStore.getState().items).toHaveLength(0);
+  });
+
+  it("High2 反例1：loadedmetadata 后 play() 拒绝恢复暂停态并给出失败反馈且可重试", async () => {
+    playMock.mockRejectedValueOnce(
+      Object.assign(new Error("play blocked"), { name: "NotAllowedError" }),
+    );
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    await waitFor(() => expect(useProject.getState().isPlaying).toBe(true));
+
+    fireEvent.loadedMetadata(videoEl);
+    await waitFor(() => expect(useProject.getState().isPlaying).toBe(false));
+    const playButton = screen.getByRole("button", { name: "播放" });
+    expect(playButton).toBeEnabled();
+    expect(useProject.getState().playbackError).toBe("play blocked");
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message === "无法开始播放，请点击播放重试"),
+    ).toBe(true);
+
+    playMock.mockResolvedValueOnce(undefined);
+    fireEvent.click(playButton);
+    await waitFor(() => expect(useProject.getState().isPlaying).toBe(true));
+    expect(playMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("High2 反例1：direct 恢复播放时 play() 拒绝恢复暂停态并保持会话可重试", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    await waitFor(() => expect(useProject.getState().isPlaying).toBe(true));
+    fireEvent.loadedMetadata(videoEl);
+    await waitFor(() => expect(playMock).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    expect(useProject.getState().isPlaying).toBe(false);
+    expect(useProject.getState().playbackSession?.media_id).toBe("media-direct");
+    playMock.mockClear();
+    playMock.mockRejectedValueOnce(
+      Object.assign(new Error("resume blocked"), { name: "NotAllowedError" }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() => expect(useProject.getState().playbackError).toBe("resume blocked"));
+    expect(useProject.getState().isPlaying).toBe(false);
+    expect(useProject.getState().playbackSession?.media_id).toBe("media-direct");
+    expect(screen.getByRole("button", { name: "播放" })).toBeEnabled();
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message === "无法开始播放，请点击播放重试"),
+    ).toBe(true);
+
+    playMock.mockResolvedValueOnce(undefined);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() => expect(useProject.getState().isPlaying).toBe(true));
+    expect(playMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("High2 反例2：旧会话挂起的 play() 迟到拒绝不覆盖新会话状态也不弹旧提示", async () => {
+    const stalePlay = deferred<void>();
+    playMock
+      .mockImplementationOnce(() => stalePlay.promise)
+      .mockResolvedValue(undefined);
+    const videoB = { ...video, path: "/videos/ep2.mkv" };
+    const sessionA = {
+      ...directSession,
+      media_id: "media-a",
+      url: "http://127.0.0.1:1420/playback/a.mp4",
+    };
+    const sessionB = {
+      ...directSession,
+      media_id: "media-b",
+      url: "http://127.0.0.1:1420/playback/b.mp4",
+    };
+    useProject.setState({ videos: [video, videoB], video, timeMs: 0 });
+    vi.mocked(ipc.prepareVideoPlayback)
+      .mockResolvedValueOnce(sessionA)
+      .mockResolvedValueOnce(sessionB);
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1));
+    const videoAEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-a"),
+    );
+    fireEvent.loadedMetadata(videoAEl);
+    await waitFor(() => expect(playMock).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByTitle("/videos/ep2.mkv"));
+    await waitFor(() => expect(useProject.getState().video?.path).toBe("/videos/ep2.mkv"));
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-b"),
+    );
+    const videoBEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    fireEvent.loadedMetadata(videoBEl);
+    await waitFor(() => expect(playMock).toHaveBeenCalledTimes(2));
+    expect(useProject.getState().isPlaying).toBe(true);
+    useToastStore.setState({ items: [] });
+
+    stalePlay.reject(Object.assign(new Error("old blocked"), { name: "NotAllowedError" }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useProject.getState().video?.path).toBe("/videos/ep2.mkv");
+    expect(useProject.getState().playbackSession?.media_id).toBe("media-b");
+    expect(useProject.getState().isPlaying).toBe(true);
+    expect(useProject.getState().playbackError).toBeNull();
+    expect(useToastStore.getState().items).toHaveLength(0);
+  });
+
+  it("High2 反例3：同路径重定位准备中旧会话 loadedmetadata 迟到 play() 拒绝不误伤新会话", async () => {
+    const pendingB = deferred<PrepareVideoPlaybackResponse>();
+    const sessionB: PrepareVideoPlaybackResponse = {
+      ...remuxSession,
+      media_id: "media-remux-b",
+      url: "http://127.0.0.1:1420/playback/remux-b.mp4",
+      stream_start_ms: 12_000,
+    };
+    vi.mocked(ipc.prepareVideoPlayback)
+      .mockResolvedValueOnce(remuxSession)
+      .mockImplementationOnce(() => pendingB.promise);
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-remux"),
+    );
+    await waitFor(() => expect(useProject.getState().playbackLoading).toBe(false));
+    expect(useProject.getState().isPlaying).toBe(true);
+    const oldVideoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    expect(oldVideoEl.getAttribute("src")).toBe(remuxSession.url);
+
+    const scrubber = screen.getByLabelText("时间轴");
+    fireEvent.change(scrubber, { target: { value: "12000" } });
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(2));
+    expect(useProject.getState().playbackLoading).toBe(true);
+
+    playMock.mockRejectedValueOnce(
+      Object.assign(new Error("old metadata blocked"), { name: "NotAllowedError" }),
+    );
+    fireEvent.loadedMetadata(oldVideoEl);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(playMock).not.toHaveBeenCalled();
+
+    pendingB.resolve(sessionB);
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-remux-b"),
+    );
+    await waitFor(() => expect(useProject.getState().playbackLoading).toBe(false));
+    expect(useProject.getState().isPlaying).toBe(true);
+    expect(ipc.stopVideoPlayback).not.toHaveBeenCalledWith({ media_id: sessionB.media_id });
+
+    const newVideoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    expect(newVideoEl.getAttribute("src")).toBe(sessionB.url);
+    playMock.mockReset().mockResolvedValue(undefined);
+    fireEvent.loadedMetadata(newVideoEl);
+    await waitFor(() => expect(playMock).toHaveBeenCalledTimes(1));
+    expect(useProject.getState().isPlaying).toBe(true);
+    expect(ipc.stopVideoPlayback).not.toHaveBeenCalledWith({ media_id: sessionB.media_id });
+  });
+
+  it("High3 反例1：direct 报错后的旧源 error 不打断准备中的强制转码", async () => {
+    const transcode = deferred<PrepareVideoPlaybackResponse>();
+    const transcodeSession: PrepareVideoPlaybackResponse = {
+      media_id: "media-transcode",
+      url: "http://127.0.0.1:1420/playback/transcode.mp4",
+      mode: "transcode",
+      seekable: false,
+      stream_start_ms: 0,
+      duration_ms: 60_000,
+    };
+    vi.mocked(ipc.prepareVideoPlayback)
+      .mockResolvedValueOnce(directSession)
+      .mockImplementationOnce(() => transcode.promise);
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-direct"),
+    );
+
+    fireEvent.error(videoEl);
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(2));
+    expect(useProject.getState().playbackLoading).toBe(true);
+
+    fireEvent.error(videoEl);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(useProject.getState().playbackLoading).toBe(true);
+    expect(useProject.getState().playbackSession?.media_id).toBe("media-direct");
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message === "当前视频播放失败，已保留抽帧预览"),
+    ).toBe(false);
+    expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(2);
+
+    transcode.resolve(transcodeSession);
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.mode).toBe("transcode"),
+    );
+    expect(useProject.getState().isPlaying).toBe(true);
+    expect(useProject.getState().playbackLoading).toBe(false);
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message === "当前视频播放失败，已保留抽帧预览"),
+    ).toBe(false);
+  });
+
+  it("High3 反例2：转码会话报错停止对应 media_id 并恢复抽帧，再次手动播放可重新兜底一次", async () => {
+    const direct2 = {
+      ...directSession,
+      media_id: "media-direct-2",
+      url: "http://127.0.0.1:1420/playback/direct2.mp4",
+    };
+    const transcode1: PrepareVideoPlaybackResponse = {
+      media_id: "media-transcode-1",
+      url: "http://127.0.0.1:1420/playback/transcode1.mp4",
+      mode: "transcode",
+      seekable: false,
+      stream_start_ms: 0,
+      duration_ms: 60_000,
+    };
+    const transcode2: PrepareVideoPlaybackResponse = {
+      ...transcode1,
+      media_id: "media-transcode-2",
+      url: "http://127.0.0.1:1420/playback/transcode2.mp4",
+    };
+    vi.mocked(ipc.prepareVideoPlayback)
+      .mockResolvedValueOnce(directSession)
+      .mockResolvedValueOnce(transcode1)
+      .mockResolvedValueOnce(direct2)
+      .mockResolvedValueOnce(transcode2);
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    const firstVideo = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-direct"),
+    );
+    fireEvent.loadedMetadata(firstVideo);
+
+    fireEvent.error(firstVideo);
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-transcode-1"),
+    );
+    await waitFor(() => expect(useProject.getState().playbackLoading).toBe(false));
+    vi.mocked(ipc.stopVideoPlayback).mockClear();
+    vi.mocked(ipc.extractPreview).mockClear();
+
+    fireEvent.error(screen.getByTestId("preview-video"));
+    await waitFor(() =>
+      expect(ipc.stopVideoPlayback).toHaveBeenCalledWith({ media_id: "media-transcode-1" }),
+    );
+    expect(useProject.getState().isPlaying).toBe(false);
+    expect(useProject.getState().playbackSession).toBeNull();
+    expect(useProject.getState().playbackLoading).toBe(false);
+    await waitFor(() =>
+      expect(ipc.extractPreview).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        time_ms: 0,
+        max_width: 1280,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(3));
+    expect(ipc.prepareVideoPlayback).toHaveBeenLastCalledWith({
+      path: "/videos/ep1.mkv",
+      start_ms: 0,
+      force_transcode: false,
+    });
+    const secondVideo = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-direct-2"),
+    );
+    fireEvent.loadedMetadata(secondVideo);
+    fireEvent.error(secondVideo);
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(4));
+    expect(ipc.prepareVideoPlayback).toHaveBeenLastCalledWith({
+      path: "/videos/ep1.mkv",
+      start_ms: 0,
+      force_transcode: true,
+    });
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-transcode-2"),
+    );
+
+    // 同一轮手动播放最多自动兜底一次。
+    fireEvent.error(screen.getByTestId("preview-video"));
+    await waitFor(() => expect(useProject.getState().playbackSession).toBeNull());
+    expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(4);
+  });
+
+  it("High3 反例2：强制转码准备失败时停止旧 direct media_id 并恢复抽帧", async () => {
+    vi.mocked(ipc.prepareVideoPlayback)
+      .mockResolvedValueOnce(directSession)
+      .mockRejectedValueOnce(new Error("force transcode failed"));
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    await waitFor(() =>
+      expect(useProject.getState().playbackSession?.media_id).toBe("media-direct"),
+    );
+    vi.mocked(ipc.stopVideoPlayback).mockClear();
+    vi.mocked(ipc.extractPreview).mockClear();
+
+    fireEvent.error(videoEl);
+    await waitFor(() =>
+      expect(ipc.stopVideoPlayback).toHaveBeenCalledWith({ media_id: "media-direct" }),
+    );
+    expect(useProject.getState().isPlaying).toBe(false);
+    expect(useProject.getState().playbackSession).toBeNull();
+    expect(useProject.getState().playbackLoading).toBe(false);
+    await waitFor(() =>
+      expect(ipc.extractPreview).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        time_ms: 0,
+        max_width: 1280,
+      }),
+    );
+    expect(
+      useToastStore
+        .getState()
+        .items.some((item) => item.message === "当前视频播放失败，已保留抽帧预览"),
+    ).toBe(true);
+  });
+
+  it("Medium1 反例1：播放视频 B 而字幕绑定视频 A 时不高亮 A 的字幕行", async () => {
+    const videoA = { ...video, path: "/videos/ep1.mkv" };
+    const videoB = { ...video, path: "/videos/ep2.mkv" };
+    useProject.setState({
+      videos: [videoA, videoB],
+      video: videoB,
+      timeMs: 0,
+      playbackSession: null,
+    });
+    useProof.setState({
+      docGen: 1,
+      filePath: "/videos/ep1.srt",
+      videoPath: videoA.path,
+      cues: [
+        { index: 1, start_ms: 0, end_ms: 1000, text: "第一句" },
+        { index: 2, start_ms: 2000, end_ms: 3000, text: "第二句" },
+      ],
+      comparisonEnabled: true,
+      viewerIndex: 1,
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "第 2 条字幕" })).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    await waitFor(() => expect(useProject.getState().isPlaying).toBe(true));
+    fireEvent.loadedMetadata(videoEl);
+
+    videoEl.currentTime = 2.5;
+    fireEvent.timeUpdate(videoEl);
+    expect(useProject.getState().timeMs).toBe(2500);
+    expect(
+      screen.getByRole("button", { name: "第 1 条字幕" }).closest("li"),
+    ).not.toHaveAttribute("data-playing-active");
+    expect(
+      screen.getByRole("button", { name: "第 2 条字幕" }).closest("li"),
+    ).not.toHaveAttribute("data-playing-active");
+    expect(useProof.getState().viewerIndex).toBe(1);
+  });
+
+  it("Medium1 反例2：播放推进仅更新第 2 条高亮，不提交第 1 条未保存草稿也不改 viewerIndex", async () => {
+    useProof.setState({
+      docGen: 1,
+      filePath: "/videos/ep1.srt",
+      videoPath: video.path,
+      cues: [
+        { index: 1, start_ms: 0, end_ms: 1000, text: "第一句" },
+        { index: 2, start_ms: 2000, end_ms: 3000, text: "第二句" },
+      ],
+      comparisonEnabled: true,
+      viewerIndex: 1,
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "第 2 条字幕" })).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    await waitFor(() => expect(useProject.getState().isPlaying).toBe(true));
+    fireEvent.loadedMetadata(videoEl);
+
+    fireEvent.doubleClick(screen.getByRole("button", { name: "第 1 条字幕" }));
+    const editor = screen.getByLabelText("编辑第 1 条字幕");
+    fireEvent.change(editor, { target: { value: "未提交草稿" } });
+    expect(useProof.getState().inlineEditing).toBe(true);
+
+    videoEl.currentTime = 2.5;
+    fireEvent.timeUpdate(videoEl);
+    expect(useProject.getState().timeMs).toBe(2500);
+    expect(
+      screen.getByRole("button", { name: "第 2 条字幕" }).closest("li"),
+    ).toHaveAttribute("data-playing-active", "true");
+    expect(screen.getByLabelText("编辑第 1 条字幕")).toHaveValue("未提交草稿");
+    expect(useProof.getState().viewerIndex).toBe(1);
+    expect(useProof.getState().cues[0].text).toBe("第一句");
+  });
+
+  it("Medium2 反例：聚焦主滑块时重复 Space 不重复切换，新的普通 Space 只暂停一次", async () => {
+    render(<App />);
+    const scrubber = screen.getByLabelText("时间轴");
+    scrubber.focus();
+    fireEvent.keyDown(scrubber, { key: " ", code: "Space" });
+    await waitFor(() => expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(useProject.getState().isPlaying).toBe(true));
+    const videoEl = (await screen.findByTestId("preview-video")) as HTMLVideoElement;
+    fireEvent.loadedMetadata(videoEl);
+
+    fireEvent.keyDown(scrubber, { key: " ", code: "Space", repeat: true });
+    fireEvent.keyDown(scrubber, { key: " ", code: "Space", repeat: true });
+    expect(useProject.getState().isPlaying).toBe(true);
+    expect(pauseMock).not.toHaveBeenCalled();
+    expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(scrubber, { key: " ", code: "Space" });
+    await waitFor(() => expect(useProject.getState().isPlaying).toBe(false));
+    expect(pauseMock).toHaveBeenCalledTimes(1);
+    expect(ipc.prepareVideoPlayback).toHaveBeenCalledTimes(1);
   });
 });

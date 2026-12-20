@@ -476,3 +476,226 @@ describe("PreviewCanvas 按框体就近字幕对照", () => {
     expect(overlay).toHaveAttribute("data-side", "above");
   });
 });
+
+describe("PreviewCanvas 本地播放媒体层", () => {
+  beforeEach(() => {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+  });
+
+  afterEach(cleanup);
+
+  it("播放态渲染无 controls 的 video，并保留 RoiLayer、白框检测层与字幕对照", () => {
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        playbackUrl="http://127.0.0.1:1420/playback/test.mp4"
+        isPlaying
+        comparisonText="播放中对照字幕"
+        comparisonVisible
+        frameDetectedBoxes={[{ x: 0.1, y: 0.1, w: 0.2, h: 0.1 }]}
+        onRetry={() => {}}
+      />,
+    );
+
+    const videoEl = screen.getByTestId("preview-video");
+    expect(videoEl).toHaveAttribute("src", "http://127.0.0.1:1420/playback/test.mp4");
+    expect(videoEl).not.toHaveAttribute("controls");
+    expect(videoEl).toHaveStyle({ pointerEvents: "none", zIndex: "1" });
+    expect(screen.getByAltText("视频预览帧")).toHaveStyle({ zIndex: "0" });
+    expect(screen.getByLabelText("字幕区域（框1）")).toBeInTheDocument();
+    expect(screen.getByTestId("frame-detected-layer")).toBeInTheDocument();
+    expect(screen.getByRole("note", { name: "字幕对照" })).toHaveTextContent(
+      "播放中对照字幕",
+    );
+  });
+
+  it("preview 为 null 时只要有 video 与 playbackUrl 仍渲染 frame 与 video", () => {
+    render(
+      <PreviewCanvas
+        preview={undefined}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        playbackUrl="http://127.0.0.1:1420/playback/test.mp4"
+        onRetry={() => {}}
+      />,
+    );
+
+    const videoEl = screen.getByTestId("preview-video");
+    expect(videoEl.parentElement?.className).toMatch(/frame/);
+    expect(screen.queryByText("正在抽取预览帧…")).not.toBeInTheDocument();
+    expect(screen.queryByText("选择视频后在此预览画面")).not.toBeInTheDocument();
+  });
+
+  it("播放态 video 置上、暂停态抽帧图覆盖 video，且宽高比优先取 video 元数据", () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, "clientWidth", "get")
+      .mockReturnValue(1000);
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockReturnValue(500);
+    const squarePreview: PreviewFrameDto = {
+      jpeg_base64: "ZmFrZQ==",
+      width: 1000,
+      height: 1000,
+      time_ms: 1000,
+    };
+
+    try {
+      const { rerender } = render(
+        <PreviewCanvas
+          preview={squarePreview}
+          video={video}
+          loading={false}
+          roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+          onRoiChange={() => {}}
+          playbackUrl="http://127.0.0.1:1420/playback/test.mp4"
+          isPlaying
+          onRetry={() => {}}
+        />,
+      );
+
+      const videoEl = screen.getByTestId("preview-video");
+      const imageEl = screen.getByAltText("视频预览帧");
+      expect(videoEl).toHaveStyle({ zIndex: "1" });
+      expect(imageEl).toHaveStyle({ zIndex: "0" });
+      // 容器 1000x500，video 比例 16:9 => 画面宽 888.89；若误用 1:1 抽帧图则为 500。
+      expect(parseFloat(videoEl.parentElement?.style.width ?? "0")).toBeCloseTo(888.89, 1);
+
+      rerender(
+        <PreviewCanvas
+          preview={squarePreview}
+          video={video}
+          loading={false}
+          roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+          onRoiChange={() => {}}
+          playbackUrl="http://127.0.0.1:1420/playback/test.mp4"
+          isPlaying={false}
+          onRetry={() => {}}
+        />,
+      );
+
+      expect(screen.getByTestId("preview-video")).toHaveStyle({ zIndex: "0" });
+      expect(screen.getByAltText("视频预览帧")).toHaveStyle({ zIndex: "1" });
+    } finally {
+      widthSpy.mockRestore();
+      heightSpy.mockRestore();
+    }
+  });
+
+  it("playbackLoading 时叠加不拦截点击的缓冲提示", () => {
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        playbackUrl="http://127.0.0.1:1420/playback/test.mp4"
+        playbackLoading
+        onRetry={() => {}}
+      />,
+    );
+
+    expect(screen.getByTestId("playback-buffering")).toHaveTextContent("正在准备播放…");
+  });
+
+  it("M3：video 宽或高非有限时回退 preview 比例，均非法时回退 16/9", () => {
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, "clientWidth", "get")
+      .mockReturnValue(1000);
+    const heightSpy = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockReturnValue(500);
+    const squarePreview: PreviewFrameDto = {
+      jpeg_base64: "ZmFrZQ==",
+      width: 1000,
+      height: 1000,
+      time_ms: 1000,
+    };
+
+    try {
+      for (const [width, height] of [
+        [Number.POSITIVE_INFINITY, 1080],
+        [1920, Number.POSITIVE_INFINITY],
+      ] as const) {
+        const { unmount } = render(
+          <PreviewCanvas
+            preview={squarePreview}
+            video={{ ...video, width, height }}
+            loading={false}
+            roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+            onRoiChange={() => {}}
+            onRetry={() => {}}
+          />,
+        );
+        const frame = screen.getByAltText("视频预览帧").parentElement;
+        expect(parseFloat(frame?.style.width ?? "0")).toBeCloseTo(500, 1);
+        expect(parseFloat(frame?.style.height ?? "0")).toBeCloseTo(500, 1);
+        unmount();
+      }
+
+      render(
+        <PreviewCanvas
+          preview={{ ...squarePreview, width: 1920, height: Number.POSITIVE_INFINITY }}
+          video={{ ...video, width: Number.POSITIVE_INFINITY, height: 1080 }}
+          loading={false}
+          roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+          onRoiChange={() => {}}
+          onRetry={() => {}}
+        />,
+      );
+      const frame = screen.getByAltText("视频预览帧").parentElement;
+      expect(parseFloat(frame?.style.width ?? "0")).toBeCloseTo(888.89, 1);
+      expect(parseFloat(frame?.style.height ?? "0")).toBeCloseTo(500, 1);
+    } finally {
+      widthSpy.mockRestore();
+      heightSpy.mockRestore();
+    }
+  });
+
+  it("M4：空白 playbackUrl 按无播放地址处理", () => {
+    for (const blankUrl of ["", " \t\n "]) {
+      const { unmount } = render(
+        <PreviewCanvas
+          preview={undefined}
+          video={video}
+          loading={false}
+          roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+          onRoiChange={() => {}}
+          playbackUrl={blankUrl}
+          onRetry={() => {}}
+        />,
+      );
+      expect(screen.queryByTestId("preview-video")).not.toBeInTheDocument();
+      expect(screen.getByText("正在抽取预览帧…")).toBeInTheDocument();
+      unmount();
+    }
+
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        playbackUrl={" \t\n "}
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.getByAltText("视频预览帧")).toBeInTheDocument();
+    expect(screen.queryByTestId("preview-video")).not.toBeInTheDocument();
+  });
+});

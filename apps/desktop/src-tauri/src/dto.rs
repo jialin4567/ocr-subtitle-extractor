@@ -117,6 +117,12 @@ pub struct VideoMetaDto {
     pub codec: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pix_fmt: Option<String>,
+    /// 容器格式（ffprobe `format.format_name`）；旧后端缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// 主音轨编码（ffprobe 默认音轨优先）；旧后端缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
     /// 内封字幕流列表（含文本软字幕与 PGS 图形字幕）。
     #[serde(default)]
     pub subtitle_streams: Vec<SubtitleStreamInfo>,
@@ -133,6 +139,8 @@ impl From<VideoMeta> for VideoMetaDto {
             bit_depth: meta.bit_depth,
             codec: meta.codec,
             pix_fmt: meta.pix_fmt,
+            container: meta.container,
+            audio_codec: meta.audio_codec,
             subtitle_streams: meta.subtitle_streams,
         }
     }
@@ -149,6 +157,8 @@ impl VideoMetaDto {
             bit_depth: self.bit_depth,
             codec: self.codec.clone(),
             pix_fmt: self.pix_fmt.clone(),
+            container: self.container.clone(),
+            audio_codec: self.audio_codec.clone(),
             subtitle_streams: self.subtitle_streams.clone(),
         }
     }
@@ -348,6 +358,41 @@ pub struct DetectFfmpegResult {
     pub version: Option<String>,
     /// `path` / `manual` / `missing`
     pub source: String,
+}
+
+// ---------------------------------------------------------------------------
+// 本地视频播放（媒体服务桥接）
+// ---------------------------------------------------------------------------
+
+/// 准备视频播放请求（注册本地媒体服务并决定直出/换壳/转码模式）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrepareVideoPlaybackRequest {
+    pub path: String,
+    #[serde(default)]
+    pub force_transcode: bool,
+    #[serde(default)]
+    pub start_ms: Option<u64>,
+}
+
+/// 准备视频播放响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrepareVideoPlaybackResponse {
+    pub media_id: String,
+    pub url: String,
+    /// `"direct"` | `"remux"` | `"transcode"`（与 `PlaybackMode` snake_case 一致）。
+    pub mode: String,
+    /// `Direct` 可 Range 拖动为 `true`；`Remux` / `Transcode` 为 `false`。
+    pub seekable: bool,
+    /// `Direct` 固定 `0`；其余模式为实际生效的流起始毫秒。
+    pub stream_start_ms: u64,
+    pub duration_ms: u64,
+}
+
+/// 停止视频播放请求；缺省 `media_id` 时停止全部活跃流。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopVideoPlaybackRequest {
+    #[serde(default)]
+    pub media_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3456,5 +3501,103 @@ mod tests {
                 "probe 锚点 {field}=null 应反序列化失败"
             );
         }
+    }
+
+    #[test]
+    fn video_meta_dto_roundtrips_container_and_audio_codec() {
+        let meta = VideoMeta {
+            path: PathBuf::from("movie.mkv"),
+            width: 1920,
+            height: 1080,
+            duration_ms: 60_000,
+            fps: 24.0,
+            bit_depth: Some(10),
+            codec: Some("hevc".into()),
+            pix_fmt: Some("yuv420p10le".into()),
+            container: Some("matroska,webm".into()),
+            audio_codec: Some("ac3".into()),
+            subtitle_streams: Vec::new(),
+        };
+
+        let dto = VideoMetaDto::from(meta.clone());
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["container"], "matroska,webm");
+        assert_eq!(json["audio_codec"], "ac3");
+
+        let decoded: VideoMetaDto = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.to_meta(), meta);
+    }
+
+    #[test]
+    fn legacy_video_meta_dto_without_new_fields_deserializes_and_omits_them() {
+        let legacy = serde_json::json!({
+            "path": "legacy.mp4",
+            "width": 1920,
+            "height": 1080,
+            "duration_ms": 1000,
+            "fps": 24.0
+        });
+
+        let dto: VideoMetaDto = serde_json::from_value(legacy).unwrap();
+        let meta = dto.to_meta();
+        assert_eq!(meta.path, PathBuf::from("legacy.mp4"));
+        assert_eq!((meta.width, meta.height), (1920, 1080));
+        assert_eq!(meta.duration_ms, 1000);
+        assert_eq!(meta.fps, 24.0);
+        assert_eq!(meta.container, None);
+        assert_eq!(meta.audio_codec, None);
+
+        let reserialized = serde_json::to_value(&dto).unwrap();
+        assert!(reserialized.get("container").is_none(), "{reserialized}");
+        assert!(reserialized.get("audio_codec").is_none(), "{reserialized}");
+    }
+
+    #[test]
+    fn video_playback_dtos_roundtrip_and_defaults() {
+        let minimal_req: PrepareVideoPlaybackRequest =
+            serde_json::from_value(serde_json::json!({"path": "/v/a.mp4"})).unwrap();
+        assert_eq!(minimal_req.path, "/v/a.mp4");
+        assert!(!minimal_req.force_transcode);
+        assert_eq!(minimal_req.start_ms, None);
+
+        let req = PrepareVideoPlaybackRequest {
+            path: "/v/a.mkv".into(),
+            force_transcode: true,
+            start_ms: Some(4321),
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["path"], "/v/a.mkv");
+        assert_eq!(json["force_transcode"], true);
+        assert_eq!(json["start_ms"], 4321);
+        let back: PrepareVideoPlaybackRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, req);
+
+        let resp = PrepareVideoPlaybackResponse {
+            media_id: "abc".into(),
+            url: "http://127.0.0.1:1234/media/abc?token=t".into(),
+            mode: "remux".into(),
+            seekable: false,
+            stream_start_ms: 9999,
+            duration_ms: 10_000,
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["media_id"], "abc");
+        assert_eq!(json["url"], "http://127.0.0.1:1234/media/abc?token=t");
+        assert_eq!(json["mode"], "remux");
+        assert_eq!(json["seekable"], false);
+        assert_eq!(json["stream_start_ms"], 9999);
+        assert_eq!(json["duration_ms"], 10_000);
+        let back: PrepareVideoPlaybackResponse = serde_json::from_value(json).unwrap();
+        assert_eq!(back, resp);
+
+        let stop_default: StopVideoPlaybackRequest =
+            serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(stop_default.media_id, None);
+        let stop_some: StopVideoPlaybackRequest =
+            serde_json::from_value(serde_json::json!({"media_id": "abc"})).unwrap();
+        assert_eq!(stop_some.media_id.as_deref(), Some("abc"));
+        let stop_round: StopVideoPlaybackRequest =
+            serde_json::from_str(&serde_json::to_string(&stop_some).unwrap()).unwrap();
+        assert_eq!(stop_round, stop_some);
     }
 }

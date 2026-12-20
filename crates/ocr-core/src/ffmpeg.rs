@@ -592,6 +592,38 @@ fn parse_duration_secs(val: &serde_json::Value) -> Option<f64> {
         .filter(|secs| secs.is_finite() && *secs >= 0.0)
 }
 
+fn normalize_probe_token(val: &serde_json::Value) -> Option<String> {
+    val.as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn container_from_json(json: &serde_json::Value) -> Option<String> {
+    normalize_probe_token(&json["format"]["format_name"])
+}
+
+/// 主音轨：优先 `disposition.default == 1` 的音频流，否则取第一条音频流。
+fn audio_stream_from_json(json: &serde_json::Value) -> Option<&serde_json::Value> {
+    let streams = json["streams"].as_array()?;
+    let mut first_audio = None;
+    for stream in streams {
+        if stream["codec_type"] != "audio" {
+            continue;
+        }
+        if stream["disposition"]["default"].as_i64() == Some(1) {
+            return Some(stream);
+        }
+        if first_audio.is_none() {
+            first_audio = Some(stream);
+        }
+    }
+    first_audio
+}
+
+fn audio_codec_from_json(json: &serde_json::Value) -> Option<String> {
+    audio_stream_from_json(json).and_then(|stream| normalize_probe_token(&stream["codec_name"]))
+}
+
 fn parse_probe_json(input: &Path, json: &serde_json::Value) -> Result<VideoMeta> {
     let stream =
         select_video_stream(json).ok_or_else(|| OcrError::Media("文件中未找到视频流".into()))?;
@@ -611,6 +643,8 @@ fn parse_probe_json(input: &Path, json: &serde_json::Value) -> Result<VideoMeta>
     let pix_fmt = stream["pix_fmt"].as_str().map(ToString::to_string);
     let bit_depth = pix_fmt.as_deref().and_then(bit_depth_from_pix_fmt);
     let subtitle_streams = subtitle_streams_from_json(json);
+    let container = container_from_json(json);
+    let audio_codec = audio_codec_from_json(json);
 
     Ok(VideoMeta {
         path: input.to_path_buf(),
@@ -621,6 +655,8 @@ fn parse_probe_json(input: &Path, json: &serde_json::Value) -> Result<VideoMeta>
         bit_depth,
         codec: stream["codec_name"].as_str().map(ToString::to_string),
         pix_fmt,
+        container,
+        audio_codec,
         subtitle_streams,
     })
 }
@@ -2563,5 +2599,137 @@ head -c 144 /dev/zero\n",
         let meta2 = parse_probe_json(Path::new("v2.mkv"), &json_all_bad_dur).unwrap();
         assert_eq!(meta2.duration_ms, 0);
         assert!((meta2.fps - 24.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn probe_parses_mp4_container_and_aac_audio_codec() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "format": {
+                    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+                    "duration": "60.0"
+                },
+                "streams": [
+                    {
+                        "index": 0,
+                        "codec_type": "video",
+                        "codec_name": "h264",
+                        "width": 1920,
+                        "height": 1080,
+                        "pix_fmt": "yuv420p",
+                        "avg_frame_rate": "30/1"
+                    },
+                    {
+                        "index": 1,
+                        "codec_type": "audio",
+                        "codec_name": "aac",
+                        "disposition": {"default": 0}
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let meta = parse_probe_json(Path::new("movie.mp4"), &json).unwrap();
+        assert_eq!(meta.container.as_deref(), Some("mov,mp4,m4a,3gp,3g2,mj2"));
+        assert_eq!(meta.codec.as_deref(), Some("h264"));
+        assert_eq!(meta.audio_codec.as_deref(), Some("aac"));
+        assert_eq!((meta.width, meta.height), (1920, 1080));
+    }
+
+    #[test]
+    fn probe_prefers_default_audio_track_in_mkv() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "format": {
+                    "format_name": "matroska,webm",
+                    "duration": "42.0"
+                },
+                "streams": [
+                    {
+                        "index": 0,
+                        "codec_type": "video",
+                        "codec_name": "hevc",
+                        "width": 3840,
+                        "height": 2160,
+                        "pix_fmt": "yuv420p10le",
+                        "avg_frame_rate": "24000/1001"
+                    },
+                    {
+                        "index": 1,
+                        "codec_type": "audio",
+                        "codec_name": "dts",
+                        "disposition": {"default": 0}
+                    },
+                    {
+                        "index": 2,
+                        "codec_type": "audio",
+                        "codec_name": "ac3",
+                        "disposition": {"default": 1}
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let meta = parse_probe_json(Path::new("movie.mkv"), &json).unwrap();
+        assert_eq!(meta.container.as_deref(), Some("matroska,webm"));
+        assert_eq!(meta.codec.as_deref(), Some("hevc"));
+        assert_eq!(meta.audio_codec.as_deref(), Some("ac3"));
+        assert_eq!((meta.width, meta.height), (3840, 2160));
+    }
+
+    #[test]
+    fn probe_video_without_audio_has_no_audio_codec() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "format": {
+                    "format_name": "mpegts",
+                    "duration": "10.0"
+                },
+                "streams": [
+                    {
+                        "index": 0,
+                        "codec_type": "video",
+                        "codec_name": "h264",
+                        "width": 1280,
+                        "height": 720,
+                        "avg_frame_rate": "25/1"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let meta = parse_probe_json(Path::new("clip.ts"), &json).unwrap();
+        assert_eq!(meta.container.as_deref(), Some("mpegts"));
+        assert_eq!(meta.codec.as_deref(), Some("h264"));
+        assert_eq!(meta.audio_codec, None);
+    }
+
+    #[test]
+    fn video_meta_deserializes_legacy_json_without_new_fields() {
+        let legacy = r#"{
+            "path": "legacy.mp4",
+            "width": 1920,
+            "height": 1080,
+            "duration_ms": 12345,
+            "fps": 24.0,
+            "bit_depth": 8,
+            "codec": "h264",
+            "pix_fmt": "yuv420p"
+        }"#;
+
+        let meta: VideoMeta = serde_json::from_str(legacy).unwrap();
+        assert_eq!(meta.path, PathBuf::from("legacy.mp4"));
+        assert_eq!((meta.width, meta.height), (1920, 1080));
+        assert_eq!(meta.duration_ms, 12345);
+        assert_eq!(meta.fps, 24.0);
+        assert_eq!(meta.bit_depth, Some(8));
+        assert_eq!(meta.codec.as_deref(), Some("h264"));
+        assert_eq!(meta.pix_fmt.as_deref(), Some("yuv420p"));
+        assert_eq!(meta.container, None);
+        assert_eq!(meta.audio_codec, None);
+        assert!(meta.subtitle_streams.is_empty());
     }
 }

@@ -61,6 +61,10 @@ export interface VideoMetaDto {
   bit_depth?: number;
   codec?: string;
   pix_fmt?: string;
+  /** 容器格式（如 `"matroska,webm"`）；旧后端缺省。 */
+  container?: string | null;
+  /** 主音轨编码（如 `"ac3"`）；无音轨或旧后端缺省。 */
+  audio_codec?: string | null;
   /** 内封字幕流；旧后端缺省时按空数组处理。 */
   subtitle_streams: SubtitleStreamInfo[];
 }
@@ -135,6 +139,31 @@ export interface PreviewFrameDto {
   width: number;
   height: number;
   time_ms: number;
+}
+
+/** 本地视频播放模式（与 Rust `PlaybackMode` snake_case 序列化一致）。 */
+export type PlaybackMode = "direct" | "remux" | "transcode";
+
+/** 准备视频播放请求（`prepare_video_playback`）。 */
+export interface PrepareVideoPlaybackRequest {
+  path: string;
+  force_transcode?: boolean;
+  start_ms?: number;
+}
+
+/** 准备视频播放响应（`prepare_video_playback`）。 */
+export interface PrepareVideoPlaybackResponse {
+  media_id: string;
+  url: string;
+  mode: PlaybackMode;
+  seekable: boolean;
+  stream_start_ms: number;
+  duration_ms: number;
+}
+
+/** 停止视频播放请求（`stop_video_playback`）；缺省 `media_id` 停止全部活跃流。 */
+export interface StopVideoPlaybackRequest {
+  media_id?: string | null;
 }
 
 export interface AspectWarningDto {

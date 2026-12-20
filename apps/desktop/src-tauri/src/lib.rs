@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod config_store;
 pub mod dto;
+mod media_server;
 pub mod proof;
 pub mod proof_dict;
 pub mod proof_review;
@@ -69,6 +70,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::detect_ffmpeg,
             commands::probe_video,
+            commands::prepare_video_playback,
+            commands::stop_video_playback,
             commands::extract_preview,
             commands::export_text_subtitle,
             commands::check_aspect_ratios,
@@ -106,6 +109,20 @@ pub fn run() {
             proof::start_ai_review,
             proof::cancel_ai_review,
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 Tauri 应用失败");
+        .build(tauri::generate_context!())
+        .expect("启动 Tauri 应用失败")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                    if let Some(server) = state.media_server.get() {
+                        let drained = tauri::async_runtime::block_on(
+                            server.shutdown_and_wait(std::time::Duration::from_secs(3)),
+                        );
+                        if !drained {
+                            tracing::warn!("退出时等待本地媒体服务流回收超时");
+                        }
+                    }
+                }
+            }
+        });
 }

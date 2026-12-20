@@ -10,6 +10,7 @@ vi.mock("../ipc/commands", () => ({
 import * as ipc from "../ipc/commands";
 import type {
   FrameAnchorProbeItemDto,
+  PrepareVideoPlaybackResponse,
   PreviewFrameDto,
   SubtitleAnchorLineDto,
   SubtitleWrap,
@@ -164,6 +165,280 @@ describe("useProject 预览调度", () => {
     await retryPromise;
     expect(useProject.getState().preview).toBeUndefined();
     expect(useProject.getState().previewLoading).toBe(false);
+  });
+});
+
+describe("useProject 播放控制与抽帧保护", () => {
+  const other: VideoMetaDto = { ...video, path: "/tmp/playback-next.mkv" };
+  const session: PrepareVideoPlaybackResponse = {
+    media_id: "media-1",
+    url: "http://127.0.0.1:4321/stream/media-1",
+    mode: "direct",
+    seekable: true,
+    stream_start_ms: 0,
+    duration_ms: 120_000,
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    vi.mocked(ipc.extractPreview).mockResolvedValue(preview("frame"));
+    useProject.setState({
+      videos: [video, other],
+      video,
+      preview: undefined,
+      previewLoading: false,
+      previewError: undefined,
+      timeMs: 0,
+      requestId: 0,
+      regions: [],
+      anchorProbeGeneration: 0,
+      frameDetectionGeneration: 0,
+      isPlaying: false,
+      playbackRate: 1,
+      volume: 1,
+      muted: false,
+      playbackSession: null,
+      playbackLoading: false,
+      playbackError: null,
+    });
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it("setPlaybackTimeMs 仅更新时间并夹紧，不抽帧、不清空框组、不递增探测代次", async () => {
+    const region = createRegion({ slot: 1, roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.1 } });
+    useProject.setState({
+      regions: [region],
+      anchorProbeGeneration: 3,
+      frameDetectionGeneration: 5,
+    });
+    const regionsBefore = useProject.getState().regions;
+    const requestIdBefore = useProject.getState().requestId;
+
+    useProject.getState().setPlaybackTimeMs(30_000);
+    let state = useProject.getState();
+    expect(state.timeMs).toBe(30_000);
+    expect(state.regions).toBe(regionsBefore);
+    expect(state.anchorProbeGeneration).toBe(3);
+    expect(state.frameDetectionGeneration).toBe(5);
+    expect(state.requestId).toBe(requestIdBefore);
+
+    // 相同值不触发 set。
+    let updates = 0;
+    const unsubscribe = useProject.subscribe(() => {
+      updates += 1;
+    });
+    useProject.getState().setPlaybackTimeMs(30_000);
+    expect(updates).toBe(0);
+    unsubscribe();
+
+    useProject.getState().setPlaybackTimeMs(999_999);
+    expect(useProject.getState().timeMs).toBe(video.duration_ms);
+    useProject.getState().setPlaybackTimeMs(-50);
+    expect(useProject.getState().timeMs).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ipc.extractPreview).not.toHaveBeenCalled();
+
+    // 无视频时固定回落为 0。
+    useProject.setState({ video: undefined, timeMs: 500 });
+    useProject.getState().setPlaybackTimeMs(100);
+    expect(useProject.getState().timeMs).toBe(0);
+  });
+
+  it("暂停态 seek 后进入播放会取消待执行定时器，即使再次暂停也不补发抽帧", async () => {
+    useProject.getState().seek(5_000);
+    await vi.advanceTimersByTimeAsync(100);
+    useProject.getState().setPlaying(true);
+    await vi.advanceTimersByTimeAsync(20);
+    useProject.getState().setPlaying(false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(ipc.extractPreview).toHaveBeenCalledTimes(0);
+  });
+
+  it("播放态下 seek 与 retryPreview 直接拦截，不改时间/请求号/检测框/代次也不抽帧", async () => {
+    const boxes = [{ x: 0.1, y: 0.2, w: 0.3, h: 0.4 }];
+    const probes: FrameAnchorProbeItemDto[] = [
+      { anchor_id: 1, matched: true, matched_boxes: [] },
+    ];
+    useProject.setState({
+      isPlaying: true,
+      timeMs: 1_000,
+      requestId: 7,
+      frameAnchorProbes: probes,
+      frameDetectedBoxes: boxes,
+      anchorProbeGeneration: 3,
+      frameDetectionGeneration: 5,
+    });
+
+    await useProject.getState().seek(6_000);
+    await useProject.getState().retryPreview();
+    useProject.getState().setPlaying(false);
+    await vi.advanceTimersByTimeAsync(150);
+
+    const state = useProject.getState();
+    expect(state.timeMs).toBe(1_000);
+    expect(state.requestId).toBe(7);
+    expect(state.frameAnchorProbes).toBe(probes);
+    expect(state.frameDetectedBoxes).toBe(boxes);
+    expect(state.anchorProbeGeneration).toBe(3);
+    expect(state.frameDetectionGeneration).toBe(5);
+    expect(ipc.extractPreview).toHaveBeenCalledTimes(0);
+  });
+
+  it("暂停态 seek 排定时器后直接变为播放态，回调兜底拦截抽帧", async () => {
+    useProject.getState().seek(6_000);
+    useProject.setState({ isPlaying: true });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(ipc.extractPreview).toHaveBeenCalledTimes(0);
+  });
+
+  it("setPlaybackTimeMs 取整为整数毫秒，暂停后 retryPreview 透传整数 time_ms", async () => {
+    useProject.setState({ isPlaying: true, timeMs: 0 });
+    useProject.getState().setPlaybackTimeMs(1_234.6);
+    expect(useProject.getState().timeMs).toBe(1_235);
+
+    useProject.getState().setPlaying(false);
+    await useProject.getState().retryPreview();
+    expect(ipc.extractPreview).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(ipc.extractPreview).mock.calls[0][0]).toMatchObject({
+      path: video.path,
+      time_ms: 1_235,
+    });
+  });
+
+  it("setPlaybackTimeMs 对 NaN 与正负无穷回落 0，且不抽帧、不递增代次、不清框选", async () => {
+    const regions = [
+      createRegion({ slot: 1, roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.1 } }),
+    ];
+    useProject.setState({
+      isPlaying: true,
+      regions,
+      anchorProbeGeneration: 4,
+      frameDetectionGeneration: 6,
+    });
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      useProject.setState({ timeMs: 42_000 });
+      useProject.getState().setPlaybackTimeMs(bad);
+      const state = useProject.getState();
+      expect(state.timeMs).toBe(0);
+      expect(state.regions).toBe(regions);
+      expect(state.anchorProbeGeneration).toBe(4);
+      expect(state.frameDetectionGeneration).toBe(6);
+    }
+    useProject.getState().setPlaying(false);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(ipc.extractPreview).toHaveBeenCalledTimes(0);
+  });
+
+  it("移除非当前视频时保留播放会话与播放态", async () => {
+    useProject.setState({
+      videos: [video, other],
+      video,
+      isPlaying: true,
+      playbackSession: session,
+    });
+
+    await useProject.getState().removeVideos([other.path]);
+    const state = useProject.getState();
+    expect(state.videos.map((item) => item.path)).toEqual([video.path]);
+    expect(state.isPlaying).toBe(true);
+    expect(state.playbackSession).toEqual(session);
+  });
+
+  it("播放参数 setter 夹紧边界并忽略非有限值，resetPlayback 保留用户偏好", () => {
+    const initial = useProject.getState();
+    expect(initial.isPlaying).toBe(false);
+    expect(initial.playbackRate).toBe(1);
+    expect(initial.volume).toBe(1);
+    expect(initial.muted).toBe(false);
+    expect(initial.playbackSession).toBeNull();
+    expect(initial.playbackLoading).toBe(false);
+    expect(initial.playbackError).toBeNull();
+
+    initial.setPlaybackRate(10);
+    expect(useProject.getState().playbackRate).toBe(4);
+    initial.setPlaybackRate(0.1);
+    expect(useProject.getState().playbackRate).toBe(0.25);
+    initial.setPlaybackRate(Number.NaN);
+    expect(useProject.getState().playbackRate).toBe(0.25);
+
+    initial.setVolume(2);
+    expect(useProject.getState().volume).toBe(1);
+    initial.setVolume(-0.5);
+    expect(useProject.getState().volume).toBe(0);
+    initial.setVolume(Number.POSITIVE_INFINITY);
+    expect(useProject.getState().volume).toBe(0);
+
+    initial.setMuted(true);
+    initial.setPlaybackTimeMs(1_000);
+    initial.setPlaybackSession(session);
+    initial.setPlaybackLoading(true);
+    initial.setPlaybackError("播放失败");
+    initial.setPlaying(true);
+    initial.resetPlayback();
+
+    const state = useProject.getState();
+    expect(state.isPlaying).toBe(false);
+    expect(state.playbackSession).toBeNull();
+    expect(state.playbackLoading).toBe(false);
+    expect(state.playbackError).toBeNull();
+    expect(state.playbackRate).toBe(0.25);
+    expect(state.volume).toBe(0);
+    expect(state.muted).toBe(true);
+    expect(state.timeMs).toBe(1_000);
+  });
+
+  it("切换视频、移除当前视频与 clear 会自动停止播放并清空会话，同时保留播放偏好", async () => {
+    const dirty = () =>
+      useProject.setState({
+        video,
+        videos: [video, other],
+        isPlaying: true,
+        playbackSession: session,
+        playbackLoading: true,
+        playbackError: "boom",
+        playbackRate: 1.5,
+        volume: 0.4,
+        muted: true,
+      });
+
+    const expectCleared = () => {
+      const state = useProject.getState();
+      expect(state.isPlaying).toBe(false);
+      expect(state.playbackSession).toBeNull();
+      expect(state.playbackLoading).toBe(false);
+      expect(state.playbackError).toBeNull();
+      expect(state.playbackRate).toBe(1.5);
+      expect(state.volume).toBe(0.4);
+      expect(state.muted).toBe(true);
+    };
+
+    dirty();
+    await useProject.getState().selectVideo(other.path);
+    expectCleared();
+    expect(useProject.getState().video?.path).toBe(other.path);
+
+    dirty();
+    await useProject.getState().removeVideos([video.path]);
+    expectCleared();
+
+    useProject.setState({ video, videos: [video] });
+    dirty();
+    useProject.setState({ video, videos: [video] });
+    await useProject.getState().removeVideos([video.path]);
+    expectCleared();
+    expect(useProject.getState().video).toBeUndefined();
+
+    dirty();
+    useProject.getState().clear();
+    expectCleared();
+    expect(useProject.getState().video).toBeUndefined();
+    expect(useProject.getState().timeMs).toBe(0);
   });
 });
 

@@ -35,6 +35,8 @@ export interface QueuePanelProps {
   onDeepProofread?: () => void;
   /** 当前预览播放时间（毫秒），用于识别结果面板新增字幕与「设为当前帧」。 */
   currentMs?: number;
+  /** 当前是否正在播放，用于识别结果面板按播放时间高亮当前字幕。 */
+  isPlaying?: boolean;
   /** 提取工作区是否可见；识别结果面板不在前台时不抢占 Delete 快捷键。 */
   active?: boolean;
 }
@@ -56,6 +58,7 @@ export function QueuePanel({
   onSeekCue,
   onDeepProofread,
   currentMs,
+  isPlaying = false,
   active = true,
 }: QueuePanelProps) {
   const tasks = useQueue((s) => s.tasks);
@@ -227,6 +230,7 @@ export function QueuePanel({
             onSeekCue={onSeekCue}
             onDeepProofread={onDeepProofread}
             currentMs={currentMs}
+            isPlaying={isPlaying}
             active={active}
           />
         ) : (

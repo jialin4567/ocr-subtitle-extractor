@@ -87,6 +87,14 @@
   background: var(--accent-weak);
 }
 
+/* 播放态实时命中字幕条：独立于选中态，不修改 viewerIndex。 */
+.playingActive,
+.item[data-playing-active="true"] {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
 /* 深度校对入口：从普通文字升级为醒目的可点击卡片。 */
 .deepAction {
   display: flex;

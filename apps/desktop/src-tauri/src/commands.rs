@@ -9,7 +9,7 @@ use base64::Engine;
 use ocr_core::ffmpeg::{self, FfmpegTools};
 use ocr_core::pipeline;
 use ocr_core::stitch::StitchConfig;
-use ocr_core::types::{OcrMode, Roi, SubtitleAlignment, SubtitleAnchorLine};
+use ocr_core::types::{OcrMode, Roi, SubtitleAlignment, SubtitleAnchorLine, VideoMeta};
 use ocr_core::vad::VadConfig;
 use ocr_core::vlm::{RetryConfig, VlmClient};
 use tauri::{AppHandle, State};
@@ -17,8 +17,11 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::config_store;
 use crate::dto::*;
+use crate::media_server::{
+    choose_playback_mode, content_type_for_direct, MediaServer, PlaybackMode,
+};
 use crate::runner;
-use crate::state::{AppState, WAIT_INACTIVE_TIMEOUT};
+use crate::state::{AppState, PlaybackSessionState, WAIT_INACTIVE_TIMEOUT};
 
 fn detect_tools(
     ffmpeg_path: Option<PathBuf>,
@@ -76,6 +79,224 @@ pub async fn probe_video(
     })
     .await
     .map_err(|e| IpcError::new("io", format!("探针任务异常：{e}")))?
+}
+
+/// 与 `media_server::MAX_START_MS` 对齐的流起始毫秒安全上限。
+pub(crate) const MAX_STREAM_START_MS: u64 = 86_400_000_000;
+
+/// 计算实际生效的流起始毫秒：`Direct` 固定 0；`Remux` / `Transcode`
+/// 夹紧到 `[0, MAX_STREAM_START_MS]` 且严格小于 `duration_ms`（`duration_ms > 0` 时）。
+pub(crate) fn clamp_stream_start_ms(mode: PlaybackMode, requested: u64, duration_ms: u64) -> u64 {
+    match mode {
+        PlaybackMode::Direct => 0,
+        PlaybackMode::Remux | PlaybackMode::Transcode => {
+            let capped = requested.min(MAX_STREAM_START_MS);
+            if duration_ms > 0 {
+                capped.min(duration_ms.saturating_sub(1))
+            } else {
+                capped
+            }
+        }
+    }
+}
+
+fn playback_mode_name(mode: PlaybackMode) -> &'static str {
+    match mode {
+        PlaybackMode::Direct => "direct",
+        PlaybackMode::Remux => "remux",
+        PlaybackMode::Transcode => "transcode",
+    }
+}
+
+fn playback_session_guard(state: &AppState) -> std::sync::MutexGuard<'_, PlaybackSessionState> {
+    state
+        .playback_session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 在已持有会话锁时停止旧转流并解除旧活跃媒体保护，返回被解除的旧 `media_id`。
+fn release_current_playback_locked(
+    session: &mut PlaybackSessionState,
+    server: &MediaServer,
+) -> Option<String> {
+    server.stop_active_streams();
+    let previous = session.active_id.take();
+    if let Some(media_id) = previous.as_deref() {
+        server.release_active(media_id);
+    }
+    previous
+}
+
+/// `stop_video_playback` 的核心逻辑（与 Tauri State 解耦便于单测）。
+fn stop_video_playback_inner(
+    state: &AppState,
+    server: Option<&MediaServer>,
+    req: Option<StopVideoPlaybackRequest>,
+) -> IpcResult<()> {
+    let media_id = match req.and_then(|r| r.media_id) {
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                return Err(IpcError::new("config", "media_id 不能为空白"));
+            }
+            Some(raw)
+        }
+        None => None,
+    };
+
+    let mut session = playback_session_guard(state);
+    match media_id {
+        Some(media_id) => {
+            if let Some(server) = server {
+                server.stop_stream_for(&media_id);
+                server.release_active(&media_id);
+            }
+            if session.active_id.as_deref() == Some(media_id.as_str()) {
+                session.active_id = None;
+            }
+        }
+        None => {
+            session.epoch = session.epoch.wrapping_add(1);
+            let previous = session.active_id.take();
+            if let Some(server) = server {
+                server.stop_active_streams();
+                if let Some(previous_id) = previous.as_deref() {
+                    server.release_active(previous_id);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `prepare_video_playback` 的可注入核心：入口递增 epoch，完成探测与服务初始化后
+/// 在同一提交临界区内校验 epoch 并提交会话，避免旧请求覆盖新会话。
+async fn prepare_video_playback_inner<Probe, ProbeFut, BeforeServer, BeforeServerFut>(
+    state: &Arc<AppState>,
+    req: PrepareVideoPlaybackRequest,
+    probe: Probe,
+    before_server_init: BeforeServer,
+) -> IpcResult<PrepareVideoPlaybackResponse>
+where
+    Probe: FnOnce(PathBuf, Option<PathBuf>, Option<PathBuf>) -> ProbeFut,
+    ProbeFut: std::future::Future<Output = IpcResult<VideoMeta>>,
+    BeforeServer: FnOnce() -> BeforeServerFut,
+    BeforeServerFut: std::future::Future<Output = ()>,
+{
+    let my_epoch = {
+        let mut session = playback_session_guard(state);
+        session.epoch = session.epoch.wrapping_add(1);
+        session.epoch
+    };
+
+    if req.path.trim().is_empty() {
+        return Err(IpcError::new("config", "视频路径为空"));
+    }
+    let path = PathBuf::from(&req.path);
+    if !path.is_file() {
+        return Err(IpcError::new(
+            "config",
+            format!("视频不存在或不是文件：{}", path.display()),
+        ));
+    }
+
+    let settings = state.settings_snapshot();
+    let ffmpeg_path = settings.ffmpeg_pathbuf();
+    let ffprobe_path = settings.ffprobe_pathbuf();
+    let probe_path = path.clone();
+    let meta = probe(probe_path, ffmpeg_path, ffprobe_path).await?;
+
+    let mode = if req.force_transcode {
+        PlaybackMode::Transcode
+    } else {
+        choose_playback_mode(&meta)
+    };
+    let content_type = content_type_for_direct(&meta).to_string();
+    let duration_ms = meta.duration_ms;
+    let stream_start_ms = clamp_stream_start_ms(mode, req.start_ms.unwrap_or(0), duration_ms);
+
+    before_server_init().await;
+
+    let state_arc = state.clone();
+    let resolver: Arc<dyn Fn() -> Option<FfmpegTools> + Send + Sync> = Arc::new(move || {
+        let settings = state_arc.settings_snapshot();
+        detect_tools(settings.ffmpeg_pathbuf(), settings.ffprobe_pathbuf()).ok()
+    });
+    let server = state
+        .media_server
+        .get_or_try_init(|| MediaServer::start(resolver))
+        .await
+        .map_err(|e| IpcError::new("media", format!("启动本地媒体服务失败：{e}")))?;
+
+    let mut session = playback_session_guard(state);
+    if session.epoch != my_epoch {
+        return Err(IpcError::new(
+            "playback_superseded",
+            "播放会话已被较新的请求或停止操作取代，请重新发起播放",
+        ));
+    }
+
+    let _ = release_current_playback_locked(&mut session, server);
+    let registration = server
+        .register(path, mode, content_type, duration_ms)
+        .map_err(|e| IpcError::new("media", format!("注册播放媒体失败：{e}")))?;
+    if !server.mark_active(&registration.media_id) {
+        server.release_active(&registration.media_id);
+        return Err(IpcError::new("media", "标记播放会话受保护失败：媒体未注册"));
+    }
+    let url = match mode {
+        PlaybackMode::Direct => registration.url,
+        PlaybackMode::Remux | PlaybackMode::Transcode => server
+            .build_stream_url(&registration.media_id, Some(stream_start_ms))
+            .ok_or_else(|| {
+                server.release_active(&registration.media_id);
+                IpcError::new("media", "生成播放地址失败：媒体未注册")
+            })?,
+    };
+    session.active_id = Some(registration.media_id.clone());
+
+    Ok(PrepareVideoPlaybackResponse {
+        media_id: registration.media_id,
+        url,
+        mode: playback_mode_name(mode).to_string(),
+        seekable: registration.seekable,
+        stream_start_ms,
+        duration_ms,
+    })
+}
+
+/// 准备视频播放：探测元数据、决策模式、按需启动本地媒体服务并注册播放地址。
+#[tauri::command]
+pub async fn prepare_video_playback(
+    req: PrepareVideoPlaybackRequest,
+    state: State<'_, Arc<AppState>>,
+) -> IpcResult<PrepareVideoPlaybackResponse> {
+    let state_arc = state.inner().clone();
+    prepare_video_playback_inner(
+        &state_arc,
+        req,
+        |path, ffmpeg_path, ffprobe_path| async move {
+            tauri::async_runtime::spawn_blocking(move || -> IpcResult<VideoMeta> {
+                let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+                ffmpeg::probe_video(&tools, &path).map_err(IpcError::from)
+            })
+            .await
+            .map_err(|e| IpcError::new("io", format!("探针任务异常：{e}")))?
+        },
+        || std::future::ready(()),
+    )
+    .await
+}
+
+/// 停止视频播放：传入 `media_id` 仅停止并释放该流；缺省则停止全部活跃流。
+#[tauri::command]
+pub async fn stop_video_playback(
+    req: Option<StopVideoPlaybackRequest>,
+    state: State<'_, Arc<AppState>>,
+) -> IpcResult<()> {
+    let app_state: &AppState = state.inner().as_ref();
+    let server = app_state.media_server.get();
+    stop_video_playback_inner(app_state, server, req)
 }
 
 /// 文本软字幕默认输出路径：`<视频名>.track<index>.srt`。
@@ -3182,5 +3403,773 @@ mod tests {
         .unwrap_err();
         assert_eq!(calls.get(), 1);
         assert_eq!(err.code, "cancelled");
+    }
+
+    #[test]
+    fn clamp_stream_start_ms_enforces_direct_and_duration_bounds() {
+        // Direct 固定 0，忽略请求值与时长。
+        assert_eq!(
+            clamp_stream_start_ms(PlaybackMode::Direct, 123_456, 10_000),
+            0
+        );
+        // Remux / Transcode 合法区间原样保留。
+        assert_eq!(
+            clamp_stream_start_ms(PlaybackMode::Remux, 2_500, 10_000),
+            2_500
+        );
+        assert_eq!(clamp_stream_start_ms(PlaybackMode::Transcode, 0, 10_000), 0);
+        // start_ms >= duration_ms 时安全夹紧到 duration_ms - 1，绝不触发 400。
+        assert_eq!(
+            clamp_stream_start_ms(PlaybackMode::Remux, 10_000, 10_000),
+            9_999
+        );
+        assert_eq!(
+            clamp_stream_start_ms(PlaybackMode::Transcode, u64::MAX, 10_000),
+            9_999
+        );
+        // 极短时长（1ms）与 duration_ms == 0 边界。
+        assert_eq!(clamp_stream_start_ms(PlaybackMode::Remux, 5, 1), 0);
+        assert_eq!(
+            clamp_stream_start_ms(PlaybackMode::Transcode, 12_345, 0),
+            12_345
+        );
+        // duration_ms == 0 时仍受安全上限保护。
+        assert_eq!(
+            clamp_stream_start_ms(PlaybackMode::Remux, u64::MAX, 0),
+            MAX_STREAM_START_MS
+        );
+        assert_eq!(
+            clamp_stream_start_ms(PlaybackMode::Remux, u64::MAX, u64::MAX),
+            MAX_STREAM_START_MS
+        );
+        assert_eq!(playback_mode_name(PlaybackMode::Direct), "direct");
+        assert_eq!(playback_mode_name(PlaybackMode::Remux), "remux");
+        assert_eq!(playback_mode_name(PlaybackMode::Transcode), "transcode");
+    }
+
+    fn set_active_playback(state: &AppState, media_id: &str) {
+        playback_session_guard(state).active_id = Some(media_id.to_string());
+    }
+
+    fn playback_meta(path: &Path, codec: &str, container: &str, audio: Option<&str>) -> VideoMeta {
+        VideoMeta {
+            path: path.to_path_buf(),
+            width: 1280,
+            height: 720,
+            duration_ms: 10_000,
+            fps: 30.0,
+            bit_depth: None,
+            codec: Some(codec.to_string()),
+            pix_fmt: None,
+            container: Some(container.to_string()),
+            audio_codec: audio.map(str::to_string),
+            subtitle_streams: Vec::new(),
+        }
+    }
+
+    fn direct_playback_meta(path: &Path) -> VideoMeta {
+        playback_meta(path, "h264", "mov,mp4,m4a,3gp,3g2,mj2", Some("aac"))
+    }
+
+    fn remux_playback_meta(path: &Path) -> VideoMeta {
+        playback_meta(path, "h264", "matroska,webm", Some("ac3"))
+    }
+
+    async fn fetch_playback_url(url: &str) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rest = url
+            .strip_prefix("http://")
+            .expect("播放地址应以 http:// 开头");
+        let (host, path) = rest.split_once('/').expect("播放地址应包含路径");
+        let mut stream = tokio::net::TcpStream::connect(host)
+            .await
+            .expect("连接媒体服务失败");
+        stream
+            .write_all(
+                format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("写入播放请求失败");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("读取播放响应失败");
+        let header_end = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("播放响应缺少头部结束标记");
+        response[header_end + 4..].to_vec()
+    }
+
+    #[tokio::test]
+    async fn playback_switch_releases_previous_active_and_stop_is_idempotent() {
+        let root = temp_dir("playback-switch");
+        let st = make_state(&root);
+        let server = MediaServer::start(Arc::new(|| None))
+            .await
+            .expect("启动 MediaServer 失败");
+
+        let first = server
+            .register(
+                root.join("first.mp4"),
+                PlaybackMode::Direct,
+                "video/mp4".into(),
+                10_000,
+            )
+            .unwrap();
+        assert!(server.mark_active(&first.media_id));
+        set_active_playback(&st, &first.media_id);
+        assert_eq!(
+            playback_session_guard(&st).active_id.as_deref(),
+            Some(first.media_id.as_str())
+        );
+
+        // 切换媒体：先释放旧保护，再保护新项。
+        let released = {
+            let mut session = playback_session_guard(&st);
+            release_current_playback_locked(&mut session, &server)
+        };
+        assert_eq!(released.as_deref(), Some(first.media_id.as_str()));
+        assert!(playback_session_guard(&st).active_id.is_none());
+        let second = server
+            .register(
+                root.join("second.mp4"),
+                PlaybackMode::Remux,
+                "video/mp4".into(),
+                10_000,
+            )
+            .unwrap();
+        assert!(server.mark_active(&second.media_id));
+        set_active_playback(&st, &second.media_id);
+
+        // 传入匹配 media_id：停止该流并清空活跃保护。
+        stop_video_playback_inner(
+            &st,
+            Some(&server),
+            Some(StopVideoPlaybackRequest {
+                media_id: Some(second.media_id.clone()),
+            }),
+        )
+        .unwrap();
+        assert!(playback_session_guard(&st).active_id.is_none());
+
+        // 未传 media_id：停止全部并释放当前保护；重复调用安全。
+        assert!(server.mark_active(&second.media_id));
+        set_active_playback(&st, &second.media_id);
+        stop_video_playback_inner(&st, Some(&server), None).unwrap();
+        assert!(playback_session_guard(&st).active_id.is_none());
+        stop_video_playback_inner(&st, Some(&server), None).unwrap();
+        stop_video_playback_inner(
+            &st,
+            Some(&server),
+            Some(StopVideoPlaybackRequest { media_id: None }),
+        )
+        .unwrap();
+        assert!(playback_session_guard(&st).active_id.is_none());
+
+        // media_server 尚未初始化时直接返回 Ok。
+        stop_video_playback_inner(&st, None, None).expect("未初始化媒体服务时应安全返回");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn release_current_playback_unprotects_previous_media_id() {
+        let root = temp_dir("playback-unprotect");
+        let st = make_state(&root);
+        let server = MediaServer::start(Arc::new(|| None))
+            .await
+            .expect("启动 MediaServer 失败");
+
+        // 填满 64 项注册表并全部标记受保护，此时新路径应因无淘汰候选而失败。
+        let mut first_id = String::new();
+        for i in 0..64 {
+            let reg = server
+                .register(
+                    root.join(format!("media-{i}.mp4")),
+                    PlaybackMode::Direct,
+                    "video/mp4".into(),
+                    1_000,
+                )
+                .unwrap();
+            assert!(server.mark_active(&reg.media_id));
+            if i == 0 {
+                first_id = reg.media_id;
+            }
+        }
+        assert!(server
+            .register(
+                root.join("overflow-before-release.mp4"),
+                PlaybackMode::Direct,
+                "video/mp4".into(),
+                1_000,
+            )
+            .is_err());
+
+        // 释放旧活跃项后应重新出现可淘汰候选，新注册成功。
+        set_active_playback(&st, &first_id);
+        let released = {
+            let mut session = playback_session_guard(&st);
+            release_current_playback_locked(&mut session, &server)
+        };
+        assert_eq!(released.as_deref(), Some(first_id.as_str()));
+        assert!(playback_session_guard(&st).active_id.is_none());
+        assert!(server
+            .register(
+                root.join("overflow-after-release.mp4"),
+                PlaybackMode::Direct,
+                "video/mp4".into(),
+                1_000,
+            )
+            .is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn playback_concurrent_prepare_newer_session_wins_and_stop_releases() {
+        let root = temp_dir("playback-concurrent-diff");
+        let a_path = root.join("a.mp4");
+        let b_path = root.join("b.mp4");
+        std::fs::write(&a_path, b"a").unwrap();
+        std::fs::write(&b_path, b"b").unwrap();
+        let st = Arc::new(make_state(&root));
+
+        let probe_entered = Arc::new(tokio::sync::Notify::new());
+        let release_probe = Arc::new(tokio::sync::Notify::new());
+
+        // 较早请求：入口递增 epoch 后停在探测阶段，等待较新请求先提交。
+        let st_old = st.clone();
+        let entered = probe_entered.clone();
+        let release = release_probe.clone();
+        let old_task = tokio::spawn(async move {
+            prepare_video_playback_inner(
+                &st_old,
+                PrepareVideoPlaybackRequest {
+                    path: a_path.display().to_string(),
+                    force_transcode: false,
+                    start_ms: None,
+                },
+                move |path, _, _| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(direct_playback_meta(&path))
+                    }
+                },
+                || std::future::ready(()),
+            )
+            .await
+        });
+
+        probe_entered.notified().await;
+
+        let newer = prepare_video_playback_inner(
+            &st,
+            PrepareVideoPlaybackRequest {
+                path: b_path.display().to_string(),
+                force_transcode: false,
+                start_ms: None,
+            },
+            |path, _, _| async move { Ok(direct_playback_meta(&path)) },
+            || std::future::ready(()),
+        )
+        .await
+        .expect("较新请求应成功提交");
+        assert_eq!(
+            playback_session_guard(&st).active_id.as_deref(),
+            Some(newer.media_id.as_str())
+        );
+
+        release_probe.notify_one();
+        let older_err = old_task
+            .await
+            .unwrap()
+            .expect_err("较早请求应因 epoch 过期失败");
+        assert_eq!(older_err.code, "playback_superseded");
+        assert_eq!(
+            playback_session_guard(&st).active_id.as_deref(),
+            Some(newer.media_id.as_str())
+        );
+
+        // 只有较新 ID 是当前受保护会话：填满 64 项后新路径仍因无淘汰候选失败。
+        let server = st.media_server.get().expect("媒体服务应已初始化");
+        for i in 0..63 {
+            let reg = server
+                .register(
+                    root.join(format!("extra-{i}.mp4")),
+                    PlaybackMode::Direct,
+                    "video/mp4".into(),
+                    1_000,
+                )
+                .unwrap();
+            assert!(server.mark_active(&reg.media_id));
+        }
+        assert!(server
+            .register(
+                root.join("overflow-while-active.mp4"),
+                PlaybackMode::Direct,
+                "video/mp4".into(),
+                1_000,
+            )
+            .is_err());
+
+        // 无参 stop 释放保护：随后新路径可淘汰旧会话并成功注册。
+        stop_video_playback_inner(&st, Some(server), None).unwrap();
+        assert!(playback_session_guard(&st).active_id.is_none());
+        assert!(server
+            .register(
+                root.join("overflow-after-stop.mp4"),
+                PlaybackMode::Direct,
+                "video/mp4".into(),
+                1_000,
+            )
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn playback_concurrent_same_path_prepare_never_returns_replaced_registration() {
+        let root = temp_dir("playback-concurrent-same");
+        let path = root.join("same.mp4");
+        std::fs::write(&path, b"same-file").unwrap();
+        let st = Arc::new(make_state(&root));
+
+        let probe_entered = Arc::new(tokio::sync::Notify::new());
+        let release_probe = Arc::new(tokio::sync::Notify::new());
+
+        let st_old = st.clone();
+        let entered = probe_entered.clone();
+        let release = release_probe.clone();
+        let req_path = path.display().to_string();
+        let old_task = tokio::spawn(async move {
+            prepare_video_playback_inner(
+                &st_old,
+                PrepareVideoPlaybackRequest {
+                    path: req_path,
+                    force_transcode: false,
+                    start_ms: None,
+                },
+                move |path, _, _| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(direct_playback_meta(&path))
+                    }
+                },
+                || std::future::ready(()),
+            )
+            .await
+        });
+
+        probe_entered.notified().await;
+
+        let newer = prepare_video_playback_inner(
+            &st,
+            PrepareVideoPlaybackRequest {
+                path: path.display().to_string(),
+                force_transcode: false,
+                start_ms: None,
+            },
+            |path, _, _| async move { Ok(direct_playback_meta(&path)) },
+            || std::future::ready(()),
+        )
+        .await
+        .expect("同路径较新请求应成功提交");
+
+        release_probe.notify_one();
+        let older_err = old_task
+            .await
+            .unwrap()
+            .expect_err("同路径较早请求不得返回被替换的注册项");
+        assert_eq!(older_err.code, "playback_superseded");
+        assert_eq!(
+            playback_session_guard(&st).active_id.as_deref(),
+            Some(newer.media_id.as_str())
+        );
+        let server = st.media_server.get().expect("媒体服务应已初始化");
+        assert!(server.build_stream_url(&newer.media_id, None).is_some());
+        assert_eq!(fetch_playback_url(&newer.url).await, b"same-file");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn playback_stop_before_server_init_invalidates_pending_prepare() {
+        let root = temp_dir("playback-stop-before-init");
+        let path = root.join("clip.mp4");
+        std::fs::write(&path, b"clip").unwrap();
+        let st = Arc::new(make_state(&root));
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let st_task = st.clone();
+        let req_path = path.display().to_string();
+        let task = tokio::spawn(async move {
+            prepare_video_playback_inner(
+                &st_task,
+                PrepareVideoPlaybackRequest {
+                    path: req_path,
+                    force_transcode: false,
+                    start_ms: None,
+                },
+                |path, _, _| async move { Ok(direct_playback_meta(&path)) },
+                move || async move {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.await;
+                },
+            )
+            .await
+        });
+
+        entered_rx.await.expect("首次 prepare 应停在服务初始化前");
+        assert!(
+            st.media_server.get().is_none(),
+            "暂停点应位于媒体服务初始化之前"
+        );
+        stop_video_playback_inner(&st, st.media_server.get(), None).unwrap();
+        assert!(playback_session_guard(&st).active_id.is_none());
+
+        release_tx.send(()).unwrap();
+        let err = task
+            .await
+            .unwrap()
+            .expect_err("被无参 stop 取代的 prepare 必须失败");
+        assert_eq!(err.code, "playback_superseded");
+        assert!(playback_session_guard(&st).active_id.is_none());
+
+        // 即使 prepare 恢复后初始化了服务，也不得残留受保护的已发布会话。
+        let server = st.media_server.get().expect("媒体服务应已初始化");
+        for i in 0..64 {
+            let reg = server
+                .register(
+                    root.join(format!("after-stop-{i}.mp4")),
+                    PlaybackMode::Direct,
+                    "video/mp4".into(),
+                    1_000,
+                )
+                .unwrap_or_else(|e| panic!("不应存在已发布的受保护会话：{e}"));
+            assert!(server.mark_active(&reg.media_id));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn playback_stop_blank_media_id_rejected_without_side_effects() {
+        let root = temp_dir("playback-stop-blank");
+        let path = root.join("b.mkv");
+        std::fs::write(&path, b"b-video").unwrap();
+        let st = Arc::new(make_state(&root));
+
+        #[cfg(unix)]
+        let stream_markers = {
+            use std::os::unix::fs::PermissionsExt;
+            let marker = root.join("ffmpeg-started.marker");
+            let heartbeat = root.join("ffmpeg-heartbeat.marker");
+            let script = root.join("fake-ffmpeg.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\n: > '{marker}'\nwhile true; do\n  printf x\n  date +%s%N > '{heartbeat}'\n  sleep 0.05\ndone\n",
+                    marker = marker.display(),
+                    heartbeat = heartbeat.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let tools = FfmpegTools {
+                ffmpeg: script.clone(),
+                ffprobe: script,
+            };
+            let server = MediaServer::start(Arc::new(move || Some(tools.clone())))
+                .await
+                .expect("启动 MediaServer 失败");
+            assert!(st.media_server.set(server).is_ok(), "预置媒体服务失败");
+            (marker, heartbeat)
+        };
+        #[cfg(not(unix))]
+        {
+            let server = MediaServer::start(Arc::new(|| None))
+                .await
+                .expect("启动 MediaServer 失败");
+            assert!(st.media_server.set(server).is_ok(), "预置媒体服务失败");
+        }
+
+        let prepared = prepare_video_playback_inner(
+            &st,
+            PrepareVideoPlaybackRequest {
+                path: path.display().to_string(),
+                force_transcode: false,
+                start_ms: None,
+            },
+            |path, _, _| async move { Ok(remux_playback_meta(&path)) },
+            || std::future::ready(()),
+        )
+        .await
+        .expect("准备播放失败");
+        assert_eq!(prepared.mode, "remux");
+        assert_eq!(
+            playback_session_guard(&st).active_id.as_deref(),
+            Some(prepared.media_id.as_str())
+        );
+        let server = st.media_server.get().expect("媒体服务应已初始化");
+
+        #[cfg(unix)]
+        let client_stream = {
+            use tokio::io::AsyncWriteExt;
+            let rest = prepared
+                .url
+                .strip_prefix("http://")
+                .expect("播放地址应以 http:// 开头");
+            let (host, request_path) = rest.split_once('/').expect("播放地址应包含路径");
+            let mut stream = tokio::net::TcpStream::connect(host)
+                .await
+                .expect("连接媒体服务失败");
+            stream
+                .write_all(
+                    format!(
+                        "GET /{request_path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("写入播放请求失败");
+            let (marker, _) = &stream_markers;
+            let wait_started = async {
+                loop {
+                    if marker.is_file() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(3), wait_started)
+                .await
+                .expect("等待模拟 FFmpeg 启动超时");
+            stream
+        };
+
+        let blank_empty: StopVideoPlaybackRequest =
+            serde_json::from_value(serde_json::json!({"media_id": ""})).unwrap();
+        let err = stop_video_playback_inner(&st, Some(server), Some(blank_empty))
+            .expect_err("空字符串 media_id 应报参数错误");
+        assert_eq!(err.code, "config");
+        assert_eq!(
+            playback_session_guard(&st).active_id.as_deref(),
+            Some(prepared.media_id.as_str())
+        );
+
+        let blank_ws: StopVideoPlaybackRequest =
+            serde_json::from_value(serde_json::json!({"media_id": " \t"})).unwrap();
+        let err = stop_video_playback_inner(&st, Some(server), Some(blank_ws))
+            .expect_err("空白 media_id 应报参数错误");
+        assert_eq!(err.code, "config");
+        assert_eq!(
+            playback_session_guard(&st).active_id.as_deref(),
+            Some(prepared.media_id.as_str())
+        );
+
+        #[cfg(unix)]
+        {
+            let (_, heartbeat) = &stream_markers;
+            let before = std::fs::read_to_string(heartbeat).unwrap_or_default();
+            let wait_alive = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let now = std::fs::read_to_string(heartbeat).unwrap_or_default();
+                    if !now.is_empty() && now != before {
+                        break;
+                    }
+                }
+            };
+            let alive = tokio::time::timeout(Duration::from_secs(2), wait_alive)
+                .await
+                .is_ok();
+            assert!(alive, "空白 media_id 的 stop 不得中断活跃流");
+
+            // 关闭客户端连接让模拟流自然退出，随后验证保护仍保留。
+            drop(client_stream);
+            let wait_stopped = async {
+                let mut last = std::fs::read_to_string(heartbeat).unwrap_or_default();
+                let mut stable_since = std::time::Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let now = std::fs::read_to_string(heartbeat).unwrap_or_default();
+                    if now != last {
+                        last = now;
+                        stable_since = std::time::Instant::now();
+                    } else if stable_since.elapsed() >= Duration::from_millis(250) {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), wait_stopped)
+                .await
+                .expect("等待模拟活跃流结束超时");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        // B 的会话保护仍完整：填满 64 项后新路径注册仍应失败。
+        for i in 0..63 {
+            let reg = server
+                .register(
+                    root.join(format!("extra-protected-{i}.mp4")),
+                    PlaybackMode::Direct,
+                    "video/mp4".into(),
+                    1_000,
+                )
+                .unwrap();
+            assert!(server.mark_active(&reg.media_id));
+        }
+        assert!(
+            server
+                .register(
+                    root.join("overflow-b-protected.mp4"),
+                    PlaybackMode::Direct,
+                    "video/mp4".into(),
+                    1_000,
+                )
+                .is_err(),
+            "空白媒体 id 的 stop 不得释放 B 的保护"
+        );
+
+        let all_stop: Option<StopVideoPlaybackRequest> =
+            Some(serde_json::from_value(serde_json::json!({})).unwrap());
+        stop_video_playback_inner(&st, Some(server), all_stop.clone())
+            .expect("无参 stop 第一次应成功");
+        assert!(playback_session_guard(&st).active_id.is_none());
+        stop_video_playback_inner(&st, Some(server), all_stop).expect("无参 stop 连续第二次应成功");
+        assert!(playback_session_guard(&st).active_id.is_none());
+        assert!(server
+            .register(
+                root.join("after-all-stop.mp4"),
+                PlaybackMode::Direct,
+                "video/mp4".into(),
+                1_000,
+            )
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn playback_path_preserves_trailing_space_filename() {
+        let root = temp_dir("playback-path");
+        let plain = root.join("clip.mp4");
+        let spaced = root.join("clip.mp4 ");
+        std::fs::write(&plain, b"plain-file").unwrap();
+        std::fs::write(&spaced, b"spaced-file").unwrap();
+        let st = Arc::new(make_state(&root));
+
+        let probed = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let probed_first = probed.clone();
+        let req_path = spaced.display().to_string();
+        let first = prepare_video_playback_inner(
+            &st,
+            PrepareVideoPlaybackRequest {
+                path: req_path.clone(),
+                force_transcode: false,
+                start_ms: None,
+            },
+            move |path, _, _| {
+                probed_first.lock().unwrap().push(path.clone());
+                async move { Ok(direct_playback_meta(&path)) }
+            },
+            || std::future::ready(()),
+        )
+        .await
+        .expect("应能准备尾随空格文件");
+        assert_eq!(probed.lock().unwrap().clone(), vec![spaced.clone()]);
+        assert_eq!(fetch_playback_url(&first.url).await, b"spaced-file");
+
+        // 移除无空格同名文件后仍可准备 `clip.mp4 `，证明原路径未被 trim 改写。
+        std::fs::remove_file(&plain).unwrap();
+        let probed_second = probed.clone();
+        let second = prepare_video_playback_inner(
+            &st,
+            PrepareVideoPlaybackRequest {
+                path: req_path,
+                force_transcode: false,
+                start_ms: None,
+            },
+            move |path, _, _| {
+                probed_second.lock().unwrap().push(path.clone());
+                async move { Ok(direct_playback_meta(&path)) }
+            },
+            || std::future::ready(()),
+        )
+        .await
+        .expect("删除 clip.mp4 后仍应准备 clip.mp4 ");
+        assert_eq!(
+            probed.lock().unwrap().clone(),
+            vec![spaced.clone(), spaced.clone()]
+        );
+        assert_eq!(fetch_playback_url(&second.url).await, b"spaced-file");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn playback_ipc_error_preserves_ffmpeg_and_probe_errors() {
+        let root = temp_dir("playback-ipc-error");
+        let path = root.join("clip.mp4");
+        std::fs::write(&path, b"clip").unwrap();
+        let st = Arc::new(make_state(&root));
+
+        let expected_hint = "安装 ffmpeg/ffprobe，或在设置中指定可执行文件路径";
+        let first = prepare_video_playback_inner(
+            &st,
+            PrepareVideoPlaybackRequest {
+                path: path.display().to_string(),
+                force_transcode: false,
+                start_ms: None,
+            },
+            |_path, _, _| async move {
+                Err(IpcError::new("ffmpeg_missing", "未找到 ffmpeg").with_hint(expected_hint))
+            },
+            || std::future::ready(()),
+        )
+        .await
+        .expect_err("ffmpeg 缺失应返回结构化错误");
+        assert_eq!(first.code, "ffmpeg_missing");
+        assert_eq!(first.message, "未找到 ffmpeg");
+        assert_eq!(first.hint.as_deref(), Some(expected_hint));
+        assert!(playback_session_guard(&st).active_id.is_none());
+
+        let second = prepare_video_playback_inner(
+            &st,
+            PrepareVideoPlaybackRequest {
+                path: path.display().to_string(),
+                force_transcode: false,
+                start_ms: None,
+            },
+            |_path, _, _| async move {
+                Err(IpcError::from(ocr_core::error::OcrError::Media(
+                    "文件中未找到视频流".into(),
+                )))
+            },
+            || std::future::ready(()),
+        )
+        .await
+        .expect_err("无视频流应返回结构化错误");
+        assert_eq!(second.code, "media");
+        assert!(
+            second.message.contains("未找到视频流"),
+            "{}",
+            second.message
+        );
+        assert!(playback_session_guard(&st).active_id.is_none());
+        assert!(
+            st.media_server.get().is_none(),
+            "探测阶段失败不应初始化媒体服务或发布会话"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

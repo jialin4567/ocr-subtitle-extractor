@@ -311,6 +311,12 @@ pub struct VideoMeta {
     pub codec: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pix_fmt: Option<String>,
+    /// 容器格式（ffprobe `format.format_name`，小写去空白）；未知时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// 主音轨编码（ffprobe 默认音轨优先，否则首条音频流的 `codec_name`，小写去空白）；无音轨时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
     /// 内封字幕流列表；旧清单缺少该字段时按空列表处理。
     #[serde(default)]
     pub subtitle_streams: Vec<SubtitleStreamInfo>,
@@ -1450,6 +1456,8 @@ mod tests {
             codec: None,
             pix_fmt: None,
             subtitle_streams: Vec::new(),
+            container: None,
+            audio_codec: None,
         };
         let b = VideoMeta {
             width: 1920,

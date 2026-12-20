@@ -47,6 +47,8 @@ export interface ResultsPanelProps {
   onDeepProofread?: () => void;
   /** 当前预览视频播放时间（毫秒），用于新增字幕与「设为当前帧」。 */
   currentMs?: number;
+  /** 当前是否正在播放，用于按播放时间高亮命中字幕条（不改 viewerIndex）。 */
+  isPlaying?: boolean;
   /** 面板是否处于可见工作区；不可见时不抢占 Delete 快捷键。 */
   active?: boolean;
 }
@@ -115,6 +117,7 @@ export function ResultsPanel({
   onSeekCue,
   onDeepProofread,
   currentMs,
+  isPlaying = false,
   active = true,
 }: ResultsPanelProps) {
   const filePath = useProof((s) => s.filePath);
@@ -569,6 +572,15 @@ export function ResultsPanel({
         <ul className={styles.list} aria-label="识别结果字幕列表">
           {cues.map((cue) => {
             const selected = viewerIndex === cue.index;
+            const playingActive =
+              isPlaying &&
+              typeof currentMs === "number" &&
+              Number.isFinite(currentMs) &&
+              cue.start_ms <= currentMs &&
+              currentMs <= cue.end_ms;
+            const itemClassName = playingActive
+              ? `${styles.item} ${styles.playingActive}`
+              : styles.item;
             const rowRef = (element: HTMLLIElement | null) => {
               if (element) itemRefs.current.set(cue.index, element);
               else itemRefs.current.delete(cue.index);
@@ -579,8 +591,9 @@ export function ResultsPanel({
                 <li
                   key={cue.index}
                   ref={rowRef}
-                  className={styles.item}
+                  className={itemClassName}
                   data-selected={selected || undefined}
+                  data-playing-active={playingActive ? "true" : undefined}
                 >
                   <div className={styles.editRow}>
                     <span className={styles.index}>#{cue.index}</span>
@@ -613,8 +626,9 @@ export function ResultsPanel({
               <li
                 key={cue.index}
                 ref={rowRef}
-                className={styles.item}
+                className={itemClassName}
                 data-selected={selected || undefined}
+                data-playing-active={playingActive ? "true" : undefined}
                 onContextMenu={(event) => openMenu(event, cue)}
               >
                 <div className={styles.row}>

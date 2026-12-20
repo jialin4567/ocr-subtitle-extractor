@@ -11,6 +11,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use crate::dto::{
     IpcError, IpcResult, LogPayload, PipelineReportDto, Settings, TaskDto, TaskProgress, TaskStatus,
 };
+use crate::media_server::MediaServer;
 
 pub const LOG_CAPACITY: usize = 2000;
 pub const WAIT_INACTIVE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -208,6 +209,14 @@ impl LogBuffer {
     }
 }
 
+/// 播放会话状态：`epoch` 由 `prepare`/无参 `stop` 递增，用于让尚未提交的旧准备失效；
+/// `active_id` 为当前受保护的媒体会话。两者必须在同一把锁临界区内读写。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaybackSessionState {
+    pub epoch: u64,
+    pub active_id: Option<String>,
+}
+
 pub struct AppState {
     pub settings: RwLock<Settings>,
     pub tasks: Mutex<HashMap<String, TaskEntry>>,
@@ -230,6 +239,10 @@ pub struct AppState {
     /// 正在执行缓存清理的任务目录集合（锁顺序始终位于 `active`、`tasks` 之后）。
     cleaning_dirs: Mutex<HashSet<PathBuf>>,
     run_seq: AtomicU64,
+    /// 本地回环媒体服务：按需启动，避免测试/未播放时多占端口，可并发安全共享。
+    pub media_server: Arc<tokio::sync::OnceCell<MediaServer>>,
+    /// 播放会话的单一受锁状态：epoch 失效控制与当前受保护媒体 id。
+    pub playback_session: Arc<Mutex<PlaybackSessionState>>,
 }
 
 impl AppState {
@@ -253,6 +266,8 @@ impl AppState {
             inactive: Notify::new(),
             cleaning_dirs: Mutex::new(HashSet::new()),
             run_seq: AtomicU64::new(1),
+            media_server: Arc::new(tokio::sync::OnceCell::new()),
+            playback_session: Arc::new(Mutex::new(PlaybackSessionState::default())),
         }
     }
 

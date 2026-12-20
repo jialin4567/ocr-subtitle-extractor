@@ -21,6 +21,8 @@ import type {
   LoadSubtitleResult,
   LogPayload,
   LogsRequest,
+  PrepareVideoPlaybackRequest,
+  PrepareVideoPlaybackResponse,
   PreviewFrameDto,
   PreviewFrameRequest,
   PreviewOcrFrameRequest,
@@ -39,6 +41,7 @@ import type {
   SpellcheckResult,
   StartAiReviewRequest,
   StartAiReviewResult,
+  StopVideoPlaybackRequest,
   TaskDto,
   TaskIdRequest,
   VideoMetaDto,
@@ -90,6 +93,14 @@ export const exportTextSubtitle = (req: ExportTextSubtitleRequest) =>
 
 export const extractPreview = (req: PreviewFrameRequest) =>
   call<PreviewFrameDto>("extract_preview", { req });
+
+/** 准备本地视频播放：注册媒体服务并返回直出/换壳/转码播放地址。 */
+export const prepareVideoPlayback = (req: PrepareVideoPlaybackRequest) =>
+  call<PrepareVideoPlaybackResponse>("prepare_video_playback", { req });
+
+/** 停止本地视频播放；未传请求体时传 `null`，后端据此停止全部活跃会话。 */
+export const stopVideoPlayback = (req?: StopVideoPlaybackRequest) =>
+  call<void>("stop_video_playback", { req: req ?? null });
 
 export const checkAspectRatios = (req: AspectRequest) =>
   call<AspectWarningDto[]>("check_aspect_ratios", { req });

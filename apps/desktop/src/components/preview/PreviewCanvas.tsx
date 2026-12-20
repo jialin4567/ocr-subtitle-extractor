@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+  type SyntheticEvent,
+} from "react";
 import { ImageOff } from "lucide-react";
 
 import { useReducedMotion } from "../../hooks/useReducedMotion";
@@ -72,6 +79,20 @@ export interface PreviewCanvasProps {
   onUpdateAnchor?: (id: number, patch: AnchorPatch) => void;
   onCommitAnchor?: (id: number) => void;
   onRetry: () => void;
+  /** 本地播放 <video> 的 ref。 */
+  videoRef?: RefObject<HTMLVideoElement | null>;
+  /** 本地播放地址；非空时在画布媒体层挂载 <video>。 */
+  playbackUrl?: string | null;
+  /** 当前是否处于播放态（播放时 <video> 置上，暂停时优先显示抽帧图）。 */
+  isPlaying?: boolean;
+  /** 播放资源准备/缓冲中。 */
+  playbackLoading?: boolean;
+  onVideoTimeUpdate?: (event: SyntheticEvent<HTMLVideoElement>) => void;
+  onVideoEnded?: () => void;
+  onVideoError?: (event: SyntheticEvent<HTMLVideoElement>) => void;
+  onVideoLoadedMetadata?: (event: SyntheticEvent<HTMLVideoElement>) => void;
+  onVideoPlaying?: () => void;
+  onVideoPause?: () => void;
 }
 
 /** 校验并裁剪单个实时检测框；非有限或非正/越界起点返回 null。 */
@@ -95,6 +116,22 @@ export function sanitizeDetectedBox(box: RoiDto): RoiDto | null {
 /** 输出 CSS 百分比时消除 0.8 + 0.2 一类浮点噪声，同时保留合法坐标精度。 */
 function formatPercent(value: number): string {
   return `${Number((value * 100).toFixed(10))}%`;
+}
+
+/** 校验宽高为有限正值且算出的比例仍然有限为正；否则返回 null。 */
+function validAspectRatio(width?: number, height?: number): number | null {
+  if (
+    typeof width !== "number" ||
+    typeof height !== "number" ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  const ratio = width / height;
+  return Number.isFinite(ratio) && ratio > 0 ? ratio : null;
 }
 
 interface Box {
@@ -163,6 +200,16 @@ export function PreviewCanvas({
   onUpdateAnchor,
   onCommitAnchor,
   onRetry,
+  videoRef,
+  playbackUrl,
+  isPlaying = false,
+  playbackLoading = false,
+  onVideoTimeUpdate,
+  onVideoEnded,
+  onVideoError,
+  onVideoLoadedMetadata,
+  onVideoPlaying,
+  onVideoPause,
 }: PreviewCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const reduced = useReducedMotion();
@@ -182,12 +229,19 @@ export function PreviewCanvas({
     return () => observer.disconnect();
   }, []);
 
-  const ratio = preview
-    ? preview.width / preview.height
-    : video
-      ? video.width / video.height
-      : 16 / 9;
+  // 宽高比优先取 video 的元数据（避免抽帧分辨率与视频实际比例不一致时布局抖动），
+  // 仅在 video 缺失合法宽高时回退到抽帧尺寸，再否则 16:9。
+  const ratio =
+    validAspectRatio(video?.width, video?.height) ??
+    validAspectRatio(preview?.width, preview?.height) ??
+    16 / 9;
   const box = fitBox(size.width, size.height, ratio);
+  const normalizedPlaybackUrl = playbackUrl?.trim() ? playbackUrl.trim() : null;
+  const hasPlaybackUrl = normalizedPlaybackUrl !== null;
+  const showFrame = Boolean(preview || (video && hasPlaybackUrl));
+  const showVideoOnTop = Boolean(isPlaying && hasPlaybackUrl);
+  const imageZIndex = showVideoOnTop ? 0 : 1;
+  const videoZIndex = showVideoOnTop ? 1 : 0;
   // 对照层贴在 ROI 上方/下方：避免完全盖住原字幕，方便逐字肉眼核对。
   const overlayAbove = roi.y + roi.h / 2 > 0.55;
   const sanitizedDetectedBoxes = useMemo(
@@ -280,17 +334,47 @@ export function PreviewCanvas({
 
   return (
     <div className={styles.canvas} ref={containerRef}>
-      {preview && (
+      {showFrame && (
         <div
           className={styles.frame}
           style={{ left: box.left, top: box.top, width: box.width, height: box.height }}
         >
-          <img
-            className={styles.image}
-            src={`data:image/jpeg;base64,${preview.jpeg_base64}`}
-            alt="视频预览帧"
-            draggable={false}
-          />
+          {preview && (
+            <img
+              className={styles.image}
+              style={{ zIndex: imageZIndex, pointerEvents: "none", userSelect: "none" }}
+              src={`data:image/jpeg;base64,${preview.jpeg_base64}`}
+              alt="视频预览帧"
+              draggable={false}
+            />
+          )}
+          {hasPlaybackUrl && (
+            <video
+              ref={videoRef as RefObject<HTMLVideoElement> | undefined}
+              data-testid="preview-video"
+              className={styles.video}
+              style={{ zIndex: videoZIndex, pointerEvents: "none", userSelect: "none" }}
+              src={normalizedPlaybackUrl}
+              playsInline
+              preload="auto"
+              onTimeUpdate={onVideoTimeUpdate}
+              onEnded={onVideoEnded}
+              onError={onVideoError}
+              onLoadedMetadata={onVideoLoadedMetadata}
+              onPlaying={onVideoPlaying}
+              onPause={onVideoPause}
+            />
+          )}
+          {playbackLoading && (
+            <div
+              className={styles.buffering}
+              data-testid="playback-buffering"
+              role="status"
+              aria-live="polite"
+            >
+              正在准备播放…
+            </div>
+          )}
           {video && (
             <span
               className={styles.timestamp}
@@ -376,7 +460,7 @@ export function PreviewCanvas({
         </div>
       )}
 
-      {!preview && !error && (
+      {!showFrame && !error && (
         <div className={styles.placeholder}>
           <ImageOff size={28} aria-hidden="true" />
           <span>{video ? "正在抽取预览帧…" : "选择视频后在此预览画面"}</span>

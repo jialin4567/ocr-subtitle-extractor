@@ -801,6 +801,8 @@ mod tests {
                         codec: None,
                         pix_fmt: None,
                         subtitle_streams: Vec::new(),
+                        container: None,
+                        audio_codec: None,
                     },
                     Roi::new(0.0, 0.8, 1.0, 0.2),
                     OcrMode::Bilingual,

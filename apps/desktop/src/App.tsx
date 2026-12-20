@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type SyntheticEvent,
+} from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
@@ -19,13 +26,15 @@ import { Timeline } from "./components/preview/Timeline";
 import { VideoInfoBar } from "./components/preview/VideoInfoBar";
 import { SettingsDrawer } from "./components/settings/SettingsDrawer";
 import { ToastViewport } from "./components/ui/Toast";
-import { useHotkeys } from "./hooks/useHotkeys";
+import { hasOpenModal, isEditableTarget, useHotkeys } from "./hooks/useHotkeys";
 import {
   analyzeSubtitleAnchors,
   autoDetectRoi,
   detectFrameRois,
   isTauriRuntime,
+  prepareVideoPlayback,
   probeFrameAnchors,
+  stopVideoPlayback,
 } from "./ipc/commands";
 import { subscribeTaskEvents } from "./ipc/events";
 import type {
@@ -492,6 +501,21 @@ export default function App() {
   const selectVideo = useProject((s) => s.selectVideo);
   const seek = useProject((s) => s.seek);
   const retryPreview = useProject((s) => s.retryPreview);
+  const isPlaying = useProject((s) => s.isPlaying);
+  const playbackRate = useProject((s) => s.playbackRate);
+  const volume = useProject((s) => s.volume);
+  const muted = useProject((s) => s.muted);
+  const playbackSession = useProject((s) => s.playbackSession);
+  const playbackLoading = useProject((s) => s.playbackLoading);
+  const setPlaying = useProject((s) => s.setPlaying);
+  const setPlaybackTimeMs = useProject((s) => s.setPlaybackTimeMs);
+  const setPlaybackRate = useProject((s) => s.setPlaybackRate);
+  const setVolume = useProject((s) => s.setVolume);
+  const setMuted = useProject((s) => s.setMuted);
+  const setPlaybackSession = useProject((s) => s.setPlaybackSession);
+  const setPlaybackLoading = useProject((s) => s.setPlaybackLoading);
+  const setPlaybackError = useProject((s) => s.setPlaybackError);
+  const resetPlayback = useProject((s) => s.resetPlayback);
 
   const startQueue = useQueue((s) => s.start);
   const busy = useQueue((s) => s.busy);
@@ -530,6 +554,12 @@ export default function App() {
   const [pendingProofOpenView, setPendingProofOpenView] = useState(false);
   const [pendingWindowClose, setPendingWindowClose] = useState(false);
   const allowWindowCloseRef = useRef(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const playbackSeqRef = useRef(0);
+  const activeSessionSeqRef = useRef(0);
+  const pendingSeekOnLoadRef = useRef<number | null>(null);
+  const unmountedRef = useRef(false);
+  const transcodeFallbackUsedRef = useRef(false);
 
   /** 把任务 SRT 载入共享 useProof 文档；`openView` 决定是否切到全宽校对。 */
   const loadProofDocument = useCallback(
@@ -809,6 +839,343 @@ export default function App() {
     [video?.path],
   );
 
+  const terminatePlaybackFailure = useCallback(
+    (message: string, detail?: string) => {
+      playbackSeqRef.current += 1;
+      activeSessionSeqRef.current = 0;
+      pendingSeekOnLoadRef.current = null;
+      const session = useProject.getState().playbackSession;
+      if (session) {
+        void stopVideoPlayback({ media_id: session.media_id }).catch(() => {});
+      }
+      resetPlayback();
+      if (detail) setPlaybackError(detail);
+      const latest = useProject.getState();
+      if (latest.video) void latest.seek(Math.round(latest.timeMs));
+      toast.error(message, detail);
+    },
+    [resetPlayback, setPlaybackError],
+  );
+
+  const invokeVideoPlay = useCallback(
+    (el: HTMLVideoElement, expectedSeq: number, expectedMediaId: string) => {
+      let result: Promise<void> | undefined;
+      try {
+        result = el.play();
+      } catch (err) {
+        result = Promise.reject(err);
+      }
+      if (!result || typeof result.catch !== "function") return;
+      void result.catch((err: unknown) => {
+        const state = useProject.getState();
+        if (
+          unmountedRef.current ||
+          state.playbackLoading ||
+          expectedSeq !== playbackSeqRef.current ||
+          activeSessionSeqRef.current !== expectedSeq ||
+          videoRef.current !== el ||
+          state.playbackSession?.media_id !== expectedMediaId
+        ) {
+          return;
+        }
+        const e = err as { name?: string; message?: string };
+        const detail =
+          e?.message ?? (e?.name ? `播放被浏览器拒绝（${e.name}）` : "无法开始播放");
+        const session = state.playbackSession;
+        playbackSeqRef.current += 1;
+        activeSessionSeqRef.current = 0;
+        pendingSeekOnLoadRef.current = null;
+        setPlaying(false);
+        if (session && !session.seekable) {
+          void stopVideoPlayback({ media_id: session.media_id }).catch(() => {});
+          setPlaybackSession(null);
+        }
+        setPlaybackError(detail);
+        toast.error("无法开始播放，请点击播放重试", detail);
+      });
+    },
+    [setPlaybackError, setPlaybackSession, setPlaying],
+  );
+
+  const startPlaybackAt = useCallback(
+    async (path: string, startMs: number, forceTranscode: boolean) => {
+      const seq = ++playbackSeqRef.current;
+      const targetMs = Math.max(0, Math.round(startMs));
+      setPlaybackLoading(true);
+      setPlaybackError(null);
+      try {
+        const res = await prepareVideoPlayback({
+          path,
+          start_ms: targetMs,
+          force_transcode: forceTranscode,
+        });
+        if (
+          seq !== playbackSeqRef.current ||
+          unmountedRef.current ||
+          useProject.getState().video?.path !== path
+        ) {
+          void stopVideoPlayback({ media_id: res.media_id }).catch(() => {});
+          return;
+        }
+        pendingSeekOnLoadRef.current = res.seekable ? targetMs : 0;
+        activeSessionSeqRef.current = seq;
+        setPlaybackSession(res);
+        setPlaybackTimeMs(targetMs);
+        setPlaying(true);
+        setPlaybackLoading(false);
+      } catch (err) {
+        if (
+          seq !== playbackSeqRef.current ||
+          unmountedRef.current ||
+          useProject.getState().video?.path !== path
+        ) {
+          return;
+        }
+        const e = err as { message?: string; hint?: string };
+        const detail = e?.hint
+          ? `${e.message ?? "播放失败"}（${e.hint}）`
+          : String(e?.message ?? err);
+        terminatePlaybackFailure("当前视频播放失败，已保留抽帧预览", detail);
+      }
+    },
+    [terminatePlaybackFailure, setPlaybackError, setPlaybackLoading, setPlaybackSession, setPlaybackTimeMs, setPlaying],
+  );
+
+  const handleTogglePlay = useCallback(async () => {
+    const state = useProject.getState();
+    const el = videoRef.current;
+    if (state.isPlaying) {
+      playbackSeqRef.current += 1;
+      activeSessionSeqRef.current = 0;
+      pendingSeekOnLoadRef.current = null;
+      setPlaybackLoading(false);
+      el?.pause();
+      setPlaying(false);
+      const session = state.playbackSession;
+      const hasCurrentTime =
+        el !== null && typeof el.currentTime === "number" && Number.isFinite(el.currentTime);
+      const currentMs =
+        hasCurrentTime && el
+          ? session
+            ? session.seekable
+              ? el.currentTime * 1000
+              : session.stream_start_ms + el.currentTime * 1000
+            : state.timeMs
+          : state.timeMs;
+      if (session && !session.seekable) {
+        void stopVideoPlayback({ media_id: session.media_id }).catch(() => {});
+        setPlaybackSession(null);
+      }
+      void seek(Math.round(currentMs));
+      return;
+    }
+    const latest = useProject.getState();
+    const currentVideo = latest.video;
+    if (
+      !currentVideo?.path ||
+      currentVideo.duration_ms <= 0 ||
+      latest.playbackLoading
+    ) {
+      return;
+    }
+    transcodeFallbackUsedRef.current = false;
+    const startMs =
+      latest.timeMs >= Math.max(0, currentVideo.duration_ms - 200)
+        ? 0
+        : Math.round(latest.timeMs);
+    const session = latest.playbackSession;
+    const currentEl = videoRef.current;
+    if (session && session.seekable === true && currentEl) {
+      currentEl.currentTime = startMs / 1000;
+      currentEl.playbackRate = latest.playbackRate;
+      currentEl.volume = latest.volume;
+      currentEl.muted = latest.muted;
+      setPlaying(true);
+      setPlaybackTimeMs(startMs);
+      activeSessionSeqRef.current = playbackSeqRef.current;
+      invokeVideoPlay(currentEl, activeSessionSeqRef.current, session.media_id);
+      return;
+    }
+    await startPlaybackAt(currentVideo.path, startMs, false);
+  }, [
+    seek,
+    setPlaybackLoading,
+    setPlaybackSession,
+    setPlaybackTimeMs,
+    setPlaying,
+    startPlaybackAt,
+    invokeVideoPlay,
+  ]);
+
+  const applyVideoReadyState = useCallback(
+    (el: HTMLVideoElement) => {
+      const state = useProject.getState();
+      const session = state.playbackSession;
+      if (
+        !session ||
+        state.playbackLoading ||
+        activeSessionSeqRef.current !== playbackSeqRef.current ||
+        el.getAttribute("src") !== session.url
+      ) {
+        return;
+      }
+      if (pendingSeekOnLoadRef.current != null) {
+        el.currentTime = pendingSeekOnLoadRef.current / 1000;
+        pendingSeekOnLoadRef.current = null;
+      }
+      if (state.isPlaying) {
+        el.playbackRate = state.playbackRate;
+        el.volume = state.volume;
+        el.muted = state.muted;
+        invokeVideoPlay(el, activeSessionSeqRef.current, session.media_id);
+      }
+    },
+    [invokeVideoPlay],
+  );
+
+  const handleVideoLoadedMetadata = useCallback(
+    (event: SyntheticEvent<HTMLVideoElement>) => {
+      const el = event.currentTarget ?? videoRef.current;
+      if (el) applyVideoReadyState(el);
+    },
+    [applyVideoReadyState],
+  );
+
+  const handleVideoTimeUpdate = useCallback(
+    (event: SyntheticEvent<HTMLVideoElement>) => {
+      const state = useProject.getState();
+      if (!state.isPlaying) return;
+      const session = state.playbackSession;
+      const el = event.currentTarget ?? videoRef.current;
+      if (!session || !el) return;
+      if (typeof el.currentTime !== "number" || !Number.isFinite(el.currentTime)) return;
+      const nextMs = session.seekable
+        ? el.currentTime * 1000
+        : session.stream_start_ms + el.currentTime * 1000;
+      setPlaybackTimeMs(nextMs);
+    },
+    [setPlaybackTimeMs],
+  );
+
+  const handleVideoEnded = useCallback(() => {
+    setPlaying(false);
+    const session = useProject.getState().playbackSession;
+    if (session && !session.seekable) {
+      activeSessionSeqRef.current = 0;
+      void stopVideoPlayback({ media_id: session.media_id }).catch(() => {});
+      setPlaybackSession(null);
+    }
+  }, [setPlaybackSession, setPlaying]);
+
+  const handleVideoError = useCallback(
+    (event: SyntheticEvent<HTMLVideoElement>) => {
+      const state = useProject.getState();
+      const session = state.playbackSession;
+      const currentVideo = state.video;
+      if (!session || state.playbackLoading) return;
+      const el = event.currentTarget ?? videoRef.current;
+      const source = el?.getAttribute("src");
+      if (!source || source !== session.url) return;
+      if (
+        currentVideo?.path &&
+        session.mode !== "transcode" &&
+        !transcodeFallbackUsedRef.current
+      ) {
+        transcodeFallbackUsedRef.current = true;
+        void startPlaybackAt(currentVideo.path, Math.round(state.timeMs), true);
+        return;
+      }
+      terminatePlaybackFailure("当前视频播放失败，已保留抽帧预览");
+    },
+    [startPlaybackAt, terminatePlaybackFailure],
+  );
+
+  const handleTimelineSeek = useCallback(
+    (ms: number) => {
+      const state = useProject.getState();
+      if (!state.isPlaying) {
+        void seek(ms);
+        return;
+      }
+      const session = state.playbackSession;
+      if (session?.seekable) {
+        const target = Math.max(0, Math.round(ms));
+        const el = videoRef.current;
+        if (el) el.currentTime = target / 1000;
+        setPlaybackTimeMs(target);
+        return;
+      }
+      if (session && state.video?.path) {
+        void startPlaybackAt(
+          state.video.path,
+          Math.round(ms),
+          session.mode === "transcode",
+        );
+        return;
+      }
+      void seek(ms);
+    },
+    [seek, setPlaybackTimeMs, startPlaybackAt],
+  );
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.playbackRate = playbackRate;
+    el.volume = volume;
+    el.muted = muted;
+  }, [playbackSession, playbackRate, volume, muted]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || el.readyState < 1) return;
+    applyVideoReadyState(el);
+  }, [playbackSession?.url, applyVideoReadyState]);
+
+  // 视频激活/重选/清空或卸载时停止上一次活跃播放会话，并使在途 prepare 请求失效。
+  useEffect(() => {
+    unmountedRef.current = false;
+    let lastActivationId = useProject.getState().videoActivationId;
+    let lastPath = useProject.getState().video?.path;
+    let activeSession = useProject.getState().playbackSession;
+    const unsubscribe = useProject.subscribe((state) => {
+      const activationChanged =
+        state.videoActivationId !== lastActivationId || state.video?.path !== lastPath;
+      if (activationChanged) {
+        lastActivationId = state.videoActivationId;
+        lastPath = state.video?.path;
+        playbackSeqRef.current += 1;
+        activeSessionSeqRef.current = 0;
+        pendingSeekOnLoadRef.current = null;
+        transcodeFallbackUsedRef.current = false;
+        const previousSession = activeSession;
+        activeSession = null;
+        if (previousSession) {
+          void stopVideoPlayback({ media_id: previousSession.media_id }).catch(() => {});
+        }
+        // 激活更替时若 store 仍残留旧会话，不重复登记为当前活跃会话。
+        activeSession =
+          state.playbackSession && state.playbackSession !== previousSession
+            ? state.playbackSession
+            : null;
+        return;
+      }
+      activeSession = state.playbackSession;
+    });
+    return () => {
+      unsubscribe();
+      unmountedRef.current = true;
+      playbackSeqRef.current += 1;
+      activeSessionSeqRef.current = 0;
+      pendingSeekOnLoadRef.current = null;
+      if (activeSession) {
+        void stopVideoPlayback({ media_id: activeSession.media_id }).catch(() => {});
+        activeSession = null;
+      }
+      useProject.getState().resetPlayback();
+    };
+  }, []);
+
   const checkEnvironment = useCallback(async () => {
     const saved = useSettings.getState().settings;
     const result = await detect({
@@ -949,14 +1316,14 @@ export default function App() {
   const comparisonCues = useMemo(() => {
     if (proofCues.length === 0) return [] as SubtitleCueDto[];
     const active = findActiveCues(proofCues, timeMs);
-    if (proofViewerIndex !== undefined) {
+    if (!isPlaying && proofViewerIndex !== undefined) {
       const selected = proofCues.find((cue) => cue.index === proofViewerIndex);
       if (selected && !active.some((cue) => cue.index === selected.index)) {
         active.unshift(selected);
       }
     }
     return active;
-  }, [proofCues, proofViewerIndex, timeMs]);
+  }, [proofCues, proofViewerIndex, timeMs, isPlaying]);
   const comparisonCue = comparisonCues[0];
   // 画面字幕对照：只要当前预览视频已有对应字幕即可叠加。
   // 优先使用字幕文档记录的绑定视频；旧文档/先导入字幕后导入视频时，
@@ -1505,7 +1872,8 @@ export default function App() {
       selectionMode !== "anchor" ||
       !video?.path ||
       anchorLines.length === 0 ||
-      analyzingAnchors
+      analyzingAnchors ||
+      isPlaying
     ) {
       return;
     }
@@ -1555,6 +1923,7 @@ export default function App() {
     anchorLines.length,
     probeExpand,
     analyzingAnchors,
+    isPlaying,
     handleProbeFrameAnchors,
   ]);
 
@@ -1566,6 +1935,7 @@ export default function App() {
       !effectiveHideFrameDetections &&
       !autoDetecting &&
       !analyzingAnchors &&
+      !isPlaying &&
       (selectionMode === "box" ||
         (selectionMode === "anchor" && anchorLines.length === 0));
     if (!active || !video?.path) {
@@ -1601,6 +1971,7 @@ export default function App() {
           latest.video?.path === path &&
           latest.frameDetectionGeneration === expectedGen &&
           Math.round(latest.timeMs) === targetTimeMs &&
+          !latest.isPlaying &&
           !(latest.selectionMode === "anchor"
             ? latest.hideAnchorDetections
             : latest.hideDetections) &&
@@ -1648,6 +2019,7 @@ export default function App() {
     effectiveHideFrameDetections,
     autoDetecting,
     analyzingAnchors,
+    isPlaying,
     selectionMode,
     anchorLines.length,
     timeMs,
@@ -1824,9 +2196,13 @@ export default function App() {
         const task = useQueue
           .getState()
           .tasks.find((item) => item.srt_path === capturedFilePath);
+        let switchingVideo = false;
         if (task) {
           const current = useProject.getState().video;
-          if (current?.path !== task.path) await selectVideo(task.path);
+          if (current?.path !== task.path) {
+            switchingVideo = true;
+            await selectVideo(task.path);
+          }
         }
         const latestProof = useProof.getState();
         // 切换视频期间若字幕文档已切换或有更新的跳帧请求，不再误跳帧。
@@ -1837,7 +2213,12 @@ export default function App() {
         ) {
           return;
         }
-        await seek(cueSeekTargetMs(cue));
+        const targetMs = cueSeekTargetMs(cue);
+        if (!switchingVideo && useProject.getState().isPlaying) {
+          handleTimelineSeek(targetMs);
+          return;
+        }
+        await seek(targetMs);
       } catch (err) {
         const latestProof = useProof.getState();
         if (
@@ -1854,7 +2235,7 @@ export default function App() {
         toast.error("跳帧失败", detail);
       }
     },
-    [seek, selectVideo],
+    [seek, selectVideo, handleTimelineSeek],
   );
 
   const confirmProofSaveAndSwitch = useCallback(async () => {
@@ -1901,6 +2282,47 @@ export default function App() {
   const confirmWindowDiscardAndClose = useCallback(async () => {
     await forceCloseWindow();
   }, [forceCloseWindow]);
+
+  // 全局 Space 播放/暂停；输入控件、按钮与弹窗内保留原生行为。
+  useEffect(() => {
+    if (view === "proof") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key !== " " && event.key !== "Spacebar" && event.code !== "Space") return;
+      if (
+        settingsOpen ||
+        logsOpen ||
+        pendingProofTask !== null ||
+        pendingWindowClose ||
+        hasOpenModal()
+      ) {
+        return;
+      }
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === "BUTTON" ||
+          target.tagName === "A" ||
+          isEditableTarget(target))
+      ) {
+        return;
+      }
+      const state = useProject.getState();
+      if (!state.video || state.playbackLoading) return;
+      event.preventDefault();
+      void handleTogglePlay();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    view,
+    settingsOpen,
+    logsOpen,
+    pendingProofTask,
+    pendingWindowClose,
+    handleTogglePlay,
+  ]);
 
   useHotkeys({
     onOpenFiles: () => void browseVideos(),
@@ -2049,13 +2471,31 @@ export default function App() {
                     onUpdateAnchor={handleUpdateAnchor}
                     onCommitAnchor={handleCommitAnchor}
                     onRetry={() => void retryPreview()}
+                    videoRef={videoRef}
+                    playbackUrl={playbackSession?.url ?? null}
+                    isPlaying={isPlaying}
+                    playbackLoading={playbackLoading}
+                    onVideoTimeUpdate={handleVideoTimeUpdate}
+                    onVideoEnded={handleVideoEnded}
+                    onVideoError={handleVideoError}
+                    onVideoLoadedMetadata={handleVideoLoadedMetadata}
                   />
                   <div className={styles.controls}>
                     <Timeline
                       timeMs={timeMs}
                       durationMs={video.duration_ms}
                       disabled={video.duration_ms <= 0}
-                      onSeek={(ms) => void seek(ms)}
+                      onSeek={handleTimelineSeek}
+                      isPlaying={isPlaying}
+                      playbackLoading={playbackLoading}
+                      playbackMode={playbackSession?.mode ?? null}
+                      playbackRate={playbackRate}
+                      volume={volume}
+                      muted={muted}
+                      onTogglePlay={() => void handleTogglePlay()}
+                      onPlaybackRateChange={setPlaybackRate}
+                      onVolumeChange={setVolume}
+                      onToggleMute={() => setMuted(!useProject.getState().muted)}
                     />
                     <div className={styles.metaRow}>
                       <VideoInfoBar video={video} />
@@ -2105,6 +2545,7 @@ export default function App() {
               onSeekCue={(cue) => void seekToCue(cue)}
               onDeepProofread={() => setView("proof")}
               currentMs={timeMs}
+              isPlaying={isPlaying && comparisonAvailable}
               active={view === "extract"}
             />
           </div>

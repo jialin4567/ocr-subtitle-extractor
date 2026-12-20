@@ -6,6 +6,7 @@ import type {
   DetectFfmpegRequest,
   DetectFfmpegResult,
   FrameAnchorProbeItemDto,
+  PrepareVideoPlaybackResponse,
   PreviewFrameDto,
   RoiDto,
   SubtitleAlignment,
@@ -45,6 +46,8 @@ const DEFAULT_PRIMARY_ROI: RoiDto = { x: 0.05, y: 0.8, w: 0.9, h: 0.12 };
 /** 编辑模式：存量自由矩形框 / 工字字幕锚点行。 */
 export type SelectionMode = "box" | "anchor";
 
+const MIN_PLAYBACK_RATE = 0.25;
+const MAX_PLAYBACK_RATE = 4;
 const MAX_ANCHOR_EXPAND_RATIO = 5;
 const MAX_ANCHOR_ID = 0xffffffff;
 const MIN_ANCHOR_HEIGHT = 0.01;
@@ -266,6 +269,15 @@ interface ProjectState extends LegacySnapshot {
   /** 是否隐藏当前帧锚点检测框叠加。 */
   hideAnchorDetections: boolean;
   timeMs: number;
+  isPlaying: boolean;
+  playbackRate: number;
+  volume: number;
+  muted: boolean;
+  playbackSession: PrepareVideoPlaybackResponse | null;
+  playbackLoading: boolean;
+  playbackError: string | null;
+  /** 每次激活/重选/清空视频时递增，用于识别同路径重选与卸载后的旧请求。 */
+  videoActivationId: number;
   ffmpeg?: DetectFfmpegResult;
   detecting: boolean;
   /** 预览请求序号：丢弃过期响应。 */
@@ -278,6 +290,17 @@ interface ProjectState extends LegacySnapshot {
   selectVideo: (path: string) => Promise<void>;
   seek: (timeMs: number) => Promise<void>;
   retryPreview: () => Promise<void>;
+  setPlaying: (playing: boolean) => void;
+  /** 仅更新时间指针，不触发抽帧、不递增探测代次、不清空框组。 */
+  setPlaybackTimeMs: (timeMs: number) => void;
+  setPlaybackRate: (rate: number) => void;
+  setVolume: (volume: number) => void;
+  setMuted: (muted: boolean) => void;
+  setPlaybackSession: (session: PrepareVideoPlaybackResponse | null) => void;
+  setPlaybackLoading: (loading: boolean) => void;
+  setPlaybackError: (error: string | null) => void;
+  /** 重置播放会话状态，保留速率/音量/静音偏好。 */
+  resetPlayback: () => void;
   setRoi: (roi: RoiDto) => void;
   setDualRoi: (enabled: boolean) => void;
   setSecondaryRoi: (roi: RoiDto) => void;
@@ -464,6 +487,11 @@ export const useProject = create<ProjectState>((set, get) => {
       timeMs,
       preview: undefined,
       previewError: undefined,
+      isPlaying: false,
+      playbackSession: null,
+      playbackLoading: false,
+      playbackError: null,
+      videoActivationId: get().videoActivationId + 1,
       requestId: get().requestId + 1,
       ...activateRegions(get(), video.path),
     });
@@ -502,6 +530,14 @@ export const useProject = create<ProjectState>((set, get) => {
     primaryWrap: { ...DEFAULT_PRIMARY_WRAP },
     secondaryWrap: { ...DEFAULT_SECONDARY_WRAP },
     timeMs: 0,
+    isPlaying: false,
+    playbackRate: 1,
+    volume: 1,
+    muted: false,
+    playbackSession: null,
+    playbackLoading: false,
+    playbackError: null,
+    videoActivationId: 0,
     detecting: false,
     requestId: 0,
     detect: async (overrides) => {
@@ -631,6 +667,11 @@ export const useProject = create<ProjectState>((set, get) => {
           previewError: undefined,
           previewLoading: false,
           timeMs: 0,
+          isPlaying: false,
+          playbackSession: null,
+          playbackLoading: false,
+          playbackError: null,
+          videoActivationId: s.videoActivationId + 1,
           requestId: s.requestId + 1,
           ...activateRegions({ ...s, regionsByVideo, anchorLinesByVideo }, ""),
         }));
@@ -644,7 +685,7 @@ export const useProject = create<ProjectState>((set, get) => {
     },
     seek: async (timeMs) => {
       const video = get().video;
-      if (!video) return;
+      if (!video || get().isPlaying) return;
       const target = Math.max(0, Math.min(video.duration_ms, Math.round(timeMs)));
       const requestId = get().requestId + 1;
       set((s) => ({
@@ -663,16 +704,54 @@ export const useProject = create<ProjectState>((set, get) => {
       // 150ms 防抖；真正的请求在防抖结束后发出，过期响应由 requestId 丢弃。
       pending = window.setTimeout(() => {
         pending = undefined;
+        if (get().isPlaying) return;
         if (get().requestId === requestId) {
           void requestPreview(video, target);
         }
       }, 150);
     },
     retryPreview: async () => {
+      if (get().isPlaying) return;
       const video = get().video;
       if (!video) return;
       await requestPreview(video, get().timeMs);
     },
+    setPlaying: (isPlaying) => {
+      if (isPlaying && pending !== undefined) {
+        window.clearTimeout(pending);
+        pending = undefined;
+      }
+      set({ isPlaying });
+    },
+    setPlaybackTimeMs: (timeMs) => {
+      const video = get().video;
+      const duration = video ? Math.max(0, Math.round(video.duration_ms)) : 0;
+      const raw = Number.isFinite(timeMs) ? Math.round(timeMs) : 0;
+      const target = Math.max(0, Math.min(duration, raw));
+      if (get().timeMs === target) return;
+      set({ timeMs: target });
+    },
+    setPlaybackRate: (rate) => {
+      if (!Number.isFinite(rate)) return;
+      set({
+        playbackRate: Math.min(MAX_PLAYBACK_RATE, Math.max(MIN_PLAYBACK_RATE, rate)),
+      });
+    },
+    setVolume: (volume) => {
+      if (!Number.isFinite(volume)) return;
+      set({ volume: Math.min(1, Math.max(0, volume)) });
+    },
+    setMuted: (muted) => set({ muted }),
+    setPlaybackSession: (playbackSession) => set({ playbackSession }),
+    setPlaybackLoading: (playbackLoading) => set({ playbackLoading }),
+    setPlaybackError: (playbackError) => set({ playbackError }),
+    resetPlayback: () =>
+      set({
+        isPlaying: false,
+        playbackSession: null,
+        playbackLoading: false,
+        playbackError: null,
+      }),
     setRoi: (roi) =>
       set((s) => {
         const sorted = sortRegions(s.regions);
@@ -1047,6 +1126,11 @@ export const useProject = create<ProjectState>((set, get) => {
         previewError: undefined,
         previewLoading: false,
         timeMs: 0,
+        isPlaying: false,
+        playbackSession: null,
+        playbackLoading: false,
+        playbackError: null,
+        videoActivationId: s.videoActivationId + 1,
         requestId: s.requestId + 1,
         ...activateRegions(s, ""),
         // 重置项目时恢复初始锚点状态，避免跨视频串帧。
