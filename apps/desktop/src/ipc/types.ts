@@ -559,6 +559,10 @@ export interface AutoDetectRoiResponse {
   backend: string;
   elapsed_ms: number;
   fallback_hint: string | null;
+  /** 代表帧时间（毫秒）；用于自动框选后跳转到有字幕的代表帧。 */
+  representative_time_ms?: number | null;
+  /** 单帧经过角落水印+语种模式过滤并按行紧贴合并的独立行框列表。 */
+  line_boxes?: RoiDto[];
 }
 
 /** 工字字幕锚点行 DTO（`SubtitleAnchorLineDto`，字段名对应 Rust snake_case）。 */
@@ -626,6 +630,8 @@ export interface AnalyzeSubtitleAnchorsResult {
   elapsed_ms: number;
   /** 低置信时给前端的回退提示文案。 */
   fallback_hint?: string | null;
+  /** 代表帧时间（毫秒）；用于分析后跳转到有字幕的代表帧。 */
+  representative_time_ms?: number | null;
 }
 
 /** 当前帧多锚点实时探测请求（`probe_frame_anchors`）。 */

@@ -173,6 +173,10 @@ export interface RegionSettingsBarProps {
   selectionMode?: SelectionMode;
   /** 切换选择模式；未提供时不渲染模式切换入口。 */
   onSelectionModeChange?: (mode: SelectionMode) => void;
+  /** 是否隐藏当前帧实时探测白框。 */
+  hideDetections?: boolean;
+  /** 切换隐藏检测框；未提供时不渲染该开关。 */
+  onToggleHideDetections?: (hide: boolean) => void;
 }
 
 /**
@@ -194,6 +198,8 @@ export function RegionSettingsBar({
   frameDetecting = false,
   selectionMode = "box",
   onSelectionModeChange,
+  hideDetections = false,
+  onToggleHideDetections,
 }: RegionSettingsBarProps) {
   const selected =
     regions.find((region) => region.id === selectedRegionId) ?? regions[0];
@@ -301,6 +307,16 @@ export function RegionSettingsBar({
         >
           + 补框当前帧
         </Button>
+      )}
+      {onToggleHideDetections && (
+        <label className={styles.checkbox}>
+          <input
+            type="checkbox"
+            checked={hideDetections}
+            onChange={(event) => onToggleHideDetections(event.target.checked)}
+          />
+          <span>隐藏检测框</span>
+        </label>
       )}
 
       <span className={styles.divider} aria-hidden="true" />

@@ -20,6 +20,24 @@
   user-select: none;
 }
 
+/* 望言式实时紧贴白框：与画面同一坐标基准，纯展示不拦截拖拽/点击。 */
+.detectedLayer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.detectedBox {
+  position: absolute;
+  pointer-events: none;
+  box-sizing: border-box;
+  border: 1.5px solid #ffffff;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.72),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+
 /* 字幕对照层：半透明黑底白字，贴在 ROI 上方/下方，不遮住原字幕。 */
 .comparison {
   position: absolute;

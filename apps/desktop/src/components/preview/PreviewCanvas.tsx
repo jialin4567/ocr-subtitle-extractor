@@ -64,10 +64,37 @@ export interface PreviewCanvasProps {
   activeAnchorId?: number | null;
   frameAnchorProbes?: FrameAnchorProbeItemDto[];
   hideAnchorDetections?: boolean;
+  /** 当前帧实时探测到的紧贴行框（望言式白色细实线框数据源）。 */
+  frameDetectedBoxes?: RoiDto[];
+  /** 是否隐藏实时紧贴行检测框。 */
+  hideDetections?: boolean;
   onSelectAnchor?: (id: number) => void;
   onUpdateAnchor?: (id: number, patch: AnchorPatch) => void;
   onCommitAnchor?: (id: number) => void;
   onRetry: () => void;
+}
+
+/** 校验并裁剪单个实时检测框；非有限或非正/越界起点返回 null。 */
+export function sanitizeDetectedBox(box: RoiDto): RoiDto | null {
+  const { x, y, w, h } = box;
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(w) ||
+    !Number.isFinite(h)
+  ) {
+    return null;
+  }
+  if (x < 0 || y < 0 || x >= 1 || y >= 1 || w <= 0 || h <= 0) return null;
+  const clampedW = Math.min(w, 1 - x);
+  const clampedH = Math.min(h, 1 - y);
+  if (clampedW <= 0 || clampedH <= 0) return null;
+  return { ...box, w: clampedW, h: clampedH };
+}
+
+/** 输出 CSS 百分比时消除 0.8 + 0.2 一类浮点噪声，同时保留合法坐标精度。 */
+function formatPercent(value: number): string {
+  return `${Number((value * 100).toFixed(10))}%`;
 }
 
 interface Box {
@@ -130,6 +157,8 @@ export function PreviewCanvas({
   activeAnchorId = null,
   frameAnchorProbes,
   hideAnchorDetections,
+  frameDetectedBoxes,
+  hideDetections = false,
   onSelectAnchor,
   onUpdateAnchor,
   onCommitAnchor,
@@ -161,6 +190,17 @@ export function PreviewCanvas({
   const box = fitBox(size.width, size.height, ratio);
   // 对照层贴在 ROI 上方/下方：避免完全盖住原字幕，方便逐字肉眼核对。
   const overlayAbove = roi.y + roi.h / 2 > 0.55;
+  const sanitizedDetectedBoxes = useMemo(
+    () =>
+      (frameDetectedBoxes ?? [])
+        .map(sanitizeDetectedBox)
+        .filter((item): item is RoiDto => item !== null),
+    [frameDetectedBoxes],
+  );
+  const showFrameDetections =
+    !hideDetections &&
+    sanitizedDetectedBoxes.length > 0 &&
+    (selectionMode !== "anchor" || (anchorLines?.length ?? 0) === 0);
   const fontSize = clampPreviewComparisonFontSize(comparisonFontSize);
   const overlayStyle = {
     ...(overlayAbove
@@ -281,6 +321,27 @@ export function PreviewCanvas({
               onSelectRegion={onSelectRegion}
               onRegionChange={onRegionChange}
             />
+          )}
+          {showFrameDetections && (
+            <div
+              className={styles.detectedLayer}
+              data-testid="frame-detected-layer"
+              aria-hidden="true"
+            >
+              {sanitizedDetectedBoxes.map((detectedBox, index) => (
+                <div
+                  key={index}
+                  className={styles.detectedBox}
+                  data-testid="frame-detected-box"
+                  style={{
+                    left: formatPercent(detectedBox.x),
+                    top: formatPercent(detectedBox.y),
+                    width: formatPercent(detectedBox.w),
+                    height: formatPercent(detectedBox.h),
+                  }}
+                />
+              ))}
+            </div>
           )}
           {regionBars.map((bar) => (
             <div

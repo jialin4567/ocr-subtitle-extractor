@@ -474,7 +474,11 @@ export default function App() {
   const activeAnchorId = useProject((s) => s.activeAnchorId);
   const frameAnchorProbes = useProject((s) => s.frameAnchorProbes);
   const hideAnchorDetections = useProject((s) => s.hideAnchorDetections);
+  const hideDetections = useProject((s) => s.hideDetections);
   const anchorProbeGeneration = useProject((s) => s.anchorProbeGeneration);
+  const frameDetectedBoxes = useProject((s) => s.frameDetectedBoxes);
+  const frameDetectionGeneration = useProject((s) => s.frameDetectionGeneration);
+  const setFrameDetectedBoxes = useProject((s) => s.setFrameDetectedBoxes);
   const setSelectionMode = useProject((s) => s.setSelectionMode);
   const replaceAnchorLines = useProject((s) => s.replaceAnchorLines);
   const addAnchorLine = useProject((s) => s.addAnchorLine);
@@ -483,6 +487,7 @@ export default function App() {
   const selectAnchorLine = useProject((s) => s.selectAnchorLine);
   const setFrameAnchorProbes = useProject((s) => s.setFrameAnchorProbes);
   const setHideAnchorDetections = useProject((s) => s.setHideAnchorDetections);
+  const setHideDetections = useProject((s) => s.setHideDetections);
   const addVideos = useProject((s) => s.addVideos);
   const selectVideo = useProject((s) => s.selectVideo);
   const seek = useProject((s) => s.seek);
@@ -508,6 +513,9 @@ export default function App() {
   const anchorProbeTimerRef = useRef<number | undefined>(undefined);
   const lastAnchorProbeKeyRef = useRef<string | undefined>(undefined);
   const lastAnchorProbeSeqRef = useRef<number | undefined>(undefined);
+  const frameDetectSeqRef = useRef(0);
+  const frameDetectTimerRef = useRef<number | undefined>(undefined);
+  const lastFrameDetectKeyRef = useRef<string | undefined>(undefined);
   const [rightTab, setRightTab] = useState<QueuePanelTab>("queue");
   const openProofFile = useProof((s) => s.openFile);
   const proofFilePath = useProof((s) => s.filePath);
@@ -784,6 +792,8 @@ export default function App() {
       ? validRegions.length > 0
       : validRegions.length > 0 || (regions.length === 0 && hasRoi(roi));
   const pgsSubtitleIndex = video ? pgsTracks[video.path] : undefined;
+  const pgsSubtitleIndexRef = useRef(pgsSubtitleIndex);
+  pgsSubtitleIndexRef.current = pgsSubtitleIndex;
 
   const updatePgsSubtitleIndex = useCallback(
     (index: number | undefined) => {
@@ -966,6 +976,9 @@ export default function App() {
   }, [proofCues.length, proofVideoPath, video, proofFilePath, queueTasks]);
   const comparisonText =
     comparisonAvailable && comparisonCue ? stripAssTags(comparisonCue.text) : "";
+  // 自由框模式受自由框栏「隐藏检测框」控制，锚点模式受锚点栏现有开关控制。
+  const effectiveHideFrameDetections =
+    selectionMode === "anchor" ? hideAnchorDetections : hideDetections;
 
   const handleAutoDetect = useCallback(async () => {
     if (!video || autoDetecting) return;
@@ -980,16 +993,52 @@ export default function App() {
         const first = useProject.getState().regions[0];
         if (first) current.selectRegion(first.id);
       }
+      let targetMs: number | undefined;
+      if (current.video?.path === video.path) {
+        const rep = result.representative_time_ms;
+        if (typeof rep === "number" && Number.isFinite(rep) && rep >= 0) {
+          targetMs = rep;
+        } else {
+          const sample = result.samples.find((item) =>
+            item.boxes.some((box) => box.band_index != null),
+          );
+          if (
+            sample &&
+            typeof sample.time_ms === "number" &&
+            Number.isFinite(sample.time_ms) &&
+            sample.time_ms >= 0
+          ) {
+            targetMs = sample.time_ms;
+          }
+        }
+        if (targetMs !== undefined) {
+          targetMs = Math.max(0, Math.min(video.duration_ms, Math.round(targetMs)));
+          void current.seek(targetMs);
+        }
+      }
+      const jumpNote =
+        targetMs !== undefined ? `已跳转到代表帧 ${formatDuration(targetMs)}` : undefined;
       if (result.regions.length === 0) {
+        const detail = formatModeEmptyDetails(
+          mode,
+          result.fallback_hint,
+          "未检测到字幕区，请手动框选",
+        );
         toast.info(
           modeLabel ? "自动框选未检测到符合当前识别模式的字幕区" : "自动框选未完成",
-          formatModeEmptyDetails(mode, result.fallback_hint, "未检测到字幕区，请手动框选"),
+          jumpNote ? `${detail} · ${jumpNote}` : detail,
         );
       } else if (result.fallback_hint) {
-        toast.info("自动框选未完成", result.fallback_hint);
+        toast.info(
+          "自动框选未完成",
+          jumpNote ? `${result.fallback_hint} · ${jumpNote}` : result.fallback_hint,
+        );
       } else {
         const modeSuffix = modeLabel ? `（已按「${modeLabel}」过滤）` : "";
-        toast.success(`自动框选完成：${result.regions.length} 个字幕框${modeSuffix}`);
+        toast.success(
+          `自动框选完成：${result.regions.length} 个字幕框${modeSuffix}`,
+          jumpNote,
+        );
       }
     } catch (err) {
       const e = err as { message?: string; hint?: string };
@@ -1007,15 +1056,26 @@ export default function App() {
     const mode = settings.run.mode;
     const modeLabel = roiModeFilterLabel(mode);
     const modeSuffix = modeLabel ? `（已按「${modeLabel}」过滤）` : "";
+    const targetTimeMs = Math.round(timeMs);
+    const expectedGeneration = useProject.getState().frameDetectionGeneration;
     setFrameDetecting(true);
     try {
       const result = await detectFrameRois({
         path: video.path,
-        time_ms: Math.round(timeMs),
+        time_ms: targetTimeMs,
         mode,
       });
       const current = useProject.getState();
-      if (current.video?.path !== video.path) return;
+      if (
+        current.video?.path !== video.path ||
+        current.frameDetectionGeneration !== expectedGeneration ||
+        Math.round(current.timeMs) !== targetTimeMs
+      ) {
+        return;
+      }
+      if (!current.hideDetections) {
+        current.setFrameDetectedBoxes(result.line_boxes ?? []);
+      }
       const existingAll = current.regions;
       const existingValid = existingAll.filter((region) => hasRoi(region.roi));
       const detectedValid = result.regions.filter((detected) => hasRoi(detected.roi));
@@ -1107,12 +1167,18 @@ export default function App() {
     const invalidate = () => {
       anchorAnalyzeSeqRef.current += 1;
       anchorProbeSeqRef.current += 1;
+      frameDetectSeqRef.current += 1;
       if (anchorProbeTimerRef.current !== undefined) {
         window.clearTimeout(anchorProbeTimerRef.current);
         anchorProbeTimerRef.current = undefined;
       }
+      if (frameDetectTimerRef.current !== undefined) {
+        window.clearTimeout(frameDetectTimerRef.current);
+        frameDetectTimerRef.current = undefined;
+      }
       lastAnchorProbeKeyRef.current = undefined;
       lastAnchorProbeSeqRef.current = undefined;
+      lastFrameDetectKeyRef.current = undefined;
       setAnalyzingAnchors(false);
       setProbingAnchors(false);
     };
@@ -1265,6 +1331,7 @@ export default function App() {
         return;
       }
       let normalizedLines: SubtitleAnchorLineDto[] = [];
+      let shouldProbeCurrentFrame = false;
       if (result.lines.length > 0) {
         replaceAnchorLines(result.lines);
         const latest = useProject.getState();
@@ -1278,11 +1345,24 @@ export default function App() {
           );
           const firstRegion = useProject.getState().regions[0];
           if (firstRegion) selectRegion(firstRegion.id);
-          void handleProbeFrameAnchors({
-            silent: true,
-            anchorsOverride: normalizedLines,
-          });
+          shouldProbeCurrentFrame = true;
         }
+      }
+      const rep = result.representative_time_ms;
+      const targetMs =
+        typeof rep === "number" && Number.isFinite(rep) && rep >= 0 ? rep : undefined;
+      const afterAnalyze = useProject.getState();
+      if (
+        targetMs !== undefined &&
+        Math.round(targetMs) !== Math.round(afterAnalyze.timeMs)
+      ) {
+        // 跳转到代表帧，由切帧 effect 接管锚点探测，避免在旧黑帧白跑一次。
+        void afterAnalyze.seek(targetMs);
+      } else if (shouldProbeCurrentFrame) {
+        void handleProbeFrameAnchors({
+          silent: true,
+          anchorsOverride: normalizedLines,
+        });
       }
       if (normalizedLines.length === 0) {
         toast.info(
@@ -1476,6 +1556,104 @@ export default function App() {
     probeExpand,
     analyzingAnchors,
     handleProbeFrameAnchors,
+  ]);
+
+  // 自由框 / 空锚点模式：切帧/切视频/模式变化后 200ms 防抖静默探测当前帧紧贴行框。
+  useEffect(() => {
+    const active =
+      Boolean(video?.path) &&
+      pgsSubtitleIndex === undefined &&
+      !effectiveHideFrameDetections &&
+      !autoDetecting &&
+      !analyzingAnchors &&
+      (selectionMode === "box" ||
+        (selectionMode === "anchor" && anchorLines.length === 0));
+    if (!active || !video?.path) {
+      if (frameDetectTimerRef.current !== undefined) {
+        window.clearTimeout(frameDetectTimerRef.current);
+        frameDetectTimerRef.current = undefined;
+      }
+      frameDetectSeqRef.current += 1;
+      lastFrameDetectKeyRef.current = undefined;
+      if (useProject.getState().frameDetectedBoxes.length > 0) {
+        setFrameDetectedBoxes([]);
+      }
+      return;
+    }
+    const path = video.path;
+    const targetTimeMs = Math.round(timeMs);
+    const mode = settings.run.mode;
+    const expectedGen = frameDetectionGeneration;
+    const key = `${path}|${targetTimeMs}|${mode}|${expectedGen}`;
+    if (lastFrameDetectKeyRef.current === key) return;
+    // 进入新的防抖周期前立即清空上一帧白框，避免 200ms 窗口内残留错帧框。
+    if (useProject.getState().frameDetectedBoxes.length > 0) {
+      setFrameDetectedBoxes([]);
+    }
+    if (frameDetectTimerRef.current !== undefined) {
+      window.clearTimeout(frameDetectTimerRef.current);
+    }
+    frameDetectTimerRef.current = window.setTimeout(() => {
+      frameDetectTimerRef.current = undefined;
+      const isCurrent = () => {
+        const latest = useProject.getState();
+        return (
+          latest.video?.path === path &&
+          latest.frameDetectionGeneration === expectedGen &&
+          Math.round(latest.timeMs) === targetTimeMs &&
+          !(latest.selectionMode === "anchor"
+            ? latest.hideAnchorDetections
+            : latest.hideDetections) &&
+          useSettings.getState().settings.run.mode === mode &&
+          pgsSubtitleIndexRef.current === undefined &&
+          (latest.selectionMode === "box" ||
+            (latest.selectionMode === "anchor" && latest.anchorLines.length === 0))
+        );
+      };
+      if (!isCurrent()) return;
+      if (lastFrameDetectKeyRef.current === key) return;
+      const seq = frameDetectSeqRef.current + 1;
+      frameDetectSeqRef.current = seq;
+      lastFrameDetectKeyRef.current = key;
+      void (async () => {
+        try {
+          const result = await detectFrameRois({
+            path,
+            time_ms: targetTimeMs,
+            mode,
+          });
+          if (!isCurrent() || frameDetectSeqRef.current !== seq) return;
+          setFrameDetectedBoxes(result.line_boxes ?? []);
+        } catch {
+          if (frameDetectSeqRef.current === seq && lastFrameDetectKeyRef.current === key) {
+            lastFrameDetectKeyRef.current = undefined;
+          }
+          if (isCurrent() && frameDetectSeqRef.current === seq) {
+            if (useProject.getState().frameDetectedBoxes.length > 0) {
+              setFrameDetectedBoxes([]);
+            }
+          }
+        }
+      })();
+    }, 200);
+    return () => {
+      if (frameDetectTimerRef.current !== undefined) {
+        window.clearTimeout(frameDetectTimerRef.current);
+        frameDetectTimerRef.current = undefined;
+      }
+    };
+  }, [
+    video?.path,
+    pgsSubtitleIndex,
+    effectiveHideFrameDetections,
+    autoDetecting,
+    analyzingAnchors,
+    selectionMode,
+    anchorLines.length,
+    timeMs,
+    frameDetectionGeneration,
+    settings.run.mode,
+    setFrameDetectedBoxes,
   ]);
 
   const start = useCallback(async () => {
@@ -1835,6 +2013,8 @@ export default function App() {
                         frameDetecting={frameDetecting}
                         selectionMode={selectionMode}
                         onSelectionModeChange={handleSelectionModeChange}
+                        hideDetections={hideDetections}
+                        onToggleHideDetections={setHideDetections}
                       />
                     ))}
                   <PreviewCanvas
@@ -1863,6 +2043,8 @@ export default function App() {
                     activeAnchorId={activeAnchorId}
                     frameAnchorProbes={frameAnchorProbes}
                     hideAnchorDetections={hideAnchorDetections}
+                    frameDetectedBoxes={frameDetectedBoxes}
+                    hideDetections={effectiveHideFrameDetections}
                     onSelectAnchor={selectAnchorLine}
                     onUpdateAnchor={handleUpdateAnchor}
                     onCommitAnchor={handleCommitAnchor}

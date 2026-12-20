@@ -1448,6 +1448,12 @@ pub struct AutoDetectRoiResult {
     /// 空结果/低置信时给前端的回退提示文案。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_hint: Option<String>,
+    /// 命中主字幕带的代表性抽样帧时间戳（毫秒）；空结果时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub representative_time_ms: Option<u64>,
+    /// 单帧紧贴文字的行框列表；多帧自动框选结果默认为空。
+    #[serde(default)]
+    pub line_boxes: Vec<RoiDto>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1741,6 +1747,9 @@ pub struct AnalyzeSubtitleAnchorsResult {
     /// 低置信时给前端的回退提示文案。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_hint: Option<String>,
+    /// 命中保留锚点行最具代表性抽样帧时间戳（毫秒）；无命中时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub representative_time_ms: Option<u64>,
 }
 
 /// 当前帧多锚点实时探测请求。
@@ -3276,6 +3285,7 @@ mod tests {
             elapsed_ms: 345,
             fallback_hint: Some("回退提示".into()),
             truncated_line_count: 7,
+            representative_time_ms: Some(1500),
         };
         let back: AnalyzeSubtitleAnchorsResult =
             serde_json::from_str(&serde_json::to_string(&analyze).unwrap()).unwrap();
@@ -3415,6 +3425,7 @@ mod tests {
             low_confidence: false,
             elapsed_ms: 1,
             fallback_hint: None,
+            representative_time_ms: None,
         };
         let analyzed_json = serde_json::to_value(&analyzed).unwrap();
         let probe_req: ProbeFrameAnchorsRequest = serde_json::from_value(serde_json::json!({

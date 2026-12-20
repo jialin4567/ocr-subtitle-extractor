@@ -151,6 +151,8 @@ pub struct AutoRoiResult {
     pub samples: Vec<AutoRoiSample>,
     pub backend: String,
     pub elapsed_ms: u64,
+    /// 命中最终字幕带最稳定/最清晰的抽样帧时间戳（全空时为 `None`）。
+    pub representative_time_ms: Option<u64>,
 }
 
 impl AutoRoiResult {
@@ -608,30 +610,57 @@ fn sanitize_box(b: &TextBox) -> Option<TextBox> {
     })
 }
 
+/// 顶部贴边细长台标/压制组条：仅覆盖偏角且不跨越中心线的极薄窄条，
+/// 避免误杀居中顶部字幕、正常行高字幕与较宽的贴边歌词。
+fn is_top_edge_slim_logo(x: f32, y: f32, w: f32, h: f32) -> bool {
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    if cy >= 0.18 {
+        return false;
+    }
+    let touches_edge = x < 0.08 || x + w > 0.92;
+    let off_center = cx < 0.28 || cx > 0.72;
+    let crosses_center = x <= 0.5 && x + w >= 0.5;
+    if !touches_edge || !off_center || crosses_center {
+        return false;
+    }
+    // 极薄条带才按疑似台标处理：正常字幕行高通常 >= 0.04，避免误删贴边真实字幕行。
+    if h >= 0.04 || w >= 0.32 {
+        return false;
+    }
+    // 细长条或较宽的贴边误检才拦截；保留现有紧凑右上角小角标（如 w=0.14, h=0.04）。
+    w >= 0.18 || w >= h * 4.0
+}
+
 /// 位于四角且宽度窄小的台标/水印块。
 ///
-/// 只拦截四角窄小方块（`w < 0.14 && h < 0.06`）；左上角宽行歌词/注释不会命中。
+/// 只拦截四角窄小方块（`w < 0.14 && h < 0.06`）以及顶部贴边细长台标/压制组条；
+/// 左上角宽行歌词/注释与居中顶部字幕不会命中。
 fn is_corner_logo_rect(x: f32, y: f32, w: f32, h: f32) -> bool {
     let cx = x + w * 0.5;
     let cy = y + h * 0.5;
     let in_corner = (cx < 0.30 || cx > 0.70) && (cy < 0.22 || cy > 0.78);
-    if !in_corner {
-        return false;
+    if in_corner && w < 0.14 && h < 0.06 {
+        return true;
     }
-    w < 0.14 && h < 0.06
+    is_top_edge_slim_logo(x, y, w, h)
 }
 
-/// 紧贴四角且极窄小的台标/水印块（如右下角「小玩剧」）。
-///
-/// 只拦截 `w < 0.12 && h < 0.06` 的角落极小水印，左上角宽行歌词/注释不会命中。
-fn is_small_corner_watermark(b: &TextBox) -> bool {
+/// 常规四角极小水印块（如右下角「小玩剧」）：可在同行合并前安全拦截，
+/// 不会误伤左上角会与相邻碎片拼接成宽行的局部文字框。
+fn is_regular_corner_watermark(b: &TextBox) -> bool {
     let cx = b.cx();
     let cy = b.cy();
     let in_corner = (cx < 0.22 || cx > 0.78) && (cy < 0.18 || cy > 0.82);
-    if !in_corner {
-        return false;
-    }
-    b.w < 0.12 && b.h < 0.06
+    in_corner && b.w < 0.12 && b.h <= 0.065
+}
+
+/// 紧贴四角且极窄小的台标/水印块（如右下角「小玩剧」），以及顶部贴边细长台标。
+///
+/// 常规角落水印拦截 `w < 0.12 && h <= 0.065`；顶部贴边细长条由
+/// [`is_top_edge_slim_logo`] 处理，居中顶部字幕/注释与宽行歌词不会命中。
+fn is_small_corner_watermark(b: &TextBox) -> bool {
+    is_regular_corner_watermark(b) || is_top_edge_slim_logo(b.x, b.y, b.w, b.h)
 }
 
 /// 过滤极微噪点与全图超巨型误检框（不再误杀贴左字幕片段）。
@@ -652,7 +681,15 @@ fn merge_same_line_boxes(mut boxes: Vec<TextBox>) -> Vec<TextBox> {
         if max_h <= 0.0 || min_h / max_h < 0.45 {
             return false;
         }
-        if (a.cy() - b.cy()).abs() > max_h * 0.55 {
+        let cy_diff = (a.cy() - b.cy()).abs();
+        if cy_diff > max_h * 0.55 {
+            return false;
+        }
+        // 两框水平显著重叠且纵向已明显错位时，更可能是紧邻的上下双语行而非同行碎片，
+        // 必须保持独立行框；同行左右碎片通常水平重叠很低。
+        let overlap_x = (a.right().min(b.right()) - a.x.max(b.x)).max(0.0);
+        let min_w = a.w.min(b.w).max(1e-6);
+        if overlap_x / min_w >= 0.30 && cy_diff > max_h * 0.25 {
             return false;
         }
         let gap = b.x.max(a.x) - a.right().min(b.right());
@@ -698,12 +735,36 @@ fn merge_same_line_boxes(mut boxes: Vec<TextBox>) -> Vec<TextBox> {
     boxes
 }
 
+/// 仅匹配由单个原始框形成的孤立顶部细长台标；多个同行碎片合并出的真实字幕行
+/// 即使整体几何接近细长条也必须保留，避免整行被误删。
+fn is_isolated_top_edge_slim_logo(b: &TextBox, source_boxes: &[TextBox]) -> bool {
+    if !is_top_edge_slim_logo(b.x, b.y, b.w, b.h) {
+        return false;
+    }
+    const EPS: f32 = 1e-4;
+    let covering_sources = source_boxes
+        .iter()
+        .filter(|source| {
+            source.x >= b.x - EPS
+                && source.right() <= b.right() + EPS
+                && source.y >= b.y - EPS
+                && source.bottom() <= b.bottom() + EPS
+        })
+        .count();
+    covering_sources <= 1
+}
+
 fn filtered_merged_boxes(boxes: &[TextBox]) -> Vec<TextBox> {
     let filtered: Vec<TextBox> = boxes
         .iter()
-        .filter_map(|raw| sanitize_box(raw).filter(|b| !is_edge_noise(b)))
+        .filter_map(|raw| {
+            sanitize_box(raw).filter(|b| !is_edge_noise(b) && !is_regular_corner_watermark(b))
+        })
         .collect();
-    merge_same_line_boxes(filtered)
+    merge_same_line_boxes(filtered.clone())
+        .into_iter()
+        .filter(|b| !is_isolated_top_edge_slim_logo(b, &filtered))
+        .collect()
 }
 
 fn alignment_for_center(cy: f32) -> SubtitleAlignment {
@@ -780,6 +841,29 @@ fn top_side_split(a: &TextBox, b: &TextBox) -> bool {
     a.x >= b.right() || b.x >= a.right()
 }
 
+/// 底部角落贴边框与居中字幕水平完全无重叠且中心距离极大时禁止同簇：
+/// 避免右下角水印/台标与底部居中字幕被混聚成一个贴边宽框。
+fn corner_side_split(a: &TextBox, b: &TextBox) -> bool {
+    if a.cy() < 0.75 || b.cy() < 0.75 {
+        return false;
+    }
+    if !(a.x >= b.right() || b.x >= a.right()) {
+        return false;
+    }
+    let corner_edge = |r: &TextBox| -> bool {
+        let cx = r.cx();
+        let near_edge = cx > 0.80 || cx < 0.20;
+        let covers_center = r.x <= 0.5 && r.right() >= 0.5;
+        near_edge && !covers_center
+    };
+    let centered = |r: &TextBox| -> bool {
+        let cx = r.cx();
+        (0.30..=0.70).contains(&cx)
+    };
+    let corner_centered = (corner_edge(a) && centered(b)) || (corner_edge(b) && centered(a));
+    corner_centered && (a.cx() - b.cx()).abs() >= 0.35
+}
+
 fn build_clusters(nodes: &[BoxRef], global_median_h: f32) -> Vec<Cluster> {
     let mut clusters: Vec<Cluster> = Vec::new();
     let center_tol = (VERTICAL_CENTER_TOLERANCE * global_median_h).max(0.008);
@@ -792,7 +876,11 @@ fn build_clusters(nodes: &[BoxRef], global_median_h: f32) -> Vec<Cluster> {
             if (h - median_h).abs() > HEIGHT_TOLERANCE * median_h {
                 continue;
             }
-            if cluster.refs.iter().any(|r| top_side_split(&node.b, &r.b)) {
+            if cluster
+                .refs
+                .iter()
+                .any(|r| top_side_split(&node.b, &r.b) || corner_side_split(&node.b, &r.b))
+            {
                 continue;
             }
             let dist = (cy - cluster.mean_cy()).abs();
@@ -850,9 +938,15 @@ fn cluster_to_band(
     let in_middle = median_cy > 0.25 && median_cy < 0.72;
     // 低频偶现文字：手写纸条、画面路牌、换台瞬间的杂字。
     // 抽样帧充足时放宽占比门槛，避免只占全片 8%～15% 的顶部/底部歌词注释被误杀。
+    // 顶部非居中偏角候选带（疑似台标/压制组条）提高最低支持门槛，居中顶部字幕不受影响。
+    let non_centered_top = median_cy < 0.22 && !(0.35..=0.65).contains(&median_cx);
     if total_frames >= 8 {
         if in_middle {
             if sample_count < 4 || ratio < 0.25 || envelope_w < 0.20 {
+                return None;
+            }
+        } else if non_centered_top {
+            if ratio < 0.10 || sample_count < 3 {
                 return None;
             }
         } else if ratio < MIN_BAND_OCCURRENCE_RATIO_SAMPLED || sample_count < 2 {
@@ -886,12 +980,58 @@ fn cluster_to_band(
     let centered_main =
         centered_envelope && (median_cy >= 0.70 || median_cy <= 0.25 || envelope_w >= 0.28);
     let (band_x, band_w) = if centered_main {
-        let w = (envelope_w + 0.16).clamp(0.76, 0.92);
+        // 居中主字幕纳入所有跨越中心区或足够宽的长句端点，不按单框中心偏移阈值裁包络；
+        // 仅剔除靠边、未跨中心区且仅单帧出现的孤立角落异常框，避免单侧边界被拉满贴边。
+        let centered_refs: Vec<&BoxRef> = cluster
+            .refs
+            .iter()
+            .filter(|r| {
+                let b = &r.b;
+                let near_horizontal_edge =
+                    b.x <= 0.06 || b.right() >= 0.94 || b.cx() < 0.18 || b.cx() > 0.82;
+                let intersects_center_zone = b.right() >= 0.35 && b.x <= 0.65;
+                let wide_enough = b.w >= 0.40;
+                if !near_horizontal_edge || intersects_center_zone || wide_enough {
+                    return true;
+                }
+                let side_left = b.cx() < 0.5;
+                let similar_support_frames: HashSet<usize> = cluster
+                    .refs
+                    .iter()
+                    .filter_map(|other| {
+                        let ob = &other.b;
+                        let same_side = if side_left {
+                            ob.cx() < 0.5
+                        } else {
+                            ob.cx() >= 0.5
+                        };
+                        if !same_side {
+                            return None;
+                        }
+                        let overlap_x = (ob.right().min(b.right()) - ob.x.max(b.x)).max(0.0);
+                        let narrower_w = ob.w.min(b.w).max(1e-6);
+                        let overlaps = overlap_x / narrower_w >= 0.35;
+                        let center_close = (ob.cx() - b.cx()).abs() <= 0.15;
+                        (overlaps || center_close).then_some(other.frame)
+                    })
+                    .collect();
+                similar_support_frames.len() > 1
+            })
+            .collect();
+        let (envelope_left, envelope_right, envelope_span) = if centered_refs.is_empty() {
+            (p10_left, p90_right, envelope_w)
+        } else {
+            let mut lefts: Vec<f32> = centered_refs.iter().map(|r| r.b.x).collect();
+            let mut rights: Vec<f32> = centered_refs.iter().map(|r| r.b.right()).collect();
+            let left = quantile_f32(&mut lefts, 0.10);
+            let right = quantile_f32(&mut rights, 0.90);
+            (left, right, (right - left).max(0.0))
+        };
+        let w = (envelope_span + 0.16).clamp(0.76, 0.92);
         let x = (0.5 - w * 0.5).max(0.0);
         let w = w.min(1.0 - x);
-        // 对称展开后也绝不裁掉观测外包络的左右端，避免贴左歌词被右移截断。
-        let x1 = x.min((p10_left - 0.02).max(0.0));
-        let x2 = (x + w).max((p90_right + 0.02).min(1.0));
+        let x1 = x.min((envelope_left - 0.02).max(0.0));
+        let x2 = (x + w).max((envelope_right + 0.02).min(1.0));
         let band_x = x1.min(0.999);
         let band_w = (x2 - band_x).max(0.001).min(1.0 - band_x);
         (band_x, band_w)
@@ -1032,9 +1172,12 @@ fn filtered_single_frame_boxes(boxes: &[TextBox]) -> Vec<TextBox> {
     let filtered: Vec<TextBox> = boxes
         .iter()
         .filter_map(sanitize_box)
-        .filter(|b| !is_edge_noise(b) && b.h <= 0.16 && !is_small_corner_watermark(b))
+        .filter(|b| !is_edge_noise(b) && b.h <= 0.16 && !is_regular_corner_watermark(b))
         .collect();
-    merge_same_line_boxes(filtered)
+    merge_same_line_boxes(filtered.clone())
+        .into_iter()
+        .filter(|b| !is_isolated_top_edge_slim_logo(b, &filtered))
+        .collect()
 }
 
 /// 单帧相邻行合并：只合并竖直紧贴、水平明显对齐且总高受控的行，
@@ -1116,10 +1259,29 @@ fn merge_single_frame_bands(mut bands: Vec<DetectedBand>) -> Vec<DetectedBand> {
     bands
 }
 
+/// 单帧字幕检测结果：同时包含合并排序后的候选带 `bands` 与语种模式过滤后的
+/// 紧贴行框 `line_boxes`（按 `y` 排序），避免对合并后的 `bands` 事后几何反推引发偏差。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SingleFrameDetectionResult {
+    pub bands: Vec<DetectedBand>,
+    pub line_boxes: Vec<Roi>,
+}
+
 /// 单帧文本框 → 噪声过滤后贴合边界的候选带（相邻行自动合并）。
 ///
 /// 供后端「框选当前帧」直接复用，并优先返回底部主字幕带。
 pub fn detect_single_frame_bands(boxes: &[TextBox]) -> Vec<DetectedBand> {
+    detect_single_frame_bands_and_lines(boxes).bands
+}
+
+/// 单帧紧贴行框：先清洗边缘噪声与角落水印/台标，再把同一行碎片合并为每行一个
+/// 紧贴文字的 [`Roi`]（仅做合法 `[0, 1]` clamp，不横向扩成全宽），按 `y` 排序输出。
+pub fn detect_single_frame_line_boxes(boxes: &[TextBox]) -> Vec<Roi> {
+    detect_single_frame_bands_and_lines(boxes).line_boxes
+}
+
+/// 单帧文本框 → 同时产出合并后的候选带 `bands` 与每条有效字幕行的紧贴 `line_boxes`。
+pub fn detect_single_frame_bands_and_lines(boxes: &[TextBox]) -> SingleFrameDetectionResult {
     detect_single_frame_bands_impl(boxes, None)
 }
 
@@ -1142,6 +1304,19 @@ pub fn detect_single_frame_bands_with_mode(
     mode: OcrMode,
     classifier: &dyn TextLineClassifier,
 ) -> Vec<DetectedBand> {
+    detect_single_frame_bands_and_lines_with_mode(boxes, rgb, width, height, mode, classifier).bands
+}
+
+/// 单帧文本框按识别模式过滤后，在同一处语种过滤后、跨行合并前直接产出
+/// 紧贴每条有效字幕行的 `line_boxes`，并产出合并排序后的候选带 `bands`。
+pub fn detect_single_frame_bands_and_lines_with_mode(
+    boxes: &[TextBox],
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    mode: OcrMode,
+    classifier: &dyn TextLineClassifier,
+) -> SingleFrameDetectionResult {
     detect_single_frame_bands_impl(
         boxes,
         Some(SingleFrameClassifyCtx {
@@ -1157,9 +1332,11 @@ pub fn detect_single_frame_bands_with_mode(
 fn detect_single_frame_bands_impl(
     boxes: &[TextBox],
     classify_ctx: Option<SingleFrameClassifyCtx<'_>>,
-) -> Vec<DetectedBand> {
-    let merged = filtered_single_frame_boxes(boxes);
+) -> SingleFrameDetectionResult {
+    let mut merged = filtered_single_frame_boxes(boxes);
+    merged.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
     let mut bands = Vec::new();
+    let mut line_boxes = Vec::new();
     for b in merged {
         let (detected_language, keep) = if let Some(ctx) = classify_ctx.as_ref() {
             match ctx
@@ -1179,6 +1356,15 @@ fn detect_single_frame_bands_impl(
         if !keep {
             continue;
         }
+
+        let line_x = b.x.clamp(0.0, 1.0);
+        let line_y = b.y.clamp(0.0, 1.0);
+        let line_w = b.w.clamp(0.0, (1.0 - line_x).max(0.0));
+        let line_h = b.h.clamp(0.0, (1.0 - line_y).max(0.0));
+        if line_w <= 0.0 || line_h <= 0.0 {
+            continue;
+        }
+        line_boxes.push(Roi::new(line_x, line_y, line_w, line_h));
 
         let vertical_pad = b.h * 0.20;
         let top = (b.y - vertical_pad).max(0.0);
@@ -1215,7 +1401,10 @@ fn detect_single_frame_bands_impl(
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| a.roi.y.total_cmp(&b.roi.y))
     });
-    bands
+    if bands.is_empty() {
+        line_boxes.clear();
+    }
+    SingleFrameDetectionResult { bands, line_boxes }
 }
 
 fn select_bands(mut bands: Vec<DetectedBand>, max_regions: usize) -> Vec<DetectedBand> {
@@ -1229,6 +1418,85 @@ fn select_bands(mut bands: Vec<DetectedBand>, max_regions: usize) -> Vec<Detecte
             .then_with(|| b.score.total_cmp(&a.score))
     });
     bands
+}
+
+/// 选择全片自动框选的代表帧：优先命中 `bands[0]` 主字幕带，其次命中最终 band 数更多、
+/// 主带框置信度/覆盖率更高；若最终无 band 但有有效检测框则退而选取非空帧，全空返回 `None`。
+fn select_representative_time_ms(bands: &[DetectedBand], samples: &[AutoRoiSample]) -> Option<u64> {
+    let mut best_main: Option<(usize, f32, f32, u64)> = None;
+    let mut best_any_band: Option<(usize, f32, u64)> = None;
+    let mut best_nonempty: Option<(f32, usize, u64)> = None;
+    for sample in samples {
+        if sample.boxes.is_empty() {
+            continue;
+        }
+        let mut hit_flags = vec![false; bands.len()];
+        let mut main_quality = 0.0f32;
+        let mut total_conf = 0.0f32;
+        for b in &sample.boxes {
+            let conf = if b.confidence.is_finite() {
+                b.confidence.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            total_conf += conf;
+            let Some(index) = b.band_index else {
+                continue;
+            };
+            if index >= bands.len() {
+                continue;
+            }
+            hit_flags[index] = true;
+            if index == 0 {
+                let band_w = bands[0].roi.w.max(1e-3);
+                let coverage = (b.w / band_w).clamp(0.0, 1.0);
+                main_quality += conf * coverage;
+            }
+        }
+        let hit_band_count = hit_flags.iter().filter(|hit| **hit).count();
+        if !bands.is_empty() && hit_flags.first().copied().unwrap_or(false) {
+            let candidate = (hit_band_count, main_quality, total_conf, sample.time_ms);
+            let better = match best_main {
+                None => true,
+                Some(current) => {
+                    candidate.0 > current.0
+                        || (candidate.0 == current.0 && candidate.1 > current.1)
+                        || (candidate.0 == current.0
+                            && candidate.1 == current.1
+                            && candidate.2 > current.2)
+                }
+            };
+            if better {
+                best_main = Some(candidate);
+            }
+        }
+        if hit_band_count > 0 {
+            let candidate = (hit_band_count, total_conf, sample.time_ms);
+            let better = match best_any_band {
+                None => true,
+                Some(current) => {
+                    candidate.0 > current.0 || (candidate.0 == current.0 && candidate.1 > current.1)
+                }
+            };
+            if better {
+                best_any_band = Some(candidate);
+            }
+        }
+        let candidate = (total_conf, sample.boxes.len(), sample.time_ms);
+        let better = match best_nonempty {
+            None => true,
+            Some(current) => {
+                candidate.0 > current.0 || (candidate.0 == current.0 && candidate.1 > current.1)
+            }
+        };
+        if better {
+            best_nonempty = Some(candidate);
+        }
+    }
+    best_main
+        .map(|(_, _, _, time)| time)
+        .or_else(|| best_any_band.map(|(_, _, time)| time))
+        .or_else(|| best_nonempty.map(|(_, _, time)| time))
 }
 
 const CLUSTER_CLASSIFY_MAX_K: usize = 5;
@@ -1628,11 +1896,13 @@ where
         (bands, out_samples)
     };
 
+    let representative_time_ms = select_representative_time_ms(&bands, &samples);
     Ok(AutoRoiResult {
         bands,
         samples,
         backend: detector.name().to_string(),
         elapsed_ms: started.elapsed().as_millis() as u64,
+        representative_time_ms,
     })
 }
 
@@ -1702,6 +1972,9 @@ pub struct AnchorAnalysisResult {
     pub used_vad_guidance: bool,
     pub used_high_recall_fallback: bool,
     pub low_confidence: bool,
+    /// 命中最终保留锚点行数最多、其次综合置信度最高的抽样帧时间戳（无命中时为 `None`）。
+    #[serde(default)]
+    pub representative_time_ms: Option<u64>,
 }
 
 /// 以 f64 端点向外取整构造 ROI：保证 f32 写回后
@@ -1966,7 +2239,7 @@ pub fn probe_anchor_lines_in_frame(
     let cleaned: Vec<TextBox> = frame_boxes
         .iter()
         .filter_map(sanitize_box)
-        .filter(|b| !is_edge_noise(b))
+        .filter(|b| !is_edge_noise(b) && !is_regular_corner_watermark(b))
         .collect();
     let mut owned: Vec<Vec<TextBox>> = vec![Vec::new(); anchors.len()];
     let valid: Vec<bool> = anchors.iter().map(|a| a.validate().is_ok()).collect();
@@ -2161,8 +2434,10 @@ fn filtered_anchor_frame_boxes(boxes: &[TextBox]) -> Vec<TextBox> {
     let filtered: Vec<TextBox> = boxes
         .iter()
         .filter_map(sanitize_box)
-        .filter(|b| !is_edge_noise(b) && b.h <= 0.16 && !is_small_corner_watermark(b))
+        .filter(|b| !is_edge_noise(b) && b.h <= 0.16 && !is_regular_corner_watermark(b))
         .collect();
+    // 锚点抽样清洗只前置过滤常规角落小水印，不对顶部贴边碎片调用细长台标判定，
+    // 避免删除由多碎片组成的顶部真实字幕左/右半段。
     merge_anchor_same_line_boxes(filtered)
 }
 
@@ -2662,6 +2937,53 @@ fn anchor_lines_low_confidence(built: &BuiltAnchorLines, ocr_mode: OcrMode) -> b
         || (ocr_mode == OcrMode::Bilingual && built.lines.len() < 2)
 }
 
+/// 选择锚点分析代表帧：命中最终保留锚点行数最多、其次各行综合置信度最高；
+/// 无任何命中帧返回 `None`。
+fn select_representative_anchor_time_ms(
+    lines: &[SubtitleAnchorLine],
+    samples: &[(u64, Vec<TextBox>)],
+) -> Option<u64> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, f32, u64)> = None;
+    for (time, boxes) in samples {
+        let probes = probe_anchor_lines_in_frame(lines, boxes);
+        let mut hit_lines = 0usize;
+        let mut confidence_sum = 0.0f32;
+        for probe in probes.into_iter().flatten() {
+            hit_lines += 1;
+            let line_conf = probe
+                .matched_boxes
+                .iter()
+                .map(|b| {
+                    if b.confidence.is_finite() {
+                        b.confidence.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .fold(0.0f32, f32::max);
+            confidence_sum += line_conf;
+        }
+        if hit_lines == 0 {
+            continue;
+        }
+        let confidence = confidence_sum / hit_lines as f32;
+        let candidate = (hit_lines, confidence, *time);
+        let better = match best {
+            None => true,
+            Some(current) => {
+                candidate.0 > current.0 || (candidate.0 == current.0 && candidate.1 > current.1)
+            }
+        };
+        if better {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, time)| time)
+}
+
 /// 判断首轮与复扫锚点行是否对应同一目标行：尺度相近、中心位置相邻且已知语种不冲突。
 fn anchor_lines_correspond(a: &SubtitleAnchorLine, b: &SubtitleAnchorLine) -> Option<f64> {
     let a_h = a.height;
@@ -2895,6 +3217,7 @@ where
     }
 
     let initial_boxes: Vec<Vec<TextBox>> = samples.iter().map(|(_, boxes)| boxes.clone()).collect();
+    let mut representative_samples: Vec<(u64, Vec<TextBox>)> = samples.clone();
     let mut selected =
         build_anchor_lines_with_classifier::<C>(&initial_boxes, &frames, ocr_mode, classifier);
     let mut used_high_recall_fallback = false;
@@ -2910,7 +3233,7 @@ where
         } else {
             Vec::new()
         };
-        let fallback = (|| -> Result<(BuiltAnchorLines, usize)> {
+        let fallback = (|| -> Result<(BuiltAnchorLines, usize, Vec<(u64, Vec<TextBox>)>)> {
             let mut combined: Vec<((u64, Vec<TextBox>), AutoRoiFrame)> =
                 Vec::with_capacity(max_samples);
             for ((time, boxes), frame) in samples.drain(..).zip(frames.drain(..)) {
@@ -2931,6 +3254,10 @@ where
             }
             combined.sort_by_key(|((time, _), _)| *time);
             let total = combined.len();
+            let fallback_representative_samples: Vec<(u64, Vec<TextBox>)> = combined
+                .iter()
+                .map(|((time, boxes), _)| (*time, boxes.clone()))
+                .collect();
             let fallback_boxes: Vec<Vec<TextBox>> = combined
                 .iter()
                 .map(|((_, boxes), _)| boxes.clone())
@@ -2943,12 +3270,13 @@ where
                 ocr_mode,
                 classifier,
             );
-            Ok((built, total))
+            Ok((built, total, fallback_representative_samples))
         })();
         match fallback {
-            Ok((fallback, total)) => {
+            Ok((fallback, total, fallback_representative_samples)) => {
                 selected = merge_anchor_line_results(&selected, &fallback);
                 sampled_frames = total;
+                representative_samples = fallback_representative_samples;
             }
             Err(OcrError::Cancelled) => return Err(OcrError::Cancelled),
             Err(err) => {
@@ -2961,12 +3289,15 @@ where
     }
 
     let low_confidence = anchor_lines_low_confidence(&selected, ocr_mode);
+    let representative_time_ms =
+        select_representative_anchor_time_ms(&selected.lines, &representative_samples);
     Ok(AnchorAnalysisResult {
         lines: selected.lines,
         sampled_frames,
         used_vad_guidance,
         used_high_recall_fallback,
         low_confidence,
+        representative_time_ms,
     })
 }
 
@@ -5896,5 +6227,530 @@ mod tests {
         // 4. 严格越界校验：超过 [0.0, 1.0] 的手动框拒绝。
         let invalid = Roi::new(0.20, 0.80, 0.80001, 0.20);
         assert!(tighten_roi_to_anchor_lines(&invalid, &boundary_samples).is_err());
+    }
+
+    #[test]
+    fn full_auto_roi_centered_bilingual_band_excludes_bottom_right_watermark_and_stays_symmetric() {
+        // 1920×1080 场景：底部居中中韩双语硬字幕 + 右下角半透明固定水印「小玩剧」。
+        let (frame_w, frame_h) = (1920.0f32, 1080.0f32);
+        let zh = TextBox::new(
+            380.0 / frame_w,
+            864.0 / frame_h,
+            1160.0 / frame_w,
+            64.0 / frame_h,
+            0.95,
+        );
+        let ko = TextBox::new(
+            420.0 / frame_w,
+            940.0 / frame_h,
+            1080.0 / frame_w,
+            60.0 / frame_h,
+            0.93,
+        );
+        let watermark = TextBox::new(0.92, 0.93, 0.07, 0.06, 0.99);
+        let mut samples = Vec::new();
+        for frame in 0..24u64 {
+            samples.push((frame * 400, vec![zh, ko, watermark]));
+        }
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(bands.len(), 1, "水印不应单独成带：{bands:?}");
+        let roi = bands[0].roi;
+        let right = roi.x + roi.w;
+        assert!(right < 0.92, "主字幕框不得被右下角水印拉向右边界：{roi:?}");
+        assert!(roi.y > 0.70, "应保留底部主字幕带：{roi:?}");
+        assert!(
+            (roi.x - (1.0 - right)).abs() <= 0.02,
+            "居中主字幕框应左右对称，实际 {roi:?}"
+        );
+        roi.validate().unwrap();
+    }
+
+    #[test]
+    fn top_left_edge_slim_logo_filtered_in_full_auto_roi_while_centered_top_kept() {
+        let logo = TextBox::new(0.01, 0.03, 0.22, 0.03, 0.95);
+        let top_centered = TextBox::new(0.30, 0.05, 0.40, 0.05, 0.90);
+        let bottom = TextBox::new(0.22, 0.82, 0.56, 0.08, 0.92);
+        assert!(
+            is_small_corner_watermark(&logo),
+            "顶部左上角贴边细长台标应命中水印/台标识别"
+        );
+        assert!(
+            is_corner_logo_rect(logo.x, logo.y, logo.w, logo.h),
+            "顶部贴边细长台标应命中几何过滤"
+        );
+        assert!(
+            !is_small_corner_watermark(&top_centered),
+            "居中顶部字幕不得被误杀"
+        );
+
+        let mut samples = Vec::new();
+        for frame in 0..24u64 {
+            let mut boxes = vec![bottom];
+            // 细长台标仅 2 帧（旧逻辑 2/24 即可成带），应被前置过滤。
+            if frame < 2 {
+                boxes.push(logo);
+            }
+            // 正常顶部居中字幕/注释出现 12 帧，应稳定保留。
+            if frame < 12 {
+                boxes.push(top_centered);
+            }
+            samples.push((frame * 500, boxes));
+        }
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(
+            bands.len(),
+            2,
+            "只应保留底部主字幕与顶部居中副字幕：{bands:?}"
+        );
+        let top = bands
+            .iter()
+            .find(|band| band.roi.y < 0.22)
+            .expect("正常顶部居中字幕应保留");
+        assert!(
+            top.roi.x >= 0.08 && top.roi.x + top.roi.w <= 0.92,
+            "顶部居中带不应被角落台标拉偏：{:?}",
+            top.roi
+        );
+        assert!(
+            !bands
+                .iter()
+                .any(|band| band.roi.y < 0.22 && band.roi.x < 0.08),
+            "顶部细长台标不应生成独立边缘带：{bands:?}"
+        );
+    }
+
+    #[test]
+    fn auto_roi_result_representative_time_ms_skips_empty_frames_and_picks_main_band() {
+        let times = plan_sample_timestamps(10_000, 10, 0.0);
+        let low_conf_time = times[2];
+        let high_conf_time = times[7];
+        assert_ne!(low_conf_time, high_conf_time);
+        let detector = HighRecallMockDetector::new(
+            move |time| {
+                if time == low_conf_time {
+                    vec![TextBox::new(0.22, 0.82, 0.56, 0.08, 0.80)]
+                } else if time == high_conf_time {
+                    vec![TextBox::new(0.22, 0.82, 0.56, 0.08, 0.99)]
+                } else {
+                    Vec::new()
+                }
+            },
+            |_| Vec::new(),
+        );
+        let opts = AutoRoiOptions {
+            initial_samples: 10,
+            max_samples: 10,
+            trim_edge_ratio: 0.0,
+            ..Default::default()
+        };
+        let result = run_auto_roi_with_detector(
+            10_000,
+            &opts,
+            &detector,
+            |time| {
+                let mut frame = time_encoded_frame(time);
+                frame.rgb[8..].fill((time % 251) as u8);
+                Ok(frame)
+            },
+            |_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!result.bands.is_empty(), "应产出主字幕带：{result:?}");
+        assert!(
+            result.samples.iter().any(|sample| sample.boxes.is_empty()),
+            "样本中应包含无字幕空帧"
+        );
+        assert_eq!(
+            result.representative_time_ms,
+            Some(high_conf_time),
+            "代表帧应跳过无字幕帧并选中主字幕带置信度最高的命中帧"
+        );
+    }
+
+    #[test]
+    fn probe_anchor_lines_in_frame_filters_bottom_right_watermark() {
+        let anchor = SubtitleAnchorLine {
+            id: 1,
+            cx: 0.955,
+            cy: 0.96,
+            height: 0.06,
+            ..Default::default()
+        };
+        let watermark = TextBox::new(0.92, 0.93, 0.07, 0.06, 0.99);
+        assert!(
+            is_small_corner_watermark(&watermark),
+            "右下角水印应命中水印识别"
+        );
+        let results = probe_anchor_lines_in_frame(&[anchor], &[watermark]);
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].is_none(),
+            "锚点单帧探测应前置过滤右下角水印，不得把水印当作命中框：{results:?}"
+        );
+    }
+
+    #[test]
+    fn detect_single_frame_line_boxes_merges_fragments_tightly_and_filters_watermark() {
+        let fragments = vec![
+            TextBox::new(0.10, 0.80, 0.14, 0.06, 0.90),
+            TextBox::new(0.28, 0.80, 0.14, 0.06, 0.92),
+            TextBox::new(0.46, 0.80, 0.14, 0.06, 0.88),
+        ];
+        let long = detect_single_frame_line_boxes(&fragments);
+        assert_eq!(long.len(), 1, "同一行多个文字碎片应合并为单行框：{long:?}");
+        let long_roi = long[0];
+        long_roi.validate().unwrap();
+        assert!((long_roi.x - 0.10).abs() < 1e-4, "{long_roi:?}");
+        assert!(
+            (long_roi.x + long_roi.w - 0.60).abs() < 1e-4,
+            "{long_roi:?}"
+        );
+        assert!((long_roi.y - 0.80).abs() < 1e-4, "{long_roi:?}");
+        assert!(long_roi.w < 0.70, "紧贴行框不得横向扩成全宽：{long_roi:?}");
+
+        let short = detect_single_frame_line_boxes(&[TextBox::new(0.44, 0.85, 0.12, 0.05, 0.90)]);
+        assert_eq!(short.len(), 1, "{short:?}");
+        assert!(
+            short[0].w < long_roi.w,
+            "短句应保持窄框，长句应更宽：short={short:?}, long={long_roi:?}"
+        );
+
+        let empty = detect_single_frame_line_boxes(&[]);
+        assert!(empty.is_empty(), "空帧应返回空列表：{empty:?}");
+
+        let watermark = TextBox::new(0.92, 0.93, 0.07, 0.06, 0.99);
+        let mut with_watermark = fragments;
+        with_watermark.push(watermark);
+        let filtered = detect_single_frame_line_boxes(&with_watermark);
+        assert_eq!(
+            filtered.len(),
+            1,
+            "右下角水印应被过滤且同一行仍只输出一个紧贴框：{filtered:?}"
+        );
+        assert!(
+            filtered[0].x + filtered[0].w < 0.90,
+            "水印不得把行框拉向右边界：{filtered:?}"
+        );
+    }
+
+    #[test]
+    fn anchor_analysis_result_representative_time_ms_prefers_most_lines_then_confidence() {
+        let times = plan_sample_timestamps(6_000, 6, 0.0);
+        let target_time = times[2];
+        let second_line_last_time = times[3];
+        let detector = HighRecallMockDetector::new(
+            move |time| {
+                let first_conf = if time == target_time {
+                    0.95
+                } else if time == times[0] {
+                    0.70
+                } else if time == times[1] {
+                    0.80
+                } else if time == times[3] {
+                    0.75
+                } else {
+                    0.99
+                };
+                let second_conf = if time == target_time {
+                    0.95
+                } else if time == times[0] {
+                    0.70
+                } else if time == times[1] {
+                    0.80
+                } else {
+                    0.75
+                };
+                // 第一行 cy=0.83，第二行 cy=0.90：相邻双语行独立成两条锚点。
+                let mut boxes = vec![TextBox::new(0.22, 0.80, 0.56, 0.06, first_conf)];
+                if time <= second_line_last_time {
+                    boxes.push(TextBox::new(0.24, 0.87, 0.52, 0.06, second_conf));
+                }
+                boxes
+            },
+            |_| Vec::new(),
+        );
+        let opts = AutoRoiOptions {
+            initial_samples: 6,
+            max_samples: 6,
+            trim_edge_ratio: 0.0,
+            ..Default::default()
+        };
+        let (result, _times) =
+            run_mock_anchor_analysis(&detector, &opts, 6_000, OcrMode::Auto, None);
+        assert_eq!(result.lines.len(), 2, "应保留两条独立锚点行：{result:?}");
+        assert_eq!(
+            result.representative_time_ms,
+            Some(target_time),
+            "代表帧应优先命中锚点行数最多、其次综合置信度最高的帧：{result:?}"
+        );
+    }
+
+    #[test]
+    fn top_edge_split_subtitle_fragments_preserved_in_full_and_anchor_paths() {
+        let left = TextBox::new(0.01, 0.05, 0.18, 0.045, 0.90);
+        let right = TextBox::new(0.25, 0.05, 0.22, 0.045, 0.90);
+
+        // 全片路径：低频顶部字幕由左右两碎片组成，必须保留完整行 0.01..0.47。
+        let mut samples = Vec::new();
+        for frame in 0..24u64 {
+            let mut boxes = Vec::new();
+            if frame % 8 == 0 {
+                boxes.push(left);
+                boxes.push(right);
+            }
+            samples.push((frame * 1000, boxes));
+        }
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(bands.len(), 1, "顶部两碎片组成的字幕行应保留：{bands:?}");
+        let roi = bands[0].roi;
+        assert!(roi.x <= 0.01 + 1e-4, "左边界应覆盖左碎片：{roi:?}");
+        assert!(roi.x + roi.w >= 0.47 - 1e-4, "右边界应覆盖右碎片：{roi:?}");
+
+        // 更窄的顶部贴边长行同样不得被整行误杀。
+        let mut narrow_samples = Vec::new();
+        for frame in 0..24u64 {
+            let mut boxes = Vec::new();
+            if frame % 8 == 0 {
+                boxes.push(TextBox::new(0.01, 0.05, 0.14, 0.045, 0.90));
+                boxes.push(TextBox::new(0.17, 0.05, 0.14, 0.045, 0.90));
+            }
+            narrow_samples.push((frame * 1000, boxes));
+        }
+        let (narrow_bands, _) =
+            cluster_text_boxes(&narrow_samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(
+            narrow_bands.len(),
+            1,
+            "顶部贴边真实字幕行不应被当成孤立细长台标删除：{narrow_bands:?}"
+        );
+        let narrow_roi = narrow_bands[0].roi;
+        assert!(narrow_roi.x <= 0.01 + 1e-4, "{narrow_roi:?}");
+        assert!(
+            narrow_roi.x + narrow_roi.w >= 0.31 - 1e-4,
+            "应完整覆盖合并后的顶部字幕行：{narrow_roi:?}"
+        );
+
+        // 锚点路径：不得逐碎片删除左半句，匹配框须覆盖 0.01..0.47。
+        let anchor = SubtitleAnchorLine {
+            id: 1,
+            cx: 0.24,
+            cy: 0.0725,
+            height: 0.045,
+            ..Default::default()
+        };
+        let results = probe_anchor_lines_in_frame(&[anchor], &[left, right]);
+        assert_eq!(results.len(), 1);
+        let probe = results[0]
+            .as_ref()
+            .expect("锚点单帧探测应命中顶部完整字幕行");
+        assert_eq!(
+            probe.matched_boxes.len(),
+            2,
+            "左右两碎片都应归属同一锚点行：{:?}",
+            probe.matched_boxes
+        );
+        assert!(
+            probe.dedup_roi.x <= 0.01 + 1e-4,
+            "锚点去重框左界应覆盖左碎片：{:?}",
+            probe.dedup_roi
+        );
+        assert!(
+            probe.dedup_roi.x + probe.dedup_roi.w >= 0.47 - 1e-4,
+            "锚点去重框右界应覆盖右碎片：{:?}",
+            probe.dedup_roi
+        );
+    }
+
+    #[test]
+    fn isolated_top_edge_slim_logo_still_filtered_as_suspected_logo() {
+        let logo = TextBox::new(0.01, 0.03, 0.22, 0.03, 0.95);
+        assert!(
+            is_small_corner_watermark(&logo),
+            "孤立顶部贴边细长台标应命中疑似台标识别"
+        );
+        assert!(
+            is_corner_logo_rect(logo.x, logo.y, logo.w, logo.h),
+            "孤立顶部贴边细长台标应命中几何过滤"
+        );
+        assert!(
+            detect_single_frame_line_boxes(&[logo]).is_empty(),
+            "单帧入口应过滤孤立顶部贴边细长台标"
+        );
+        let samples: Vec<(u64, Vec<TextBox>)> =
+            (0..24u64).map(|frame| (frame * 1000, vec![logo])).collect();
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert!(
+            bands.is_empty(),
+            "全片路径应过滤孤立顶部贴边细长台标：{bands:?}"
+        );
+    }
+
+    #[test]
+    fn centered_band_envelope_keeps_long_line_edge_samples() {
+        let mut samples = Vec::new();
+        for frame in 0..10u64 {
+            let b = if frame < 5 {
+                TextBox::new(0.01, 0.82, 0.57, 0.06, 0.90)
+            } else {
+                TextBox::new(0.20, 0.82, 0.60, 0.06, 0.90)
+            };
+            samples.push((frame * 1000, vec![b]));
+        }
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(bands.len(), 1, "长句与较短句应聚类为同一字幕带：{bands:?}");
+        let roi = bands[0].roi;
+        assert!(
+            roi.x <= 0.01 + 1e-4,
+            "居中包络不得裁掉长句有效左端点：{roi:?}"
+        );
+        assert!(
+            roi.x + roi.w >= 0.80 - 1e-4,
+            "居中包络不得裁掉长句有效右端点：{roi:?}"
+        );
+    }
+
+    #[test]
+    fn centered_band_envelope_ignores_single_frame_corner_outlier() {
+        let mut samples = Vec::new();
+        for frame in 0..4u64 {
+            let b = if frame == 2 {
+                TextBox::new(0.01, 0.82, 0.30, 0.06, 0.99)
+            } else {
+                TextBox::new(0.30, 0.82, 0.40, 0.06, 0.90)
+            };
+            samples.push((frame * 1000, vec![b]));
+        }
+        let (bands, _) = cluster_text_boxes(&samples, &AutoRoiOptions::default(), 0.0);
+        assert_eq!(bands.len(), 1, "持续居中短句与单帧异常框应同簇：{bands:?}");
+        let roi = bands[0].roi;
+        assert!(
+            roi.x >= 0.11,
+            "单帧偏角异常框不得把居中主字幕 ROI 拉到贴边：{roi:?}"
+        );
+        assert!(
+            roi.x + roi.w <= 0.89,
+            "单帧偏角异常框不得拉宽居中主字幕 ROI：{roi:?}"
+        );
+    }
+
+    #[test]
+    fn detect_single_frame_line_boxes_keeps_overlapping_bilingual_rows_separate() {
+        let top = TextBox::new(0.25, 0.820, 0.50, 0.050, 0.93);
+        let bottom = TextBox::new(0.25, 0.844, 0.50, 0.052, 0.93);
+        let lines = detect_single_frame_line_boxes(&[bottom, top]);
+        assert_eq!(
+            lines.len(),
+            2,
+            "显著水平重叠且纵向错位的上下双语行不得合并：{lines:?}"
+        );
+        assert!(lines[0].y <= lines[1].y, "行框应按 y 排序：{lines:?}");
+        assert!(lines[0].y <= top.y + 1e-4, "{lines:?}");
+        assert!(lines[1].y >= bottom.y - 1e-4, "{lines:?}");
+
+        // 同一行韩文词间空格碎片仍应合并为一个紧贴行框。
+        let korean = [
+            TextBox::new(0.20, 0.82, 0.12, 0.052, 0.93),
+            TextBox::new(0.35, 0.821, 0.15, 0.052, 0.93),
+        ];
+        let korean_lines = detect_single_frame_line_boxes(&korean);
+        assert_eq!(
+            korean_lines.len(),
+            1,
+            "同一行左右碎片仍应合并为单行框：{korean_lines:?}"
+        );
+        assert!(korean_lines[0].x <= 0.20 + 1e-4, "{korean_lines:?}");
+        assert!(
+            korean_lines[0].x + korean_lines[0].w >= 0.50 - 1e-4,
+            "{korean_lines:?}"
+        );
+    }
+
+    #[test]
+    fn detect_single_frame_bands_and_lines_keeps_two_tight_lines_for_merged_bilingual_band() {
+        let zh_row = TextBox::new(0.22, 0.85, 0.56, 0.05, 0.95);
+        let foreign_row = TextBox::new(0.26, 0.91, 0.48, 0.04, 0.93);
+        let watermark = TextBox::new(0.92, 0.93, 0.07, 0.05, 0.99);
+        let top_logo = TextBox::new(0.01, 0.03, 0.22, 0.03, 0.95);
+        // 故意倒序传入，验证输出 line_boxes 仍按 y 排序且剔除水印与顶部台标。
+        let boxes = vec![watermark, foreign_row, zh_row, top_logo];
+        let rgb = vec![0u8; 64 * 36 * 3];
+        let clf = MockLineClassifier::new(|b| {
+            if b.y < 0.89 {
+                Ok(LineScript::Zh)
+            } else {
+                Ok(LineScript::Foreign)
+            }
+        });
+
+        for mode in [OcrMode::Auto, OcrMode::Bilingual] {
+            let res =
+                detect_single_frame_bands_and_lines_with_mode(&boxes, &rgb, 64, 36, mode, &clf);
+            assert_eq!(
+                res.bands.len(),
+                1,
+                "{mode:?} 双语相邻两行应合并为 1 个 band：{:?}",
+                res.bands
+            );
+            assert_eq!(
+                res.line_boxes.len(),
+                2,
+                "{mode:?} 合并为 1 个 band 后仍须保留 2 个独立紧贴行框：{:?}",
+                res.line_boxes
+            );
+            assert!(
+                res.line_boxes[0].y < res.line_boxes[1].y,
+                "line_boxes 应按 y 排序：{:?}",
+                res.line_boxes
+            );
+            assert!((res.line_boxes[0].y - zh_row.y).abs() < 1e-4);
+            assert!((res.line_boxes[0].h - zh_row.h).abs() < 1e-4);
+            assert!((res.line_boxes[1].y - foreign_row.y).abs() < 1e-4);
+            assert!((res.line_boxes[1].h - foreign_row.h).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn detect_single_frame_bands_and_lines_excludes_adjacent_filtered_row() {
+        // zh_row 外扩后下沿为 0.85 + 0.05 + 0.01 = 0.91，相邻 foreign_row 中心 cy=0.925
+        // 原本会被旧几何反推（±0.02 -> 0.93）误捞回；统一过滤后必须严格排除。
+        let zh_row = TextBox::new(0.20, 0.85, 0.60, 0.05, 0.95);
+        let adjacent_foreign = TextBox::new(0.24, 0.905, 0.52, 0.04, 0.94);
+        let boxes = vec![zh_row, adjacent_foreign];
+        let rgb = vec![0u8; 64 * 36 * 3];
+        let clf = MockLineClassifier::new(|b| {
+            if b.y < 0.89 {
+                Ok(LineScript::Zh)
+            } else {
+                Ok(LineScript::Foreign)
+            }
+        });
+
+        let res =
+            detect_single_frame_bands_and_lines_with_mode(&boxes, &rgb, 64, 36, OcrMode::Zh, &clf);
+        assert_eq!(res.bands.len(), 1, "{:?}", res.bands);
+        assert_eq!(
+            res.line_boxes.len(),
+            1,
+            "紧邻被排除行绝不能进入 line_boxes：{:?}",
+            res.line_boxes
+        );
+        assert!((res.line_boxes[0].y - zh_row.y).abs() < 1e-4);
+        assert!((res.line_boxes[0].h - zh_row.h).abs() < 1e-4);
+    }
+
+    #[test]
+    fn detect_single_frame_bands_and_lines_empty_when_all_rows_filtered() {
+        let boxes = vec![
+            TextBox::new(0.22, 0.84, 0.56, 0.05, 0.95),
+            TextBox::new(0.24, 0.90, 0.52, 0.04, 0.93),
+        ];
+        let rgb = vec![0u8; 64 * 36 * 3];
+        let clf = MockLineClassifier::new(|_| Ok(LineScript::Foreign));
+
+        let res =
+            detect_single_frame_bands_and_lines_with_mode(&boxes, &rgb, 64, 36, OcrMode::Zh, &clf);
+        assert!(res.bands.is_empty(), "{:?}", res.bands);
+        assert!(res.line_boxes.is_empty(), "{:?}", res.line_boxes);
     }
 }

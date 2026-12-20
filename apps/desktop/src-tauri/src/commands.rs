@@ -1046,7 +1046,75 @@ pub(crate) fn map_auto_roi_result(result: AutoRoiResult, elapsed_ms: u64) -> Aut
         backend: result.backend,
         elapsed_ms,
         fallback_hint,
+        representative_time_ms: result.representative_time_ms,
+        line_boxes: Vec::new(),
     }
+}
+
+/// 组装单帧框选结果：抽样叠加框、代表帧时间戳与紧贴行框均基于同一份
+/// 单帧检测结果，保证空字幕带时 `line_boxes` 为空且 `representative_time_ms` 为 `None`。
+pub(crate) fn map_single_frame_result(
+    boxes: &[ocr_core::auto_roi::TextBox],
+    detection: ocr_core::auto_roi::SingleFrameDetectionResult,
+    time_ms: u64,
+    backend: String,
+    elapsed_ms: u64,
+) -> AutoDetectRoiResult {
+    let ocr_core::auto_roi::SingleFrameDetectionResult { bands, line_boxes } = detection;
+    let sample_boxes = boxes
+        .iter()
+        .map(|b| {
+            let cx = b.x + b.w * 0.5;
+            let cy = b.y + b.h * 0.5;
+            let band_index = bands
+                .iter()
+                .enumerate()
+                .filter_map(|(index, band)| {
+                    let band_bottom = band.roi.y + band.roi.h;
+                    let band_right = band.roi.x + band.roi.w;
+                    let inside = cy >= band.roi.y - 0.02
+                        && cy <= band_bottom + 0.02
+                        && cx >= band.roi.x - 0.02
+                        && cx <= band_right + 0.02;
+                    if !inside {
+                        return None;
+                    }
+                    let vertical = (cy - (band.roi.y + band.roi.h * 0.5)).abs();
+                    Some((index, vertical))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(index, _)| index);
+            ocr_core::auto_roi::DetectedSampleBox {
+                x: b.x,
+                y: b.y,
+                w: b.w,
+                h: b.h,
+                confidence: b.confidence,
+                band_index,
+            }
+        })
+        .collect();
+    let (representative_time_ms, line_boxes) = if bands.is_empty() {
+        (None, Vec::new())
+    } else {
+        (
+            Some(time_ms),
+            line_boxes.into_iter().map(RoiDto::from).collect(),
+        )
+    };
+    let result = AutoRoiResult {
+        bands,
+        samples: vec![ocr_core::auto_roi::AutoRoiSample {
+            time_ms,
+            boxes: sample_boxes,
+        }],
+        backend,
+        elapsed_ms,
+        representative_time_ms,
+    };
+    let mut mapped = map_auto_roi_result(result, elapsed_ms);
+    mapped.line_boxes = line_boxes;
+    mapped
 }
 
 const ANCHOR_LOW_CONFIDENCE_HINT: &str =
@@ -1229,6 +1297,7 @@ pub(crate) fn map_anchor_analysis_result(
         low_confidence: result.low_confidence,
         elapsed_ms,
         fallback_hint,
+        representative_time_ms: result.representative_time_ms,
     }
 }
 
@@ -1376,8 +1445,8 @@ pub async fn detect_frame_rois(
         let boxes = detector
             .detect_high_res(&rgb, meta.width, meta.height)
             .map_err(IpcError::from)?;
-        let bands = match ocr_core::lang_classifier::TractLineClassifier::global() {
-            Ok(classifier) => ocr_core::auto_roi::detect_single_frame_bands_with_mode(
+        let detection = match ocr_core::lang_classifier::TractLineClassifier::global() {
+            Ok(classifier) => ocr_core::auto_roi::detect_single_frame_bands_and_lines_with_mode(
                 &boxes,
                 &rgb,
                 meta.width,
@@ -1390,54 +1459,16 @@ pub async fn detect_frame_rois(
                     error = %err,
                     "单帧框选初始化行级语种分类器失败，回退无语种过滤检测"
                 );
-                ocr_core::auto_roi::detect_single_frame_bands(&boxes)
+                ocr_core::auto_roi::detect_single_frame_bands_and_lines(&boxes)
             }
         };
-        let sample_boxes = boxes
-            .iter()
-            .map(|b| {
-                let cx = b.x + b.w * 0.5;
-                let cy = b.y + b.h * 0.5;
-                let band_index = bands
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, band)| {
-                        let band_bottom = band.roi.y + band.roi.h;
-                        let band_right = band.roi.x + band.roi.w;
-                        let inside = cy >= band.roi.y - 0.02
-                            && cy <= band_bottom + 0.02
-                            && cx >= band.roi.x - 0.02
-                            && cx <= band_right + 0.02;
-                        if !inside {
-                            return None;
-                        }
-                        let vertical = (cy - (band.roi.y + band.roi.h * 0.5)).abs();
-                        Some((index, vertical))
-                    })
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(index, _)| index);
-                ocr_core::auto_roi::DetectedSampleBox {
-                    x: b.x,
-                    y: b.y,
-                    w: b.w,
-                    h: b.h,
-                    confidence: b.confidence,
-                    band_index,
-                }
-            })
-            .collect();
-        let result = AutoRoiResult {
-            bands,
-            samples: vec![ocr_core::auto_roi::AutoRoiSample {
-                time_ms,
-                boxes: sample_boxes,
-            }],
-            backend: detector.name().to_string(),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        };
-        Ok(map_auto_roi_result(
-            result,
-            started.elapsed().as_millis() as u64,
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(map_single_frame_result(
+            &boxes,
+            detection,
+            time_ms,
+            detector.name().to_string(),
+            elapsed_ms,
         ))
     })
     .await
@@ -2168,6 +2199,7 @@ mod tests {
                 samples: Vec::new(),
                 backend: "tract".into(),
                 elapsed_ms: 1,
+                representative_time_ms: None,
             },
             12,
         );
@@ -2200,6 +2232,7 @@ mod tests {
             }],
             backend: "tract".into(),
             elapsed_ms: 2,
+            representative_time_ms: Some(1000),
         };
         let out = map_auto_roi_result(result, 20);
         assert_eq!(out.regions.len(), 1);
@@ -2248,6 +2281,7 @@ mod tests {
                 samples: Vec::new(),
                 backend: "tract".into(),
                 elapsed_ms: 15,
+                representative_time_ms: None,
             },
             15,
         );
@@ -2257,6 +2291,235 @@ mod tests {
             assert_eq!(out.regions[idx].detected_language.as_deref(), *raw_detected);
             assert_eq!(out.bands[idx].detected_language.as_deref(), *raw_detected);
         }
+    }
+
+    #[test]
+    fn auto_roi_result_passes_through_representative_time_and_defaults_line_boxes_empty() {
+        use ocr_core::auto_roi::AutoRoiResult;
+
+        let out = map_auto_roi_result(
+            AutoRoiResult {
+                bands: Vec::new(),
+                samples: Vec::new(),
+                backend: "tract".into(),
+                elapsed_ms: 3,
+                representative_time_ms: Some(4321),
+            },
+            8,
+        );
+        assert_eq!(out.representative_time_ms, Some(4321));
+        assert!(out.line_boxes.is_empty());
+    }
+
+    struct ScriptBySplitY {
+        split_y: f32,
+        above_script: ocr_core::lang_classifier::LineScript,
+        below_script: ocr_core::lang_classifier::LineScript,
+    }
+
+    impl ocr_core::lang_classifier::TextLineClassifier for ScriptBySplitY {
+        fn classify_line(
+            &self,
+            _rgb: &[u8],
+            _width: u32,
+            _height: u32,
+            box_norm: &ocr_core::auto_roi::TextBox,
+        ) -> ocr_core::error::Result<ocr_core::lang_classifier::LineScriptResult> {
+            let script = if box_norm.y < self.split_y {
+                self.above_script
+            } else {
+                self.below_script
+            };
+            use ocr_core::lang_classifier::LineScript;
+            Ok(ocr_core::lang_classifier::LineScriptResult {
+                script,
+                confidence: 0.94,
+                decoded_text: String::new(),
+                zh_count: usize::from(script == LineScript::Zh) * 4,
+                zh_mean_conf: if script == LineScript::Zh { 0.94 } else { 0.0 },
+                en_count: usize::from(script == LineScript::En) * 4,
+                en_mean_conf: if script == LineScript::En { 0.94 } else { 0.0 },
+                digit_punct_count: 0,
+            })
+        }
+    }
+
+    #[test]
+    fn single_frame_result_empty_when_mode_filters_all_bands() {
+        use ocr_core::auto_roi::{detect_single_frame_bands_and_lines_with_mode, TextBox};
+        use ocr_core::lang_classifier::LineScript;
+
+        let boxes = vec![
+            TextBox::new(0.2, 0.85, 0.6, 0.05, 0.95),
+            TextBox::new(0.25, 0.91, 0.5, 0.04, 0.92),
+        ];
+        let rgb = vec![0u8; 64 * 36 * 3];
+        let classifier = ScriptBySplitY {
+            split_y: 0.5,
+            above_script: LineScript::Zh,
+            below_script: LineScript::Foreign,
+        };
+        let detection = detect_single_frame_bands_and_lines_with_mode(
+            &boxes,
+            &rgb,
+            64,
+            36,
+            OcrMode::Zh,
+            &classifier,
+        );
+        assert!(
+            detection.bands.is_empty(),
+            "Zh 模式应排除所有 Foreign 行：{:?}",
+            detection.bands
+        );
+        assert!(detection.line_boxes.is_empty());
+
+        let result = map_single_frame_result(&boxes, detection, 1500, "tract".into(), 20);
+        assert!(result.bands.is_empty());
+        assert!(result.line_boxes.is_empty());
+        assert_eq!(result.representative_time_ms, None);
+    }
+
+    #[test]
+    fn single_frame_result_keeps_only_mode_kept_line_boxes_and_representative() {
+        use ocr_core::auto_roi::{detect_single_frame_bands_and_lines_with_mode, TextBox};
+        use ocr_core::lang_classifier::LineScript;
+
+        let boxes = vec![
+            // 被 Zh 模式保留的中文行（外扩后下沿 0.91，±0.02 容差可触及 0.93）。
+            TextBox::new(0.2, 0.85, 0.6, 0.05, 0.95),
+            // 紧邻其下但被 Zh 模式排除的外语行（cy=0.925），旧几何反推曾会误捞回。
+            TextBox::new(0.24, 0.905, 0.52, 0.04, 0.93),
+        ];
+        let rgb = vec![0u8; 64 * 36 * 3];
+        let classifier = ScriptBySplitY {
+            split_y: 0.89,
+            above_script: LineScript::Zh,
+            below_script: LineScript::Foreign,
+        };
+        let detection = detect_single_frame_bands_and_lines_with_mode(
+            &boxes,
+            &rgb,
+            64,
+            36,
+            OcrMode::Zh,
+            &classifier,
+        );
+        assert_eq!(
+            detection.bands.len(),
+            1,
+            "仅应保留中文行：{:?}",
+            detection.bands
+        );
+
+        let result = map_single_frame_result(&boxes, detection, 2400, "tract".into(), 30);
+        assert_eq!(result.bands.len(), 1, "{:?}", result.bands);
+        assert_eq!(result.line_boxes.len(), 1, "{:?}", result.line_boxes);
+        assert!(
+            (result.line_boxes[0].y - 0.85).abs() < 1e-6,
+            "仅应保留有效中文行，绝不包含紧邻被排除行：{:?}",
+            result.line_boxes
+        );
+        assert_eq!(result.representative_time_ms, Some(2400));
+    }
+
+    #[test]
+    fn single_frame_result_keeps_two_tight_line_boxes_for_merged_bilingual_band() {
+        use ocr_core::auto_roi::{detect_single_frame_bands_and_lines_with_mode, TextBox};
+        use ocr_core::lang_classifier::LineScript;
+
+        let boxes = vec![
+            TextBox::new(0.26, 0.91, 0.48, 0.04, 0.93),
+            TextBox::new(0.22, 0.85, 0.56, 0.05, 0.95),
+            TextBox::new(0.92, 0.93, 0.07, 0.05, 0.99),
+        ];
+        let rgb = vec![0u8; 64 * 36 * 3];
+        let classifier = ScriptBySplitY {
+            split_y: 0.89,
+            above_script: LineScript::Zh,
+            below_script: LineScript::Foreign,
+        };
+        let detection = detect_single_frame_bands_and_lines_with_mode(
+            &boxes,
+            &rgb,
+            64,
+            36,
+            OcrMode::Bilingual,
+            &classifier,
+        );
+        let result = map_single_frame_result(&boxes, detection, 3600, "tract".into(), 25);
+        assert_eq!(result.bands.len(), 1, "{:?}", result.bands);
+        assert_eq!(result.line_boxes.len(), 2, "{:?}", result.line_boxes);
+        assert!(result.line_boxes[0].y < result.line_boxes[1].y);
+        assert!((result.line_boxes[0].y - 0.85).abs() < 1e-6);
+        assert!((result.line_boxes[1].y - 0.91).abs() < 1e-6);
+        assert_eq!(result.representative_time_ms, Some(3600));
+    }
+
+    #[test]
+    fn anchor_analysis_result_passes_through_representative_time() {
+        let out = map_anchor_analysis_result(
+            AnchorAnalysisResult {
+                lines: Vec::new(),
+                sampled_frames: 3,
+                used_vad_guidance: false,
+                used_high_recall_fallback: false,
+                low_confidence: true,
+                representative_time_ms: Some(2468),
+            },
+            9,
+        );
+        assert_eq!(out.representative_time_ms, Some(2468));
+
+        let none_out = map_anchor_analysis_result(
+            AnchorAnalysisResult {
+                lines: Vec::new(),
+                sampled_frames: 0,
+                used_vad_guidance: false,
+                used_high_recall_fallback: false,
+                low_confidence: true,
+                representative_time_ms: None,
+            },
+            1,
+        );
+        assert_eq!(none_out.representative_time_ms, None);
+    }
+
+    #[test]
+    fn auto_detect_roi_result_serializes_representative_time_and_line_boxes_keys() {
+        let result = AutoDetectRoiResult {
+            regions: Vec::new(),
+            bands: Vec::new(),
+            samples: Vec::new(),
+            sampled_frames: 0,
+            hit_frames: 0,
+            low_confidence: true,
+            backend: "tract".into(),
+            elapsed_ms: 5,
+            fallback_hint: None,
+            representative_time_ms: Some(777),
+            line_boxes: vec![RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }],
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["representative_time_ms"], 777);
+        let boxes: Vec<RoiDto> = serde_json::from_value(json["line_boxes"].clone()).unwrap();
+        assert_eq!(
+            boxes,
+            vec![RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }]
+        );
+        let back: AutoDetectRoiResult = serde_json::from_value(json).unwrap();
+        assert_eq!(back.representative_time_ms, Some(777));
+        assert_eq!(back.line_boxes.len(), 1);
     }
 
     #[test]
@@ -2445,6 +2708,7 @@ mod tests {
                 used_vad_guidance: true,
                 used_high_recall_fallback: true,
                 low_confidence: false,
+                representative_time_ms: Some(4321),
             },
             123,
         );
@@ -2489,6 +2753,7 @@ mod tests {
                 used_vad_guidance: false,
                 used_high_recall_fallback: false,
                 low_confidence: true,
+                representative_time_ms: None,
             },
             8,
         );
@@ -2706,6 +2971,7 @@ mod tests {
             used_vad_guidance: false,
             used_high_recall_fallback: true,
             low_confidence: false,
+            representative_time_ms: None,
         };
 
         // ① 6 条有效行：两数组完整保留 6 项，槽位 1..=6，无截断。
@@ -2761,6 +3027,7 @@ mod tests {
                 used_vad_guidance: false,
                 used_high_recall_fallback: false,
                 low_confidence: false,
+                representative_time_ms: None,
             },
             5,
         );

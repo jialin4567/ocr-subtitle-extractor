@@ -259,6 +259,10 @@ interface ProjectState extends LegacySnapshot {
   frameAnchorProbes: FrameAnchorProbeItemDto[];
   /** 探测请求代次：切帧/锚点变化时递增，用于拒绝过期响应。 */
   anchorProbeGeneration: number;
+  /** 当前帧实时紧贴行框（逐帧探测白框数据源）。 */
+  frameDetectedBoxes: RoiDto[];
+  /** 单帧探测代次：切帧/切视频/清空时递增，用于拒绝旧帧响应。 */
+  frameDetectionGeneration: number;
   /** 是否隐藏当前帧锚点检测框叠加。 */
   hideAnchorDetections: boolean;
   timeMs: number;
@@ -312,6 +316,7 @@ interface ProjectState extends LegacySnapshot {
     probes: FrameAnchorProbeItemDto[],
     expectedGeneration: number,
   ) => void;
+  setFrameDetectedBoxes: (boxes: RoiDto[]) => void;
   setHideAnchorDetections: (hide: boolean) => void;
   clear: () => void;
 }
@@ -420,6 +425,8 @@ function activateRegions(state: ProjectState, path: string): Partial<ProjectStat
     // 切换/清空视频时丢弃上一视频的实时探测框，避免跨视频串帧。
     frameAnchorProbes: [],
     anchorProbeGeneration: state.anchorProbeGeneration + 1,
+    frameDetectedBoxes: [],
+    frameDetectionGeneration: state.frameDetectionGeneration + 1,
     ...legacyOf(regions, legacyOfState(state)),
   };
 }
@@ -484,6 +491,8 @@ export const useProject = create<ProjectState>((set, get) => {
     activeAnchorId: null,
     frameAnchorProbes: [],
     anchorProbeGeneration: 0,
+    frameDetectedBoxes: [],
+    frameDetectionGeneration: 0,
     hideAnchorDetections: false,
     roi: { ...DEFAULT_PRIMARY_ROI },
     dualRoi: false,
@@ -645,6 +654,8 @@ export const useProject = create<ProjectState>((set, get) => {
           ? {
               frameAnchorProbes: [],
               anchorProbeGeneration: s.anchorProbeGeneration + 1,
+              frameDetectedBoxes: [],
+              frameDetectionGeneration: s.frameDetectionGeneration + 1,
             }
           : {}),
       }));
@@ -1023,6 +1034,7 @@ export const useProject = create<ProjectState>((set, get) => {
           frameAnchorProbes: probes.filter((probe) => validIds.has(probe.anchor_id)),
         };
       }),
+    setFrameDetectedBoxes: (frameDetectedBoxes) => set({ frameDetectedBoxes }),
     setHideAnchorDetections: (hide) => set({ hideAnchorDetections: hide }),
     clear: () => {
       if (pending !== undefined) {
