@@ -2,6 +2,33 @@
 
 本文件记录 OCR 字幕提取工具各版本的面向用户的更新与修复内容，按发布时间倒序排列。
 
+## [v1.0.13] - 2026-12-21
+
+### 修复
+
+- **核心流水线 — 视觉先行抽帧与 Silero VAD 后置 32ms 时间轴精修（Bug 1，提交 `719d076`）**：
+  - 抽帧/去重改为视觉先行（不再由 VAD 预筛砍掉短促低能量人声帧，如「哎」「行」，避免漏字），VAD 角色收口为纯后置 32ms 精度时间轴精修（仅在 `±500ms` 窗口内存在人声段时吸附并做相邻防交叉保护，永不删除字幕条目）；
+  - 新增跨平台原子写入的 `vad_segments.json` 缓存（按视频路径/大小/mtime/VAD 参数指纹复用，Windows 使用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` 原子覆盖，`pgs_mode` 与关闭 VAD 时前置跳过不误删缓存），确保续跑/重试同样可精修；
+  - 新增按区域结构化诊断日志（每区域候选帧数、OCR 批次数、VAD 吸附统计等）。
+- **桌面预览修复 — 暂停态字幕对照叠层防串台（Bug 2，提交 `8abc8d7`）**：
+  - 修复暂停态拖动进度条时，历史选中字幕与当前播放时间命中字幕同时叠加显示的重叠问题。
+- **自动检测修复 — 单帧白框角落同行孤立单字保留与水印复核（Bug 3，提交 `d68024c`）**：
+  - 将单帧白框预合并前的组件拆分为 `primary` 与 `attachable` 并实施单向吸附，解决左上角同行孤立单字（如 `哈 还以为是五花肉呢..` 中的 `哈`）被角落水印过滤误杀的问题，同时保持角落台标水印（如 `小玩剧`）过滤与双语上下行不粘连；并补齐锚点探测链路的水印复核。
+
+### 新增
+
+- **桌面界面 — 窗口标题栏动态展示当前版本号（提交 `1ac0cd1`）**：
+  - Tauri 启动阶段根据 `app.package_info().version` 动态设置主窗口标题为 `OCR 字幕提取 v{version}`（本版显示 `OCR 字幕提取 v1.0.13`）。
+
+### 文档与清理
+
+- **方案文档与清理（提交 `5ea57e5`）**：
+  - 沉淀 `docs/plans/vad-post-alignment-design.md`（v1.0.13）与 `docs/plans/unified-region-selection-design.md`（v1.0.14 混合框选方案）；移除临时复用说明文档 `docs/mp4-player-reuse-guide.md`。
+
+### 质量门禁基线
+
+- 全仓 Rust **640 passed / 0 failed**（`ocr-core` 445 + `ocr-cli` 15 + `ocr-desktop` 180）+ 前端 **46 文件 620 passed / 0 failed**，合计 **1,260 passed / 0 failed**；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`npx tsc --noEmit`、`npm run build` 全绿。
+
 ## [v1.0.12] - 2026-12-21
 
 ### 修复
