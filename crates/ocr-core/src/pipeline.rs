@@ -2733,7 +2733,14 @@ async fn run_single(
             if let Some(vad_segments) = vad_segments.as_deref().filter(|items| !items.is_empty()) {
                 let frame_step_ms = (1000.0 / (manifest.fps.max(0.1) as f64)).round() as u64;
                 let max_snap_ms = frame_step_ms.clamp(1, 500);
-                let stats = srt::align_segments_with_vad(&mut segments, vad_segments, max_snap_ms);
+                let stats = srt::align_segments_with_vad(
+                    &mut segments,
+                    vad_segments,
+                    max_snap_ms,
+                    cfg.min_duration_ms,
+                    cfg.min_gap_ms,
+                    video_duration_ms,
+                );
                 let total_boundaries = stats.total_segments.saturating_mul(2);
                 let avg_shift_ms = if total_boundaries > 0 {
                     stats.total_abs_shift_ms as f64 / total_boundaries as f64

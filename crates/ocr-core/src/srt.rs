@@ -211,24 +211,33 @@ fn normalize_vad_segments(vad_segments: &[SpeechSegment]) -> Vec<SpeechSegment> 
     merged
 }
 
-/// 解析吸附候选并保证结果严格正时长；候选失效时整条回退原时间戳。
+/// 按候选优先级依次尝试吸附结果：双边 → 仅起点 → 仅终点 → 原时间戳。
+/// `is_valid` 负责校验基础约束与收口幸存不变式；返回结果保持严格正时长语义。
 fn resolve_snap_bounds(
     orig_start: u64,
     orig_end: u64,
     start_candidate: Option<u64>,
     end_candidate: Option<u64>,
+    mut is_valid: impl FnMut(u64, u64) -> bool,
 ) -> (u64, u64, bool, bool) {
-    let new_start = start_candidate.unwrap_or(orig_start);
-    let new_end = end_candidate.unwrap_or(orig_end);
-    if new_start >= new_end {
-        return (orig_start, orig_end, false, false);
+    for (start, end) in [
+        (start_candidate, end_candidate),
+        (start_candidate, None),
+        (None, end_candidate),
+        (None, None),
+    ] {
+        let new_start = start.unwrap_or(orig_start);
+        let new_end = end.unwrap_or(orig_end);
+        if is_valid(new_start, new_end) {
+            return (
+                new_start,
+                new_end,
+                new_start != orig_start,
+                new_end != orig_end,
+            );
+        }
     }
-    (
-        new_start,
-        new_end,
-        new_start != orig_start,
-        new_end != orig_end,
-    )
+    (orig_start, orig_end, false, false)
 }
 
 /// 使用 Silero VAD 人声段对视觉字幕时间轴执行有护栏的后置精修。
@@ -237,11 +246,17 @@ fn resolve_snap_bounds(
 /// 1) 无真实重叠（`v.start_ms < e && v.end_ms > s`）的字幕完全保留原时间戳，不向邻近对白吸附；
 /// 2) 仅在边界距重叠集合首起点 / 末终点不超过 `max_snap_ms` 时吸附对应边界；
 /// 3) 吸附必须保持 `new_start < new_end`，否则整条回退；
-/// 4) 原本不交叉的相邻段吸附后绝不产生新交叉（越过相邻段边界的吸附被拒绝）。
+/// 4) 原本不交叉的相邻段吸附后绝不产生新交叉（越过相邻段边界的吸附被拒绝）；
+/// 5) 擦边重叠（过短或仅从前后探入不足一半）不计入覆盖，避免把短字幕吸成瞬态闪现；
+/// 6) 原本可在 `apply_timeline_rules(min_duration_ms, min_gap_ms, video_duration_ms)`
+///    下存活的段，吸附后仍保持可存活（与收口共用完整基线幸存校验，含片长规则）。
 pub fn align_segments_with_vad(
     segments: &mut [Segment],
     vad_segments: &[SpeechSegment],
     max_snap_ms: u64,
+    min_duration_ms: u64,
+    min_gap_ms: u64,
+    video_duration_ms: u64,
 ) -> VadAlignStats {
     let normalized_vad = normalize_vad_segments(vad_segments);
     let mut stats = VadAlignStats {
@@ -257,6 +272,9 @@ pub fn align_segments_with_vad(
         .iter()
         .map(|seg| (seg.start_ms, seg.end_ms))
         .collect();
+    let baseline_survivors =
+        timeline_survivor_mask(segments, min_duration_ms, min_gap_ms, video_duration_ms);
+    let has_baseline_survivors = baseline_survivors.iter().any(|&survives| survives);
     let mut details: Vec<Option<SegmentVadAlignDetail>> = vec![None; segments.len()];
     // 仅对有效段按真实时间顺序排序；退化段保持原样，且不参与邻接护栏计算。
     let mut valid_order: Vec<usize> = Vec::with_capacity(segments.len());
@@ -288,17 +306,35 @@ pub fn align_segments_with_vad(
             .get(pos + 1)
             .map(|&next_idx| orig_times[next_idx].0);
 
+        let orig_dur = orig_end.saturating_sub(orig_start);
+        let min_overlap_ms = 100u64.min((orig_dur / 3).max(1));
         let mut first_overlap_start: Option<u64> = None;
         let mut last_overlap_end = 0u64;
         let mut covered = false;
         for vad in &normalized_vad {
-            if vad.start_ms < orig_end && vad.end_ms > orig_start {
-                if first_overlap_start.is_none() {
-                    first_overlap_start = Some(vad.start_ms);
-                }
-                last_overlap_end = last_overlap_end.max(vad.end_ms);
-                covered = true;
+            let ov_start = orig_start.max(vad.start_ms);
+            let ov_end = orig_end.min(vad.end_ms);
+            if ov_end <= ov_start {
+                continue;
             }
+            let overlap_ms = ov_end - ov_start;
+            if overlap_ms < min_overlap_ms {
+                continue;
+            }
+            // 纯蹭前句尾巴：从前面探入且未覆盖本段一半。
+            let edge_overlap_cap = 200u64.min(orig_dur / 2);
+            if vad.start_ms < orig_start && vad.end_ms < orig_end && overlap_ms < edge_overlap_cap {
+                continue;
+            }
+            // 纯蹭后句开头：从后面探入且未覆盖本段一半。
+            if vad.start_ms > orig_start && vad.end_ms > orig_end && overlap_ms < edge_overlap_cap {
+                continue;
+            }
+            if first_overlap_start.is_none() {
+                first_overlap_start = Some(vad.start_ms);
+            }
+            last_overlap_end = last_overlap_end.max(vad.end_ms);
+            covered = true;
         }
 
         let mut start_candidate = None;
@@ -344,8 +380,39 @@ pub fn align_segments_with_vad(
             }
         }
 
-        let (new_start, new_end, start_snapped, end_snapped) =
-            resolve_snap_bounds(orig_start, orig_end, start_candidate, end_candidate);
+        let (new_start, new_end, start_snapped, end_snapped) = resolve_snap_bounds(
+            orig_start,
+            orig_end,
+            start_candidate,
+            end_candidate,
+            |new_start, new_end| {
+                if new_start >= new_end {
+                    return false;
+                }
+                if new_start == orig_start && new_end == orig_end {
+                    return true;
+                }
+                if !has_baseline_survivors {
+                    return true;
+                }
+                let old_start = segments[idx].start_ms;
+                let old_end = segments[idx].end_ms;
+                segments[idx].start_ms = new_start;
+                segments[idx].end_ms = new_end;
+                let survivors = timeline_survivor_mask(
+                    segments,
+                    min_duration_ms,
+                    min_gap_ms,
+                    video_duration_ms,
+                );
+                segments[idx].start_ms = old_start;
+                segments[idx].end_ms = old_end;
+                baseline_survivors
+                    .iter()
+                    .zip(survivors.iter())
+                    .all(|(&baseline, &now)| !baseline || now)
+            },
+        );
         let seg = &mut segments[idx];
         seg.start_ms = new_start;
         seg.end_ms = new_end;
@@ -403,8 +470,22 @@ pub fn apply_timeline_rules(
     min_gap_ms: u64,
     video_duration_ms: u64,
 ) -> Vec<Segment> {
-    let mut candidates: Vec<Segment> = Vec::with_capacity(segments.len());
-    for mut seg in segments {
+    apply_timeline_rules_indexed(&segments, min_duration_ms, min_gap_ms, video_duration_ms)
+        .into_iter()
+        .map(|(_, seg)| seg)
+        .collect()
+}
+
+/// 与 [`apply_timeline_rules`] 共用同一套收口逻辑，并保留每条幸存段在输入中的原始下标。
+fn apply_timeline_rules_indexed(
+    segments: &[Segment],
+    min_duration_ms: u64,
+    min_gap_ms: u64,
+    video_duration_ms: u64,
+) -> Vec<(usize, Segment)> {
+    let mut candidates: Vec<(usize, Segment)> = Vec::with_capacity(segments.len());
+    for (idx, seg) in segments.iter().enumerate() {
+        let mut seg = seg.clone();
         if seg.start_ms > seg.end_ms {
             continue;
         }
@@ -417,14 +498,14 @@ pub fn apply_timeline_rules(
         if seg.start_ms > seg.end_ms {
             continue;
         }
-        candidates.push(seg);
+        candidates.push((idx, seg));
     }
     if min_gap_ms > 0 {
-        candidates.sort_by_key(|seg| (seg.start_ms, seg.end_ms));
+        candidates.sort_by_key(|(_, seg)| (seg.start_ms, seg.end_ms));
     }
-    let mut kept_rev: Vec<Segment> = Vec::with_capacity(candidates.len());
+    let mut kept_rev: Vec<(usize, Segment)> = Vec::with_capacity(candidates.len());
     let mut next_start_ms: Option<u64> = None;
-    for mut seg in candidates.into_iter().rev() {
+    for (idx, mut seg) in candidates.into_iter().rev() {
         if min_gap_ms > 0 {
             if let Some(next_start) = next_start_ms {
                 let max_end = next_start.saturating_sub(min_gap_ms);
@@ -440,10 +521,26 @@ pub fn apply_timeline_rules(
             continue;
         }
         next_start_ms = Some(seg.start_ms);
-        kept_rev.push(seg);
+        kept_rev.push((idx, seg));
     }
     kept_rev.reverse();
     kept_rev
+}
+
+/// 标记每条输入段经 [`apply_timeline_rules`] 收口后是否仍存活（按原始索引返回）。
+fn timeline_survivor_mask(
+    segments: &[Segment],
+    min_duration_ms: u64,
+    min_gap_ms: u64,
+    video_duration_ms: u64,
+) -> Vec<bool> {
+    let mut mask = vec![false; segments.len()];
+    for (idx, _) in
+        apply_timeline_rules_indexed(segments, min_duration_ms, min_gap_ms, video_duration_ms)
+    {
+        mask[idx] = true;
+    }
+    mask
 }
 
 /// 依据导出模式组装单条字幕正文（双语：中文在上、英文在下；空侧不留空行）。
@@ -1329,7 +1426,7 @@ mod tests {
     #[test]
     fn vad_align_snaps_single_segment_both_edges() {
         let mut segs = vec![seg(500, 2500, "对白")];
-        let stats = align_segments_with_vad(&mut segs, &[vad_seg(433, 2600)], 500);
+        let stats = align_segments_with_vad(&mut segs, &[vad_seg(433, 2600)], 500, 0, 0, 0);
         assert_eq!((segs[0].start_ms, segs[0].end_ms), (433, 2600));
         assert_eq!(stats.total_segments, 1);
         assert_eq!(stats.covered_segments, 1);
@@ -1352,7 +1449,7 @@ mod tests {
     #[test]
     fn vad_align_rejects_snap_beyond_max_snap_guard() {
         let mut segs = vec![seg(1000, 2500, "对白")];
-        let stats = align_segments_with_vad(&mut segs, &[vad_seg(300, 2600)], 500);
+        let stats = align_segments_with_vad(&mut segs, &[vad_seg(300, 2600)], 500, 0, 0, 0);
         assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 2600));
         assert_eq!(stats.start_snapped_count, 0);
         assert_eq!(stats.end_snapped_count, 1);
@@ -1366,7 +1463,7 @@ mod tests {
     fn vad_align_keeps_uncovered_interjection_untouched() {
         let mut segs = vec![seg(9500, 10000, "哎")];
         let vad = [vad_seg(4000, 6000), vad_seg(18800, 19900)];
-        let stats = align_segments_with_vad(&mut segs, &vad, 500);
+        let stats = align_segments_with_vad(&mut segs, &vad, 500, 0, 0, 0);
         assert_eq!((segs[0].start_ms, segs[0].end_ms), (9500, 10000));
         assert!(!stats.details[0].vad_covered);
         assert!(!stats.details[0].start_snapped);
@@ -1381,7 +1478,7 @@ mod tests {
     #[test]
     fn vad_align_never_crosses_close_adjacent_segments() {
         let mut segs = vec![seg(1000, 2000, "第一句"), seg(2100, 2400, "第二句")];
-        let stats = align_segments_with_vad(&mut segs, &[vad_seg(900, 2450)], 500);
+        let stats = align_segments_with_vad(&mut segs, &[vad_seg(900, 2450)], 500, 0, 0, 0);
         // #1 终点候选 2450 越过 #2 原始起点 2100，必须拒绝终点吸附。
         assert_eq!((segs[0].start_ms, segs[0].end_ms), (900, 2000));
         assert_eq!((segs[1].start_ms, segs[1].end_ms), (2100, 2450));
@@ -1395,7 +1492,7 @@ mod tests {
 
         // 无误触发的连续两句：中间边界保持贴合，仅首尾分别向外吸附。
         let mut touching = vec![seg(1000, 2000, "A"), seg(2000, 3000, "B")];
-        let stats = align_segments_with_vad(&mut touching, &[vad_seg(900, 3100)], 500);
+        let stats = align_segments_with_vad(&mut touching, &[vad_seg(900, 3100)], 500, 0, 0, 0);
         assert_eq!((touching[0].start_ms, touching[0].end_ms), (900, 2000));
         assert_eq!((touching[1].start_ms, touching[1].end_ms), (2000, 3100));
         assert_eq!(stats.start_snapped_count, 1);
@@ -1411,7 +1508,7 @@ mod tests {
             vad_seg(1400, 1600),
             vad_seg(800, 800),
         ];
-        let stats = align_segments_with_vad(&mut segs, &vad, 500);
+        let stats = align_segments_with_vad(&mut segs, &vad, 500, 0, 0, 0);
         assert_eq!((segs[0].start_ms, segs[0].end_ms), (900, 1900));
         assert!(stats.details[0].vad_covered);
         assert!(stats.details[0].start_snapped);
@@ -1424,7 +1521,7 @@ mod tests {
         let orig = vec![seg(1000, 2000, "A"), seg(4000, 5000, "B")];
 
         let mut segs = orig.clone();
-        let stats = align_segments_with_vad(&mut segs, &[], 500);
+        let stats = align_segments_with_vad(&mut segs, &[], 500, 0, 0, 0);
         assert_eq!(segs, orig);
         assert_eq!(stats.total_segments, 2);
         assert_eq!(stats.covered_segments, 0);
@@ -1434,7 +1531,7 @@ mod tests {
 
         let mut segs = orig.clone();
         let vad = [vad_seg(900, 2100), vad_seg(3900, 5100)];
-        let stats = align_segments_with_vad(&mut segs, &vad, 0);
+        let stats = align_segments_with_vad(&mut segs, &vad, 0, 0, 0, 0);
         assert_eq!(segs, orig);
         assert_eq!(stats.covered_segments, 2);
         assert_eq!(stats.uncovered_segments, 0);
@@ -1446,32 +1543,46 @@ mod tests {
 
     #[test]
     fn vad_align_reverts_when_snapped_bounds_not_strictly_positive() {
-        // 候选起止交叉时整条回退原始时间戳。
+        // 双边候选中单侧也均非法时，整条回退原始时间戳。
         let (start, end, start_snapped, end_snapped) =
-            resolve_snap_bounds(1000, 2000, Some(2100), Some(2100));
+            resolve_snap_bounds(1000, 2000, Some(2500), Some(500), |start, end| start < end);
         assert_eq!((start, end), (1000, 2000));
         assert!(!start_snapped);
         assert!(!end_snapped);
 
+        // 双边候选交叉但单侧终点仍合法时，降级为仅保留终点吸附。
+        let (start, end, start_snapped, end_snapped) =
+            resolve_snap_bounds(1000, 2000, Some(2100), Some(2100), |start, end| start < end);
+        assert_eq!((start, end), (1000, 2100));
+        assert!(!start_snapped);
+        assert!(end_snapped);
+
         // 公开入口下退化段 e <= s 直接跳过不改，并标记未覆盖。
         let mut degenerate = vec![seg(3000, 3000, "零时长")];
-        let stats = align_segments_with_vad(&mut degenerate, &[vad_seg(2900, 3100)], 500);
+        let stats = align_segments_with_vad(&mut degenerate, &[vad_seg(2900, 3100)], 500, 0, 0, 0);
         assert_eq!((degenerate[0].start_ms, degenerate[0].end_ms), (3000, 3000));
         assert!(!stats.details[0].vad_covered);
         assert_eq!(stats.total_abs_shift_ms, 0);
 
-        // 极短重叠吸附后仍保持严格正时长。
+        // 极短有效重叠（40ms >= 最小门槛 33ms）吸附后仍保持严格正时长。
         let mut short = vec![seg(1000, 1100, "短句")];
-        let stats = align_segments_with_vad(&mut short, &[vad_seg(1050, 1060)], 500);
-        assert_eq!((short[0].start_ms, short[0].end_ms), (1050, 1060));
+        let stats = align_segments_with_vad(&mut short, &[vad_seg(1050, 1090)], 500, 0, 0, 0);
+        assert_eq!((short[0].start_ms, short[0].end_ms), (1050, 1090));
         assert!(stats.details[0].start_snapped);
         assert!(stats.details[0].end_snapped);
+
+        // 10ms 擦边重叠不足最小门槛，被护栏 1 过滤并保持原时间戳。
+        let mut edge = vec![seg(1000, 1100, "短句")];
+        let stats = align_segments_with_vad(&mut edge, &[vad_seg(1050, 1060)], 500, 0, 0, 0);
+        assert_eq!((edge[0].start_ms, edge[0].end_ms), (1000, 1100));
+        assert_eq!(stats.covered_segments, 0);
+        assert!(!stats.details[0].vad_covered);
     }
 
     #[test]
     fn vad_align_unordered_segments_respect_time_order_guard() {
         let mut segs = vec![seg(2100, 2400, "A"), seg(1000, 2000, "B")];
-        let stats = align_segments_with_vad(&mut segs, &[vad_seg(900, 2450)], 500);
+        let stats = align_segments_with_vad(&mut segs, &[vad_seg(900, 2450)], 500, 0, 0, 0);
         assert!(
             segs[1].end_ms <= segs[0].start_ms,
             "乱序段吸附后不得产生新重叠：{segs:?}"
@@ -1491,7 +1602,7 @@ mod tests {
             seg(2100, 900, "D"),
             seg(2200, 2400, "B"),
         ];
-        let stats = align_segments_with_vad(&mut segs, &[vad_seg(1900, 2500)], 500);
+        let stats = align_segments_with_vad(&mut segs, &[vad_seg(1900, 2500)], 500, 0, 0, 0);
         assert!(
             segs[0].end_ms <= segs[2].start_ms,
             "退化段不得掩盖有效字幕之间的防交叉护栏：{segs:?}"
@@ -1501,5 +1612,146 @@ mod tests {
         assert_eq!((segs[2].start_ms, segs[2].end_ms), (2200, 2500));
         assert_eq!(stats.details[1].segment_index, 1);
         assert!(!stats.details[1].vad_covered);
+    }
+
+    #[test]
+    fn vad_align_prev_tail_invasion_keeps_interjection_through_timeline_rules() {
+        // 实机第002集 id=86「嗯」：前句 VAD 尾巴仅探入 33ms 不得把本段终点击穿。
+        let mut segs = vec![
+            seg(83_500, 85_000, "遇到危险就扔出去"),
+            seg(85_000, 85_500, "嗯"),
+            seg(85_500, 88_000, "后续对白"),
+        ];
+        let vad = [vad_seg(83_548, 85_033), vad_seg(85_756, 88_000)];
+        let stats = align_segments_with_vad(&mut segs, &vad, 500, 100, 1, 0);
+        let out = apply_timeline_rules(segs, 100, 1, 0);
+        assert_eq!(out.len(), 3, "三条字幕均须保留：{out:?}");
+        assert_eq!(out[0].start_ms, 83_548);
+        assert_eq!((out[1].start_ms, out[1].end_ms), (85_000, 85_500));
+        assert_eq!(out[1].zh, "嗯");
+        assert_eq!(out[2].start_ms, 85_756);
+        assert!(!stats.details[1].vad_covered);
+    }
+
+    #[test]
+    fn vad_align_larger_prev_tail_invasion_keeps_segment() {
+        // 前句 VAD 探入 150ms（>=最小重叠门槛但仍不足一半）同样视为擦边。
+        let mut segs = vec![seg(85_000, 85_500, "嗯")];
+        let stats = align_segments_with_vad(&mut segs, &[vad_seg(83_500, 85_150)], 500, 100, 1, 0);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (85_000, 85_500));
+        assert!(!stats.details[0].vad_covered);
+    }
+
+    #[test]
+    fn vad_align_next_head_invasion_keeps_segment() {
+        // 对称反例：后句 VAD 从后面探入 33ms / 150ms 均不得改写本段。
+        for vad_start in [85_467, 85_350] {
+            let mut segs = vec![seg(85_000, 85_500, "嗯")];
+            let stats =
+                align_segments_with_vad(&mut segs, &[vad_seg(vad_start, 88_000)], 500, 100, 1, 0);
+            assert_eq!(
+                (segs[0].start_ms, segs[0].end_ms),
+                (85_000, 85_500),
+                "vad_start={vad_start}"
+            );
+            assert!(!stats.details[0].vad_covered, "vad_start={vad_start}");
+        }
+    }
+
+    #[test]
+    fn vad_align_real_short_speech_still_snaps_start() {
+        let mut segs = vec![seg(85_000, 85_500, "嗯")];
+        let stats = align_segments_with_vad(&mut segs, &[vad_seg(85_133, 85_633)], 500, 100, 1, 0);
+        assert_eq!(segs[0].start_ms, 85_133);
+        assert!(stats.details[0].vad_covered);
+        assert!(stats.details[0].start_snapped);
+    }
+
+    #[test]
+    fn vad_align_min_duration_and_gap_invariants_survive_timeline_rules() {
+        // 场景 A1：自身短 VAD 80ms < min_duration_ms/门槛，不参与吸附，串联后保留。
+        let mut segs = vec![seg(1000, 1500, "A")];
+        align_segments_with_vad(&mut segs, &[vad_seg(1420, 1500)], 500, 100, 1, 0);
+        let out = apply_timeline_rules(segs, 100, 1, 0);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!((out[0].start_ms, out[0].end_ms), (1000, 1500));
+
+        // 场景 A2：VAD 起点吸附后叠加后继 min_gap_ms 扣减会跌破最低时长，必须拒绝吸附。
+        let mut segs = vec![seg(1000, 1500, "A"), seg(1500, 2000, "B")];
+        let vad = [vad_seg(1400, 1500), vad_seg(1500, 2000)];
+        align_segments_with_vad(&mut segs, &vad, 500, 100, 10, 0);
+        let out = apply_timeline_rules(segs, 100, 10, 0);
+        assert_eq!(out.len(), 2, "两段均须保留：{out:?}");
+        assert_eq!(out[0].zh, "A");
+        assert_eq!(out[0].end_ms, 1490);
+
+        // 场景 A3：单段吸附后自身时长跌破 min_duration_ms，必须回退原时间戳。
+        let mut segs = vec![seg(1000, 1150, "A")];
+        align_segments_with_vad(&mut segs, &[vad_seg(1080, 1150)], 500, 100, 10, 0);
+        let out = apply_timeline_rules(segs, 100, 10, 0);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!((out[0].start_ms, out[0].end_ms), (1000, 1150));
+
+        // 场景 B：后段起点前吸会经 min_gap_ms 把前段挤到 95ms < 100ms，必须拒绝。
+        let mut segs = vec![seg(1000, 1105, "前段"), seg(1200, 2000, "后段")];
+        let stats = align_segments_with_vad(&mut segs, &[vad_seg(1105, 2000)], 500, 100, 10, 0);
+        let out = apply_timeline_rules(segs, 100, 10, 0);
+        assert_eq!(out.len(), 2, "前段不得被挤死：{out:?}");
+        assert_eq!(out[0].zh, "前段");
+        assert_eq!((out[0].start_ms, out[0].end_ms), (1000, 1105));
+        assert_eq!(out[1].zh, "后段");
+        assert_eq!((out[1].start_ms, out[1].end_ms), (1200, 2000));
+        assert!(!stats.details[1].start_snapped);
+    }
+
+    #[test]
+    fn vad_align_preserves_baseline_survivors_out_of_order() {
+        let mut segs = vec![
+            seg(1200, 1400, "C"),
+            seg(1000, 1130, "A"),
+            seg(1090, 1250, "B"),
+        ];
+        align_segments_with_vad(&mut segs, &[vad_seg(1220, 1400)], 500, 100, 20, 0);
+        let out = apply_timeline_rules(segs, 100, 20, 0);
+        let texts: Vec<&str> = out.iter().map(|s| s.zh.as_str()).collect();
+        assert!(texts.contains(&"A"), "A 必须保留：{out:?}");
+        assert!(texts.contains(&"C"), "C 必须保留：{out:?}");
+    }
+
+    #[test]
+    fn vad_align_preserves_baseline_survivors_failure_marker() {
+        let mut segs = vec![seg(1000, 1250, "A"), seg(1150, 1150, OCR_FAILED_MARKER)];
+        align_segments_with_vad(&mut segs, &[vad_seg(1070, 1250)], 500, 100, 20, 0);
+        let out = apply_timeline_rules(segs, 100, 20, 0);
+        let a = out.iter().find(|s| s.zh == "A").expect("A 必须保留");
+        assert!(
+            a.end_ms.saturating_sub(a.start_ms) >= 100,
+            "A 最终时长不得跌破 100ms：{a:?}"
+        );
+        assert!(
+            out.iter().any(|s| s.zh == OCR_FAILED_MARKER),
+            "失败占位必须保留：{out:?}"
+        );
+    }
+
+    #[test]
+    fn vad_align_preserves_survivor_at_video_end() {
+        let mut segs = vec![seg(1000, 1200, "A")];
+        let stats = align_segments_with_vad(&mut segs, &[vad_seg(1020, 1100)], 500, 100, 0, 1100);
+        let out = apply_timeline_rules(segs, 100, 0, 1100);
+        assert_eq!(out.len(), 1, "片尾段不得被删除：{out:?}");
+        assert_eq!((out[0].start_ms, out[0].end_ms), (1000, 1100));
+        assert!(!stats.details[0].start_snapped);
+    }
+
+    #[test]
+    fn vad_align_zero_gap_does_not_simulate_trimming() {
+        let mut segs = vec![seg(1000, 1200, "A"), seg(1100, 1300, "B")];
+        let stats = align_segments_with_vad(&mut segs, &[vad_seg(1050, 1200)], 500, 100, 0, 0);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1050, 1200));
+        assert!(stats.details[0].start_snapped);
+        let out = apply_timeline_rules(segs, 100, 0, 0);
+        assert!(out.iter().any(|s| s.zh == "A"), "{out:?}");
+        assert!(out.iter().any(|s| s.zh == "B"), "{out:?}");
     }
 }
