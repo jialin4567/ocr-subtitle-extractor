@@ -177,7 +177,7 @@ impl TractTextDetector {
             thresh: 0.20,
             box_thresh: 0.42,
             unclip_ratio: 1.6,
-            min_area: 6.0,
+            min_area: 4.0,
             min_side: 2.0,
         };
         self.detect_frame_with_canvas(

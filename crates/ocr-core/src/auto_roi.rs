@@ -646,13 +646,71 @@ fn is_corner_logo_rect(x: f32, y: f32, w: f32, h: f32) -> bool {
     is_top_edge_slim_logo(x, y, w, h)
 }
 
-/// 常规四角极小水印块（如右下角「小玩剧」）：可在同行合并前安全拦截，
-/// 不会误伤左上角会与相邻碎片拼接成宽行的局部文字框。
+/// 常规四角极小水印块（如右下角「小玩剧」）。
 fn is_regular_corner_watermark(b: &TextBox) -> bool {
     let cx = b.cx();
     let cy = b.cy();
     let in_corner = (cx < 0.22 || cx > 0.78) && (cy < 0.18 || cy > 0.82);
     in_corner && b.w < 0.12 && b.h <= 0.065
+}
+
+/// 同一水平行的兼容判定：高度相近、垂直中心接近、水平间距受控，
+/// 并拒绝显著水平重叠且纵向错位的上下双语行。同行合并与此处的近邻判定共用。
+fn same_line_compatible(a: &TextBox, b: &TextBox) -> bool {
+    let max_h = a.h.max(b.h);
+    let min_h = a.h.min(b.h);
+    if max_h <= 0.0 || min_h <= 0.0 || min_h / max_h < 0.45 {
+        return false;
+    }
+    let cy_diff = (a.cy() - b.cy()).abs();
+    if cy_diff > max_h * 0.55 {
+        return false;
+    }
+    // 两框水平显著重叠且纵向已明显错位时，更可能是紧邻的上下双语行而非同行碎片，
+    // 必须保持独立行框；同行左右碎片通常水平重叠很低。
+    let overlap_x = (a.right().min(b.right()) - a.x.max(b.x)).max(0.0);
+    let min_w = a.w.min(b.w).max(1e-6);
+    if overlap_x / min_w >= 0.30 && cy_diff > max_h * 0.25 {
+        return false;
+    }
+    let gap = b.x.max(a.x) - a.right().min(b.right());
+    gap <= max_h * 3.2
+}
+
+/// 硬过滤：清洗坐标并只保留硬高度范围内的框，供后续分类与邻域判定共用，
+/// 杜绝被硬过滤的框继续给别人充当同行近邻。
+fn hard_valid_boxes(boxes: &[TextBox], max_height: Option<f32>) -> Vec<TextBox> {
+    let max_h = max_height.map(|limit| limit.min(0.35)).unwrap_or(0.35);
+    boxes
+        .iter()
+        .filter_map(sanitize_box)
+        .filter(|b| b.h >= 0.010 && b.h <= max_h)
+        .collect()
+}
+
+/// 碎片框：常规角落水印或极窄框；只能单向附着到独立 primary 正文行，
+/// 不得互相豁免，也不得在无 primary 支撑时单独输出。
+fn is_attachable_fragment(b: &TextBox) -> bool {
+    b.w < 0.008 || is_regular_corner_watermark(b)
+}
+
+fn fragment_compatible_with_line(fragment: &TextBox, line: &TextBox) -> bool {
+    let max_h = fragment.h.max(line.h);
+    max_h > 0.0 && fragment.h.min(line.h) / max_h >= 0.65 && same_line_compatible(fragment, line)
+}
+
+fn unite_boxes(a: TextBox, b: TextBox) -> TextBox {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = a.right().max(b.right());
+    let y1 = a.bottom().max(b.bottom());
+    TextBox {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(0.0),
+        h: (y1 - y0).max(0.0),
+        confidence: a.confidence.max(b.confidence),
+    }
 }
 
 /// 紧贴四角且极窄小的台标/水印块（如右下角「小玩剧」），以及顶部贴边细长台标。
@@ -665,7 +723,7 @@ fn is_small_corner_watermark(b: &TextBox) -> bool {
 
 /// 过滤极微噪点与全图超巨型误检框（不再误杀贴左字幕片段）。
 fn is_edge_noise(b: &TextBox) -> bool {
-    b.h < 0.010 || b.w < 0.015 || b.h > 0.35
+    b.h < 0.010 || b.w < 0.008 || b.h > 0.35
 }
 
 /// 同一帧内处于同一水平线且间距合理的文本框合并为一条完整行框。
@@ -675,50 +733,16 @@ fn merge_same_line_boxes(mut boxes: Vec<TextBox>) -> Vec<TextBox> {
     }
     boxes.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.cy().total_cmp(&b.cy())));
 
-    let compatible = |a: &TextBox, b: &TextBox| -> bool {
-        let max_h = a.h.max(b.h);
-        let min_h = a.h.min(b.h);
-        if max_h <= 0.0 || min_h / max_h < 0.45 {
-            return false;
-        }
-        let cy_diff = (a.cy() - b.cy()).abs();
-        if cy_diff > max_h * 0.55 {
-            return false;
-        }
-        // 两框水平显著重叠且纵向已明显错位时，更可能是紧邻的上下双语行而非同行碎片，
-        // 必须保持独立行框；同行左右碎片通常水平重叠很低。
-        let overlap_x = (a.right().min(b.right()) - a.x.max(b.x)).max(0.0);
-        let min_w = a.w.min(b.w).max(1e-6);
-        if overlap_x / min_w >= 0.30 && cy_diff > max_h * 0.25 {
-            return false;
-        }
-        let gap = b.x.max(a.x) - a.right().min(b.right());
-        gap <= max_h * 3.2
-    };
-    let unite = |a: TextBox, b: TextBox| -> TextBox {
-        let x0 = a.x.min(b.x);
-        let y0 = a.y.min(b.y);
-        let x1 = a.right().max(b.right());
-        let y1 = a.bottom().max(b.bottom());
-        TextBox {
-            x: x0,
-            y: y0,
-            w: (x1 - x0).max(0.0),
-            h: (y1 - y0).max(0.0),
-            confidence: a.confidence.max(b.confidence),
-        }
-    };
-
     loop {
         let mut merged_any = false;
         let mut i = 0;
         while i < boxes.len() {
             let mut j = i + 1;
             while j < boxes.len() {
-                if compatible(&boxes[i], &boxes[j]) {
+                if same_line_compatible(&boxes[i], &boxes[j]) {
                     let b = boxes.remove(j);
                     let a = boxes.remove(i);
-                    let united = unite(a, b);
+                    let united = unite_boxes(a, b);
                     boxes.insert(i, united);
                     merged_any = true;
                 } else {
@@ -733,6 +757,55 @@ fn merge_same_line_boxes(mut boxes: Vec<TextBox>) -> Vec<TextBox> {
         boxes.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.cy().total_cmp(&b.cy())));
     }
     boxes
+}
+
+/// 先只合并 primary 独立正文框，再把 attachable 碎片单向附着到唯一兼容的 primary 行：
+/// - 碎片之间绝不互相豁免；
+/// - 同时兼容 >=2 条独立 primary 行时视为归属不明，拒绝附着；
+/// - 附着后若破坏与其他行的分行关系则放弃附着；
+/// - 未附着到任何 primary 行的碎片绝不单独输出。
+fn merge_line_boxes_with_attachments<F>(hard_valid: &[TextBox], merge_primary: F) -> Vec<TextBox>
+where
+    F: FnOnce(Vec<TextBox>) -> Vec<TextBox>,
+{
+    let mut primary = Vec::new();
+    let mut attachable = Vec::new();
+    for b in hard_valid {
+        if is_attachable_fragment(b) {
+            attachable.push(*b);
+        } else {
+            primary.push(*b);
+        }
+    }
+    let mut lines = merge_primary(primary);
+    attachable.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.cy().total_cmp(&b.cy())));
+    for fragment in attachable {
+        let mut compatible_index = None;
+        let mut compatible_count = 0usize;
+        for (index, line) in lines.iter().enumerate() {
+            if fragment_compatible_with_line(&fragment, line) {
+                compatible_count += 1;
+                compatible_index = Some(index);
+                if compatible_count > 1 {
+                    break;
+                }
+            }
+        }
+        let Some(target_index) = compatible_index.filter(|_| compatible_count == 1) else {
+            continue;
+        };
+        let united = unite_boxes(lines[target_index], fragment);
+        let breaks_other_lines = lines
+            .iter()
+            .enumerate()
+            .any(|(index, other)| index != target_index && same_line_compatible(&united, other));
+        if breaks_other_lines {
+            continue;
+        }
+        lines[target_index] = united;
+    }
+    lines.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.cy().total_cmp(&b.cy())));
+    lines
 }
 
 /// 仅匹配由单个原始框形成的孤立顶部细长台标；多个同行碎片合并出的真实字幕行
@@ -755,15 +828,12 @@ fn is_isolated_top_edge_slim_logo(b: &TextBox, source_boxes: &[TextBox]) -> bool
 }
 
 fn filtered_merged_boxes(boxes: &[TextBox]) -> Vec<TextBox> {
-    let filtered: Vec<TextBox> = boxes
-        .iter()
-        .filter_map(|raw| {
-            sanitize_box(raw).filter(|b| !is_edge_noise(b) && !is_regular_corner_watermark(b))
-        })
-        .collect();
-    merge_same_line_boxes(filtered.clone())
+    let hard_valid = hard_valid_boxes(boxes, None);
+    merge_line_boxes_with_attachments(&hard_valid, merge_same_line_boxes)
         .into_iter()
-        .filter(|b| !is_isolated_top_edge_slim_logo(b, &filtered))
+        .filter(|b| {
+            !is_regular_corner_watermark(b) && !is_isolated_top_edge_slim_logo(b, &hard_valid)
+        })
         .collect()
 }
 
@@ -1169,14 +1239,12 @@ pub fn merge_adjacent_bands(mut bands: Vec<DetectedBand>) -> Vec<DetectedBand> {
 }
 
 fn filtered_single_frame_boxes(boxes: &[TextBox]) -> Vec<TextBox> {
-    let filtered: Vec<TextBox> = boxes
-        .iter()
-        .filter_map(sanitize_box)
-        .filter(|b| !is_edge_noise(b) && b.h <= 0.16 && !is_regular_corner_watermark(b))
-        .collect();
-    merge_same_line_boxes(filtered.clone())
+    let hard_valid = hard_valid_boxes(boxes, Some(0.16));
+    merge_line_boxes_with_attachments(&hard_valid, merge_same_line_boxes)
         .into_iter()
-        .filter(|b| !is_isolated_top_edge_slim_logo(b, &filtered))
+        .filter(|b| {
+            !is_regular_corner_watermark(b) && !is_isolated_top_edge_slim_logo(b, &hard_valid)
+        })
         .collect()
 }
 
@@ -2099,15 +2167,9 @@ pub fn probe_anchor_line_box(
     let cy = anchor.cy;
     let h = anchor.height;
 
-    let mut candidates: Vec<TextBox> = frame_boxes
-        .iter()
-        .filter_map(|raw| {
-            let b = sanitize_box(raw)?;
-            if is_edge_noise(&b) || !candidate_box_matches_anchor_row(&b, cy, h) {
-                return None;
-            }
-            Some(b)
-        })
+    let mut candidates: Vec<TextBox> = hard_valid_boxes(frame_boxes, None)
+        .into_iter()
+        .filter(|b| candidate_box_matches_anchor_row(b, cy, h))
         .collect();
     if candidates.is_empty() {
         return None;
@@ -2134,6 +2196,13 @@ pub fn probe_anchor_line_box(
             }
         }
         components.push((vec![cand], x0, x1));
+    }
+
+    // 按未扩边原始检测框外包几何复核分量：纯角落水印分量、或合并后外包框仍命中
+    // 常规角落水印的分量一律拒绝；同一锚点下的其他有效分量继续参与选择。
+    components.retain(|(boxes, _, _)| !anchor_component_is_corner_watermark(anchor, boxes));
+    if components.is_empty() {
+        return None;
     }
 
     let selected_idx = if let Some((index, _)) = components
@@ -2228,7 +2297,43 @@ pub fn probe_anchor_line_box(
     })
 }
 
-/// 帧内多锚点独占探测：先仅做 `sanitize_box` 清洗与基础噪声过滤（`is_edge_noise`），
+/// 锚点水平连通分量复核：纯常规角落水印分量、合并外包框仍命中常规角落水印的分量，
+/// 或没有任何 primary 正文框支撑的纯碎片分量都拒绝。
+/// 若锚点显式配置了 `vlm_safe_roi` 且分量完全落在该安全带给定范围内，则视为可信正文种子。
+fn anchor_component_is_corner_watermark(
+    anchor: &SubtitleAnchorLine,
+    component: &[TextBox],
+) -> bool {
+    let Some(first) = component.first() else {
+        return true;
+    };
+    let union = component
+        .iter()
+        .skip(1)
+        .fold(*first, |acc, b| unite_boxes(acc, *b));
+    let all_regular_watermarks = component.iter().all(is_regular_corner_watermark);
+    let union_is_regular_watermark = is_regular_corner_watermark(&union);
+    let has_primary_support = component.iter().any(|b| !is_attachable_fragment(b));
+    if has_primary_support && !all_regular_watermarks && !union_is_regular_watermark {
+        return false;
+    }
+    if let Some(safe) = anchor.vlm_safe_roi {
+        let sx0 = safe.x as f64;
+        let sy0 = safe.y as f64;
+        let sx1 = sx0 + safe.w as f64;
+        let sy1 = sy0 + safe.h as f64;
+        let ux0 = union.x as f64;
+        let uy0 = union.y as f64;
+        let ux1 = ux0 + union.w as f64;
+        let uy1 = uy0 + union.h as f64;
+        if ux0 >= sx0 && uy0 >= sy0 && ux1 <= sx1 && uy1 <= sy1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// 帧内多锚点独占探测：先仅做硬高度过滤（`hard_valid_boxes`），
 /// 不做同行预合并；再按垂直中心最近原则把每个原始候选框独占分配给合法且垂直候选兼容的
 /// 唯一锚点（相邻双语行按中分线归属），最后对每个锚点仅用其归属框调用
 /// [`probe_anchor_line_box`] 由区间连通分量完成行内合并，防止上下行互相吸框串行。
@@ -2236,11 +2341,7 @@ pub fn probe_anchor_lines_in_frame(
     anchors: &[SubtitleAnchorLine],
     frame_boxes: &[TextBox],
 ) -> Vec<Option<AnchorProbeResult>> {
-    let cleaned: Vec<TextBox> = frame_boxes
-        .iter()
-        .filter_map(sanitize_box)
-        .filter(|b| !is_edge_noise(b) && !is_regular_corner_watermark(b))
-        .collect();
+    let cleaned: Vec<TextBox> = hard_valid_boxes(frame_boxes, None);
     let mut owned: Vec<Vec<TextBox>> = vec![Vec::new(); anchors.len()];
     let valid: Vec<bool> = anchors.iter().map(|a| a.validate().is_ok()).collect();
     for b in cleaned {
@@ -2431,14 +2532,13 @@ fn merge_anchor_same_line_boxes(mut boxes: Vec<TextBox>) -> Vec<TextBox> {
 }
 
 fn filtered_anchor_frame_boxes(boxes: &[TextBox]) -> Vec<TextBox> {
-    let filtered: Vec<TextBox> = boxes
-        .iter()
-        .filter_map(sanitize_box)
-        .filter(|b| !is_edge_noise(b) && b.h <= 0.16 && !is_regular_corner_watermark(b))
-        .collect();
+    let hard_valid = hard_valid_boxes(boxes, Some(0.16));
     // 锚点抽样清洗只前置过滤常规角落小水印，不对顶部贴边碎片调用细长台标判定，
     // 避免删除由多碎片组成的顶部真实字幕左/右半段。
-    merge_anchor_same_line_boxes(filtered)
+    merge_line_boxes_with_attachments(&hard_valid, merge_anchor_same_line_boxes)
+        .into_iter()
+        .filter(|b| !is_regular_corner_watermark(b))
+        .collect()
 }
 
 impl Cluster {
@@ -6402,6 +6502,24 @@ mod tests {
             results[0].is_none(),
             "锚点单帧探测应前置过滤右下角水印，不得把水印当作命中框：{results:?}"
         );
+
+        let small_anchor = SubtitleAnchorLine {
+            id: 1,
+            cx: 0.95,
+            cy: 0.95,
+            height: 0.04,
+            ..Default::default()
+        };
+        let corner_watermarks = [
+            TextBox::new(0.92, 0.93, 0.025, 0.04, 0.99),
+            TextBox::new(0.95, 0.93, 0.03, 0.04, 0.99),
+        ];
+        let results = probe_anchor_lines_in_frame(&[small_anchor], &corner_watermarks);
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].is_none(),
+            "锚点分量完全由常规角落水印组成时必须拒绝命中：{results:?}"
+        );
     }
 
     #[test]
@@ -6662,6 +6780,22 @@ mod tests {
         assert!(lines[0].y <= top.y + 1e-4, "{lines:?}");
         assert!(lines[1].y >= bottom.y - 1e-4, "{lines:?}");
 
+        let tight_top = TextBox::new(0.25, 0.820, 0.50, 0.05, 0.93);
+        let tight_bottom = TextBox::new(0.25, 0.839, 0.50, 0.05, 0.93);
+        let noise = TextBox::new(0.17, 0.8295, 0.003, 0.05, 0.93);
+        let clean_lines = detect_single_frame_line_boxes(&[tight_top, tight_bottom]);
+        assert_eq!(
+            clean_lines.len(),
+            2,
+            "未加噪点时应保留 2 条独立双语行：{clean_lines:?}"
+        );
+        let noisy_lines = detect_single_frame_line_boxes(&[tight_top, tight_bottom, noise]);
+        assert_eq!(
+            noisy_lines.len(),
+            2,
+            "极窄噪声不得桥接或拉扯原本分开的双语行：{noisy_lines:?}"
+        );
+
         // 同一行韩文词间空格碎片仍应合并为一个紧贴行框。
         let korean = [
             TextBox::new(0.20, 0.82, 0.12, 0.052, 0.93),
@@ -6766,5 +6900,77 @@ mod tests {
             detect_single_frame_bands_and_lines_with_mode(&boxes, &rgb, 64, 36, OcrMode::Zh, &clf);
         assert!(res.bands.is_empty(), "{:?}", res.bands);
         assert!(res.line_boxes.is_empty(), "{:?}", res.line_boxes);
+    }
+
+    #[test]
+    fn single_frame_top_left_isolated_char_merges_with_same_line_sentence_while_watermarks_stay_filtered(
+    ) {
+        // 1920×1080 左上角三行小字第 3 行：行首「哈」与长句间隔 1 个空格，
+        // DBNet 将「哈」切为独立小框；该框同时踩中角落水印区与旧 w < 0.015 边界。
+        let leading_char = TextBox::new(0.02, 0.125, 0.014, 0.028, 0.93);
+        let sentence = TextBox::new(0.042, 0.125, 0.18, 0.028, 0.95);
+        let res = detect_single_frame_bands_and_lines(&[sentence, leading_char]);
+        assert_eq!(
+            res.line_boxes.len(),
+            1,
+            "行首孤立单字应与同行右侧长句合并为完整 1 行：{:?}",
+            res.line_boxes
+        );
+        assert_eq!(res.bands.len(), 1, "{:?}", res.bands);
+        let line = res.line_boxes[0];
+        assert!(
+            line.x <= 0.02 + 1e-4,
+            "合并后行框左边界须覆盖行首单字「哈」：{line:?}"
+        );
+        assert!(
+            line.x + line.w >= 0.042 + 0.18 - 1e-4,
+            "合并后行框右边界须覆盖整句：{line:?}"
+        );
+
+        // 右下角孤立「小玩剧」水印与左上角孤立无邻框水印仍须被过滤，不能回归。
+        let bottom_right_watermark = TextBox::new(0.92, 0.93, 0.07, 0.05, 0.99);
+        let watermark_res = detect_single_frame_bands_and_lines(&[bottom_right_watermark]);
+        assert!(
+            watermark_res.line_boxes.is_empty() && watermark_res.bands.is_empty(),
+            "右下角孤立水印仍须过滤：{watermark_res:?}"
+        );
+        let top_left_isolated = detect_single_frame_bands_and_lines(&[leading_char]);
+        assert!(
+            top_left_isolated.line_boxes.is_empty() && top_left_isolated.bands.is_empty(),
+            "左上角孤立无同行近邻的水印块仍须过滤：{top_left_isolated:?}"
+        );
+
+        // 多块角落水印互为同行近邻时不得互相豁免，合并后也不能借整行几何逃逸。
+        for watermarks in [
+            vec![
+                TextBox::new(0.84, 0.93, 0.055, 0.04, 0.95),
+                TextBox::new(0.905, 0.93, 0.065, 0.04, 0.95),
+            ],
+            vec![
+                TextBox::new(0.90, 0.90, 0.03, 0.05, 0.95),
+                TextBox::new(0.94, 0.918, 0.03, 0.05, 0.95),
+            ],
+        ] {
+            let res = detect_single_frame_bands_and_lines(&watermarks);
+            assert!(
+                res.line_boxes.is_empty() && res.bands.is_empty(),
+                "多块角落水印不得互相豁免并输出为字幕行：{watermarks:?} => {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_frame_narrow_box_cannot_use_rejected_neighbor() {
+        let boxes = [
+            TextBox::new(0.50, 0.40, 0.003, 0.012, 0.93),
+            TextBox::new(0.505, 0.401, 0.003, 0.009, 0.93),
+        ];
+        let res = detect_single_frame_bands_and_lines(&boxes);
+        assert!(
+            res.line_boxes.is_empty(),
+            "被硬高度过滤的框不得替极窄框提供近邻豁免：{:?}",
+            res.line_boxes
+        );
+        assert!(res.bands.is_empty(), "{:?}", res.bands);
     }
 }
