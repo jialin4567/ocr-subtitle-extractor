@@ -2,6 +2,20 @@
 
 本文件记录 OCR 字幕提取工具各版本的面向用户的更新与修复内容，按发布时间倒序排列。
 
+## [v1.0.14] - 2026-12-21
+
+### 修复
+
+- **VAD 后置对齐热修 — 防止蹭尾/蹭头擦边误吸与最短时长联动误删（`b22b45c`）**：
+  - 修复 `v1.0.13` 实测 `第002集.mp4` 中 `id=86`「嗯」（`85000..85500`）已成功抽帧并经 OCR 识别后，因蹭到前句 VAD 段 `33ms` 尾巴被吸扁为 `[85000, 85033]`、随后被 `apply_timeline_rules`（`min_duration_ms=100`）误删的问题；
+  - 护栏 1（有效重叠过滤）：在 `srt::align_segments_with_vad` 过滤 `< min(100ms, max(1, orig_dur/3))` 的极短擦边，以及纯蹭前句尾巴/纯蹭后句开头且重叠 `< min(200ms, orig_dur/2)` 的 VAD 段，同时不误伤长句内 300ms 停顿分段与正常短语音吸附；
+  - 护栏 2（共享收口基线幸存者不变量）：抽取 `apply_timeline_rules_indexed` 与 `timeline_survivor_mask`，向 `align_segments_with_vad` 传入与最终收口一致的 `video_duration_ms`、`min_duration_ms`、`min_gap_ms`，确保任何不经 VAD 本可存活的字幕（含乱序、零时长 `[OCR_FAILED]` 占位、片尾截断、`min_gap_ms=0` 与 `>0` 场景）都不会因 VAD 吸附而丢失；
+  - 新增 9 个针对性边界与端到端回归单测（`ocr-core` 测试增至 454 项）。
+
+### 质量门禁基线
+
+- 全仓 Rust **649 passed / 0 failed**（`ocr-core` 454 + `ocr-cli` 15 + `ocr-desktop` 180）+ 前端 **46 文件 620 passed / 0 failed**，合计 **1,269 passed / 0 failed**；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`tsc --noEmit`、`npm run build`、`cargo check --workspace --locked` 全绿。
+
 ## [v1.0.13] - 2026-12-21
 
 ### 修复

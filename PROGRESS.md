@@ -1,6 +1,19 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-21（**当前版本 `v1.0.13`（2026-12-21）**，本次 4 项交付已完成并通过独立交叉审查/攻坚验收与全仓门禁：① 核心流水线视觉先行抽帧与 Silero VAD 后置 32ms 时间轴精修 `719d076`（Bug 1）、② 桌面预览暂停态字幕对照叠层防串台 `8abc8d7`（Bug 2）、③ 自动检测单帧白框角落同行孤立单字保留与水印复核 `d68024c`（Bug 3）、④ 桌面窗口标题栏动态展示当前版本号 `1ac0cd1`；方案文档与清理 `5ea57e5`；`v1.0.13` 版本文件已同步，待提交 `chore(release): v1.0.13` 并打 tag 发版。最新全仓自动化测试基线：Rust **640 passed / 0 failed**（`ocr-core` 445 + `ocr-cli` 15 + `ocr-desktop` 180）/ 前端 **46 test files / 620 passed / 0 failed**，全仓合计 **1,260 passed / 0 failed**；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`npx tsc --noEmit`、`npm run build` 全绿。下次接手入口：**待 `v1.0.13` 真机验收（`第002集.mp4` 53/53 零漏字与 VAD 时间轴、`01.mp4` 左上角「哈」与双语/台标水印、预览不重叠、窗口标题 `v1.0.13`）**，随后按 `docs/plans/unified-region-selection-design.md` 推进 `v1.0.14`；远期规划：Phase 2 数据驱动 VAD 增强、软件内自动更新、MCP Server、真实视频字幕量化回归基准等）
+> 更新时间：2026-12-21（**当前版本 `v1.0.14`（2026-12-21）**，本次交付为 VAD 后置对齐热修 `b22b45c`（`fix(vad): 过滤VAD蹭尾蹭头擦边重叠并以共享收口基线保护幸存字幕`），修复 `第002集.mp4` `id=86`「嗯」被前句 VAD 尾段擦边吸扁为 `[85000, 85033]` 后遭 `apply_timeline_rules`（`min_duration_ms=100`）误删的问题；`v1.0.14` 版本文件已同步，待提交 `chore(release): v1.0.14` 并打 tag 发版。最新全仓自动化测试基线：Rust **649 passed / 0 failed**（`ocr-core` 454 + `ocr-cli` 15 + `ocr-desktop` 180）/ 前端 **46 test files / 620 passed / 0 failed**，全仓合计 **1,269 passed / 0 failed**；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`npx tsc --noEmit`、`npm run build`、`cargo check --workspace --locked` 全绿。历史里程碑：`v1.0.13`（2026-12-21）完成核心流水线视觉先行抽帧与 Silero VAD 后置 32ms 时间轴精修 `719d076`（Bug 1）、桌面预览暂停态字幕对照叠层防串台 `8abc8d7`（Bug 2）、自动检测单帧白框角落同行孤立单字保留与水印复核 `d68024c`（Bug 3）、桌面窗口标题栏动态展示当前版本号 `1ac0cd1`；方案文档与清理 `5ea57e5`。下次接手入口：**按 `docs/plans/unified-region-selection-design.md` 推进 `v1.0.15` 统一混合框选交互重构**；后续待规划：OCR 前 VAD 静音帧 + 视觉/弱人声双向反校验过滤废帧（基于 `第002集` `results.jsonl` 实测 110 帧中 11 帧空帧、0 道具杂字的观察）；远期规划：Phase 2 数据驱动 VAD 增强、软件内自动更新、MCP Server、真实视频字幕量化回归基准等）
+
+## 2026-12-21 v1.0.14 VAD 后置对齐热修交付（待正式发版）
+
+- **版本同步（`1.0.13` → `1.0.14`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json` 已同步至 `1.0.14`，待提交 `chore(release): v1.0.14` 并打 tag。
+- **核心提交**：`b22b45c` `fix(vad): 过滤VAD蹭尾蹭头擦边重叠并以共享收口基线保护幸存字幕`。
+- **交付状态**：
+  - 修复 `v1.0.13` 实测 `第002集.mp4` 中 `id=86`「嗯」（`85000..85500`）已成功抽帧并经 OCR 识别后，因蹭到前句 VAD 段 `33ms` 尾巴被吸扁为 `[85000, 85033]`、随后被 `apply_timeline_rules`（`min_duration_ms=100`）误删的问题；
+  - 护栏 1（有效重叠过滤）：在 `srt::align_segments_with_vad` 过滤 `< min(100ms, max(1, orig_dur/3))` 的极短擦边，以及纯蹭前句尾巴/纯蹭后句开头且重叠 `< min(200ms, orig_dur/2)` 的 VAD 段，同时不误伤长句内 300ms 停顿分段与正常短语音吸附；
+  - 护栏 2（共享收口基线幸存者不变量）：抽取 `apply_timeline_rules_indexed` 与 `timeline_survivor_mask`，向 `align_segments_with_vad` 传入与最终收口一致的 `video_duration_ms`、`min_duration_ms`、`min_gap_ms`，确保任何不经 VAD 本可存活的字幕（含乱序、零时长 `[OCR_FAILED]` 占位、片尾截断、`min_gap_ms=0` 与 `>0` 场景）都不会因 VAD 吸附而丢失；
+  - 新增 9 个针对性边界与端到端回归单测（`ocr-core` 测试增至 454 项）；
+  - 编码 + 一审打回（High-1 / Medium-1 / Medium-2）+ 二审核销通过，实机排查与审查详情见 `docs/worklog/2026-12-21.md` 第八节。
+- **自动化基线**：全仓 **1,269 passed / 0 failed**——Rust **649 passed / 0 failed**（`ocr-core` 454 + `ocr-cli` 15 + `ocr-desktop` 180）+ 前端 **46 test files / 620 passed / 0 failed**；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`npx tsc --noEmit`、`npm run build`、`cargo check --workspace --locked` 全绿。
+- **更新日志与工作日志**：`CHANGELOG.md` 新增 `## [v1.0.14] - 2026-12-21`；详见 `docs/worklog/2026-12-21.md` 第八节。
 
 ## 2026-12-21 v1.0.13 四项交付完成（待正式发版）
 
@@ -27,7 +40,7 @@
 3. **Bug 3 角落同行单字与双语/台标水印**：`01.mp4` `32:32` 左上角 `哈 还以为是五花肉呢..` 中的「哈」被白框完整保留，双语上下行不粘连，右下角「小玩剧」等角落台标水印仍正常过滤，锚点探测链路水印复核生效；
 4. **窗口标题动态版本号**：桌面端主窗口原生标题栏显示 `OCR 字幕提取 v1.0.13`。
 
-### `v1.0.14` 待办（纯交互与混合区域编排重构）
+### `v1.0.15` 待办（纯交互与混合区域编排重构）
 
 - 挂载设计文档 `docs/plans/unified-region-selection-design.md`（`5ea57e5`），保持底层识别引擎不变：
   - 取消「字幕行 / 自由框」模式切换，同一画布混合「字幕行 + 区域框」且总数 `<= 6`；
@@ -63,9 +76,9 @@
 - **更新日志与工作日志**：`CHANGELOG.md` 新增 `## [v1.0.12] - 2026-12-21`；详见 `docs/worklog/2026-12-21.md`。
 - **待办**：真机实片验证（`第002集.mp4` 短叹词召回、Bug 2 水印与代表帧、Bug 3 字幕行与自由框互斥、内置播放器）；远期规划：标题栏动态版本号、软件内自动更新、MCP Server 等。
 
-### `v1.0.12` 真机实测反馈（2026-12-21，按 `v1.0.13` / `v1.0.14` 隔离分期修复）
+### `v1.0.12` 真机实测反馈（2026-12-21，按 `v1.0.13` / `v1.0.15` 隔离分期修复）
 
-> 用户 `v1.0.12` 真机实测反馈；修复严格按下方分期隔离推进：`v1.0.13` 只收口算法与 Bug（不动框选模型），`v1.0.14` 只做交互与混合区域编排重构（保持底层识别引擎不变）。
+> 用户 `v1.0.12` 真机实测反馈；修复严格按下方分期隔离推进：`v1.0.13` 只收口算法与 Bug（不动框选模型），`v1.0.15` 只做交互与混合区域编排重构（保持底层识别引擎不变）。
 
 - **设计方案索引**：
   - Bug 1 采用「视觉先行 + Silero VAD 后置 32ms 时间轴精修（±500ms 护栏、不做删除）+ 按区域诊断日志」，详见 [`docs/plans/vad-post-alignment-design.md`](docs/plans/vad-post-alignment-design.md)；
@@ -95,7 +108,7 @@
    - 实片（如韩剧 `01.mp4` `32:32`）出现**左上角 3 行手机短信翻译**等低频多行屏幕注释时：
      - 默认「字幕行（工字锚点）」是按“全片高频单行字幕”设计的：全片自动分析不会自动捕获偶发角落注释；即便用户手动放一个工字锚点拉高去包住 3 行字，当前帧探测也不会把 3 行当作单个锚点行自动出框；
      - 自由框模式虽可一次框住多行区域，但与默认工字锚点模式完全割裂，用户对“何时用工字锚点、何时切自由框、最多 6 个框/行分别管什么”容易混淆。
-   - **重构方向**：按 `v1.0.14` 统一区域/字幕行心智模型，详见 [`docs/plans/unified-region-selection-design.md`](docs/plans/unified-region-selection-design.md)。
+   - **重构方向**：按 `v1.0.15` 统一区域/字幕行心智模型，详见 [`docs/plans/unified-region-selection-design.md`](docs/plans/unified-region-selection-design.md)。
 5. **窗口标题栏动态版本号 — 已在 `v1.0.13` 完成（`1ac0cd1`）**：
    - Tauri 启动阶段根据 `app.package_info().version` 动态设置主窗口标题为 `OCR 字幕提取 v{version}`（本版显示 `OCR 字幕提取 v1.0.13`）。
 
@@ -107,7 +120,7 @@
   - Bug 3（`d68024c`）：修复单帧白框角落同行单字误杀（`primary` / `attachable` 拆分与单向吸附，保留角落同行单字并保持水印过滤与双语不粘连）；
   - 窗口标题栏动态版本号（`1ac0cd1`）；方案文档与清理（`5ea57e5`）；
   - 验收：完成 **3~5 个多片源召回/精度对照验收**（含 `第002集.mp4` 标准答案 53/53 零漏字对照、`01.mp4` 角落同行注释单帧白框等），记录各片源召回率/精度与按区域诊断数据（实机验收清单见顶部 `v1.0.13` 章节）。
-- **`v1.0.14`（纯交互与混合区域编排重构，保持底层识别引擎不变）**：
+- **`v1.0.15`（纯交互与混合区域编排重构，保持底层识别引擎不变）**：
   - 挂载设计文档 [`docs/plans/unified-region-selection-design.md`](docs/plans/unified-region-selection-design.md)，实施：
     - 取消「字幕行 / 自由框」模式切换，同一画布混合「字幕行 + 区域框」且总数 `<= 6`；
     - 双语 1/2 行自动判断与用户可微调；
@@ -732,7 +745,8 @@
 
 - **标题栏显示版本号（UI）（已在 `v1.0.13` 完成，提交 `1ac0cd1`）**：Rust 侧 `lib.rs` 在 Tauri 启动阶段通过 `app.package_info().version` 动态拼接窗口标题 `OCR 字幕提取 v{version}`，升版本自动同步。
 - **Phase 2 数据驱动 VAD 增强（远期规划，见 `docs/plans/vad-post-alignment-design.md` 第 3.2 节）**：收集 3~5 类真实片源诊断日志后，按数据落地静音段低置信背景伪框拦截、静音长空镜自适应降频与音频反向补漏（人声段中点补抽本地 DBNet 复核）。
-- **远期规划**：软件内自动更新（`tauri-plugin-updater`）、MCP Server、真实视频字幕量化回归基准、`v1.0.14` 混合区域编排重构。
+- **OCR 前 VAD 静音帧 + 视觉/弱人声双向反校验过滤废帧（待规划，基于 `第002集` `results.jsonl` 实测 110 帧中 11 帧空帧、0 道具杂字的观察）**：探索在 OCR 前结合 VAD 静音帧与视觉/弱人声双向反校验识别并过滤无效空帧，降低空帧 OCR 与拼图开销。
+- **远期规划**：软件内自动更新（`tauri-plugin-updater`）、MCP Server、真实视频字幕量化回归基准、`v1.0.15` 混合区域编排重构。
 
 ### 已完成（v1.0.5）
 
