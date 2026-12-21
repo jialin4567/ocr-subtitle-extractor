@@ -4444,6 +4444,49 @@ describe("App 内置音画同步播放器", () => {
     expect(useProof.getState().viewerIndex).toBe(1);
   });
 
+  it("暂停态拖动时间轴后字幕对照只显示当前时刻命中的字幕，不叠加旧选中字幕", () => {
+    const longVideo: VideoMetaDto = { ...video, duration_ms: 120_000 };
+    useProject.setState({
+      videos: [longVideo],
+      video: longVideo,
+      timeMs: 21_600,
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 21_600 },
+    });
+    useProof.setState({
+      docGen: 1,
+      filePath: "/videos/ep1.srt",
+      videoPath: "/videos/ep1.mkv",
+      cues: [
+        { index: 6, start_ms: 21_000, end_ms: 22_000, text: "云玄宸" },
+        {
+          index: 49,
+          start_ms: 108_000,
+          end_ms: 110_000,
+          text: "糯糯会把师兄们都带回来的",
+        },
+      ],
+      comparisonEnabled: true,
+      viewerIndex: 6,
+    });
+
+    render(<App />);
+    expect(useProject.getState().isPlaying).toBe(false);
+    expect(screen.getByRole("note", { name: "框1 字幕对照" })).toHaveTextContent("云玄宸");
+
+    // 暂停态拖动时间轴到 #49：仅显示当前时刻命中的 #49，不叠加旧选中的 #6。
+    const scrubber = screen.getByLabelText("时间轴");
+    fireEvent.change(scrubber, { target: { value: "108000" } });
+    expect(useProject.getState().timeMs).toBe(108_000);
+    const overlay = screen.getByRole("note", { name: "框1 字幕对照" });
+    expect(overlay).toHaveTextContent("糯糯会把师兄们都带回来的");
+    expect(overlay).not.toHaveTextContent("云玄宸");
+
+    // 拖到无字幕间隙：不残留旧选中的 #6。
+    fireEvent.change(scrubber, { target: { value: "50000" } });
+    expect(useProject.getState().timeMs).toBe(50_000);
+    expect(screen.queryByRole("note", { name: "框1 字幕对照" })).not.toBeInTheDocument();
+  });
+
   it("播放中 direct 模式拖动时间轴直接更新 video.currentTime 与 timeMs，remux 模式按新 start_ms 重启流", async () => {
     vi.mocked(ipc.prepareVideoPlayback)
       .mockResolvedValueOnce(directSession)

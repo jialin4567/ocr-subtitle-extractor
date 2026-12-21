@@ -544,7 +544,6 @@ export default function App() {
   const proofFilePath = useProof((s) => s.filePath);
   const proofVideoPath = useProof((s) => s.videoPath);
   const proofCues = useProof((s) => s.cues);
-  const proofViewerIndex = useProof((s) => s.viewerIndex);
   const comparisonEnabled = useProof((s) => s.comparisonEnabled);
   const setComparisonEnabled = useProof((s) => s.setComparisonEnabled);
   const proofSaving = useProof((s) => s.saving);
@@ -1311,18 +1310,12 @@ export default function App() {
         }），实际以任务统计为准`
       : undefined;
 
-  // 画面字幕对照：当前播放头命中的全部字幕（可多条）；选中行优先，允许同屏并行。
-  const comparisonCues = useMemo(() => {
-    if (proofCues.length === 0) return [] as SubtitleCueDto[];
-    const active = findActiveCues(proofCues, timeMs);
-    if (!isPlaying && proofViewerIndex !== undefined) {
-      const selected = proofCues.find((cue) => cue.index === proofViewerIndex);
-      if (selected && !active.some((cue) => cue.index === selected.index)) {
-        active.unshift(selected);
-      }
-    }
-    return active;
-  }, [proofCues, proofViewerIndex, timeMs, isPlaying]);
+  // 画面字幕对照：仅按当前播放头命中的全部字幕（可多条）展示；
+  // 不叠加时间区间外的历史选中字幕，避免暂停态拖到其他时刻后串台。
+  const comparisonCues = useMemo(
+    () => findActiveCues(proofCues, timeMs),
+    [proofCues, timeMs],
+  );
   const comparisonCue = comparisonCues[0];
   // 画面字幕对照：只要当前预览视频已有对应字幕即可叠加。
   // 优先使用字幕文档记录的绑定视频；旧文档/先导入字幕后导入视频时，
