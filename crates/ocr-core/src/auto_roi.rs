@@ -2769,6 +2769,12 @@ struct BuiltAnchorLines {
     frame_supports: Vec<usize>,
 }
 
+/// 带时间戳的单帧检测框：`(时间戳毫秒, 该帧文本框列表)`。
+type FrameTextBoxes = (u64, Vec<TextBox>);
+
+/// 高召回复扫结果：`(锚点行结果, 实际抽样帧数, 代表性样本集合)`。
+type AnchorLinesWithFrameBoxes = (BuiltAnchorLines, usize, Vec<FrameTextBoxes>);
+
 fn build_anchor_lines_with_classifier<C: TextLineClassifier + ?Sized>(
     samples: &[Vec<TextBox>],
     frames: &[AutoRoiFrame],
@@ -3204,7 +3210,7 @@ where
             )
         };
 
-    let mut samples: Vec<(u64, Vec<TextBox>)> = Vec::new();
+    let mut samples: Vec<FrameTextBoxes> = Vec::new();
     let mut frames: Vec<AutoRoiFrame> = Vec::new();
     for time in initial_times {
         if samples.iter().any(|(existing, _)| *existing == time) {
@@ -3217,7 +3223,7 @@ where
     }
 
     let initial_boxes: Vec<Vec<TextBox>> = samples.iter().map(|(_, boxes)| boxes.clone()).collect();
-    let mut representative_samples: Vec<(u64, Vec<TextBox>)> = samples.clone();
+    let mut representative_samples: Vec<FrameTextBoxes> = samples.clone();
     let mut selected =
         build_anchor_lines_with_classifier::<C>(&initial_boxes, &frames, ocr_mode, classifier);
     let mut used_high_recall_fallback = false;
@@ -3233,7 +3239,7 @@ where
         } else {
             Vec::new()
         };
-        let fallback = (|| -> Result<(BuiltAnchorLines, usize, Vec<(u64, Vec<TextBox>)>)> {
+        let fallback = (|| -> Result<AnchorLinesWithFrameBoxes> {
             let mut combined: Vec<((u64, Vec<TextBox>), AutoRoiFrame)> =
                 Vec::with_capacity(max_samples);
             for ((time, boxes), frame) in samples.drain(..).zip(frames.drain(..)) {
@@ -3254,7 +3260,7 @@ where
             }
             combined.sort_by_key(|((time, _), _)| *time);
             let total = combined.len();
-            let fallback_representative_samples: Vec<(u64, Vec<TextBox>)> = combined
+            let fallback_representative_samples: Vec<FrameTextBoxes> = combined
                 .iter()
                 .map(|((time, boxes), _)| (*time, boxes.clone()))
                 .collect();
