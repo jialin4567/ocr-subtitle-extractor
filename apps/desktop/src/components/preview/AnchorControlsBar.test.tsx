@@ -98,9 +98,10 @@ function ControlledAnchorBar({
 afterEach(cleanup);
 
 describe("AnchorControlsBar 工字锚点控制面板", () => {
-  it("空列表展示引导文案，禁用探测当前帧，并展示分辨率与锚点模式切换", () => {
+  it("空列表展示引导文案，禁用探测当前帧，并展示分辨率与高级自由框入口", () => {
+    const onSelectMode = vi.fn();
     renderAnchorBar({
-      onSelectMode: vi.fn(),
+      onSelectMode,
     });
 
     expect(screen.getByText(EMPTY_HINT)).toBeInTheDocument();
@@ -114,14 +115,14 @@ describe("AnchorControlsBar 工字锚点控制面板", () => {
       screen.getByRole("button", { name: "添加字幕行 (0/6)" }),
     ).toBeEnabled();
     expect(screen.getByText("1920×1080")).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: "自由框" })).toHaveAttribute(
-      "aria-checked",
-      "false",
-    );
-    expect(screen.getByRole("radio", { name: "工字锚点" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
+    expect(
+      screen.queryByRole("radio", { name: "自由框" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("radio", { name: "工字锚点" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "高级：自由框" }));
+    expect(onSelectMode).toHaveBeenCalledWith("box");
   });
 
   it("按 1920×1080 展示两条中/韩字幕行的像素值、色块、语言与激活态", () => {
@@ -312,7 +313,7 @@ describe("AnchorControlsBar 工字锚点控制面板", () => {
     expect(onUpdateAnchor).toHaveBeenLastCalledWith(4, { language: null });
   });
 
-  it("点击分析/添加/探测/隐藏检测框/选择行/删除/切回自由框触发对应回调", () => {
+  it("点击分析/添加/探测/隐藏检测框/选择行/删除/高级自由框触发对应回调", () => {
     const anchors = [makeAnchor(1), makeAnchor(2)];
     const props = makeProps({
       anchors,
@@ -346,7 +347,7 @@ describe("AnchorControlsBar 工字锚点控制面板", () => {
     );
     expect(props.onRemoveAnchor).toHaveBeenCalledWith(2);
 
-    fireEvent.click(screen.getByRole("radio", { name: "自由框" }));
+    fireEvent.click(screen.getByRole("button", { name: "高级：自由框" }));
     expect(props.onSelectMode).toHaveBeenCalledWith("box");
   });
 
@@ -468,11 +469,15 @@ describe("RegionSettingsBar 选择模式切换", () => {
   it("未传 onSelectionModeChange 时不渲染模式切换，原有控件保持原样", () => {
     render(<RegionSettingsBar {...makeSettingsProps()} />);
 
+    expect(screen.queryByText("高级：自由框")).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("radiogroup", { name: "选择模式" }),
+      screen.queryByRole("button", { name: "返回字幕行" }),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("radio", { name: "自由框" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("radio", { name: "工字锚点" }),
     ).not.toBeInTheDocument();
     expect(screen.getByText("区域设置")).toBeInTheDocument();
     expect(screen.getByLabelText("框1 X (px)")).toHaveValue(192);
@@ -481,9 +486,9 @@ describe("RegionSettingsBar 选择模式切换", () => {
     ).toBeInTheDocument();
   });
 
-  it("传入 onSelectionModeChange 时可切换自由框/工字锚点模式", () => {
+  it("传入 onSelectionModeChange 时展示高级：自由框标签与返回字幕行按钮并回传 anchor", () => {
     const onSelectionModeChange = vi.fn();
-    const { rerender } = render(
+    render(
       <RegionSettingsBar
         {...makeSettingsProps({
           selectionMode: "box",
@@ -492,32 +497,15 @@ describe("RegionSettingsBar 选择模式切换", () => {
       />,
     );
 
-    expect(screen.getByRole("radio", { name: "自由框" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-    expect(screen.getByRole("radio", { name: "工字锚点" })).toHaveAttribute(
-      "aria-checked",
-      "false",
-    );
+    expect(screen.getByText("高级：自由框")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("radio", { name: "自由框" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("radio", { name: "工字锚点" }),
+    ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
+    fireEvent.click(screen.getByRole("button", { name: "返回字幕行" }));
     expect(onSelectionModeChange).toHaveBeenLastCalledWith("anchor");
-
-    fireEvent.click(screen.getByRole("radio", { name: "自由框" }));
-    expect(onSelectionModeChange).toHaveBeenLastCalledWith("box");
-
-    rerender(
-      <RegionSettingsBar
-        {...makeSettingsProps({
-          selectionMode: "anchor",
-          onSelectionModeChange,
-        })}
-      />,
-    );
-    expect(screen.getByRole("radio", { name: "工字锚点" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
   });
 });

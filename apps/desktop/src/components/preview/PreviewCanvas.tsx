@@ -64,7 +64,7 @@ export interface PreviewCanvasProps {
   selectedRegionId?: string;
   onSelectRegion?: (id: string) => void;
   onRegionChange?: (id: string, roi: RoiDto) => void;
-  /** 选择模式：默认 "box" 自由框选；"anchor" 时渲染工字锚点层替代 ROI 层。 */
+  /** 选择模式：默认 "anchor" 工字锚点行；"box" 时为自由框选。 */
   selectionMode?: SelectionMode;
   /** 工字锚点行（selectionMode === "anchor" 时渲染）。 */
   anchorLines?: SubtitleAnchorLineDto[];
@@ -189,7 +189,7 @@ export function PreviewCanvas({
   selectedRegionId,
   onSelectRegion,
   onRegionChange,
-  selectionMode = "box",
+  selectionMode = "anchor",
   anchorLines,
   activeAnchorId = null,
   frameAnchorProbes,
@@ -252,9 +252,10 @@ export function PreviewCanvas({
     [frameDetectedBoxes],
   );
   const showFrameDetections =
+    selectionMode === "anchor" &&
+    (anchorLines?.length ?? 0) === 0 &&
     !hideDetections &&
-    sanitizedDetectedBoxes.length > 0 &&
-    (selectionMode !== "anchor" || (anchorLines?.length ?? 0) === 0);
+    sanitizedDetectedBoxes.length > 0;
   const fontSize = clampPreviewComparisonFontSize(comparisonFontSize);
   const overlayStyle = {
     ...(overlayAbove

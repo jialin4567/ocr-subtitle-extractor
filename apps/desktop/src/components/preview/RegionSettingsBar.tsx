@@ -12,16 +12,10 @@ import {
 import { roiFromPixels, roiToPixels } from "../../lib/roi";
 import type { SelectionMode } from "../../store/useProject";
 import { Button } from "../ui/Button";
-import { Segmented, type SegmentedOption } from "../ui/Segmented";
 import { AlignmentPicker } from "./AlignmentPicker";
 import { RoiPresets } from "./RoiPresets";
 import { SubtitleWrapPicker } from "./SubtitleWrapPicker";
 import styles from "./RegionSettingsBar.module.css";
-
-const SELECTION_MODE_OPTIONS: SegmentedOption<SelectionMode>[] = [
-  { value: "box", label: "自由框", title: "自由框选字幕区域" },
-  { value: "anchor", label: "工字锚点", title: "按字幕行放置工字锚点" },
-];
 
 const FIELDS = [
   { key: "x", label: "X" },
@@ -169,14 +163,16 @@ export interface RegionSettingsBarProps {
   onDetectFrame?: () => void;
   /** 框选当前帧进行中：按钮显示 loading 并禁用。 */
   frameDetecting?: boolean;
-  /** 选择模式：默认 "box" 自由框；"anchor" 工字锚点。 */
+  /** 选择模式：默认 "anchor"（与主路径一致）；"box" 表示高级自由框兜底模式。 */
   selectionMode?: SelectionMode;
-  /** 切换选择模式；未提供时不渲染模式切换入口。 */
+  /** 从高级自由框返回字幕行模式；未提供时不渲染返回入口。 */
   onSelectionModeChange?: (mode: SelectionMode) => void;
-  /** 是否隐藏当前帧实时探测白框。 */
+  /** 已废弃：自由框模式硬性不渲染逐帧检测框，保留字段仅兼容调用签名。 */
   hideDetections?: boolean;
-  /** 切换隐藏检测框；未提供时不渲染该开关。 */
+  /** 已废弃：自由框模式不再提供隐藏检测框开关，保留字段仅兼容调用签名。 */
   onToggleHideDetections?: (hide: boolean) => void;
+  /** 兼容别名（已废弃，忽略）：自由框模式不再提供隐藏检测框开关。 */
+  onHideDetectionsChange?: (hide: boolean) => void;
 }
 
 /**
@@ -196,15 +192,15 @@ export function RegionSettingsBar({
   autoDetecting = false,
   onDetectFrame,
   frameDetecting = false,
-  selectionMode = "box",
+  selectionMode = "anchor",
   onSelectionModeChange,
-  hideDetections = false,
-  onToggleHideDetections,
 }: RegionSettingsBarProps) {
   const selected =
     regions.find((region) => region.id === selectedRegionId) ?? regions[0];
   const selectedLabel = selected ? regionLabel(selected.slot) : "框1";
   const canAdd = canAddRegion(regions);
+  const showAdvancedHeader =
+    selectionMode === "box" || Boolean(onSelectionModeChange);
 
   return (
     <section className={styles.bar} aria-label="区域设置">
@@ -213,13 +209,20 @@ export function RegionSettingsBar({
         区域设置
       </span>
 
-      {onSelectionModeChange && (
-        <Segmented
-          value={selectionMode}
-          options={SELECTION_MODE_OPTIONS}
-          onChange={onSelectionModeChange}
-          label="选择模式"
-        />
+      {showAdvancedHeader && (
+        <span className={styles.modeHeader}>
+          <span className={styles.modeBadge}>高级：自由框</span>
+          {onSelectionModeChange && (
+            <button
+              type="button"
+              className={styles.modeBack}
+              onClick={() => onSelectionModeChange("anchor")}
+              title="返回工字锚点字幕行模式"
+            >
+              返回字幕行
+            </button>
+          )}
+        </span>
       )}
 
       <div className={styles.regionTabs} role="group" aria-label="字幕框列表">
@@ -308,17 +311,6 @@ export function RegionSettingsBar({
           + 补框当前帧
         </Button>
       )}
-      {onToggleHideDetections && (
-        <label className={styles.checkbox}>
-          <input
-            type="checkbox"
-            checked={hideDetections}
-            onChange={(event) => onToggleHideDetections(event.target.checked)}
-          />
-          <span>隐藏检测框</span>
-        </label>
-      )}
-
       <span className={styles.divider} aria-hidden="true" />
       <span className={styles.dimensions} title="当前视频分辨率">
         {video.width}×{video.height}

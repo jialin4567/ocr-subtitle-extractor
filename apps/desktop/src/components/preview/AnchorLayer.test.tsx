@@ -941,7 +941,7 @@ describe("AnchorLayer 极短高度手柄布局与拖拽", () => {
 });
 
 describe("PreviewCanvas anchor 模式挂载", () => {
-  it("selectionMode=anchor 时以 AnchorLayer 替代 RoiLayer，默认 box 模式保持原样", () => {
+  it("默认不传 selectionMode 时挂载 AnchorLayer，显式 box 模式渲染 RoiLayer 替代 AnchorLayer", () => {
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
       value: vi.fn().mockReturnValue({
@@ -960,7 +960,6 @@ describe("PreviewCanvas anchor 模式挂载", () => {
     const { rerender } = render(
       <PreviewCanvas
         {...baseProps}
-        selectionMode="anchor"
         anchorLines={anchors}
         activeAnchorId={1}
         frameAnchorProbes={probes}
@@ -974,7 +973,7 @@ describe("PreviewCanvas anchor 模式挂载", () => {
     expect(screen.getByTestId("anchor-dedup-box-1")).toBeInTheDocument();
     expect(screen.queryByLabelText("字幕区域（框1）")).not.toBeInTheDocument();
 
-    rerender(<PreviewCanvas {...baseProps} />);
+    rerender(<PreviewCanvas {...baseProps} selectionMode="box" />);
     expect(screen.queryByTestId("anchor-layer")).not.toBeInTheDocument();
     expect(screen.getByLabelText("字幕区域（框1）")).toBeInTheDocument();
   });

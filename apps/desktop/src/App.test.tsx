@@ -446,7 +446,12 @@ describe("App 区域设置栏与预估成本", () => {
     vi.mocked(ipc.listResumableTasks).mockResolvedValue([]);
     useToastStore.setState({ items: [] });
     useProject.setState(
-      { ...useProject.getInitialState(), videos: [video], video },
+      {
+        ...useProject.getInitialState(),
+        videos: [video],
+        video,
+        selectionMode: "box",
+      },
       true,
     );
     useProof.setState(useProof.getInitialState(), true);
@@ -1678,7 +1683,29 @@ describe("App 工字锚点模式端到端", () => {
   afterEach(cleanup);
 
   function enterAnchorMode() {
-    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
+    expect(useProject.getState().selectionMode).toBe("anchor");
+    expect(screen.getByRole("region", { name: "工字锚点" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("radio", { name: "工字锚点" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("radio", { name: "自由框" }),
+    ).not.toBeInTheDocument();
+  }
+
+  function enterBoxMode() {
+    fireEvent.click(screen.getByRole("button", { name: "高级：自由框" }));
+    expect(useProject.getState().selectionMode).toBe("box");
+    expect(screen.getByRole("region", { name: "区域设置" })).toBeInTheDocument();
+    expect(screen.getByText("高级：自由框")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "返回字幕行" }),
+    ).toBeInTheDocument();
+  }
+
+  function returnToAnchorMode() {
+    fireEvent.click(screen.getByRole("button", { name: "返回字幕行" }));
+    expect(useProject.getState().selectionMode).toBe("anchor");
     expect(screen.getByRole("region", { name: "工字锚点" })).toBeInTheDocument();
   }
 
@@ -2388,7 +2415,7 @@ describe("App 工字锚点模式端到端", () => {
     });
 
     render(<App />);
-    fireEvent.click(screen.getByRole("radio", { name: "自由框" }));
+    enterBoxMode();
     act(() => {
       useProject.getState().updateRegion("anchor-1", {
         roi: { x: 0.1, y: 0.15, w: 0.3, h: 0.1 },
@@ -2396,7 +2423,7 @@ describe("App 工字锚点模式端到端", () => {
     });
     expect(useProject.getState().regions[0]?.roi.y).toBeCloseTo(0.15);
 
-    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
+    returnToAnchorMode();
     const startBtn = screen.getByRole("button", { name: /开始提取/ });
     await waitFor(() => expect(startBtn).toBeEnabled());
     fireEvent.click(startBtn);
@@ -2430,10 +2457,10 @@ describe("App 工字锚点模式端到端", () => {
     const boxStartBtn = screen.getByRole("button", { name: /开始提取/ });
     await waitFor(() => expect(boxStartBtn).toBeEnabled());
 
-    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
+    returnToAnchorMode();
     expect(screen.getByRole("button", { name: /开始提取/ })).toBeDisabled();
 
-    fireEvent.click(screen.getByRole("radio", { name: "自由框" }));
+    enterBoxMode();
     expect(useProject.getState().regions).toEqual([custom]);
     expect(screen.getByRole("button", { name: /开始提取/ })).toBeEnabled();
   });
@@ -2464,11 +2491,11 @@ describe("App 工字锚点模式端到端", () => {
     });
 
     render(<App />);
-    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
+    returnToAnchorMode();
     fireEvent.click(screen.getByRole("button", { name: "分析字幕行" }));
     await waitFor(() => expect(ipc.analyzeSubtitleAnchors).toHaveBeenCalledTimes(1));
 
-    fireEvent.click(screen.getByRole("radio", { name: "自由框" }));
+    enterBoxMode();
     act(() => {
       useProject.getState().updateRegion(custom.id, {
         roi: { ...custom.roi, y: 0.2 },
@@ -2518,7 +2545,7 @@ describe("App 工字锚点模式端到端", () => {
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /开始提取/ })).toBeEnabled(),
     );
-    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
+    returnToAnchorMode();
 
     const startBtn = screen.getByRole("button", { name: /开始提取/ });
     expect(startBtn).toBeDisabled();
@@ -3467,6 +3494,8 @@ describe("App Bug2 代表帧跳转与望言式逐帧白框", () => {
     render(<App />);
     expect(useProject.getState().timeMs).toBe(0);
 
+    fireEvent.click(screen.getByRole("button", { name: "高级：自由框" }));
+    expect(useProject.getState().selectionMode).toBe("box");
     fireEvent.click(screen.getByRole("button", { name: "全片自动框选" }));
 
     await waitFor(() => expect(useProject.getState().timeMs).toBe(283_000));
@@ -3508,8 +3537,8 @@ describe("App Bug2 代表帧跳转与望言式逐帧白框", () => {
     });
     render(<App />);
     expect(useProject.getState().timeMs).toBe(0);
+    expect(screen.getByRole("region", { name: "工字锚点" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
     fireEvent.click(screen.getByRole("button", { name: "分析字幕行" }));
 
     await waitFor(() => expect(useProject.getState().timeMs).toBe(283_000));
@@ -3579,9 +3608,10 @@ describe("App Bug2 代表帧跳转与望言式逐帧白框", () => {
       expect(screen.queryAllByTestId("frame-detected-box")).toHaveLength(0);
       expect(useProject.getState().frameDetectedBoxes).toEqual([]);
       expect(useProject.getState().regions).toEqual(fixedRegions);
+      expect(screen.getByTestId("anchor-layer")).toBeInTheDocument();
       expect(
-        screen.getAllByRole("group", { name: /字幕区域（框/ }),
-      ).toHaveLength(fixedRegions.filter((region) => hasRoi(region.roi)).length);
+        screen.queryAllByRole("group", { name: /字幕区域（框/ }),
+      ).toHaveLength(0);
 
       // 短句帧：重新出现 2 个明显变窄的白框。
       await act(async () => {
@@ -3603,37 +3633,44 @@ describe("App Bug2 代表帧跳转与望言式逐帧白框", () => {
     }
   });
 
-  it("勾选自由框栏「隐藏检测框」立即清空白框且切帧不再探测，取消后恢复", async () => {
-    const boxes = [
-      { x: 0.1, y: 0.8, w: 0.8, h: 0.1 },
-      { x: 0.15, y: 0.08, w: 0.7, h: 0.1 },
-    ];
+  it("自由框栏不再提供隐藏检测框开关，自由框切帧不触发逐帧探测且保留隐藏偏好", async () => {
     vi.mocked(ipc.detectFrameRois).mockResolvedValue(
-      emptyRoiResponse({ line_boxes: boxes }),
+      emptyRoiResponse({
+        line_boxes: [
+          { x: 0.1, y: 0.8, w: 0.8, h: 0.1 },
+          { x: 0.15, y: 0.08, w: 0.7, h: 0.1 },
+        ],
+      }),
     );
     useProject.setState({
       preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 0 },
       timeMs: 0,
+      hideDetections: true,
+      hideAnchorDetections: false,
     });
 
     vi.useFakeTimers();
     try {
       render(<App />);
+      fireEvent.click(screen.getByRole("button", { name: "高级：自由框" }));
+      expect(useProject.getState().selectionMode).toBe("box");
+      expect(screen.getByText("高级：自由框")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "返回字幕行" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("checkbox", { name: "隐藏检测框" }),
+      ).not.toBeInTheDocument();
+
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(200);
+        await vi.advanceTimersByTimeAsync(400);
         await Promise.resolve();
         await Promise.resolve();
       });
-      expect(screen.getAllByTestId("frame-detected-box")).toHaveLength(2);
-
-      const checkbox = screen.getByRole("checkbox", { name: "隐藏检测框" });
-      fireEvent.click(checkbox);
-      expect(checkbox).toBeChecked();
-      expect(useProject.getState().hideDetections).toBe(true);
+      expect(ipc.detectFrameRois).not.toHaveBeenCalled();
       expect(screen.queryAllByTestId("frame-detected-box")).toHaveLength(0);
 
-      // 隐藏期间切帧不再发送实时探测请求。
-      vi.mocked(ipc.detectFrameRois).mockClear();
+      // 自由框模式切帧也不触发自动逐帧探测。
       await act(async () => {
         await useProject.getState().seek(1_000);
       });
@@ -3644,22 +3681,8 @@ describe("App Bug2 代表帧跳转与望言式逐帧白框", () => {
       });
       expect(ipc.detectFrameRois).not.toHaveBeenCalled();
       expect(screen.queryAllByTestId("frame-detected-box")).toHaveLength(0);
-
-      // 取消勾选后恢复探测并重新渲染白框。
-      fireEvent.click(checkbox);
-      expect(checkbox).not.toBeChecked();
-      expect(useProject.getState().hideDetections).toBe(false);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(200);
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-      expect(ipc.detectFrameRois).toHaveBeenCalledWith({
-        path: "/videos/ep1.mkv",
-        time_ms: 1_000,
-        mode: "auto",
-      });
-      expect(screen.getAllByTestId("frame-detected-box")).toHaveLength(2);
+      expect(useProject.getState().hideDetections).toBe(true);
+      expect(useProject.getState().hideAnchorDetections).toBe(false);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
@@ -3914,7 +3937,7 @@ describe("App Bug2 代表帧跳转与望言式逐帧白框", () => {
     }
   });
 
-  it("进入工字锚点模式且无锚点时实时白框可见，锚点栏隐藏开关可立即隐藏并停止探测、取消后恢复", async () => {
+  it("默认进入工字锚点模式且无锚点时实时白框可见，锚点栏隐藏开关可立即隐藏并停止探测、取消后恢复", async () => {
     vi.mocked(ipc.detectFrameRois).mockResolvedValue(
       emptyRoiResponse({
         line_boxes: [{ x: 0.25, y: 0.35, w: 0.5, h: 0.1 }],
@@ -3928,9 +3951,11 @@ describe("App Bug2 代表帧跳转与望言式逐帧白框", () => {
     vi.useFakeTimers();
     try {
       render(<App />);
-      fireEvent.click(screen.getByRole("radio", { name: "工字锚点" }));
       expect(useProject.getState().selectionMode).toBe("anchor");
       expect(useProject.getState().anchorLines).toEqual([]);
+      expect(
+        screen.getByRole("region", { name: "工字锚点" }),
+      ).toBeInTheDocument();
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(200);
@@ -3977,6 +4002,233 @@ describe("App Bug2 代表帧跳转与望言式逐帧白框", () => {
         mode: "auto",
       });
       expect(screen.getAllByTestId("frame-detected-box")).toHaveLength(1);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("模式互斥回归：默认空锚点仅单层白框，切入自由框清空白框且停止探测，返回字幕行恢复且不污染隐藏偏好", async () => {
+    const boxes = [{ x: 0.2, y: 0.7, w: 0.5, h: 0.1 }];
+    vi.mocked(ipc.detectFrameRois).mockResolvedValue(
+      emptyRoiResponse({ line_boxes: boxes }),
+    );
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 1_000 },
+      timeMs: 1_000,
+      hideDetections: true,
+      hideAnchorDetections: false,
+    });
+
+    vi.useFakeTimers();
+    try {
+      render(<App />);
+
+      // (a) 默认字幕行模式且无锚点：自动逐帧探测，仅显示单层白框（无自由框/锚点框）。
+      expect(useProject.getState().selectionMode).toBe("anchor");
+      expect(useProject.getState().anchorLines).toEqual([]);
+      expect(
+        screen.getByRole("region", { name: "工字锚点" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryAllByRole("group", { name: /字幕区域（框/ }),
+      ).toHaveLength(0);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(ipc.detectFrameRois).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        time_ms: 1_000,
+        mode: "auto",
+      });
+      expect(screen.getAllByTestId("frame-detected-layer")).toHaveLength(1);
+      expect(screen.getAllByTestId("frame-detected-box")).toHaveLength(1);
+      expect(
+        screen.queryAllByRole("group", { name: /字幕区域（框/ }),
+      ).toHaveLength(0);
+      expect(screen.queryByTestId("anchor-1")).not.toBeInTheDocument();
+
+      // (b) 点击「高级：自由框」：白框立即清空，仅渲染自由框；切帧不再自动探测。
+      fireEvent.click(screen.getByRole("button", { name: "高级：自由框" }));
+      expect(useProject.getState().selectionMode).toBe("box");
+      expect(screen.getByText("高级：自由框")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "返回字幕行" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("checkbox", { name: "隐藏检测框" }),
+      ).not.toBeInTheDocument();
+      expect(screen.queryAllByTestId("frame-detected-layer")).toHaveLength(0);
+      expect(screen.queryAllByTestId("frame-detected-box")).toHaveLength(0);
+      expect(screen.queryByTestId("anchor-layer")).not.toBeInTheDocument();
+      expect(
+        screen.getAllByRole("group", { name: /字幕区域（框/ }),
+      ).toHaveLength(1);
+
+      vi.mocked(ipc.detectFrameRois).mockClear();
+      await act(async () => {
+        await useProject.getState().seek(2_000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(400);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(ipc.detectFrameRois).not.toHaveBeenCalled();
+      expect(screen.queryAllByTestId("frame-detected-box")).toHaveLength(0);
+      expect(
+        screen.getAllByRole("group", { name: /字幕区域（框/ }),
+      ).toHaveLength(1);
+      expect(useProject.getState().hideDetections).toBe(true);
+      expect(useProject.getState().hideAnchorDetections).toBe(false);
+
+      // (c) 点击「返回字幕行」：恢复逐帧探测与单层白框，且不污染既有隐藏偏好。
+      fireEvent.click(screen.getByRole("button", { name: "返回字幕行" }));
+      expect(useProject.getState().selectionMode).toBe("anchor");
+      expect(
+        screen.getByRole("region", { name: "工字锚点" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryAllByRole("group", { name: /字幕区域（框/ }),
+      ).toHaveLength(0);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(ipc.detectFrameRois).toHaveBeenCalledWith({
+        path: "/videos/ep1.mkv",
+        time_ms: 2_000,
+        mode: "auto",
+      });
+      expect(screen.getAllByTestId("frame-detected-layer")).toHaveLength(1);
+      expect(screen.getAllByTestId("frame-detected-box")).toHaveLength(1);
+      expect(useProject.getState().hideDetections).toBe(true);
+      expect(useProject.getState().hideAnchorDetections).toBe(false);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("Medium3 反例1：自由框模式下 + 补框当前帧仅追加 regions，不写入逐帧白框", async () => {
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 1_000 },
+      timeMs: 1_000,
+      hideDetections: false,
+      hideAnchorDetections: false,
+    });
+    const newRoi = { x: 0.1, y: 0.2, w: 0.4, h: 0.1 };
+    vi.mocked(ipc.detectFrameRois).mockResolvedValue(
+      emptyRoiResponse({
+        regions: [
+          createRegion({
+            slot: 2,
+            roi: newRoi,
+            language: "zh",
+            detectedLanguage: "zh",
+            alignment: "an2",
+            wrap: { prefix: "", suffix: "" },
+            origin: "auto",
+          }),
+        ],
+        line_boxes: [{ x: 0.2, y: 0.7, w: 0.3, h: 0.1 }],
+      }),
+    );
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "高级：自由框" }));
+    expect(useProject.getState().selectionMode).toBe("box");
+    const beforeIds = useProject.getState().regions.map((region) => region.id);
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 补框当前帧" }));
+
+    await waitFor(() =>
+      expect(useProject.getState().regions).toHaveLength(beforeIds.length + 1),
+    );
+    const state = useProject.getState();
+    const added = state.regions[state.regions.length - 1];
+    expect(state.regions.slice(0, beforeIds.length).map((region) => region.id)).toEqual(
+      beforeIds,
+    );
+    expect(added.roi).toEqual(newRoi);
+    expect(state.activeRegionId).toBe(added.id);
+    expect(screen.getAllByRole("group", { name: /字幕区域（框/ })).toHaveLength(
+      beforeIds.length + 1,
+    );
+    expect(state.frameDetectedBoxes).toEqual([]);
+    expect(screen.queryByTestId("frame-detected-layer")).not.toBeInTheDocument();
+  });
+
+  it("Medium3 反例2：手动补框挂起后返回字幕行，后台白框 A 不被迟到的旧手动响应 B 覆盖", async () => {
+    const boxesA = [{ x: 0.2, y: 0.7, w: 0.5, h: 0.1 }];
+    const boxesB = [{ x: 0.55, y: 0.3, w: 0.2, h: 0.08 }];
+    let resolveManual!: (value: AutoDetectRoiResponse) => void;
+    vi.mocked(ipc.detectFrameRois)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveManual = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(emptyRoiResponse({ line_boxes: boxesA }));
+    useProject.setState({
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 1_000 },
+      timeMs: 1_000,
+      hideDetections: false,
+      hideAnchorDetections: false,
+    });
+
+    vi.useFakeTimers();
+    try {
+      render(<App />);
+      fireEvent.click(screen.getByRole("button", { name: "高级：自由框" }));
+      expect(useProject.getState().selectionMode).toBe("box");
+
+      fireEvent.click(screen.getByRole("button", { name: "+ 补框当前帧" }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(ipc.detectFrameRois).toHaveBeenCalledTimes(1);
+      expect(useProject.getState().frameDetectedBoxes).toEqual([]);
+
+      fireEvent.click(screen.getByRole("button", { name: "返回字幕行" }));
+      expect(useProject.getState().selectionMode).toBe("anchor");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(ipc.detectFrameRois).toHaveBeenCalledTimes(2);
+      expect(useProject.getState().frameDetectedBoxes).toEqual(boxesA);
+      expect(screen.getAllByTestId("frame-detected-layer")).toHaveLength(1);
+      let rendered = screen.getAllByTestId("frame-detected-box");
+      expect(rendered).toHaveLength(1);
+      expect(rendered[0].style.left).toBe("20%");
+      expect(rendered[0].style.top).toBe("70%");
+
+      await act(async () => {
+        resolveManual(
+          emptyRoiResponse({
+            regions: [],
+            line_boxes: boxesB,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // 旧手动补框响应不得覆盖字幕行后台检测写入的白框 A。
+      expect(useProject.getState().frameDetectedBoxes).toEqual(boxesA);
+      rendered = screen.getAllByTestId("frame-detected-box");
+      expect(rendered).toHaveLength(1);
+      expect(rendered[0].style.left).toBe("20%");
+      expect(rendered[0].style.top).toBe("70%");
+      expect(useProject.getState().hideDetections).toBe(false);
+      expect(useProject.getState().hideAnchorDetections).toBe(false);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();

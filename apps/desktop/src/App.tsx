@@ -496,7 +496,6 @@ export default function App() {
   const selectAnchorLine = useProject((s) => s.selectAnchorLine);
   const setFrameAnchorProbes = useProject((s) => s.setFrameAnchorProbes);
   const setHideAnchorDetections = useProject((s) => s.setHideAnchorDetections);
-  const setHideDetections = useProject((s) => s.setHideDetections);
   const addVideos = useProject((s) => s.addVideos);
   const selectVideo = useProject((s) => s.selectVideo);
   const seek = useProject((s) => s.seek);
@@ -1343,7 +1342,7 @@ export default function App() {
   }, [proofCues.length, proofVideoPath, video, proofFilePath, queueTasks]);
   const comparisonText =
     comparisonAvailable && comparisonCue ? stripAssTags(comparisonCue.text) : "";
-  // 自由框模式受自由框栏「隐藏检测框」控制，锚点模式受锚点栏现有开关控制。
+  // 锚点模式受锚点栏「隐藏检测框」控制；自由框模式硬性不渲染逐帧白框，仅保留 hideDetections 偏好供切回沿用。
   const effectiveHideFrameDetections =
     selectionMode === "anchor" ? hideAnchorDetections : hideDetections;
 
@@ -1439,9 +1438,6 @@ export default function App() {
         Math.round(current.timeMs) !== targetTimeMs
       ) {
         return;
-      }
-      if (!current.hideDetections) {
-        current.setFrameDetectedBoxes(result.line_boxes ?? []);
       }
       const existingAll = current.regions;
       const existingValid = existingAll.filter((region) => hasRoi(region.roi));
@@ -1927,7 +1923,8 @@ export default function App() {
     handleProbeFrameAnchors,
   ]);
 
-  // 自由框 / 空锚点模式：切帧/切视频/模式变化后 200ms 防抖静默探测当前帧紧贴行框。
+  // 空锚点模式：切帧/切视频/模式变化后 200ms 防抖静默探测当前帧紧贴行框。
+  // 自由框模式不触发后台逐帧探测，避免与自由框叠层混用。
   useEffect(() => {
     const active =
       Boolean(video?.path) &&
@@ -1936,8 +1933,8 @@ export default function App() {
       !autoDetecting &&
       !analyzingAnchors &&
       !isPlaying &&
-      (selectionMode === "box" ||
-        (selectionMode === "anchor" && anchorLines.length === 0));
+      selectionMode === "anchor" &&
+      anchorLines.length === 0;
     if (!active || !video?.path) {
       if (frameDetectTimerRef.current !== undefined) {
         window.clearTimeout(frameDetectTimerRef.current);
@@ -1977,8 +1974,8 @@ export default function App() {
             : latest.hideDetections) &&
           useSettings.getState().settings.run.mode === mode &&
           pgsSubtitleIndexRef.current === undefined &&
-          (latest.selectionMode === "box" ||
-            (latest.selectionMode === "anchor" && latest.anchorLines.length === 0))
+          latest.selectionMode === "anchor" &&
+          latest.anchorLines.length === 0
         );
       };
       if (!isCurrent()) return;
@@ -2435,8 +2432,6 @@ export default function App() {
                         frameDetecting={frameDetecting}
                         selectionMode={selectionMode}
                         onSelectionModeChange={handleSelectionModeChange}
-                        hideDetections={hideDetections}
-                        onToggleHideDetections={setHideDetections}
                       />
                     ))}
                   <PreviewCanvas

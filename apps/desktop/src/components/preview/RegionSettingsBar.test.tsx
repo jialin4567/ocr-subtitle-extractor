@@ -340,4 +340,58 @@ describe("区域设置栏", () => {
     expect(screen.getByRole("button", { name: "全片自动框选" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "+ 补框当前帧" })).toBeDisabled();
   });
+
+  it("默认不渲染模式切换与已废弃的隐藏检测框开关", () => {
+    const onToggleHideDetections = vi.fn();
+    const onHideDetectionsChange = vi.fn();
+    renderBar({
+      selectionMode: "anchor",
+      hideDetections: true,
+      onToggleHideDetections,
+      onHideDetectionsChange,
+    });
+
+    expect(screen.queryByText("高级：自由框")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "返回字幕行" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", { name: "隐藏检测框" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("radio", { name: "自由框" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("radio", { name: "工字锚点" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("自由框模式展示高级标签与返回字幕行回调，且不再渲染隐藏检测框复选框", () => {
+    const onSelectionModeChange = vi.fn();
+    const onToggleHideDetections = vi.fn();
+    renderBar({
+      selectionMode: "box",
+      onSelectionModeChange,
+      hideDetections: true,
+      onToggleHideDetections,
+    });
+
+    expect(screen.getByText("高级：自由框")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "高级：自由框" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("radio", { name: "自由框" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("radio", { name: "工字锚点" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", { name: "隐藏检测框" }),
+    ).not.toBeInTheDocument();
+    expect(onToggleHideDetections).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "返回字幕行" }));
+    expect(onSelectionModeChange).toHaveBeenCalledWith("anchor");
+  });
 });

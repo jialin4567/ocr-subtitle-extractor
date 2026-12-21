@@ -250,7 +250,7 @@ interface ProjectState extends LegacySnapshot {
   /** 自动框选检测结果（预留）。 */
   detectedBoxesByVideo: Record<string, DetectedBox[]>;
   hideDetections: boolean;
-  /** 编辑模式：默认保持存量自由框模式。 */
+  /** 编辑模式：默认工字锚点行模式（空锚点回落逐帧探测）。 */
   selectionMode: SelectionMode;
   /** 多行工字字幕锚点（最多 MAX_REGIONS 条）。 */
   anchorLines: SubtitleAnchorLineDto[];
@@ -513,7 +513,7 @@ export const useProject = create<ProjectState>((set, get) => {
     },
     detectedBoxesByVideo: {},
     hideDetections: false,
-    selectionMode: "box",
+    selectionMode: "anchor",
     anchorLines: [],
     anchorLinesByVideo: {},
     activeAnchorId: null,
@@ -979,7 +979,16 @@ export const useProject = create<ProjectState>((set, get) => {
         },
       })),
     setHideDetections: (hideDetections) => set({ hideDetections }),
-    setSelectionMode: (selectionMode) => set({ selectionMode }),
+    setSelectionMode: (selectionMode) =>
+      set((s) => ({
+        selectionMode,
+        ...(selectionMode === "box"
+          ? {
+              frameDetectedBoxes: [],
+              frameDetectionGeneration: s.frameDetectionGeneration + 1,
+            }
+          : {}),
+      })),
     replaceAnchorLines: (lines) =>
       set((s) => {
         const seen = new Set<number>();
@@ -1134,7 +1143,7 @@ export const useProject = create<ProjectState>((set, get) => {
         requestId: s.requestId + 1,
         ...activateRegions(s, ""),
         // 重置项目时恢复初始锚点状态，避免跨视频串帧。
-        selectionMode: "box",
+        selectionMode: "anchor",
         anchorLines: [],
         anchorLinesByVideo: {},
         activeAnchorId: null,

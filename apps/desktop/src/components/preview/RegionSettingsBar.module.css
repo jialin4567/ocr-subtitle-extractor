@@ -22,6 +22,52 @@
   white-space: nowrap;
 }
 
+.modeHeader {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+}
+
+.modeBadge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-hover);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: var(--fw-title);
+  white-space: nowrap;
+}
+
+.modeBack {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.modeBack:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.modeBack:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .divider {
   flex: none;
   width: 1px;
@@ -162,26 +208,6 @@
 .regionRemove:hover {
   background: var(--bg-hover);
   color: var(--danger, #ff453a);
-}
-
-.checkbox {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-  color: var(--text-2);
-  font-size: var(--fs-small);
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.checkbox input {
-  margin: 0;
-  accent-color: var(--accent);
-}
-
-.checkbox input:disabled {
-  cursor: not-allowed;
 }
 
 .currentControls {

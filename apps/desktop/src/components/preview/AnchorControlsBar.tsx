@@ -4,7 +4,6 @@ import type { SubtitleAnchorLineDto } from "../../ipc/types";
 import { MAX_REGIONS } from "../../lib/regions";
 import type { SelectionMode } from "../../store/useProject";
 import { Button } from "../ui/Button";
-import { Segmented, type SegmentedOption } from "../ui/Segmented";
 import { anchorLineColor } from "./AnchorLayer";
 import styles from "./AnchorControlsBar.module.css";
 
@@ -16,11 +15,6 @@ const LANGUAGE_OPTIONS = [
   { value: "ja", label: "日语" },
   { value: "ko", label: "韩语" },
 ] as const;
-
-const SELECTION_MODE_OPTIONS: SegmentedOption<SelectionMode>[] = [
-  { value: "box", label: "自由框", title: "自由框选字幕区域" },
-  { value: "anchor", label: "工字锚点", title: "按字幕行放置工字锚点" },
-];
 
 const EMPTY_HINT =
   "点击「分析字幕行」自动识别双语独立行，或「添加字幕行」手动放置工字锚点";
@@ -255,7 +249,12 @@ export interface AnchorControlsBarProps {
   analyzing?: boolean;
   probing?: boolean;
   disabled?: boolean;
+  /** 当前选择模式：默认 "anchor"（工字锚点主路径）。 */
+  selectionMode?: SelectionMode;
+  /** 切换到其他选择模式（如自由框）；未提供时不渲染兜底入口。 */
   onSelectMode?: (mode: SelectionMode) => void;
+  /** `onSelectMode` 的兼容别名。 */
+  onSelectionModeChange?: (mode: SelectionMode) => void;
   onAnalyzeAnchors: () => void;
   onAddAnchor: () => void;
   onProbeFrame: () => void;
@@ -383,7 +382,9 @@ export function AnchorControlsBar({
   analyzing = false,
   probing = false,
   disabled = false,
+  selectionMode = "anchor",
   onSelectMode,
+  onSelectionModeChange,
   onAnalyzeAnchors,
   onAddAnchor,
   onProbeFrame,
@@ -399,19 +400,11 @@ export function AnchorControlsBar({
     Number.isFinite(videoHeight) &&
     videoWidth > 0 &&
     videoHeight > 0;
+  const handleModeChange = onSelectMode ?? onSelectionModeChange;
 
   return (
     <section className={styles.wrap} aria-label="工字锚点">
       <div className={styles.toolbar}>
-        {onSelectMode && (
-          <Segmented
-            value="anchor"
-            options={SELECTION_MODE_OPTIONS}
-            onChange={onSelectMode}
-            label="选择模式"
-            disabled={disabled}
-          />
-        )}
         <Button
           size="sm"
           variant="secondary"
@@ -454,6 +447,17 @@ export function AnchorControlsBar({
           <span className={styles.dimensions} title="当前视频分辨率">
             {videoWidth}×{videoHeight}
           </span>
+        )}
+        {handleModeChange && selectionMode === "anchor" && (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={disabled}
+            onClick={() => handleModeChange("box")}
+            title="切换到传统矩形自由框模式，手动设置 ROI 区域和坐标"
+          >
+            高级：自由框
+          </Button>
         )}
       </div>
 

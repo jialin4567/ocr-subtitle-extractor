@@ -748,7 +748,7 @@ describe("useProject 工字锚点", () => {
     useProject.setState({
       videos: [wide, narrow],
       video: wide,
-      selectionMode: "box",
+      selectionMode: "anchor",
       anchorLines: [],
       anchorLinesByVideo: {},
       activeAnchorId: null,
@@ -760,18 +760,38 @@ describe("useProject 工字锚点", () => {
     });
   });
 
-  it("默认保持自由框模式，并可在 box / anchor 间切换", () => {
+  it("默认保持工字锚点模式，并可在 anchor / box 间切换", () => {
     const initial = useProject.getState();
-    expect(initial.selectionMode).toBe("box");
+    expect(initial.selectionMode).toBe("anchor");
     expect(initial.anchorLines).toEqual([]);
     expect(initial.activeAnchorId).toBeNull();
     expect(initial.frameAnchorProbes).toEqual([]);
     expect(initial.hideAnchorDetections).toBe(false);
 
-    initial.setSelectionMode("anchor");
-    expect(useProject.getState().selectionMode).toBe("anchor");
-    useProject.getState().setSelectionMode("box");
+    initial.setSelectionMode("box");
     expect(useProject.getState().selectionMode).toBe("box");
+    useProject.getState().setSelectionMode("anchor");
+    expect(useProject.getState().selectionMode).toBe("anchor");
+  });
+
+  it("有检测框时切到自由框会清空检测框并递增代次，但不改动隐藏开关", () => {
+    const boxes = [{ x: 0.1, y: 0.2, w: 0.3, h: 0.4 }];
+    useProject.setState({
+      selectionMode: "anchor",
+      frameDetectedBoxes: boxes,
+      frameDetectionGeneration: 5,
+      hideDetections: true,
+      hideAnchorDetections: true,
+    });
+
+    useProject.getState().setSelectionMode("box");
+
+    const state = useProject.getState();
+    expect(state.selectionMode).toBe("box");
+    expect(state.frameDetectedBoxes).toEqual([]);
+    expect(state.frameDetectionGeneration).toBe(6);
+    expect(state.hideDetections).toBe(true);
+    expect(state.hideAnchorDetections).toBe(true);
   });
 
   it("addAnchorLine 递增分配唯一正整数 ID、默认底部居中并自动上移，满 6 条返回 null", () => {
@@ -1034,7 +1054,7 @@ describe("useProject 工字锚点", () => {
     useProject.getState().clear();
     state = useProject.getState();
     expect(state.video).toBeUndefined();
-    expect(state.selectionMode).toBe("box");
+    expect(state.selectionMode).toBe("anchor");
     expect(state.anchorLines).toEqual([]);
     expect(state.activeAnchorId).toBeNull();
     expect(state.frameAnchorProbes).toEqual([]);

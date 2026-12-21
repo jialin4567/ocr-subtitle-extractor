@@ -47,6 +47,7 @@ describe("PreviewCanvas 双框区", () => {
         dualRoi
         secondaryRoi={{ x: 0.05, y: 0.04, w: 0.9, h: 0.1 }}
         onSecondaryRoiChange={() => {}}
+        selectionMode="box"
         onRetry={() => {}}
       />,
     );
@@ -70,6 +71,7 @@ describe("PreviewCanvas 双框区", () => {
         dualRoi={false}
         secondaryRoi={{ x: 0.05, y: 0.04, w: 0.9, h: 0.1 }}
         onSecondaryRoiChange={() => {}}
+        selectionMode="box"
         onRetry={() => {}}
       />,
     );
@@ -86,6 +88,7 @@ describe("PreviewCanvas 双框区", () => {
         loading={false}
         roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
         onRoiChange={() => {}}
+        selectionMode="box"
         onRetry={() => {}}
       />,
     );
@@ -98,6 +101,7 @@ describe("PreviewCanvas 双框区", () => {
         loading={false}
         roi={{ x: 0.05, y: 0.02, w: 0.9, h: 0.1 }}
         onRoiChange={() => {}}
+        selectionMode="box"
         onRetry={() => {}}
       />,
     );
@@ -252,6 +256,7 @@ describe("PreviewCanvas 多框渲染与交互", () => {
         selectedRegionId={regions[1].id}
         onSelectRegion={onSelectRegion}
         onRegionChange={onRegionChange}
+        selectionMode="box"
         onRetry={() => {}}
       />,
     );
@@ -491,7 +496,7 @@ describe("PreviewCanvas 本地播放媒体层", () => {
 
   afterEach(cleanup);
 
-  it("播放态渲染无 controls 的 video，并保留 RoiLayer、白框检测层与字幕对照", () => {
+  it("播放态渲染无 controls 的 video，默认工字锚点不渲染 RoiLayer 且仅保留单层白框检测层与字幕对照", () => {
     render(
       <PreviewCanvas
         preview={preview}
@@ -513,11 +518,34 @@ describe("PreviewCanvas 本地播放媒体层", () => {
     expect(videoEl).not.toHaveAttribute("controls");
     expect(videoEl).toHaveStyle({ pointerEvents: "none", zIndex: "1" });
     expect(screen.getByAltText("视频预览帧")).toHaveStyle({ zIndex: "0" });
-    expect(screen.getByLabelText("字幕区域（框1）")).toBeInTheDocument();
-    expect(screen.getByTestId("frame-detected-layer")).toBeInTheDocument();
+    expect(screen.queryByLabelText("字幕区域（框1）")).not.toBeInTheDocument();
+    expect(screen.getByTestId("anchor-layer")).toBeInTheDocument();
+    expect(screen.getAllByTestId("frame-detected-layer")).toHaveLength(1);
+    expect(screen.getAllByTestId("frame-detected-box")).toHaveLength(1);
     expect(screen.getByRole("note", { name: "字幕对照" })).toHaveTextContent(
       "播放中对照字幕",
     );
+  });
+
+  it("自由框模式即使有检测框且未隐藏，也仅渲染 RoiLayer，不渲染白框检测层", () => {
+    render(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        selectionMode="box"
+        frameDetectedBoxes={[{ x: 0.1, y: 0.1, w: 0.2, h: 0.1 }]}
+        hideDetections={false}
+        onRetry={() => {}}
+      />,
+    );
+
+    expect(screen.getByLabelText("字幕区域（框1）")).toBeInTheDocument();
+    expect(screen.queryByTestId("frame-detected-layer")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("frame-detected-box")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-layer")).not.toBeInTheDocument();
   });
 
   it("preview 为 null 时只要有 video 与 playbackUrl 仍渲染 frame 与 video", () => {
