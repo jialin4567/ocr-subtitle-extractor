@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,12 +28,9 @@ use crate::types::{
     Segment, SubtitleAlignment, SubtitleAnchorLine, SubtitleItem, VideoMeta, ASPECT_WARN_PERCENT,
     OCR_FAILED_MARKER,
 };
-use crate::vad::SpeechSegment;
+use crate::vad::{SpeechSegment, VadConfig};
 use crate::vlm::{FailedRow, RecognizedSegment, RetryConfig, Usage, VlmClient};
 
-/// VAD 语音段预筛扫描窗口在原始人声区间前后扩展的保护时长（毫秒），
-/// 防止字幕抢先出字或延迟留字被窗口边界误裁。
-pub const VAD_SCAN_GUARD_MS: u64 = 500;
 /// 工字锚点窄水平行带的纵向扩展比例（相对行高）。
 pub const ANCHOR_BAND_VERTICAL_PADDING: f64 = 0.65;
 
@@ -76,6 +73,27 @@ fn is_standalone_failure_segment(segment: &Segment) -> bool {
     (zh_fail && (en_empty || en_fail)) || (en_fail && zh_empty)
 }
 
+/// 对单条字幕执行语种误识过滤，返回 `(是否保留, 是否清空过槽位)`。
+fn filter_mismatched_segment_in_place(
+    segment: &mut Segment,
+    bound_lang: BoundLanguage,
+) -> (bool, bool) {
+    if is_standalone_failure_segment(segment) {
+        return (true, false);
+    }
+    let mut cleared_this_segment = false;
+    if is_mismatched_isolated_scene_text(&segment.zh, bound_lang) {
+        segment.zh.clear();
+        cleared_this_segment = true;
+    }
+    if is_mismatched_isolated_scene_text(&segment.en, bound_lang) {
+        segment.en.clear();
+        cleared_this_segment = true;
+    }
+    let keep = !segment.is_empty();
+    (keep, cleared_this_segment)
+}
+
 /// 过滤与绑定语种不一致的孤立自然场景文字段，并返回实际发生清空的段数。
 ///
 /// - 独立 `[OCR_FAILED]` 失败占位段（一槽恰为失败标记且另一槽为空白，或两槽均为失败标记）
@@ -90,26 +108,34 @@ pub fn filter_mismatched_scene_segments_with_count(
     let mut filtered = Vec::with_capacity(segments.len());
     let mut cleared_count = 0usize;
     for mut segment in segments {
-        if is_standalone_failure_segment(&segment) {
-            filtered.push(segment);
-            continue;
-        }
-        let mut cleared_this_segment = false;
-        if is_mismatched_isolated_scene_text(&segment.zh, bound_lang) {
-            segment.zh.clear();
-            cleared_this_segment = true;
-        }
-        if is_mismatched_isolated_scene_text(&segment.en, bound_lang) {
-            segment.en.clear();
-            cleared_this_segment = true;
-        }
+        let (keep, cleared_this_segment) =
+            filter_mismatched_segment_in_place(&mut segment, bound_lang);
         if cleared_this_segment {
             cleared_count += 1;
         }
-        if segment.is_empty() {
-            continue;
+        if keep {
+            filtered.push(segment);
         }
-        filtered.push(segment);
+    }
+    (filtered, cleared_count)
+}
+
+/// 与 [`filter_mismatched_scene_segments_with_count`] 相同，但保留每条字幕的来源检测元数据。
+fn filter_mismatched_scene_segments_with_meta_with_count(
+    segments: Vec<SegmentWithMeta>,
+    bound_lang: BoundLanguage,
+) -> (Vec<SegmentWithMeta>, usize) {
+    let mut filtered = Vec::with_capacity(segments.len());
+    let mut cleared_count = 0usize;
+    for mut item in segments {
+        let (keep, cleared_this_segment) =
+            filter_mismatched_segment_in_place(&mut item.segment, bound_lang);
+        if cleared_this_segment {
+            cleared_count += 1;
+        }
+        if keep {
+            filtered.push(item);
+        }
     }
     (filtered, cleared_count)
 }
@@ -123,60 +149,8 @@ pub fn filter_mismatched_scene_segments(
 }
 
 // ---------------------------------------------------------------------------
-// Phase 3-A2：VAD 扫描窗口 / 锚点双轨状态机 / 关键帧时间轴收口
+// Phase 3-A2：锚点双轨状态机 / 关键帧时间轴收口
 // ---------------------------------------------------------------------------
-
-/// 将 VAD 检出的人声段前后扩展 `guard_ms`、裁剪到 `[0, duration_ms]`、
-/// 排序并合并重叠或首尾相接的区间。
-pub fn build_vad_scan_windows(
-    segments: &[SpeechSegment],
-    guard_ms: u64,
-    duration_ms: u64,
-) -> Vec<SpeechSegment> {
-    if segments.is_empty() || duration_ms == 0 {
-        return Vec::new();
-    }
-    let mut windows: Vec<SpeechSegment> = segments
-        .iter()
-        .filter(|seg| seg.end_ms >= seg.start_ms)
-        .map(|seg| {
-            let start_ms = seg.start_ms.saturating_sub(guard_ms).min(duration_ms);
-            let end_ms = seg.end_ms.saturating_add(guard_ms).min(duration_ms);
-            SpeechSegment { start_ms, end_ms }
-        })
-        .filter(|seg| seg.end_ms > seg.start_ms)
-        .collect();
-    if windows.is_empty() {
-        return Vec::new();
-    }
-    windows.sort_by_key(|seg| (seg.start_ms, seg.end_ms));
-    let mut merged: Vec<SpeechSegment> = Vec::with_capacity(windows.len());
-    for seg in windows {
-        if let Some(last) = merged.last_mut() {
-            if seg.start_ms <= last.end_ms {
-                last.end_ms = last.end_ms.max(seg.end_ms);
-                continue;
-            }
-        }
-        merged.push(seg);
-    }
-    merged
-}
-
-/// 判断时间戳是否落在任一语音扫描窗口（闭区间）内；窗口需有序，二分查找。
-pub fn timestamp_in_speech_windows(ts_ms: u64, windows: &[SpeechSegment]) -> bool {
-    speech_window_index(ts_ms, windows).is_some()
-}
-
-/// 返回时间戳所在的语音扫描窗口下标；窗口需有序，二分查找。
-fn speech_window_index(ts_ms: u64, windows: &[SpeechSegment]) -> Option<usize> {
-    let idx = windows.partition_point(|seg| seg.start_ms <= ts_ms);
-    if idx == 0 {
-        return None;
-    }
-    let index = idx - 1;
-    (ts_ms <= windows[index].end_ms).then_some(index)
-}
 
 /// 未确认有字状态下，像素预筛允许连续跳过而未触发阶段二检测的最大帧数；
 /// 超过后即使像素差低于阈值也强制复检一次，避免慢渐入被永久锁死。
@@ -533,6 +507,8 @@ struct TimelineSegment {
     rgb: Vec<u8>,
     width: u32,
     height: u32,
+    max_det_confidence: f32,
+    frame_count: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -550,7 +526,6 @@ enum ExtractMode {
 #[derive(Debug, Clone)]
 struct ExtractEngineParams {
     mode: ExtractMode,
-    vad_windows: Option<Vec<SpeechSegment>>,
     pixel_diff_thresh: u8,
     min_duration_ms: u64,
     end_time_mode: EndTimeMode,
@@ -568,6 +543,8 @@ struct PendingSegment {
     img_h: u32,
     /// 整帧归一化并集 OCR 框（锚点模式）；自由框模式为 `None`。
     union_ocr_roi: Option<Roi>,
+    max_det_confidence: f32,
+    frame_count: u32,
 }
 
 #[derive(Debug)]
@@ -579,7 +556,7 @@ struct FrameOutcome {
 
 /// 抽帧去重纯状态机：帧输入 + 文本检测闭包 → 收口关键帧段。
 ///
-/// 不依赖 ffmpeg / 真实模型，便于用合成帧单测锚点双轨、VAD 跳过、像素预筛与收口规则。
+/// 不依赖 ffmpeg / 真实模型，便于用合成帧单测锚点双轨、像素预筛与收口规则。
 struct ExtractEngine {
     stream: DedupStream,
     params: ExtractEngineParams,
@@ -590,8 +567,8 @@ struct ExtractEngine {
     last_checked_gray: Option<GrayFrame>,
     /// 无活跃/未确认字幕段时，连续被像素预筛跳过且未进入阶段二的帧数。
     prefilter_skipped_unconfirmed: u32,
-    /// 上一帧所在的 VAD 扫描窗口下标；跨窗口时强制首帧重新检测。
-    last_vad_window: Option<usize>,
+    /// Stage 1 像素预筛实际跳过的采样帧数（含已确认段的快速跳过与未确认跳帧）。
+    stage1_prefilter_skipped: u64,
     last_ts: u64,
     det_active: bool,
     det_warned: bool,
@@ -611,12 +588,16 @@ impl ExtractEngine {
             pending_boxes: Vec::new(),
             last_checked_gray: None,
             prefilter_skipped_unconfirmed: 0,
-            last_vad_window: None,
+            stage1_prefilter_skipped: 0,
             last_ts: 0,
             det_active,
             det_warned: false,
             det_consecutive_failures: 0,
         }
+    }
+
+    fn stage1_prefilter_skipped(&self) -> u64 {
+        self.stage1_prefilter_skipped
     }
 
     fn process_frame<F>(
@@ -669,27 +650,6 @@ impl ExtractEngine {
     where
         F: FnMut(&[u8], u32, u32) -> Result<Vec<TextBox>>,
     {
-        let vad_window = self.current_speech_window(timestamp_ms);
-        if vad_window != self.last_vad_window {
-            self.last_vad_window = vad_window;
-            self.last_checked_gray = None;
-            self.prefilter_skipped_unconfirmed = 0;
-            self.pending_boxes.clear();
-        }
-
-        if self.vad_skipped(timestamp_ms) {
-            self.last_checked_gray = None;
-            self.prefilter_skipped_unconfirmed = 0;
-            self.pending_boxes.clear();
-            let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
-            let closed = self.apply_verdict(verdict, rgb, width, height, None, &[]);
-            return Ok(FrameOutcome {
-                closed,
-                verdict: verdict.verdict,
-                score: verdict.score,
-            });
-        }
-
         let prefilter_below = self.det_active
             && !pixel_diff_triggers_stage2(
                 self.last_checked_gray.as_ref(),
@@ -709,7 +669,9 @@ impl ExtractEngine {
             {
                 if let Some(pending) = &mut self.pending {
                     pending.last_member_ts = timestamp_ms;
+                    pending.frame_count = pending.frame_count.saturating_add(1);
                 }
+                self.stage1_prefilter_skipped += 1;
                 return Ok(FrameOutcome {
                     closed: Vec::new(),
                     verdict: FrameVerdict::Duplicate,
@@ -722,8 +684,9 @@ impl ExtractEngine {
                 && self.prefilter_skipped_unconfirmed < PREFILTER_UNCONFIRMED_RECHECK_FRAMES
             {
                 self.prefilter_skipped_unconfirmed += 1;
+                self.stage1_prefilter_skipped += 1;
                 let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
-                let closed = self.apply_verdict(verdict, rgb, width, height, None, &[]);
+                let closed = self.apply_verdict(verdict, rgb, width, height, None, &[], 0.0);
                 return Ok(FrameOutcome {
                     closed,
                     verdict: verdict.verdict,
@@ -751,7 +714,16 @@ impl ExtractEngine {
             (self.stream.push(gray, timestamp_ms), None)
         };
         let detected_boxes_ref = detected_boxes.as_deref().unwrap_or(&[]);
-        let closed = self.apply_verdict(verdict, rgb, width, height, None, detected_boxes_ref);
+        let det_confidence = max_box_confidence(detected_boxes_ref);
+        let closed = self.apply_verdict(
+            verdict,
+            rgb,
+            width,
+            height,
+            None,
+            detected_boxes_ref,
+            det_confidence,
+        );
         Ok(FrameOutcome {
             closed,
             verdict: verdict.verdict,
@@ -775,27 +747,6 @@ impl ExtractEngine {
     where
         F: FnMut(&[u8], u32, u32) -> Result<Vec<TextBox>>,
     {
-        let vad_window = self.current_speech_window(timestamp_ms);
-        if vad_window != self.last_vad_window {
-            self.last_vad_window = vad_window;
-            self.last_checked_gray = None;
-            self.prefilter_skipped_unconfirmed = 0;
-            self.pending_boxes.clear();
-        }
-
-        if self.vad_skipped(timestamp_ms) {
-            self.last_checked_gray = None;
-            self.prefilter_skipped_unconfirmed = 0;
-            self.pending_boxes.clear();
-            let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
-            let closed = self.apply_verdict(verdict, rgb, width, height, None, &[]);
-            return Ok(FrameOutcome {
-                closed,
-                verdict: verdict.verdict,
-                score: verdict.score,
-            });
-        }
-
         let prefilter_below = self.det_active
             && !pixel_diff_triggers_stage2(
                 self.last_checked_gray.as_ref(),
@@ -815,7 +766,9 @@ impl ExtractEngine {
             {
                 if let Some(pending) = &mut self.pending {
                     pending.last_member_ts = timestamp_ms;
+                    pending.frame_count = pending.frame_count.saturating_add(1);
                 }
+                self.stage1_prefilter_skipped += 1;
                 return Ok(FrameOutcome {
                     closed: Vec::new(),
                     verdict: FrameVerdict::Duplicate,
@@ -828,8 +781,9 @@ impl ExtractEngine {
                 && self.prefilter_skipped_unconfirmed < PREFILTER_UNCONFIRMED_RECHECK_FRAMES
             {
                 self.prefilter_skipped_unconfirmed += 1;
+                self.stage1_prefilter_skipped += 1;
                 let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
-                let closed = self.apply_verdict(verdict, rgb, width, height, None, &[]);
+                let closed = self.apply_verdict(verdict, rgb, width, height, None, &[], 0.0);
                 return Ok(FrameOutcome {
                     closed,
                     verdict: verdict.verdict,
@@ -840,7 +794,7 @@ impl ExtractEngine {
 
         if !self.det_active {
             let verdict = self.stream.push(gray, timestamp_ms);
-            let closed = self.apply_verdict(verdict, rgb, width, height, Some(band_roi), &[]);
+            let closed = self.apply_verdict(verdict, rgb, width, height, Some(band_roi), &[], 0.0);
             return Ok(FrameOutcome {
                 closed,
                 verdict: verdict.verdict,
@@ -862,6 +816,7 @@ impl ExtractEngine {
                             probe.dedup_roi,
                             band_roi,
                         );
+                        let det_confidence = max_box_confidence(&probe.matched_boxes);
                         let verdict =
                             self.stream
                                 .push_with_text_boxes(gray, timestamp_ms, &stream_boxes);
@@ -872,6 +827,7 @@ impl ExtractEngine {
                             height,
                             Some(probe.ocr_roi),
                             &stream_boxes,
+                            det_confidence,
                         );
                         Ok(FrameOutcome {
                             closed,
@@ -881,7 +837,8 @@ impl ExtractEngine {
                     }
                     None => {
                         let verdict = self.stream.push_with_text_boxes(gray, timestamp_ms, &[]);
-                        let closed = self.apply_verdict(verdict, rgb, width, height, None, &[]);
+                        let closed =
+                            self.apply_verdict(verdict, rgb, width, height, None, &[], 0.0);
                         Ok(FrameOutcome {
                             closed,
                             verdict: verdict.verdict,
@@ -895,27 +852,14 @@ impl ExtractEngine {
                 self.record_detection_failure(&err);
                 self.prefilter_skipped_unconfirmed = 0;
                 let verdict = self.stream.push(gray, timestamp_ms);
-                let closed = self.apply_verdict(verdict, rgb, width, height, Some(band_roi), &[]);
+                let closed =
+                    self.apply_verdict(verdict, rgb, width, height, Some(band_roi), &[], 0.0);
                 Ok(FrameOutcome {
                     closed,
                     verdict: verdict.verdict,
                     score: verdict.score,
                 })
             }
-        }
-    }
-
-    fn vad_skipped(&self, timestamp_ms: u64) -> bool {
-        self.params
-            .vad_windows
-            .as_ref()
-            .is_some_and(|windows| !timestamp_in_speech_windows(timestamp_ms, windows))
-    }
-
-    fn current_speech_window(&self, timestamp_ms: u64) -> Option<usize> {
-        match &self.params.vad_windows {
-            Some(windows) => speech_window_index(timestamp_ms, windows),
-            None => Some(0),
         }
     }
 
@@ -944,6 +888,7 @@ impl ExtractEngine {
         self.pending_boxes.clear();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_verdict(
         &mut self,
         verdict: ScoredVerdict,
@@ -952,6 +897,7 @@ impl ExtractEngine {
         height: u32,
         ocr_roi: Option<Roi>,
         detected_boxes: &[TextBox],
+        det_confidence: f32,
     ) -> Vec<TimelineSegment> {
         let mut closed = Vec::new();
         match verdict.verdict {
@@ -966,11 +912,15 @@ impl ExtractEngine {
                     img_w: width,
                     img_h: height,
                     union_ocr_roi: ocr_roi,
+                    max_det_confidence: det_confidence,
+                    frame_count: 1,
                 });
             }
             FrameVerdict::Duplicate => {
                 if let Some(pending) = &mut self.pending {
                     pending.last_member_ts = verdict.timestamp_ms;
+                    pending.frame_count = pending.frame_count.saturating_add(1);
+                    pending.max_det_confidence = pending.max_det_confidence.max(det_confidence);
                     if let Some(roi) = ocr_roi {
                         pending.union_ocr_roi = Some(match pending.union_ocr_roi {
                             Some(old) => union_roi(old, roi).unwrap_or(old),
@@ -1024,6 +974,8 @@ impl ExtractEngine {
                 rgb: pending.rep_rgb,
                 width: pending.img_w,
                 height: pending.img_h,
+                max_det_confidence: pending.max_det_confidence,
+                frame_count: pending.frame_count,
             }),
             ExtractMode::Anchor { source_roi, .. } => {
                 let cropped = pending
@@ -1040,6 +992,8 @@ impl ExtractEngine {
                     rgb,
                     width,
                     height,
+                    max_det_confidence: pending.max_det_confidence,
+                    frame_count: pending.frame_count,
                 })
             }
         }
@@ -1057,6 +1011,100 @@ impl ExtractEngine {
         let stats = self.stream.finish();
         (closed, stats)
     }
+}
+
+fn max_box_confidence(boxes: &[TextBox]) -> f32 {
+    boxes
+        .iter()
+        .filter(|b| b.confidence.is_finite())
+        .map(|b| b.confidence)
+        .fold(0.0f32, f32::max)
+}
+
+/// 单个产出关键帧对应的本地检测 sidecar 元数据（不写入 Manifest/FrameEntry）。
+#[derive(Debug, Clone, Default)]
+struct FrameDetectionMeta {
+    start_ms: u64,
+    end_ms: u64,
+    max_det_confidence: f32,
+    frame_count: u32,
+}
+
+/// 导出阶段携带来源检测元数据的字幕段，确保过滤/投影/合并后仍能准确归因。
+#[derive(Debug, Clone)]
+struct SegmentWithMeta {
+    segment: Segment,
+    meta: Option<FrameDetectionMeta>,
+}
+
+impl FrameDetectionMeta {
+    /// 合并来自多条来源字幕段的检测元数据：取最大置信度并累加帧数。
+    fn merge_from(&mut self, other: &FrameDetectionMeta) {
+        self.start_ms = self.start_ms.min(other.start_ms);
+        self.end_ms = self.end_ms.max(other.end_ms);
+        self.max_det_confidence = self.max_det_confidence.max(other.max_det_confidence);
+        self.frame_count = self.frame_count.saturating_add(other.frame_count);
+    }
+}
+
+fn merge_optional_frame_detection_meta(
+    target: &mut Option<FrameDetectionMeta>,
+    incoming: Option<FrameDetectionMeta>,
+) {
+    match (target.as_mut(), incoming) {
+        (Some(existing), Some(other)) => existing.merge_from(&other),
+        (None, Some(other)) => *target = Some(other),
+        _ => {}
+    }
+}
+
+/// 空 sidecar / 无来源元数据时安全返回 `(0.0, 0)`。
+fn frame_detection_meta_summary(meta: Option<&FrameDetectionMeta>) -> (f32, u32) {
+    meta.map_or((0.0, 0), |meta| (meta.max_det_confidence, meta.frame_count))
+}
+
+/// 按导出模式投影并保留来源检测元数据。
+fn project_segments_for_export_with_meta(
+    items: Vec<SegmentWithMeta>,
+    mode: crate::types::ExportMode,
+) -> Vec<SegmentWithMeta> {
+    items
+        .into_iter()
+        .filter_map(|mut item| {
+            let projected = srt::project_for_export(std::slice::from_ref(&item.segment), mode);
+            item.segment = projected.into_iter().next()?;
+            Some(item)
+        })
+        .collect()
+}
+
+/// 合并相邻同文本且间隔 < 300ms 的字幕，并只聚合真实参与合并的来源元数据。
+fn merge_adjacent_with_meta(items: &mut Vec<SegmentWithMeta>) {
+    if items.len() < 2 {
+        return;
+    }
+    let mut merged: Vec<SegmentWithMeta> = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if srt::can_merge_adjacent(&last.segment, &item.segment) {
+                last.segment.end_ms = last.segment.end_ms.max(item.segment.end_ms);
+                merge_optional_frame_detection_meta(&mut last.meta, item.meta);
+                continue;
+            }
+        }
+        merged.push(item);
+    }
+    *items = merged;
+}
+
+/// 抽帧阶段采集的诊断统计，透传至阶段四日志。
+#[derive(Debug, Clone, Copy, Default)]
+struct ExtractionDiagnostics {
+    total_frames: u64,
+    stage1_prefilter_skipped: u64,
+    det_calls: u64,
+    det_elapsed_ms: u64,
+    det_blank_filtered: usize,
 }
 
 fn push_timeline_segment(
@@ -1301,13 +1349,159 @@ fn cancelled_run_report(task_dir: &Path, hooks: &PipelineHooks) -> PipelineRepor
     }
 }
 
-/// 在进入框区循环前统一执行一次 VAD 人声检测，构建跨区域共享的扫描窗口。
+/// VAD 人声段任务级缓存文件：保存配置指纹与原始人声段，供续跑/重导出免重检复用。
+const VAD_SEGMENTS_CACHE_FILE: &str = "vad_segments.json";
+
+/// 进程内单调递增序号，用于生成唯一的 VAD 缓存临时文件名。
+static VAD_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct VadSegmentsCache {
+    fingerprint: String,
+    segments: Vec<SpeechSegment>,
+}
+
+/// 同时绑定 VAD 配置与逻辑视频路径的缓存指纹，避免同任务目录跨视频串用缓存。
+fn vad_cache_fingerprint(vad: &VadConfig, video_path: &Path) -> Option<String> {
+    serde_json::to_string(&(vad, video_path.to_string_lossy())).ok()
+}
+
+/// 读取任务目录 VAD 缓存；缺失、损坏或配置指纹不匹配均返回 `None` 等待重新检测。
+fn load_cached_vad_segments(task_dir: &Path, fingerprint: &str) -> Option<Vec<SpeechSegment>> {
+    let path = task_dir.join(VAD_SEGMENTS_CACHE_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                path = %path.display(),
+                "读取 VAD 缓存失败，将重新检测"
+            );
+            return None;
+        }
+    };
+    match serde_json::from_slice::<VadSegmentsCache>(&bytes) {
+        Ok(cache) if cache.fingerprint == fingerprint => Some(cache.segments),
+        Ok(_) => {
+            tracing::info!("VAD 缓存配置指纹不匹配，将重新检测");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                path = %path.display(),
+                "VAD 缓存损坏，将重新检测"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            existing_file_name: *const u16,
+            new_file_name: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+
+    fn to_wide_null(path: &Path) -> std::io::Result<Vec<u16>> {
+        if path.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is empty",
+            ));
+        }
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains interior NUL",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    let src_wide = to_wide_null(src)?;
+    let dst_wide = to_wide_null(dst)?;
+    // SAFETY: `src_wide` 与 `dst_wide` 均为以 NUL 结尾且无内部 NUL 的 UTF-16 路径指针。
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(src, dst)
+}
+
+/// 原子写入 VAD 缓存（唯一临时文件 + sync_all + 关闭句柄后跨平台原子替换）；写盘失败仅告警并清理临时文件。
+fn save_cached_vad_segments(task_dir: &Path, fingerprint: &str, segments: &[SpeechSegment]) {
+    use std::io::Write as _;
+
+    let path = task_dir.join(VAD_SEGMENTS_CACHE_FILE);
+    let seq = VAD_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = task_dir.join(format!(
+        "{VAD_SEGMENTS_CACHE_FILE}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let payload = VadSegmentsCache {
+        fingerprint: fingerprint.to_string(),
+        segments: segments.to_vec(),
+    };
+    let write_result = (|| -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            serde_json::to_writer(&mut file, &payload).map_err(std::io::Error::other)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+        }
+        // 文件句柄已在上方作用域内关闭；Windows 使用 MOVEFILE_REPLACE_EXISTING 以支持覆盖已有缓存。
+        replace_file(&tmp, &path)
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(
+            error = %err,
+            path = %path.display(),
+            "写入 VAD 缓存失败，不影响本次任务"
+        );
+    }
+}
+
+/// 在进入框区循环前统一解析跨区域共享的原始人声段。
 ///
-/// 仅在启用 VAD、非 PGS 直出且至少一个区域需要重新抽帧时执行；使用与区域
-/// 抽帧相同的输入解析规则，仅运行一次。取消信号会中止并回收 VAD 工作线程与
-/// FFmpeg 后向上返回 [`OcrError::Cancelled`]；无音轨、空结果或非致命错误则记录
-/// 日志并降级为 `None`（全视频扫描），绝不中断任务。
-async fn resolve_run_vad_windows(
+/// 只要启用 VAD 且非 PGS 直出就执行（即使全部区域命中续跑 manifest，也用于
+/// 导出阶段后置时间轴精修）：优先复用任务目录缓存（配置指纹匹配时免重复检测），
+/// 缓存缺失/损坏/参数变更时仅从输入视频或主 manifest `video.path` 检测一次并写缓存。
+/// 取消信号会中止并回收 VAD 工作线程与 FFmpeg 后向上返回 [`OcrError::Cancelled`]；
+/// 无音轨、空结果或非致命错误则记录日志并降级为 `None`（不做 VAD 时间轴精修），
+/// 绝不中断任务。
+async fn resolve_run_vad_segments(
     cfg: &RunConfig,
     task_dir: &Path,
     primary_manifest: Option<&Manifest>,
@@ -1319,21 +1513,58 @@ async fn resolve_run_vad_windows(
     if hooks.is_cancelled() {
         return Err(OcrError::Cancelled);
     }
-    if !cfg.vad.enabled || pgs_mode {
+    if pgs_mode || !cfg.vad.enabled {
         return Ok(None);
+    }
+    if !resuming {
+        let cache_path = task_dir.join(VAD_SEGMENTS_CACHE_FILE);
+        match std::fs::remove_file(&cache_path) {
+            Ok(()) => {
+                tracing::info!(path = %cache_path.display(), "新跑已清理残留 VAD 缓存");
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    path = %cache_path.display(),
+                    "清理残留 VAD 缓存失败，将忽略"
+                );
+            }
+        }
+    }
+    let input = if resuming {
+        cfg.input
+            .clone()
+            .or_else(|| primary_manifest.map(|manifest| manifest.video.path.clone()))
+    } else {
+        cfg.input.clone()
+    };
+    let vad_fingerprint = input
+        .as_deref()
+        .and_then(|video_path| vad_cache_fingerprint(&cfg.vad, video_path));
+    if resuming {
+        if let Some(fingerprint) = vad_fingerprint.as_deref() {
+            if let Some(cached) = load_cached_vad_segments(task_dir, fingerprint) {
+                if cached.is_empty() {
+                    tracing::info!("命中 VAD 缓存（空人声段），跳过后置时间轴精修");
+                    return Ok(None);
+                }
+                tracing::info!(
+                    raw_segments = cached.len(),
+                    "命中 VAD 人声段缓存，免重复检测并用于后置时间轴精修"
+                );
+                return Ok(Some(cached));
+            }
+        }
     }
     let region_count = regions.len().max(1);
-    let needs_extraction =
+    let extraction_needed =
         (0..region_count).any(|index| !region_has_resumable_manifest(task_dir, index, resuming));
-    if !needs_extraction {
-        tracing::info!("各框区均命中续跑 manifest，跳过 VAD 人声预筛");
-        return Ok(None);
+    if !extraction_needed && resuming {
+        tracing::info!("各框区均命中续跑 manifest，仍执行 VAD 以保障后置时间轴精修");
     }
-    let input = (0..region_count)
-        .filter(|&index| !region_has_resumable_manifest(task_dir, index, resuming))
-        .find_map(|index| resolve_region_extraction_input(cfg, primary_manifest, index, resuming));
     let Some(input) = input else {
-        tracing::warn!("VAD 已启用但缺少输入视频路径，降级为全视频扫描");
+        tracing::warn!("VAD 已启用但缺少输入视频路径，跳过后置时间轴精修");
         return Ok(None);
     };
     let ffmpeg_path = cfg.ffmpeg_path.clone();
@@ -1368,43 +1599,36 @@ async fn resolve_run_vad_windows(
         Ok(Ok(value)) => value,
         Ok(Err(OcrError::Cancelled)) => return Err(OcrError::Cancelled),
         Ok(Err(err)) => {
-            tracing::warn!(error = %err, "VAD 人声检测失败，降级为全视频扫描");
+            tracing::warn!(error = %err, "VAD 人声检测失败，跳过后置时间轴精修");
             return Ok(None);
         }
         Err(err) => {
             if hooks.is_cancelled() {
                 return Err(OcrError::Cancelled);
             }
-            tracing::warn!(error = %err, "VAD 人声检测任务异常，降级为全视频扫描");
+            tracing::warn!(error = %err, "VAD 人声检测任务异常，跳过后置时间轴精修");
             return Ok(None);
         }
     };
     if hooks.is_cancelled() {
         return Err(OcrError::Cancelled);
     }
+    if let Some(fingerprint) = vad_fingerprint.as_deref() {
+        save_cached_vad_segments(task_dir, fingerprint, &segments);
+    }
     if segments.is_empty() {
         tracing::info!(
             duration_ms,
-            "VAD 未检测到人声区间（可能无音轨或全静音），降级为全视频扫描"
-        );
-        return Ok(None);
-    }
-    let windows = build_vad_scan_windows(&segments, VAD_SCAN_GUARD_MS, duration_ms);
-    if windows.is_empty() {
-        tracing::info!(
-            duration_ms,
-            raw_segments = segments.len(),
-            "VAD 扫描窗口为空，降级为全视频扫描"
+            "VAD 未检测到人声区间（可能无音轨或全静音），跳过后置时间轴精修"
         );
         return Ok(None);
     }
     tracing::info!(
         duration_ms,
         raw_segments = segments.len(),
-        scan_windows = windows.len(),
-        "VAD 预筛扫描窗口构建完成"
+        "VAD 人声段检测完成，将用于后置时间轴精修"
     );
-    Ok(Some(windows))
+    Ok(Some(segments))
 }
 
 /// 完整流水线：抽帧 → 去重 → 拼图 → 并发识别 → 断点续跑 → 后处理 → 导出。
@@ -1433,7 +1657,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             .as_ref()
             .is_some_and(|m| m.pgs_subtitle_index.is_some());
     let regions = resolve_effective_regions(cfg, primary_manifest.as_ref(), &task_dir, resuming);
-    let vad_windows = match resolve_run_vad_windows(
+    let vad_segments = match resolve_run_vad_segments(
         cfg,
         &task_dir,
         primary_manifest.as_ref(),
@@ -1444,7 +1668,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     )
     .await
     {
-        Ok(windows) => windows,
+        Ok(segments) => segments,
         Err(OcrError::Cancelled) => return Ok(cancelled_run_report(&task_dir, &hooks)),
         Err(err) => return Err(err),
     };
@@ -1469,7 +1693,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         }
         let anchor = regions.first().and_then(|r| r.anchor.clone());
         let (report, _) =
-            run_single(&single_cfg, hooks, alignment, true, anchor, vad_windows).await?;
+            run_single(&single_cfg, hooks, alignment, true, 0, anchor, vad_segments).await?;
         return Ok(report);
     }
 
@@ -1537,8 +1761,9 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             region_hooks,
             region.alignment,
             false,
+            index,
             region.anchor.clone(),
-            vad_windows.clone(),
+            vad_segments.clone(),
         )
         .await?;
         entries.extend(region_entries);
@@ -1846,13 +2071,15 @@ fn resolve_effective_regions(
 }
 
 /// 单框区完整流程；`final_export` 为 false 时只返回条目，由双框区调度统一导出。
+#[allow(clippy::too_many_arguments)]
 async fn run_single(
     cfg: &RunConfig,
     hooks: PipelineHooks,
     alignment: SubtitleAlignment,
     final_export: bool,
+    region_index: usize,
     anchor: Option<SubtitleAnchorLine>,
-    vad_windows: Option<Vec<SpeechSegment>>,
+    vad_segments: Option<Vec<SpeechSegment>>,
 ) -> Result<(PipelineReport, Vec<AlignedSegment>)> {
     let started = Instant::now();
     let task_dir = resolve_task_dir(cfg);
@@ -1862,6 +2089,8 @@ async fn run_single(
         ..Default::default()
     };
     let mut stages = StageTimings::default();
+    let mut frame_detection_meta: Vec<FrameDetectionMeta> = Vec::new();
+    let mut extraction_diagnostics = ExtractionDiagnostics::default();
 
     let resuming = cfg.resume_dir.is_some();
     if resuming && !store.has_manifest() {
@@ -1919,7 +2148,7 @@ async fn run_single(
             None => return Err(OcrError::Config("缺少字幕区域 --roi".into())),
         };
         let started_extract = Instant::now();
-        let extraction = if let Some(pgs_index) = cfg.pgs_subtitle_index {
+        let mut extraction = if let Some(pgs_index) = cfg.pgs_subtitle_index {
             let pgs_tools = tools.clone();
             let pgs_input = input.clone();
             let pgs_dir = task_dir.clone();
@@ -1947,7 +2176,6 @@ async fn run_single(
                     ..Default::default()
                 },
                 anchor: anchor.clone(),
-                vad_windows: vad_windows.clone(),
                 pixel_diff_thresh: cfg.pixel_diff_thresh,
                 min_duration_ms: cfg.min_duration_ms,
                 end_time_mode: cfg.end_time_mode,
@@ -1970,6 +2198,8 @@ async fn run_single(
         stages.extract = started_extract.elapsed();
         resolved_decoder = Some(extraction.decoder.clone());
         let dedup_stats = extraction.dedup_stats;
+        frame_detection_meta = std::mem::take(&mut extraction.frame_detection_meta);
+        extraction_diagnostics = extraction.diagnostics;
 
         if extraction.cancelled {
             report.cancelled = true;
@@ -2462,7 +2692,8 @@ async fn run_single(
 
     // ---- 阶段四：合并 → <300ms 归并 → 时间轴收口 → 位置标签 → SRT 导出 ----
     let started_export = Instant::now();
-    let mut raw_segments = build_segments(&frames, &records, &mut report);
+    let mut raw_segments =
+        build_segments_with_meta(&frames, &records, &frame_detection_meta, &mut report);
     // 防线 3：仅非 PGS 普通 OCR 轨道启用，过滤与绑定语种不一致的孤立场景文字。
     if !pgs_mode {
         let anchor_lang = anchor.as_ref().and_then(|a| a.language.as_deref());
@@ -2470,7 +2701,7 @@ async fn run_single(
             effective_bound_language(anchor_lang, mode, manifest.target_language.as_deref())
         {
             let (filtered_segments, intercepted) =
-                filter_mismatched_scene_segments_with_count(raw_segments, bound_lang);
+                filter_mismatched_scene_segments_with_meta_with_count(raw_segments, bound_lang);
             raw_segments = filtered_segments;
             tracing::debug!(
                 ?bound_lang,
@@ -2481,25 +2712,82 @@ async fn run_single(
         }
     }
     // 先按导出模式投影/过滤空条目，再做 <300ms 合并，条数按实际导出计算。
-    let mut segments = srt::project_for_export(&raw_segments, cfg.export);
+    let mut items = project_segments_for_export_with_meta(raw_segments, cfg.export);
     // 时间轴收口按单轨道独立执行：多框区各自完成本区收口后再跨区域合并排序，
     // 避免双语上下行同时出现时被 min_gap_ms 互相裁剪。
     let video_duration_ms = manifest.video.duration_ms;
-    if pgs_mode {
+    let segments = if pgs_mode {
+        let mut segments: Vec<Segment> = items.into_iter().map(|item| item.segment).collect();
         // PGS 仅合并 <= 50ms 且文本完全相同的相邻帧，保留真实间隔重复台词。
         srt::merge_adjacent_pgs(&mut segments);
         // PGS 自带精确轨道时间戳：豁免最短时长过滤与普通 OCR 轨的间隔退让，
         // 只保留已知片长下的合法性裁断。
-        segments = srt::apply_timeline_rules(segments, 0, 0, video_duration_ms);
+        srt::apply_timeline_rules(segments, 0, 0, video_duration_ms)
     } else {
-        srt::merge_adjacent(&mut segments);
-        segments = srt::apply_timeline_rules(
+        merge_adjacent_with_meta(&mut items);
+        let (mut segments, segment_metas): (Vec<Segment>, Vec<Option<FrameDetectionMeta>>) = items
+            .into_iter()
+            .map(|item| (item.segment, item.meta))
+            .unzip();
+        if cfg.vad.enabled {
+            if let Some(vad_segments) = vad_segments.as_deref().filter(|items| !items.is_empty()) {
+                let frame_step_ms = (1000.0 / (manifest.fps.max(0.1) as f64)).round() as u64;
+                let max_snap_ms = frame_step_ms.clamp(1, 500);
+                let stats = srt::align_segments_with_vad(&mut segments, vad_segments, max_snap_ms);
+                let total_boundaries = stats.total_segments.saturating_mul(2);
+                let avg_shift_ms = if total_boundaries > 0 {
+                    stats.total_abs_shift_ms as f64 / total_boundaries as f64
+                } else {
+                    0.0
+                };
+                tracing::info!(
+                    region_index,
+                    total_frames = extraction_diagnostics.total_frames,
+                    stage1_prefilter_skipped = extraction_diagnostics.stage1_prefilter_skipped,
+                    det_calls = extraction_diagnostics.det_calls,
+                    det_elapsed_ms = extraction_diagnostics.det_elapsed_ms,
+                    det_blank_filtered = extraction_diagnostics.det_blank_filtered,
+                    cloud_keyframes = frames.len(),
+                    vad_segments = vad_segments.len(),
+                    total_segments = stats.total_segments,
+                    vad_covered_segments = stats.covered_segments,
+                    vad_uncovered_segments = stats.uncovered_segments,
+                    start_snapped_count = stats.start_snapped_count,
+                    end_snapped_count = stats.end_snapped_count,
+                    total_abs_shift_ms = stats.total_abs_shift_ms,
+                    avg_shift_ms,
+                    max_snap_ms,
+                    "VAD 后置时间轴精修完成"
+                );
+                for detail in &stats.details {
+                    let meta = segment_metas
+                        .get(detail.segment_index)
+                        .and_then(|meta| meta.as_ref());
+                    let (max_det_confidence, frame_count) = frame_detection_meta_summary(meta);
+                    tracing::debug!(
+                        region_index,
+                        segment_index = detail.segment_index,
+                        orig_start_ms = detail.orig_start_ms,
+                        orig_end_ms = detail.orig_end_ms,
+                        aligned_start_ms = detail.aligned_start_ms,
+                        aligned_end_ms = detail.aligned_end_ms,
+                        vad_covered = detail.vad_covered,
+                        start_snapped = detail.start_snapped,
+                        end_snapped = detail.end_snapped,
+                        max_det_confidence = f64::from(max_det_confidence),
+                        frame_count,
+                        "VAD 后置时间轴精修明细"
+                    );
+                }
+            }
+        }
+        srt::apply_timeline_rules(
             segments,
             cfg.min_duration_ms,
             cfg.min_gap_ms,
             video_duration_ms,
-        );
-    }
+        )
+    };
     let merged_count = segments.len();
     // 先按行套壳，再注入 `{\anN}`，保证最终形如 `{\an8}(文本)`。
     let segments = srt::apply_wrap(segments, &cfg.primary_wrap);
@@ -2576,6 +2864,10 @@ struct Extraction {
     decoder: String,
     /// 本次去重统计（PGS 直出为默认零值）。
     dedup_stats: DedupStats,
+    /// 与产出关键帧一一对应的本地检测 sidecar 元数据（PGS 直出为空）。
+    frame_detection_meta: Vec<FrameDetectionMeta>,
+    /// 抽帧侧本地检测诊断统计（PGS 直出为默认零值）。
+    diagnostics: ExtractionDiagnostics,
 }
 
 /// PGS 图形字幕直出：抽取 `.sup` → 渲染每条字幕画面 → 生成带原生时间戳的关键帧清单。
@@ -2593,6 +2885,8 @@ fn extract_pgs_frames(
             cancelled: true,
             decoder: "pgs".into(),
             dedup_stats: DedupStats::default(),
+            frame_detection_meta: Vec::new(),
+            diagnostics: ExtractionDiagnostics::default(),
         });
     }
     hooks.emit(ProgressEvent {
@@ -2612,6 +2906,8 @@ fn extract_pgs_frames(
             cancelled: true,
             decoder: "pgs".into(),
             dedup_stats: DedupStats::default(),
+            frame_detection_meta: Vec::new(),
+            diagnostics: ExtractionDiagnostics::default(),
         });
     }
     let frames_dir = task_dir.join("frames");
@@ -2626,6 +2922,8 @@ fn extract_pgs_frames(
             cancelled: true,
             decoder: "pgs".into(),
             dedup_stats: DedupStats::default(),
+            frame_detection_meta: Vec::new(),
+            diagnostics: ExtractionDiagnostics::default(),
         });
     }
     let frames = pgs_rendered_to_entries(&outcome.frames)?;
@@ -2646,6 +2944,8 @@ fn extract_pgs_frames(
         cancelled: false,
         decoder: "pgs".into(),
         dedup_stats: DedupStats::default(),
+        frame_detection_meta: Vec::new(),
+        diagnostics: ExtractionDiagnostics::default(),
     })
 }
 
@@ -2669,7 +2969,6 @@ struct ExtractionOptions {
     text_det_dedup: bool,
     dedup_cfg: DedupConfig,
     anchor: Option<SubtitleAnchorLine>,
-    vad_windows: Option<Vec<SpeechSegment>>,
     pixel_diff_thresh: u8,
     min_duration_ms: u64,
     end_time_mode: EndTimeMode,
@@ -2733,7 +3032,6 @@ fn extract_keyframes(
     let text_det_dedup = options.text_det_dedup;
     let engine_params = ExtractEngineParams {
         mode,
-        vad_windows: options.vad_windows,
         pixel_diff_thresh: options.pixel_diff_thresh,
         min_duration_ms: options.min_duration_ms,
         end_time_mode: options.end_time_mode,
@@ -2743,14 +3041,21 @@ fn extract_keyframes(
     };
     let mut engine = ExtractEngine::new(engine_params, options.dedup_cfg);
     let mut collector = KeyframeCollector::new(task_dir);
+    let mut frame_detection_meta: Vec<FrameDetectionMeta> = Vec::new();
     let mut extracted = 0u64;
     let mut last_ts = 0u64;
     let mut cancelled = false;
+    let mut det_calls = 0u64;
+    let mut det_elapsed = Duration::ZERO;
     use std::io::Write as _;
     let mut decisions = std::io::BufWriter::new(std::fs::File::create(store.decisions_path())?);
     let detector = crate::text_detector::TractTextDetector::global();
     let mut detect = |rgb: &[u8], width: u32, height: u32| -> Result<Vec<TextBox>> {
-        let detail = detector.detect_roi_detail(rgb, width, height)?;
+        det_calls += 1;
+        let det_started = Instant::now();
+        let result = detector.detect_roi_detail(rgb, width, height);
+        det_elapsed = det_elapsed.saturating_add(det_started.elapsed());
+        let detail = result?;
         if hooks.is_cancelled() {
             return Err(OcrError::Cancelled);
         }
@@ -2781,6 +3086,12 @@ fn extract_keyframes(
         };
         for segment in &outcome.closed {
             push_timeline_segment(&mut collector, segment)?;
+            frame_detection_meta.push(FrameDetectionMeta {
+                start_ms: segment.start_ms,
+                end_ms: segment.end_ms,
+                max_det_confidence: segment.max_det_confidence,
+                frame_count: segment.frame_count,
+            });
         }
         let keep = matches!(outcome.verdict, FrameVerdict::NewSegment);
         let decision = DedupDecision {
@@ -2810,13 +3121,25 @@ fn extract_keyframes(
         }
     }
 
+    drop(detect);
+
     if cancelled {
         let _ = decisions.flush();
         let (_closed, dedup_stats) = engine.finish();
+        let diagnostics = ExtractionDiagnostics {
+            total_frames: extracted,
+            stage1_prefilter_skipped: engine.stage1_prefilter_skipped(),
+            det_calls,
+            det_elapsed_ms: det_elapsed.as_millis() as u64,
+            det_blank_filtered: dedup_stats.det_blank_filtered,
+        };
         tracing::info!(
             text_det_dedup,
             sampled_frames = extracted,
             kept_frames = 0usize,
+            stage1_prefilter_skipped = diagnostics.stage1_prefilter_skipped,
+            det_calls,
+            det_elapsed_ms = diagnostics.det_elapsed_ms,
             det_blank_filtered = dedup_stats.det_blank_filtered,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "抽帧去重结束（已取消）"
@@ -2827,6 +3150,8 @@ fn extract_keyframes(
             cancelled: true,
             decoder,
             dedup_stats,
+            frame_detection_meta,
+            diagnostics,
         });
     }
 
@@ -2836,12 +3161,28 @@ fn extract_keyframes(
     let (closed, dedup_stats) = engine.finish();
     for segment in &closed {
         push_timeline_segment(&mut collector, segment)?;
+        frame_detection_meta.push(FrameDetectionMeta {
+            start_ms: segment.start_ms,
+            end_ms: segment.end_ms,
+            max_det_confidence: segment.max_det_confidence,
+            frame_count: segment.frame_count,
+        });
     }
     collector.finish(last_ts)?;
+    let diagnostics = ExtractionDiagnostics {
+        total_frames: extracted,
+        stage1_prefilter_skipped: engine.stage1_prefilter_skipped(),
+        det_calls,
+        det_elapsed_ms: det_elapsed.as_millis() as u64,
+        det_blank_filtered: dedup_stats.det_blank_filtered,
+    };
     tracing::info!(
         text_det_dedup,
         sampled_frames = extracted,
         kept_frames = collector.buffer().len(),
+        stage1_prefilter_skipped = diagnostics.stage1_prefilter_skipped,
+        det_calls,
+        det_elapsed_ms = diagnostics.det_elapsed_ms,
         det_blank_filtered = dedup_stats.det_blank_filtered,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "抽帧去重结束"
@@ -2855,6 +3196,8 @@ fn extract_keyframes(
         cancelled: false,
         decoder,
         dedup_stats,
+        frame_detection_meta,
+        diagnostics,
     })
 }
 
@@ -2991,12 +3334,15 @@ fn batch_record_from_outcome(
     }
 }
 
-/// 按 manifest 顺序合并记录 → `Segment`，并统计失败条数。
-fn build_segments(
+/// 按 manifest 顺序合并记录 → `SegmentWithMeta`，让每条产出字幕携带其关键帧来源元数据。
+///
+/// 空白 OCR 帧会被丢弃且其元数据不得进入任何后续字幕段；失败占位与普通段保留来源元数据。
+fn build_segments_with_meta(
     frames: &[FrameEntry],
     records: &BTreeMap<u32, BatchRecord>,
+    metas: &[FrameDetectionMeta],
     report: &mut PipelineReport,
-) -> Vec<Segment> {
+) -> Vec<SegmentWithMeta> {
     let mut texts: BTreeMap<u32, (String, String)> = BTreeMap::new();
     for record in records.values() {
         for item in &record.items {
@@ -3004,17 +3350,21 @@ fn build_segments(
         }
     }
     let mut segments = Vec::with_capacity(frames.len());
-    for frame in frames {
+    for (frame_index, frame) in frames.iter().enumerate() {
         let Some((zh, en)) = texts.remove(&frame.id) else {
             continue;
         };
+        let meta = metas.get(frame_index).cloned();
         if zh.trim() == OCR_FAILED_MARKER || en.trim() == OCR_FAILED_MARKER {
             report.failed_rows += 1;
-            segments.push(Segment {
-                start_ms: frame.start_ms,
-                end_ms: frame.end_ms,
-                zh: OCR_FAILED_MARKER.to_string(),
-                en: String::new(),
+            segments.push(SegmentWithMeta {
+                segment: Segment {
+                    start_ms: frame.start_ms,
+                    end_ms: frame.end_ms,
+                    zh: OCR_FAILED_MARKER.to_string(),
+                    en: String::new(),
+                },
+                meta,
             });
             continue;
         }
@@ -3022,14 +3372,30 @@ fn build_segments(
             continue;
         }
         report.items_parsed += 1;
-        segments.push(Segment {
-            start_ms: frame.start_ms,
-            end_ms: frame.end_ms,
-            zh,
-            en,
+        segments.push(SegmentWithMeta {
+            segment: Segment {
+                start_ms: frame.start_ms,
+                end_ms: frame.end_ms,
+                zh,
+                en,
+            },
+            meta,
         });
     }
     segments
+}
+
+/// 按 manifest 顺序合并记录 → `Segment`，并统计失败条数。
+#[cfg(test)]
+fn build_segments(
+    frames: &[FrameEntry],
+    records: &BTreeMap<u32, BatchRecord>,
+    report: &mut PipelineReport,
+) -> Vec<Segment> {
+    build_segments_with_meta(frames, records, &[], report)
+        .into_iter()
+        .map(|item| item.segment)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -3346,7 +3712,6 @@ mod tests {
         min_duration_ms: u64,
         end_time_mode: EndTimeMode,
         video_duration_ms: u64,
-        vad_windows: Option<Vec<SpeechSegment>>,
     ) -> ExtractEngineParams {
         ExtractEngineParams {
             mode: ExtractMode::Anchor {
@@ -3354,7 +3719,6 @@ mod tests {
                 band_roi,
                 source_roi: band_roi,
             },
-            vad_windows,
             pixel_diff_thresh,
             min_duration_ms,
             end_time_mode,
@@ -3418,7 +3782,7 @@ mod tests {
             full_box.h / source_roi.h,
             full_box.confidence,
         );
-        let mut params = anchor_params(&anchor, band, 0, 0, EndTimeMode::NextFrame, 10_000, None);
+        let mut params = anchor_params(&anchor, band, 0, 0, EndTimeMode::NextFrame, 10_000);
         if let ExtractMode::Anchor { source_roi: sr, .. } = &mut params.mode {
             *sr = source_roi;
         }
@@ -3469,7 +3833,7 @@ mod tests {
 
         // 反例 ①：Err/Ok/Ok 不得把像素模式首段误切掉。
         let mut engine = ExtractEngine::new(
-            anchor_params(&anchor, band, 0, 150, EndTimeMode::LastFrame, 10_000, None),
+            anchor_params(&anchor, band, 0, 150, EndTimeMode::LastFrame, 10_000),
             DedupConfig::default(),
         );
         let mut closed = Vec::new();
@@ -3499,7 +3863,7 @@ mod tests {
         // 反例 ②：连续三次失败后稳定转像素模式，第四帧不得调用检测器。
         let mut calls = 0usize;
         let mut pixel_engine = ExtractEngine::new(
-            anchor_params(&anchor, band, 0, 0, EndTimeMode::NextFrame, 10_000, None),
+            anchor_params(&anchor, band, 0, 0, EndTimeMode::NextFrame, 10_000),
             DedupConfig::default(),
         );
         let mut pixel_closed = Vec::new();
@@ -3537,7 +3901,7 @@ mod tests {
 
         // 反例 ①：慢渐入达到检测阈值后必须在有限帧内开段。
         let mut engine = ExtractEngine::new(
-            anchor_params(&anchor, band, 25, 0, EndTimeMode::LastFrame, 10_000, None),
+            anchor_params(&anchor, band, 25, 0, EndTimeMode::LastFrame, 10_000),
             DedupConfig::default(),
         );
         let mut opened = false;
@@ -3566,41 +3930,6 @@ mod tests {
             }
         }
         assert!(opened, "慢渐入在亮度 90 时必须能重新触发检测并开段");
-
-        // 反例 ②：跨入不同 VAD 窗口时窗口首帧必须重新检测。
-        let windows = vec![
-            SpeechSegment {
-                start_ms: 0,
-                end_ms: 1000,
-            },
-            SpeechSegment {
-                start_ms: 1100,
-                end_ms: 2200,
-            },
-        ];
-        let mut calls = 0usize;
-        let mut vad_engine = ExtractEngine::new(
-            anchor_params(
-                &anchor,
-                band,
-                25,
-                0,
-                EndTimeMode::LastFrame,
-                10_000,
-                Some(windows),
-            ),
-            DedupConfig::default(),
-        );
-        let rgb = solid_rgb(w, h, 90);
-        for ts in [1000u64, 1500] {
-            vad_engine
-                .process_frame(ts, &rgb, w, h, |_: &[u8], _: u32, _: u32| {
-                    calls += 1;
-                    Ok(vec![box_in_band])
-                })
-                .expect("VAD 窗口帧");
-        }
-        assert_eq!(calls, 2, "两个 VAD 窗口的首个采样帧都应调用检测器");
     }
 
     #[test]
@@ -3642,7 +3971,6 @@ mod tests {
 
         let params = ExtractEngineParams {
             mode: ExtractMode::Free,
-            vad_windows: None,
             pixel_diff_thresh: 25,
             min_duration_ms: 0,
             end_time_mode: EndTimeMode::NextFrame,
@@ -3723,7 +4051,6 @@ mod tests {
                     band_roi: band,
                     source_roi: band,
                 },
-                vad_windows: None,
                 pixel_diff_thresh: 25,
                 min_duration_ms: 0,
                 end_time_mode: EndTimeMode::NextFrame,
@@ -3734,7 +4061,6 @@ mod tests {
         } else {
             ExtractEngineParams {
                 mode: ExtractMode::Free,
-                vad_windows: None,
                 pixel_diff_thresh: 25,
                 min_duration_ms: 0,
                 end_time_mode: EndTimeMode::NextFrame,
@@ -3817,7 +4143,6 @@ mod tests {
         );
         let params = ExtractEngineParams {
             mode: ExtractMode::Free,
-            vad_windows: None,
             pixel_diff_thresh: 25,
             min_duration_ms: 0,
             end_time_mode: EndTimeMode::NextFrame,
@@ -3887,7 +4212,6 @@ mod tests {
         );
         let make_params = || ExtractEngineParams {
             mode: ExtractMode::Free,
-            vad_windows: None,
             pixel_diff_thresh: 25,
             min_duration_ms: 0,
             end_time_mode: EndTimeMode::NextFrame,
@@ -3970,7 +4294,6 @@ mod tests {
                     band_roi: Roi::new(0.0, 0.25, 1.0, 0.5),
                     source_roi: Roi::new(0.0, 0.0, 1.0, 1.0),
                 },
-                vad_windows: None,
                 pixel_diff_thresh: 25,
                 min_duration_ms: 0,
                 end_time_mode: EndTimeMode::NextFrame,
@@ -3981,7 +4304,6 @@ mod tests {
         } else {
             ExtractEngineParams {
                 mode: ExtractMode::Free,
-                vad_windows: None,
                 pixel_diff_thresh: 25,
                 min_duration_ms: 0,
                 end_time_mode: EndTimeMode::NextFrame,
@@ -4084,7 +4406,6 @@ mod tests {
 
         let make_params = || ExtractEngineParams {
             mode: ExtractMode::Free,
-            vad_windows: None,
             pixel_diff_thresh: 25,
             min_duration_ms: 0,
             end_time_mode: EndTimeMode::NextFrame,
@@ -4181,7 +4502,6 @@ mod tests {
         );
         let params = ExtractEngineParams {
             mode: ExtractMode::Free,
-            vad_windows: None,
             pixel_diff_thresh: 25,
             min_duration_ms: 0,
             end_time_mode: EndTimeMode::NextFrame,
@@ -4255,7 +4575,6 @@ mod tests {
         let run = |start_ms: u64, end_mode: EndTimeMode| -> Vec<(u64, u64)> {
             let params = ExtractEngineParams {
                 mode: ExtractMode::Free,
-                vad_windows: None,
                 pixel_diff_thresh: 0,
                 min_duration_ms: 0,
                 end_time_mode: end_mode,
@@ -4284,103 +4603,6 @@ mod tests {
     }
 
     #[test]
-    fn vad_scan_windows_expand_merge_clamp_and_membership() {
-        assert!(build_vad_scan_windows(&[], 500, 10_000).is_empty());
-        assert!(build_vad_scan_windows(
-            &[SpeechSegment {
-                start_ms: 100,
-                end_ms: 200
-            }],
-            500,
-            0
-        )
-        .is_empty());
-
-        let segs = [SpeechSegment {
-            start_ms: 1000,
-            end_ms: 2000,
-        }];
-        assert_eq!(
-            build_vad_scan_windows(&segs, 500, 10_000),
-            vec![SpeechSegment {
-                start_ms: 500,
-                end_ms: 2500
-            }]
-        );
-
-        // 乱序输入、边界裁剪、重叠与首尾相接合并。
-        let segs = [
-            SpeechSegment {
-                start_ms: 9500,
-                end_ms: 10_000,
-            },
-            SpeechSegment {
-                start_ms: 100,
-                end_ms: 500,
-            },
-            SpeechSegment {
-                start_ms: 1200,
-                end_ms: 1800,
-            },
-            SpeechSegment {
-                start_ms: 2200,
-                end_ms: 2600,
-            },
-        ];
-        let windows = build_vad_scan_windows(&segs, 500, 10_000);
-        assert_eq!(
-            windows,
-            vec![
-                SpeechSegment {
-                    start_ms: 0,
-                    end_ms: 3100
-                },
-                SpeechSegment {
-                    start_ms: 9000,
-                    end_ms: 10_000
-                },
-            ]
-        );
-        // 扩展后首尾恰好相接（2000 == 2000）也应合并为单个窗口。
-        let touching = [
-            SpeechSegment {
-                start_ms: 1000,
-                end_ms: 1500,
-            },
-            SpeechSegment {
-                start_ms: 2500,
-                end_ms: 3000,
-            },
-        ];
-        assert_eq!(
-            build_vad_scan_windows(&touching, 500, 10_000),
-            vec![SpeechSegment {
-                start_ms: 500,
-                end_ms: 3500
-            }]
-        );
-
-        let windows = vec![
-            SpeechSegment {
-                start_ms: 500,
-                end_ms: 2500,
-            },
-            SpeechSegment {
-                start_ms: 4000,
-                end_ms: 6000,
-            },
-        ];
-        assert!(!timestamp_in_speech_windows(499, &windows));
-        assert!(timestamp_in_speech_windows(500, &windows));
-        assert!(timestamp_in_speech_windows(2500, &windows));
-        assert!(!timestamp_in_speech_windows(2501, &windows));
-        assert!(timestamp_in_speech_windows(4000, &windows));
-        assert!(timestamp_in_speech_windows(6000, &windows));
-        assert!(!timestamp_in_speech_windows(6001, &windows));
-        assert!(!timestamp_in_speech_windows(0, &[]));
-    }
-
-    #[test]
     fn anchor_pixel_prefilter_skips_static_frames_and_catches_slow_fade() {
         let anchor = test_anchor();
         let band = test_band(&anchor);
@@ -4390,7 +4612,7 @@ mod tests {
         // 10 个完全静止帧：阶段二检测仅首帧触发一次（跳过 90%）。
         let mut calls = 0usize;
         let mut engine = ExtractEngine::new(
-            anchor_params(&anchor, band, 25, 0, EndTimeMode::LastFrame, 10_000, None),
+            anchor_params(&anchor, band, 25, 0, EndTimeMode::LastFrame, 10_000),
             DedupConfig::default(),
         );
         let static_rgb = solid_rgb(w, h, 80);
@@ -4413,7 +4635,7 @@ mod tests {
         // 慢渐变（单帧差 < 阈值）相对上次检测帧累积跨阈值后才再次触发阶段二。
         calls = 0;
         let mut fade_engine = ExtractEngine::new(
-            anchor_params(&anchor, band, 25, 200, EndTimeMode::LastFrame, 10_000, None),
+            anchor_params(&anchor, band, 25, 200, EndTimeMode::LastFrame, 10_000),
             DedupConfig::default(),
         );
         for step in 0..4u8 {
@@ -4475,7 +4697,7 @@ mod tests {
         );
 
         let mut engine = ExtractEngine::new(
-            anchor_params(&anchor, band, 0, 0, EndTimeMode::NextFrame, 10_000, None),
+            anchor_params(&anchor, band, 0, 0, EndTimeMode::NextFrame, 10_000),
             DedupConfig::default(),
         );
         let outcome1 = engine
@@ -4506,95 +4728,92 @@ mod tests {
     }
 
     #[test]
-    fn anchor_vad_outside_speech_skips_visual_changes_and_closes_previous() {
+    fn anchor_visual_first_records_detection_confidence_and_blocks_blank_background() {
         let anchor = test_anchor();
         let band = test_band(&anchor);
         let (w, h) = (64u32, 16u32);
-        let windows = build_vad_scan_windows(
-            &[SpeechSegment {
-                start_ms: 1000,
-                end_ms: 2000,
-            }],
-            VAD_SCAN_GUARD_MS,
-            6000,
-        );
-        assert_eq!(
-            windows,
-            vec![SpeechSegment {
-                start_ms: 500,
-                end_ms: 2500
-            }]
-        );
-        let box_in_band = TextBox::new(0.2, 0.3, 0.6, 0.4, 0.95);
-        let mut calls = 0usize;
+        let low_conf = TextBox::new(0.2, 0.3, 0.6, 0.4, 0.62);
+        let high_conf = TextBox::new(0.2, 0.3, 0.6, 0.4, 0.87);
+        // 非锚点行高分干扰框不得计入字幕行置信度。
+        let distractor = TextBox::new(0.8, 0.9, 0.15, 0.3, 0.99);
         let mut engine = ExtractEngine::new(
-            anchor_params(
-                &anchor,
-                band,
-                0,
-                0,
-                EndTimeMode::NextFrame,
-                6000,
-                Some(windows),
-            ),
+            anchor_params(&anchor, band, 0, 0, EndTimeMode::NextFrame, 6000),
             DedupConfig::default(),
         );
 
-        // 语音窗口外：即使画面明显变化且检测器可返回非字幕文字，也完全跳过检测。
-        for (index, value) in [10u8, 200].iter().enumerate() {
-            let mut detect = |_: &[u8], _: u32, _: u32| {
+        // 阶段二先无 VAD 前置过滤：语音窗口外同样必须真实调用检测器。
+        let mut calls = 0usize;
+        let first = engine
+            .process_frame(0, &solid_rgb(w, h, 80), w, h, |_: &[u8], _: u32, _: u32| {
                 calls += 1;
-                Ok(vec![box_in_band])
-            };
-            let outcome = engine
-                .process_frame(
-                    index as u64 * 100,
-                    &solid_rgb(w, h, *value),
-                    w,
-                    h,
-                    &mut detect,
-                )
-                .expect("窗口外帧");
-            assert!(outcome.closed.is_empty());
-        }
-        assert_eq!(calls, 0, "VAD 窗口外不得进入文本检测");
-
-        // 语音窗口内正常开启字幕段。
-        let mut detect = |_: &[u8], _: u32, _: u32| {
-            calls += 1;
-            Ok(vec![box_in_band])
-        };
-        let in_speech = engine
-            .process_frame(1000, &solid_rgb(w, h, 80), w, h, &mut detect)
-            .expect("语音窗口内帧");
-        assert_eq!(in_speech.verdict, FrameVerdict::NewSegment);
+                Ok(vec![low_conf, distractor])
+            })
+            .expect("首帧");
+        assert_eq!(first.verdict, FrameVerdict::NewSegment);
         assert_eq!(calls, 1);
 
-        // 离开语音窗口后首帧空白即正常收口上一段，后续画面变化不产生新段。
-        let mut detect = |_: &[u8], _: u32, _: u32| {
-            calls += 1;
-            Ok(vec![box_in_band])
-        };
-        let close = engine
-            .process_frame(3000, &solid_rgb(w, h, 180), w, h, &mut detect)
-            .expect("窗口外收口帧");
-        assert_eq!(close.verdict, FrameVerdict::SegmentEnd);
-        assert_eq!(calls, 1);
-        assert_eq!(close.closed.len(), 1);
-        assert_eq!(close.closed[0].start_ms, 1000);
-        assert_eq!(close.closed[0].end_ms, 3000);
+        // 几何相同的同字幕框只提高置信度并累加帧数。
+        let second = engine
+            .process_frame(
+                500,
+                &solid_rgb(w, h, 100),
+                w,
+                h,
+                |_: &[u8], _: u32, _: u32| {
+                    calls += 1;
+                    Ok(vec![high_conf, distractor])
+                },
+            )
+            .expect("同字幕第二帧");
+        assert_eq!(second.verdict, FrameVerdict::Duplicate);
+        assert_eq!(calls, 2);
 
-        let mut detect = |_: &[u8], _: u32, _: u32| {
-            calls += 1;
-            Ok(vec![box_in_band])
-        };
-        let outside = engine
-            .process_frame(3500, &solid_rgb(w, h, 90), w, h, &mut detect)
-            .expect("后续窗口外帧");
-        assert!(outside.closed.is_empty());
-        assert_eq!(outside.verdict, FrameVerdict::Blank);
-        assert_eq!(calls, 1, "窗口外持续跳过同屏变化，不得误开新段");
-        assert!(engine.finish().0.is_empty());
+        // 空框背景帧被检测判空拦截，正常收口上一段且不产生新段。
+        let blank = engine
+            .process_frame(
+                1000,
+                &solid_rgb(w, h, 180),
+                w,
+                h,
+                |_: &[u8], _: u32, _: u32| {
+                    calls += 1;
+                    Ok(Vec::new())
+                },
+            )
+            .expect("空白收口帧");
+        assert_eq!(blank.verdict, FrameVerdict::SegmentEnd);
+        assert_eq!(blank.closed.len(), 1);
+        assert_eq!(
+            (blank.closed[0].start_ms, blank.closed[0].end_ms),
+            (0, 1000)
+        );
+        assert!(
+            (blank.closed[0].max_det_confidence - 0.87).abs() < 1e-6,
+            "锚点置信度必须取 probe.matched_boxes 最大值，实际 {}",
+            blank.closed[0].max_det_confidence
+        );
+        assert_eq!(blank.closed[0].frame_count, 2);
+
+        let background = engine
+            .process_frame(
+                1500,
+                &solid_rgb(w, h, 220),
+                w,
+                h,
+                |_: &[u8], _: u32, _: u32| {
+                    calls += 1;
+                    Ok(Vec::new())
+                },
+            )
+            .expect("后续空框背景帧");
+        assert!(background.closed.is_empty());
+        assert_eq!(background.verdict, FrameVerdict::Blank);
+        assert_eq!(calls, 4, "无 VAD 前置跳帧时每帧都应进入检测器");
+
+        let (tail, stats) = engine.finish();
+        assert!(tail.is_empty(), "空白背景帧不得开启新段");
+        assert_eq!(stats.det_blank_filtered, 2);
+        assert_eq!(engine.stage1_prefilter_skipped(), 0);
     }
 
     fn push_segments_to_entries(segments: &[TimelineSegment]) -> Vec<FrameEntry> {
@@ -4635,7 +4854,6 @@ mod tests {
         ];
         let params = ExtractEngineParams {
             mode: ExtractMode::Free,
-            vad_windows: None,
             pixel_diff_thresh: 25,
             min_duration_ms: 200,
             end_time_mode,
@@ -4707,7 +4925,6 @@ mod tests {
         let run = |pixel_diff_thresh: u8| -> (usize, FrameVerdict, FrameVerdict) {
             let params = ExtractEngineParams {
                 mode: ExtractMode::Free,
-                vad_windows: None,
                 pixel_diff_thresh,
                 min_duration_ms: 0,
                 end_time_mode: EndTimeMode::NextFrame,
@@ -4792,7 +5009,6 @@ mod tests {
         // 新状态机自由框模式：VAD 关闭、默认收口参数，应与旧流程完全一致。
         let params = ExtractEngineParams {
             mode: ExtractMode::Free,
-            vad_windows: None,
             pixel_diff_thresh: 25,
             min_duration_ms: 100,
             end_time_mode: EndTimeMode::NextFrame,
@@ -7282,9 +7498,31 @@ esac
             .expect("全部区域命中 manifest 时应直接续跑成功");
         assert_eq!(report.segments_exported, 0);
         let logs2 = std::fs::read_to_string(&log2).unwrap_or_default();
+        // 反例 ② 新契约：无缓存老任务的纯续跑仍须检测 VAD 一次以保障后置精修，
+        // 但不得重新抽帧；检测成功后写任务级缓存。
+        let pcm_lines2: Vec<&str> = logs2
+            .lines()
+            .filter(|line| line.contains("pcm_f32le"))
+            .collect();
+        assert_eq!(
+            pcm_lines2.len(),
+            1,
+            "无缓存纯续跑应恰好检测一次 VAD：{logs2}"
+        );
         assert!(
-            logs2.is_empty(),
-            "全部区域命中续跑时 VAD 与抽帧调用均应为零：{logs2}"
+            pcm_lines2[0].contains("both-hit-video.mp4"),
+            "纯续跑 VAD 应使用主 manifest 的 video.path：{}",
+            pcm_lines2[0]
+        );
+        assert!(
+            !logs2
+                .lines()
+                .any(|line| line.starts_with("ffmpeg ") && line.contains("rawvideo")),
+            "全部区域命中 manifest 时不应重新抽帧：{logs2}"
+        );
+        assert!(
+            dir2.join("vad_segments.json").is_file(),
+            "VAD 检测成功后应原子写入任务级缓存"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -7450,6 +7688,1118 @@ exit 0
             );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_detection_meta_excludes_filtered_keyframes_after_merge() {
+        let frames = vec![
+            FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 1500,
+                image: "frames/000001.jpg".into(),
+            },
+            FrameEntry {
+                id: 2,
+                start_ms: 1500,
+                end_ms: 1700,
+                image: "frames/000002.jpg".into(),
+            },
+            FrameEntry {
+                id: 3,
+                start_ms: 1700,
+                end_ms: 2000,
+                image: "frames/000003.jpg".into(),
+            },
+        ];
+        let metadatas = vec![
+            FrameDetectionMeta {
+                start_ms: 1000,
+                end_ms: 1500,
+                max_det_confidence: 0.60,
+                frame_count: 3,
+            },
+            FrameDetectionMeta {
+                start_ms: 1500,
+                end_ms: 1700,
+                max_det_confidence: 0.99,
+                frame_count: 2,
+            },
+            FrameDetectionMeta {
+                start_ms: 1700,
+                end_ms: 2000,
+                max_det_confidence: 0.70,
+                frame_count: 4,
+            },
+        ];
+        let mut records = BTreeMap::new();
+        records.insert(
+            0,
+            BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 3,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![
+                    SubtitleItem {
+                        id: 1,
+                        zh: "A".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 2,
+                        zh: "   ".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 3,
+                        zh: "A".into(),
+                        en: String::new(),
+                    },
+                ],
+            },
+        );
+        let mut report = PipelineReport::default();
+        let raw = build_segments_with_meta(&frames, &records, &metadatas, &mut report);
+        let projected = project_segments_for_export_with_meta(raw, ExportMode::Zh);
+        let mut items = projected;
+        merge_adjacent_with_meta(&mut items);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].segment.start_ms, items[0].segment.end_ms),
+            (1000, 2000)
+        );
+        let (confidence, count) = frame_detection_meta_summary(items[0].meta.as_ref());
+        assert!((confidence - 0.70).abs() < 1e-6, "confidence={confidence}");
+        assert_eq!(count, 7);
+
+        // 空 sidecar / 缺失元数据必须安全返回 (0.0, 0) 且不影响 SRT 生成。
+        let (empty_confidence, empty_count) = frame_detection_meta_summary(None);
+        assert_eq!((empty_confidence, empty_count), (0.0, 0));
+        let srt = srt::render_srt(&[items[0].segment.clone()], ExportMode::Zh);
+        assert!(srt.contains("00:00:01,000 --> 00:00:02,000"));
+        assert!(srt.contains("A"));
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn log_pcm_call_count(log: &Path) -> usize {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("pcm_f32le"))
+            .count()
+    }
+
+    fn write_vad_segments_cache(
+        dir: &Path,
+        vad: &crate::vad::VadConfig,
+        video_path: &Path,
+        segments: &[(u64, u64)],
+    ) {
+        let fingerprint = serde_json::to_string(&(vad, video_path.to_string_lossy())).unwrap();
+        let payload = serde_json::json!({
+            "fingerprint": fingerprint,
+            "segments": segments
+                .iter()
+                .map(|&(start_ms, end_ms)| {
+                    serde_json::json!({"start_ms": start_ms, "end_ms": end_ms})
+                })
+                .collect::<Vec<_>>(),
+        });
+        std::fs::write(
+            dir.join("vad_segments.json"),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+    }
+
+    async fn spawn_mock_ocr_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let headers_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < headers_end + len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let content = serde_json::json!({
+                        "items": [{ "id": 1, "zh": "A", "en": "" }]
+                    })
+                    .to_string();
+                    let payload = serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": content } }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (addr, server)
+    }
+
+    #[cfg(unix)]
+    fn setup_fake_extract_video_with_pcm(
+        root: &Path,
+        pcm: Option<&Path>,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let log = root.join("tools.log");
+        let blank = root.join("blank.bin");
+        let glyph = root.join("glyph.bin");
+        let (width, height) = (16u32, 16u32);
+        let blank_rgb = vec![0u8; (width * height * 3) as usize];
+        let mut glyph_rgb = vec![0u8; (width * height * 3) as usize];
+        for y in 4..12 {
+            for x in 4..12 {
+                let idx = ((y * width + x) * 3) as usize;
+                glyph_rgb[idx] = 255;
+                glyph_rgb[idx + 1] = 255;
+                glyph_rgb[idx + 2] = 255;
+            }
+        }
+        std::fs::write(&blank, &blank_rgb).unwrap();
+        std::fs::write(&glyph, &glyph_rgb).unwrap();
+        let video = root.join("movie.mp4");
+        std::fs::write(&video, b"dummy").unwrap();
+        let ffmpeg = root.join("fake-ffmpeg.sh");
+        let pcm_branch = match pcm {
+            Some(path) => format!("  *\" pcm_f32le \"*) cat '{}' ;;\n", path.display()),
+            None => "  *\" pcm_f32le \"*) exit 0 ;;\n".to_string(),
+        };
+        write_exec_script(
+            &ffmpeg,
+            &format!(
+                "#!/bin/sh\nprintf 'ffmpeg %s\\n' \"$*\" >> '{}'\ncase \" $* \" in\n{}{}",
+                log.display(),
+                pcm_branch,
+                format_args!(
+                    "  *\" rawvideo \"*) cat '{}' '{}' '{}' '{}' '{}' '{}' '{}' ;;\nesac\nexit 0\n",
+                    blank.display(),
+                    blank.display(),
+                    glyph.display(),
+                    glyph.display(),
+                    blank.display(),
+                    blank.display(),
+                    blank.display()
+                )
+            ),
+        );
+        let ffprobe = root.join("fake-ffprobe.sh");
+        write_exec_script(
+            &ffprobe,
+            &format!(
+                "#!/bin/sh\nprintf 'ffprobe %s\\n' \"$*\" >> '{}'\ncase \" $* \" in\n  *\" -show_format \"*) printf '%s\\n' '{{\"format\":{{\"duration\":\"3.0\"}},\"streams\":[{{\"codec_type\":\"video\",\"width\":16,\"height\":16,\"r_frame_rate\":\"25/1\",\"avg_frame_rate\":\"25/1\"}}]}}' ;;\n  *\" -select_streams a:0 \"*) printf 'audio\\n' ;;\n  *) printf '0\\n' ;;\nesac\n",
+                log.display()
+            ),
+        );
+        (video, ffmpeg, ffprobe)
+    }
+
+    #[cfg(unix)]
+    fn setup_fake_extract_video(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        setup_fake_extract_video_with_pcm(root, None)
+    }
+
+    /// 生成 16kHz 合成人声 PCM（目标窗口外静音，窗口内高置信人声），用于真实 Silero VAD 检出。
+    #[cfg(unix)]
+    fn synthetic_speech_pcm() -> Vec<f32> {
+        use crate::vad::SAMPLE_RATE;
+        let duration_ms = 3000u64;
+        let speech_start_ms = 1000usize;
+        let speech_end_ms = 2000usize;
+        let sr = SAMPLE_RATE as f64;
+        let total = (duration_ms as usize * SAMPLE_RATE as usize) / 1000;
+        let mut out = vec![0.0f32; total];
+        let start = (speech_start_ms * SAMPLE_RATE as usize) / 1000;
+        let end = ((speech_end_ms * SAMPLE_RATE as usize) / 1000).min(total);
+        let mut seed: u32 = 12345;
+        for (offset, slot) in out[start..end].iter_mut().enumerate() {
+            let t = offset as f64 / sr;
+            let f0 = 150.0 + 60.0 * (2.0 * std::f64::consts::PI * 2.2 * t).sin();
+            let mut sample = 0.0f64;
+            for k in 1..=18 {
+                let f = f0 * k as f64;
+                if f >= sr / 2.0 {
+                    break;
+                }
+                let formant = 1.0
+                    + 2.5 * (-((f - 650.0) / 220.0).powi(2)).exp()
+                    + 2.0 * (-((f - 1300.0) / 300.0).powi(2)).exp()
+                    + 1.2 * (-((f - 2600.0) / 400.0).powi(2)).exp();
+                sample += (1.0 / k as f64) * formant * (2.0 * std::f64::consts::PI * f * t).sin();
+            }
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = ((seed >> 8) as f64 / 16777216.0 - 0.5) * 0.05;
+            let syll = 0.35 + 0.65 * (2.0 * std::f64::consts::PI * 4.0 * t).cos().abs();
+            *slot = ((sample * syll) * 0.05 + noise) as f32;
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    fn setup_fake_extract_video_with_speech(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let pcm_path = root.join("speech.pcm");
+        let mut bytes = Vec::new();
+        for sample in synthetic_speech_pcm() {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&pcm_path, &bytes).unwrap();
+        setup_fake_extract_video_with_pcm(root, Some(&pcm_path))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vad_post_alignment_resume_all_manifest_hit_exports_cached_refined_timeline() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-vad-post-hit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let task_dir = dir.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        std::fs::write(task_dir.join("frames/000001.jpg"), b"img").unwrap();
+        let video = dir.join("movie.mp4");
+        std::fs::write(&video, b"dummy").unwrap();
+        let log = dir.join("tools.log");
+        let fake_ffmpeg = dir.join("fake-ffmpeg.sh");
+        write_exec_script(
+            &fake_ffmpeg,
+            &format!(
+                "#!/bin/sh\nprintf 'ffmpeg %s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        );
+        let fake_ffprobe = dir.join("fake-ffprobe.sh");
+        write_fake_vad_ffprobe(&fake_ffprobe, &log);
+
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: video.clone(),
+                width: 320,
+                height: 240,
+                duration_ms: 3000,
+                fps: 2.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+                container: None,
+                audio_codec: None,
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            8,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: "frames/000001.jpg".into(),
+            }],
+        );
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "A".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        let success_output = dir.join("out.srt");
+        let mut cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(success_output.clone()),
+            api: test_api(),
+            ffmpeg_path: Some(fake_ffmpeg),
+            ffprobe_path: Some(fake_ffprobe),
+            min_duration_ms: 0,
+            min_gap_ms: 0,
+            ..Default::default()
+        };
+        cfg.vad.enabled = true;
+        write_vad_segments_cache(&task_dir, &cfg.vad, &video, &[(900, 2100)]);
+
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("全部 manifest 命中的续跑应导出成功");
+        assert_eq!(report.segments_exported, 1);
+        let text = std::fs::read_to_string(&success_output).unwrap();
+        assert!(
+            text.contains("00:00:00,900 --> 00:00:02,100"),
+            "续跑应保留 VAD 精修时间轴：{text}"
+        );
+        let logs = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            logs.is_empty(),
+            "命中 VAD 缓存时不应重复调用检测工具：{logs}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vad_post_alignment_resume_first_run_and_cancel_after_extract_consistent() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-vad-post-flow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (addr, server) = spawn_mock_ocr_server().await;
+
+        let make_cfg = |video: &Path,
+                        task_dir: &Path,
+                        output: &Path,
+                        ffmpeg: &Path,
+                        ffprobe: &Path|
+         -> RunConfig {
+            let mut cfg = RunConfig {
+                input: Some(video.to_path_buf()),
+                roi: Some(Roi::new(0.0, 0.0, 1.0, 1.0)),
+                task_dir: Some(task_dir.to_path_buf()),
+                output: Some(output.to_path_buf()),
+                api: crate::config::ApiConfig {
+                    base_url: format!("http://{addr}/v1"),
+                    api_key: "test-key".into(),
+                    model: "mock-vl".into(),
+                    concurrency: 2,
+                    timeout_secs: 5,
+                    json_object: true,
+                    ..Default::default()
+                },
+                ffmpeg_path: Some(ffmpeg.to_path_buf()),
+                ffprobe_path: Some(ffprobe.to_path_buf()),
+                mode: OcrMode::Bilingual,
+                fps: 2.0,
+                min_duration_ms: 0,
+                min_gap_ms: 0,
+                text_det_dedup: false,
+                pixel_diff_thresh: 0,
+                batch_size: 4,
+                stitch_width: 512,
+                ..Default::default()
+            };
+            cfg.vad.enabled = true;
+            cfg
+        };
+
+        // 首跑：无预置缓存，由假 ffmpeg 输出合成人声 PCM 触发真实 Silero VAD 检出并落盘缓存。
+        let run_root = dir.join("run");
+        let run_task = run_root.join("task");
+        std::fs::create_dir_all(&run_task).unwrap();
+        let (video1, ffmpeg1, ffprobe1) = setup_fake_extract_video_with_speech(&run_root);
+        let cfg_run = make_cfg(
+            &video1,
+            &run_task,
+            &run_root.join("out.srt"),
+            &ffmpeg1,
+            &ffprobe1,
+        );
+        let report_run = run_with(&cfg_run, PipelineHooks::default())
+            .await
+            .expect("首跑应成功");
+        assert!(!report_run.cancelled);
+        assert_eq!(report_run.segments_exported, 1);
+        assert_eq!(
+            log_pcm_call_count(&run_root.join("tools.log")),
+            1,
+            "首跑应真实调用 VAD 音频解码一次"
+        );
+        let cache_path = run_task.join("vad_segments.json");
+        assert!(cache_path.is_file(), "首跑应真实写出 vad_segments.json");
+        let cache_bytes = std::fs::read(&cache_path).unwrap();
+        let cache: VadSegmentsCache = serde_json::from_slice(&cache_bytes).unwrap();
+        assert_eq!(
+            cache.fingerprint,
+            vad_cache_fingerprint(&cfg_run.vad, &video1).unwrap(),
+            "缓存指纹应绑定 VAD 配置与视频路径"
+        );
+        assert!(!cache.segments.is_empty(), "真实 VAD 应检出非空人声段");
+        let first_srt = std::fs::read_to_string(run_root.join("out.srt")).unwrap();
+        assert!(
+            !first_srt.contains("00:00:01,000 --> 00:00:02,000"),
+            "首跑应导出区别于原始 [1000,2000] 的 VAD 精修时间轴：{first_srt}"
+        );
+        assert!(first_srt.contains("-->"), "首跑应导出有效 SRT：{first_srt}");
+
+        // 抽帧完成后取消：manifest/frames 已落盘且 VAD 缓存已生成，随后删除原视频并续跑。
+        let cancel_root = dir.join("cancel");
+        let cancel_task = cancel_root.join("task");
+        std::fs::create_dir_all(&cancel_task).unwrap();
+        let (video2, ffmpeg2, ffprobe2) = setup_fake_extract_video_with_speech(&cancel_root);
+        let cancel_output = cancel_root.join("out.srt");
+        let cfg_cancel = make_cfg(&video2, &cancel_task, &cancel_output, &ffmpeg2, &ffprobe2);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = cancel.clone();
+        let hooks = PipelineHooks::default()
+            .with_cancel(cancel)
+            .with_progress(move |ev| {
+                if ev.stage == PipelineStage::Extract
+                    && ev
+                        .message
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("抽帧完成"))
+                {
+                    cancel_cb.store(true, Ordering::Relaxed);
+                }
+            });
+        let report_cancel = run_with(&cfg_cancel, hooks)
+            .await
+            .expect("抽帧完成后取消应正常返回");
+        assert!(report_cancel.cancelled, "应保留取消标记");
+        assert!(
+            cancel_task.join(crate::MANIFEST_FILE).is_file(),
+            "取消前 manifest 应已落盘"
+        );
+        assert!(
+            cancel_task.join("vad_segments.json").is_file(),
+            "取消前 VAD 缓存应已落盘"
+        );
+        assert!(!cancel_output.exists(), "识别未完成时不应导出最终 SRT");
+        let cancel_log = cancel_root.join("tools.log");
+        assert_eq!(
+            log_pcm_call_count(&cancel_log),
+            1,
+            "抽帧后取消的首跑应完成一次 VAD 检测"
+        );
+
+        std::fs::remove_file(&video2).unwrap();
+        let resume_output = cancel_root.join("resume.srt");
+        let mut cfg_resume = cfg_cancel.clone();
+        cfg_resume.task_dir = None;
+        cfg_resume.input = None;
+        cfg_resume.resume_dir = Some(cancel_task);
+        cfg_resume.output = Some(resume_output.clone());
+        let report_resume = run_with(&cfg_resume, PipelineHooks::default())
+            .await
+            .expect("抽帧完成后续跑识别应成功");
+        assert!(!report_resume.cancelled);
+        assert_eq!(report_resume.segments_exported, 1);
+        assert_eq!(
+            log_pcm_call_count(&cancel_log),
+            1,
+            "续跑命中 VAD 缓存时不应再次调用 pcm_f32le（续跑阶段调用数为 0）"
+        );
+        let resumed_srt = std::fs::read_to_string(&resume_output).unwrap();
+        assert_eq!(resumed_srt, first_srt, "续跑导出 SRT 应与首跑逐字节一致");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn seed_completed_resume_task(root: &Path, task_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log = root.join("tools.log");
+        let video = root.join("resume-video.mp4");
+        std::fs::write(&video, b"dummy").unwrap();
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        std::fs::write(task_dir.join("frames/000001.jpg"), b"img").unwrap();
+        let fake_ffprobe = root.join("fake-ffprobe.sh");
+        write_fake_vad_ffprobe(&fake_ffprobe, &log);
+        let fake_ffmpeg = root.join("fake-ffmpeg.sh");
+        std::fs::write(
+            &fake_ffmpeg,
+            format!(
+                "#!/bin/sh\nprintf 'ffmpeg %s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: video.clone(),
+                width: 320,
+                height: 240,
+                duration_ms: 3000,
+                fps: 2.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+                container: None,
+                audio_codec: None,
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            8,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: "frames/000001.jpg".into(),
+            }],
+        );
+        let store = TaskStore::open(task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Bilingual,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "A".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+        (video, fake_ffmpeg, fake_ffprobe)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vad_post_alignment_resume_new_run_reusing_task_dir_ignores_stale_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-vad-post-new-run-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (addr, server) = spawn_mock_ocr_server().await;
+
+        let root = dir.join("run");
+        std::fs::create_dir_all(&root).unwrap();
+        let task_dir = root.join("task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        // 假 ffmpeg 对 pcm_f32le 输出空音频（全静音），视觉字幕为 [1000,2000]。
+        let (silent_video_b, ffmpeg, ffprobe) = setup_fake_extract_video(&root);
+        let output = root.join("out.srt");
+        let mut cfg = RunConfig {
+            input: Some(silent_video_b.clone()),
+            roi: Some(Roi::new(0.0, 0.0, 1.0, 1.0)),
+            task_dir: Some(task_dir.clone()),
+            output: Some(output.clone()),
+            api: crate::config::ApiConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-vl".into(),
+                concurrency: 2,
+                timeout_secs: 5,
+                json_object: true,
+                ..Default::default()
+            },
+            ffmpeg_path: Some(ffmpeg),
+            ffprobe_path: Some(ffprobe),
+            mode: OcrMode::Bilingual,
+            fps: 2.0,
+            min_duration_ms: 0,
+            min_gap_ms: 0,
+            text_det_dedup: false,
+            pixel_diff_thresh: 0,
+            batch_size: 4,
+            stitch_width: 512,
+            ..Default::default()
+        };
+        cfg.vad.enabled = true;
+
+        let stale_video = dir.join("old-video.mp4");
+        let stale_fp = vad_cache_fingerprint(&cfg.vad, &stale_video).unwrap();
+        write_vad_segments_cache(&task_dir, &cfg.vad, &stale_video, &[(900, 2100)]);
+        assert_eq!(
+            load_cached_vad_segments(&task_dir, &stale_fp),
+            Some(vec![SpeechSegment {
+                start_ms: 900,
+                end_ms: 2100
+            }])
+        );
+
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("新跑复用旧 task_dir 应成功");
+        assert!(!report.cancelled);
+        assert_eq!(report.segments_exported, 1);
+        assert_eq!(
+            log_pcm_call_count(&root.join("tools.log")),
+            1,
+            "新跑不得读旧缓存，必须重新调用 pcm_f32le 一次"
+        );
+        let srt_text = std::fs::read_to_string(&output).unwrap();
+        assert!(
+            srt_text.contains("00:00:01,000 --> 00:00:02,000"),
+            "新跑应保留视觉时间轴 [1000,2000]，不得串用旧视频 VAD 缓存：{srt_text}"
+        );
+        let new_fp = vad_cache_fingerprint(&cfg.vad, &silent_video_b).unwrap();
+        assert_eq!(
+            load_cached_vad_segments(&task_dir, &stale_fp),
+            None,
+            "盘上旧视频指纹缓存必须被覆盖"
+        );
+        assert_eq!(
+            load_cached_vad_segments(&task_dir, &new_fp),
+            Some(vec![]),
+            "盘上缓存应被覆盖为 silent_video_b 的空段缓存"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vad_post_alignment_resume_invalid_json_and_changed_config_recheck() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-vad-post-recheck-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 子用例 1：损坏 JSON 触发重检并覆写缓存。
+        let corrupt_root = dir.join("corrupt");
+        let corrupt_task = corrupt_root.join("task");
+        std::fs::create_dir_all(&corrupt_task).unwrap();
+        let (corrupt_video, corrupt_ffmpeg, corrupt_ffprobe) =
+            seed_completed_resume_task(&corrupt_root, &corrupt_task);
+        std::fs::write(corrupt_task.join("vad_segments.json"), b"{corrupt").unwrap();
+        let corrupt_output = corrupt_root.join("out.srt");
+        let mut cfg_corrupt = RunConfig {
+            resume_dir: Some(corrupt_task.clone()),
+            output: Some(corrupt_output.clone()),
+            api: test_api(),
+            ffmpeg_path: Some(corrupt_ffmpeg),
+            ffprobe_path: Some(corrupt_ffprobe),
+            min_duration_ms: 0,
+            min_gap_ms: 0,
+            ..Default::default()
+        };
+        cfg_corrupt.vad = VadConfig::default();
+        cfg_corrupt.vad.enabled = true;
+        cfg_corrupt.vad.threshold = 0.35;
+        let report = run_with(&cfg_corrupt, PipelineHooks::default())
+            .await
+            .expect("损坏缓存续跑应重检并导出成功");
+        assert_eq!(report.segments_exported, 1);
+        assert_eq!(
+            log_pcm_call_count(&corrupt_root.join("tools.log")),
+            1,
+            "损坏 JSON 缓存应触发 pcm_f32le 恰好一次"
+        );
+        let corrupt_fp = vad_cache_fingerprint(&cfg_corrupt.vad, &corrupt_video).unwrap();
+        assert_eq!(
+            load_cached_vad_segments(&corrupt_task, &corrupt_fp),
+            Some(vec![]),
+            "重检后应覆写为新指纹缓存"
+        );
+        let corrupt_srt = std::fs::read_to_string(&corrupt_output).unwrap();
+        assert!(corrupt_srt.contains("00:00:01,000 --> 00:00:02,000"));
+
+        // 子用例 2：旧阈值缓存与新阈值不匹配，触发重检并覆写新指纹缓存。
+        let old_root = dir.join("old-threshold");
+        let old_task = old_root.join("task");
+        std::fs::create_dir_all(&old_task).unwrap();
+        let (old_video, old_ffmpeg, old_ffprobe) = seed_completed_resume_task(&old_root, &old_task);
+        let old_output = old_root.join("out.srt");
+        let mut cfg_old = RunConfig {
+            resume_dir: Some(old_task.clone()),
+            output: Some(old_output.clone()),
+            api: test_api(),
+            ffmpeg_path: Some(old_ffmpeg),
+            ffprobe_path: Some(old_ffprobe),
+            min_duration_ms: 0,
+            min_gap_ms: 0,
+            ..Default::default()
+        };
+        cfg_old.vad = VadConfig::default();
+        cfg_old.vad.enabled = true;
+        cfg_old.vad.threshold = 0.35;
+        let mut stale_vad = cfg_old.vad.clone();
+        stale_vad.threshold = 0.50;
+        let stale_fp = vad_cache_fingerprint(&stale_vad, &old_video).unwrap();
+        write_vad_segments_cache(&old_task, &stale_vad, &old_video, &[(900, 2100)]);
+        assert_eq!(
+            load_cached_vad_segments(&old_task, &stale_fp),
+            Some(vec![SpeechSegment {
+                start_ms: 900,
+                end_ms: 2100
+            }])
+        );
+
+        let report = run_with(&cfg_old, PipelineHooks::default())
+            .await
+            .expect("阈值变更续跑应重检并导出成功");
+        assert_eq!(report.segments_exported, 1);
+        assert_eq!(
+            log_pcm_call_count(&old_root.join("tools.log")),
+            1,
+            "参数变更缓存失效应触发 pcm_f32le 恰好一次"
+        );
+        let new_fp = vad_cache_fingerprint(&cfg_old.vad, &old_video).unwrap();
+        assert_eq!(load_cached_vad_segments(&old_task, &stale_fp), None);
+        assert_eq!(
+            load_cached_vad_segments(&old_task, &new_fp),
+            Some(vec![]),
+            "重检后应覆写为新阈值指纹缓存"
+        );
+        let old_srt = std::fs::read_to_string(&old_output).unwrap();
+        assert!(old_srt.contains("00:00:01,000 --> 00:00:02,000"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vad_post_alignment_resume_empty_cached_segments_skips_detection() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-vad-post-empty-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let root = dir.join("run");
+        let task = root.join("task");
+        std::fs::create_dir_all(&task).unwrap();
+        let (video, ffmpeg, ffprobe) = seed_completed_resume_task(&root, &task);
+        let output = root.join("out.srt");
+        let mut cfg = RunConfig {
+            resume_dir: Some(task.clone()),
+            output: Some(output.clone()),
+            api: test_api(),
+            ffmpeg_path: Some(ffmpeg),
+            ffprobe_path: Some(ffprobe),
+            min_duration_ms: 0,
+            min_gap_ms: 0,
+            ..Default::default()
+        };
+        cfg.vad = VadConfig::default();
+        cfg.vad.enabled = true;
+        let fingerprint = vad_cache_fingerprint(&cfg.vad, &video).unwrap();
+        write_vad_segments_cache(&task, &cfg.vad, &video, &[]);
+        assert_eq!(load_cached_vad_segments(&task, &fingerprint), Some(vec![]));
+
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("命中空段缓存续跑应直接导出成功");
+        assert_eq!(report.segments_exported, 1);
+        assert_eq!(
+            log_pcm_call_count(&root.join("tools.log")),
+            0,
+            "命中空段缓存时不得再次调用 pcm_f32le"
+        );
+        let srt_text = std::fs::read_to_string(&output).unwrap();
+        assert!(
+            srt_text.contains("00:00:01,000 --> 00:00:02,000"),
+            "空段缓存应保留原始视觉时间轴：{srt_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vad_cache_save_overwrites_atomically_without_tmp_leftovers() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-vad-cache-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rounds: Vec<(&str, Vec<SpeechSegment>)> = vec![
+            (
+                "fp-1",
+                vec![SpeechSegment {
+                    start_ms: 900,
+                    end_ms: 2100,
+                }],
+            ),
+            ("fp-2", vec![]),
+            (
+                "fp-3",
+                vec![
+                    SpeechSegment {
+                        start_ms: 100,
+                        end_ms: 450,
+                    },
+                    SpeechSegment {
+                        start_ms: 1200,
+                        end_ms: 1950,
+                    },
+                ],
+            ),
+            (
+                "fp-4",
+                vec![SpeechSegment {
+                    start_ms: 3000,
+                    end_ms: 4200,
+                }],
+            ),
+        ];
+
+        for (idx, (fp, expected)) in rounds.iter().enumerate() {
+            save_cached_vad_segments(&dir, fp, expected);
+            for (prev_idx, (prev_fp, _)) in rounds.iter().enumerate() {
+                if prev_idx < idx {
+                    assert_eq!(
+                        load_cached_vad_segments(&dir, prev_fp),
+                        None,
+                        "第 {idx} 次覆写后旧指纹 {prev_fp} 应失效"
+                    );
+                }
+            }
+            assert_eq!(
+                load_cached_vad_segments(&dir, fp),
+                Some(expected.clone()),
+                "第 {idx} 次覆写后新指纹 {fp} 应立即命中"
+            );
+
+            let mut entries: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+            assert_eq!(
+                entries,
+                vec!["vad_segments.json".to_string()],
+                "第 {idx} 次覆写后目录中仅应有 vad_segments.json，不得残留 .tmp. 文件"
+            );
+            assert!(
+                entries.iter().all(|name| !name.contains(".tmp.")),
+                "不应存在任何 .tmp. 临时文件：{entries:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pgs_resolve_run_vad_segments_preserves_existing_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pgs-resolve-vad-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cache_path = dir.join("vad_segments.json");
+        let sentinel = br#"{"fingerprint":"keep-me","segments":[{"start_ms":123,"end_ms":456}]}"#;
+        std::fs::write(&cache_path, sentinel).unwrap();
+
+        let mut cfg = RunConfig {
+            input: Some(dir.join("movie.mkv")),
+            pgs_subtitle_index: Some(0),
+            resume_dir: None,
+            api: test_api(),
+            ..Default::default()
+        };
+        cfg.vad.enabled = true;
+
+        let res = resolve_run_vad_segments(
+            &cfg,
+            &dir,
+            None,
+            &[],
+            false,
+            true,
+            &PipelineHooks::default(),
+        )
+        .await
+        .expect("PGS 模式应直接返回 Ok(None)");
+        assert_eq!(res, None);
+        assert!(cache_path.is_file(), "PGS 模式不得删除 vad_segments.json");
+        assert_eq!(
+            std::fs::read(&cache_path).unwrap(),
+            sentinel,
+            "PGS 模式不得修改 vad_segments.json 内容"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pgs_new_run_preserves_existing_vad_cache_and_skips_detection() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pgs-vad-preserve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let task_dir = dir.join("task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+
+        let cache_path = task_dir.join("vad_segments.json");
+        let sentinel =
+            br#"{"fingerprint":"sentinel-pgs","segments":[{"start_ms":123,"end_ms":456}]}"#;
+        std::fs::write(&cache_path, sentinel).unwrap();
+
+        let video = dir.join("movie.mkv");
+        std::fs::write(&video, b"dummy").unwrap();
+        let sup_source = dir.join("source.sup");
+        let mut single_sup = Vec::new();
+        single_sup.extend(pgs_display(90_000, 0x80));
+        single_sup.extend(pgs_clear(180_000));
+        std::fs::write(&sup_source, &single_sup).unwrap();
+
+        let log = dir.join("tools.log");
+        let fake_ffmpeg = dir.join("fake-ffmpeg.sh");
+        std::fs::write(
+            &fake_ffmpeg,
+            format!(
+                "#!/bin/sh\nprintf 'ffmpeg %s\\n' \"$*\" >> '{}'\ncase \" $* \" in\n  *\" pcm_f32le \"*) exit 1 ;;\nesac\nfor arg do out=\"$arg\"; done\ncp \"{}\" \"$out\"\n",
+                log.display(),
+                sup_source.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_ffprobe = dir.join("fake-ffprobe.sh");
+        write_fake_vad_ffprobe(&fake_ffprobe, &log);
+
+        let (addr, server) = spawn_mock_ocr_server().await;
+        let output = dir.join("out.srt");
+        let mut cfg = RunConfig {
+            input: Some(video),
+            task_dir: Some(task_dir.clone()),
+            resume_dir: None,
+            pgs_subtitle_index: Some(0),
+            output: Some(output.clone()),
+            api: crate::config::ApiConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-vl".into(),
+                concurrency: 2,
+                timeout_secs: 5,
+                json_object: true,
+                ..Default::default()
+            },
+            ffmpeg_path: Some(fake_ffmpeg),
+            ffprobe_path: Some(fake_ffprobe),
+            mode: OcrMode::Bilingual,
+            min_duration_ms: 0,
+            min_gap_ms: 0,
+            ..Default::default()
+        };
+        cfg.vad.enabled = true;
+
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("PGS 新跑应成功");
+        assert!(!report.cancelled);
+        assert_eq!(report.segments_exported, 1);
+        assert_eq!(
+            log_pcm_call_count(&log),
+            0,
+            "PGS 新跑即使启用 VAD 也不得触发 pcm_f32le 检测"
+        );
+        assert!(
+            cache_path.is_file(),
+            "PGS 新跑后原有 vad_segments.json 必须保留"
+        );
+        assert_eq!(
+            std::fs::read(&cache_path).unwrap(),
+            sentinel,
+            "PGS 新跑后 vad_segments.json 内容必须逐字节不变"
+        );
+        let srt_text = std::fs::read_to_string(&output).unwrap();
+        assert!(
+            srt_text.contains("00:00:01,000 --> 00:00:02,000"),
+            "PGS 应导出原生时间轴：{srt_text}"
+        );
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
