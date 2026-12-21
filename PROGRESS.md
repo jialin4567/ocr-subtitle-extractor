@@ -1,6 +1,6 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-20 收工（**`v1.0.11` 发版文件已准备就绪**，包含 Bug 2 修复提交 `cafecf3` 与内置音画同步视频播放器提交 `38b5351`；最新全仓自动化测试基线：Rust **604 passed / 0 failed**（`ocr-cli` 12 + `ocr-core` 422 + `ocr-desktop` 170）/ 前端 **46 个测试文件 610 passed / 0 failed**，全仓合计 **1,214 passed / 0 failed**；下次接手入口：真机实片回归验收 Bug 1 / Bug 2 / 内置播放器，以及检查 GitHub Release 全平台打包产物）
+> 更新时间：2026-12-21（**当前版本 `v1.0.12`（2026-12-21）**，本次 3 项交付已完成并通过独立交叉审查与全仓门禁验收：① CI Clippy 修复 `3c674ef`、② Bug 1 Silero VAD 默认开启与短叹词召回调优 `3387ff8`、③ Bug 3 默认字幕行模式与双框选严格互斥及顶栏交互减法 `c2a9527`；另含昨日收工补充提交 `b4fe6ec`；`v1.0.12` 发版文件已同步待正式发版提交。最新全仓自动化测试基线：Rust **618 passed / 0 failed**（`ocr-core` 426 + `ocr-cli` 15 + `ocr-desktop` 177）/ 前端 **46 test files / 619 passed / 0 failed**，全仓合计 **1,237 passed / 0 failed**；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`npx tsc --noEmit`、`npm run build` 全绿。下次接手入口：**待真机实片验证（`第002集.mp4` 短叹词召回、Bug 2 水印与代表帧、Bug 3 字幕行与自由框互斥、内置播放器）**；远期规划：标题栏动态版本号、软件内自动更新、MCP Server 等）
 
 ## 固定发版与日志收工 SOP（每次开工必读，严禁遗漏）
 
@@ -10,10 +10,23 @@
      1. 同步 5 个版本文件：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json`；
      2. 在 `CHANGELOG.md` 顶部补充 `## [vX.Y.Z] - YYYY-MM-DD`（严格匹配 `.github/workflows/release.yml` 提取正则）；
      3. 同步更新 `PROGRESS.md` 与当日 `docs/worklog/YYYY-MM-DD.md`；
-     4. 快速自检（`cargo check --workspace` + 前端 `npm run build`）并通过审查后，提交 `chore(release): vX.Y.Z`，打 annotated tag `git tag -a vX.Y.Z -m "Release vX.Y.Z"`，并执行 **`git push origin main vX.Y.Z`**，自动触发 `release.yml` 打包全平台客户端安装包并发布至 GitHub Releases。
+     4. 快速自检（`cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo check --workspace` + 前端 `npm run build`）并通过审查后，提交 `chore(release): vX.Y.Z`，打 annotated tag `git tag -a vX.Y.Z -m "Release vX.Y.Z"`，并执行 **`git push origin main vX.Y.Z`**，自动触发 `release.yml` 打包全平台客户端安装包并发布至 GitHub Releases。
 2. **每日开工与收工日志闭环**：
    - 开工先读 `PROGRESS.md` 与最新一份 `docs/worklog/*.md`；
    - 收工必须记录最新版本号/tag、提交哈希、全仓测试基线、Release 打包状态与下次接手入口，并同步提交推送保持 `main` 干净。
+
+## 2026-12-21 v1.0.12 三项交付完成（待正式发版）
+
+- **版本同步（`1.0.11` → `1.0.12`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json`，待正式发版提交与打 tag。
+- **核心提交**：
+  - `b4fe6ec` `docs: 补充 2026-12-20 收工复盘与 v1.0.12 规划`；
+  - `3c674ef` `refactor(auto-roi): 抽取私有类型别名消除 clippy::type_complexity 告警`（`FrameTextBoxes` / `AnchorLinesWithFrameBoxes`）；
+  - `c2a9527` `fix(preview): 默认字幕行模式、自由框与逐帧白框严格互斥及顶栏交互减法 (Bug 3)`；
+  - `3387ff8` `fix(vad): 默认开启 Silero VAD、调优短叹词召回参数及旧配置一次性迁移 (Bug 1)`。
+- **交付状态**：CI Clippy、Bug 1、Bug 3 三项均已完成并通过独立交叉审查与全仓门禁验收（审查闭环修复 Bug 3 补框竞态、Bug 1 前端 `stepMismatch`、Rust EOF 静音尾段、旧默认精确匹配及 CLI 续跑恢复）。
+- **自动化基线**：全仓 **1,237 passed / 0 failed**——Rust **618 passed / 0 failed**（`ocr-core` 426 + `ocr-cli` 15 + `ocr-desktop` 177）+ 前端 **46 test files / 619 passed / 0 failed**；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`npx tsc --noEmit`、`npm run build` 全绿。
+- **更新日志与工作日志**：`CHANGELOG.md` 新增 `## [v1.0.12] - 2026-12-21`；详见 `docs/worklog/2026-12-21.md`。
+- **待办**：真机实片验证（`第002集.mp4` 短叹词召回、Bug 2 水印与代表帧、Bug 3 字幕行与自由框互斥、内置播放器）；远期规划：标题栏动态版本号、软件内自动更新、MCP Server 等。
 
 ## 2026-12-20 v1.0.11 正式发布
 
@@ -30,7 +43,12 @@
 - **更新日志**：`CHANGELOG.md` 新增 `## [v1.0.11] - 2026-12-20`（匹配 `.github/workflows/release.yml` 自动提取正则 `^##\s+\[v1\.0\.11\](?:\s|$)`）。
 - **自动化基线**：Rust **604 passed / 0 failed**（`ocr-cli` 12 + `ocr-core` 422 + `ocr-desktop` 170）+ 前端 **46 个测试文件 610 passed / 0 failed** = **1,214 passed / 0 failed**。
 - **发版校验**：版本 JSON（`tauri.conf.json` / `package.json` / `package-lock.json`）均为 `1.0.11`、`CHANGELOG.md` 命中发布工作流提取正则；`cargo check --workspace` 通过；`apps/desktop` `npm run build` 通过。
-- **下次接手入口**：Bug 1（`v1.0.10`）、Bug 2 与内置播放器（`v1.0.11`）真机实片回归验收，以及检查 GitHub Release 全平台打包产物；后续版本规划：标题栏动态版本号、软件内自动更新（`tauri-plugin-updater`）、MCP Server、真实视频字幕量化回归基准。
+- **正式发布与已知 CI 待修（下个版本必修）**：已提交 `aed1802` `chore(release): v1.0.11` 并推送 `origin main v1.0.11` 触发 `release.yml` 打包。推送后 `.github/workflows/ci.yml` 的 `Rust (fmt + clippy + tests)` 因 `crates/ocr-core/src/auto_roi.rs:3236` 的 `clippy::type_complexity`（`Result<(BuiltAnchorLines, usize, Vec<(u64, Vec<TextBox>)>)>`，在 `-D warnings` 下报退出码 `101`）失败（不影响 `release.yml` 打包，前端与 macOS/Windows `cross-check` 均已通过）；**已登记下个版本必修复**：抽取类型别名消除该告警，并跑通全仓 `cargo clippy --workspace --all-targets -- -D warnings` 一并清查 `ocr-desktop` / `ocr-cli` 潜在同类告警。
+- **下次接手入口**：
+  1. **下个版本（`v1.0.12`）P0 必修 Bug 1（根因已实锤，保持 VAD 默认开启、调优参数与短语音处理）**：真机关闭「Silero VAD 人声预筛」后，`第002集.mp4` 识别条数从 **50 → 53**，`#3 00:00:05,500`「哼」与 `#4 00:00:09,500`「哎」全部精准召回（同时验证 `v1.0.10` 局部像素差分修补有效）。**用户明确要求保留 VAD 默认开启以保障时间轴准确性与抗道具杂字能力，不可一刀切关闭**；下版重点调优 Silero VAD 默认参数（下调 `min_speech_duration_ms` 250ms、下调 `threshold` 0.5 / `neg_threshold` 0.15、检查 `speech_pad_ms` 与 `vad.rs` 短语音窗口后处理，并兼顾老配置迁移），既保 VAD 精度又不漏短叹词；
+  2. **下个版本（`v1.0.12`）必修 Bug 3 & 交互减法（`v1.0.11` 真机实测，方案已拍板）**：消除自由框下大蓝框套小白框的“双框选”，整体向望言极简体验看齐——默认切为「字幕行（工字锚点）」模式（平时画面仅展示单层紧贴文字白框，点「分析字幕行 / 添加字幕行」放极简工字定位线）；精简顶部区域栏，将旧「自由框」及 `底部双语区 / 底部单行 / X Y 宽 高` 收纳至低调的「高级：自由框」兜底入口，且切入自由框时自动隐藏逐帧白框（严格互斥，任何时候画面不出现双框）；
+  3. **下个版本（`v1.0.12`）必修 CI Clippy 报错**：修复 `crates/ocr-core/src/auto_roi.rs:3236` `clippy::type_complexity`，并全仓通过 `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings`；
+  4. 后续版本规划：标题栏动态版本号、软件内自动更新（`tauri-plugin-updater`）、MCP Server、真实视频字幕量化回归基准。
 - **工作日志**：详见 `docs/worklog/2026-12-20.md`。
 
 ## 2026-12-18 v1.0.10 正式发布
@@ -57,14 +75,30 @@
 
 > **Bug 2（片头「全片自动框选」结果异常 & 拖动进度条框选不随画面变化）已在 `v1.0.11` 修复（提交 `cafecf3`），待真机验证。**
 
-1. **Bug 1（v1.0.9 → 已在 `v1.0.10` 修复，提交 `649c7ad`，待真机验证）：OCR 丢失独立单字字幕**
-   - 状态：**已在 `v1.0.10` 修复（`649c7ad`），待真机验证**。修复摘要：`frame_local_pixel_diff` 改为 `64×64`（步长 `32px`）2D 重叠滑窗 + 第 `k` 大顺序统计量；`PREFILTER_UNCONFIRMED_RECHECK_FRAMES` `2 → 1`；Free/Anchor 双模式统一引入基于 `pending_boxes` 的帧间局部支撑变化复核；补齐 13 项回归测试（Rust 全仓测试增至 542 passed）。
-   - 原现象：`v1.0.9`，输出时间戳步进 `0.5s`（`2 fps`）；丢失 `00:00:05,366 --> 00:00:06,133`「哼」与 `00:00:09,433 --> 00:00:10,200`「哎」（前后空白较长）；紧邻长句、`31,666 --> 32,000`「嗯」被保留为第 11 条 `00:00:31,500 --> 00:00:31,999`。
-   - 排查切入点（已修复）：`crates/ocr-core/src/{dedup.rs,pipeline.rs}`（像素差分预筛 / MAD 去重阈值对无字幕→单字微小变化面积的敏感度）、`crates/ocr-core/src/vad.rs`（短促单字叹词漏检 vs 紧邻长句 500ms 保护窗）、`crates/ocr-core/src/{srt.rs,lang_classifier.rs,prompt.rs}`（最短时长、孤立帧/单字过滤或防线 2/3 后过滤）。
+1. **Bug 1（`v1.0.9` → `v1.0.10` 修复像素预筛 → **`v1.0.11` 真机实测 100% 实锤真根因：Silero VAD 默认硬过滤误杀** → **已在 `v1.0.12` 完成修复（`3387ff8`），待真机验证**）：OCR 丢失孤立单字字幕（「哼」「哎」）**
+   - 状态：**已在 `v1.0.12` 完成修复（`3387ff8`）并通过独立交叉审查与全仓门禁，待真机实片验证**。修复摘要：全链路默认开启 Silero VAD，默认参数调优为 `threshold=0.35` / `hysteresis=0.12`（退出阈值 `0.23`）/ `min_speech_ms=64` / `min_silence_ms=100` / `pad_ms=100`，EOF 排除低概率尾段防 32ms 孤立脉冲；CLI 新增互斥 `--no-vad` 且续跑恢复 `manifest.vad_enabled`；桌面端 `vad_defaults_version = 1` 精确匹配旧 5 项工厂默认一次性迁移，不覆写自定义参数；设置页输入框 `step="any"`。
+   - `v1.0.11` 对比实锤证据（样本 `第002集.mp4`，`1920×1080`，`01:53`，自由框 `框1`=`X=230, Y=940, W=1459, H=127`）：
+     - **开启默认 Silero VAD（`threshold=0.5`, `min_speech_duration_ms=250`）**：结果 **50 条**，`#2` `00:00:04,000`「你也没问」直接跳至 `#3` `00:00:19,000`「先找你大师兄」，`00:05`「哼」与 `00:09`「哎」及另 1 条共 3 条字幕被整段跳过（尽管预览 DBNet 白框已清晰框住「哼」「哎」）；
+     - **关闭 Silero VAD 后重跑同一视频**：结果增至 **53 条**，`#3 00:00:05,500`「哼」与 `#4 00:00:09,500`「哎」全部精准召回！同时验证了 `v1.0.10`（`649c7ad`）的局部像素差分修复本身是有效的。
+   - **已确认根因**：Silero VAD 默认参数过于严苛（`threshold = 0.5`、`min_speech_duration_ms = 250`），发声时间短于 250ms 或偏轻声/气声的孤立叹词（「哼」「哎」）被 VAD 判定为非语音段跳过，未能进入后续 OCR 链路。
+   - **`v1.0.12` 根治方案（用户明确要求：保留 VAD 默认开启，通过参数与算法调优解决，严禁一刀切关闭）**：
+     1. **保持 Silero VAD 默认开启**（保留时间轴贴合人声与过滤安静场景道具杂字的核心优势）；
+     2. **深度排查 `vad.rs` 后处理并科学调优默认参数**：重点核查 `min_speech_duration_ms`（当前 `250ms` 极易误杀 80–200ms 短叹词）、`threshold`（当前 `0.5` 对气声/轻声偏严）、`neg_threshold` 与 `speech_pad_ms`（前后留白）以及 `pipeline.rs` 语音窗口保护逻辑，必要时同步处理老用户持久化配置文件中的旧默认参数更新；
+     3. 补充短促气声/短时长语音段的针对性单元测试，确保短叹词稳定召回且不引入多余噪音误检。
+   - 切入点：`crates/ocr-core/src/{vad.rs,config.rs,pipeline.rs}`、`crates/ocr-cli/src/cli.rs`、`apps/desktop/src-tauri/src/{config_store.rs,dto.rs}`、`apps/desktop/src/{lib/settings.ts,store/useSettings.ts,components/settings/AdvancedSection.tsx}`。
 2. **Bug 2（v1.0.9 → 已在 `v1.0.11` 修复，提交 `cafecf3`，待真机验证）：片头执行「全片自动框选」结果异常，且拖动进度条后框选不随画面变化更新**
    - 状态：**已在 `v1.0.11` 修复（`cafecf3`），待真机验证**。修复摘要：后端统一前置过滤角落水印与孤立顶部极薄贴边台标、底部角落水平聚类分离与居中主字幕带有效包络防拉偏；新增同源单帧紧贴行框输出 `SingleFrameDetectionResult` 与 `representative_time_ms`；前端自动框选/分析字幕行后自动跳转代表帧、切帧 200ms 防抖实时绘制紧贴白框并联动「隐藏检测框」开关。
    - 样本 `01.mp4`（`1920×1080`，`1:10:54`，中韩双语硬字幕 + 右下角「小玩剧」水印）；片头黑屏 `00:00` 点击「全片自动框选」（自由框模式）后预览未跳转代表帧，生成 `框1`=`X=230, Y=929, W=1690, H=150`（贴右边界、左右不对称、框入水印）且顶部左上角多出细长 `框2`；拖进度条至 `06:16` 后框选坐标与数量完全不变。
    - 排查切入点：`crates/ocr-core/src/{auto_roi.rs,text_detector.rs}`（全片采样点选择、水印并入致宽度偏右贴边、片头/左上角误检 `框2`）、`apps/desktop/src/App.tsx` 与 `apps/desktop/src/components/preview/{RegionSettingsBar.tsx,PreviewCanvas.tsx,Timeline.tsx}`（自动框选后跳转代表帧、拖动进度条时框选交互预期与刷新机制）。
+3. **Bug 3（`v1.0.11` 真机实测，方案已拍板 → **已在 `v1.0.12` 完成修复（`c2a9527`），待真机验证**）：自由框模式下画面出现“双框选”（大蓝框套小白框）且顶部区域栏过重**
+   - 状态：**已在 `v1.0.12` 完成修复（`c2a9527`）并通过独立交叉审查与全仓门禁，待真机实片验证**。修复摘要：默认选择模式改为「字幕行（工字锚点）」单层紧贴白框；顶部栏移除平铺两段式切换，自由框与预设/像素坐标收纳进「高级：自由框」兜底入口并提供「返回字幕行」一键返回，移除自由框下不再适用的「隐藏检测框」开关；渲染层、后台逐帧探测防抖与「+ 补框当前帧」全路径严格互斥，修复补框竞态且不污染隐藏检测框偏好。
+   - 复现现象：测试视频 `第002集.mp4`（`1920×1080`，`01:48 / 01:53`），处于默认「自由框」模式且「隐藏检测框」未勾选时，画面底部同时渲染外层蓝色全片 ROI 框（`框1`：`X=230, Y=940, W=1459, H=127`，带半透明高亮与 8 个控制点）和内层紧贴文字「糯糯会把师兄们都带回来的」的白色逐帧检测框，视觉上形成“大框套小框”的双重框选；且顶部同时堆砌两套模式控件，相比望言 OCR 极简交互过重。
+   - 根因：历史兼容导致默认模式仍停留在旧「自由框」，与 `v1.0.11`（`cafecf3`）新增默认开启的逐帧紧贴白框直接叠加渲染。
+   - **已拍板改造方案（方案 1：默认极简向望言看齐 + 自由框折叠兜底 + 永不同时双框）**：
+     1. **默认模式改为「字幕行（工字锚点）」**：打开视频与拖动进度条时画面干净，**仅显示单层紧贴文字的白色检测框**（无大蓝框）；点击「分析字幕行 / 添加字幕行」后仅呈现极简工字定位线；
+     2. **精简顶部区域控制栏**：主界面只保留核心高频操作（`分析字幕行`、`添加字幕行`、`隐藏检测框` 等），把 `自由框` 模式及 `底部双语区 / 底部单行 / X Y 宽 高` 收进低调的「高级：自由框」折叠兜底入口（供极端异形画面使用）；
+     3. **严格单框互斥**：切换进入「高级：自由框」手动调框时，自动隐藏逐帧白色检测框（两者互斥，保证任何状态下画面都不会出现“双框套娃”）。
+   - 切入点：`apps/desktop/src/store/useProject.ts`（默认模式与视频切换初始化）、`apps/desktop/src/components/preview/{RegionSettingsBar.tsx,RegionSettingsBar.module.css,PreviewCanvas.tsx,PreviewCanvas.module.css}` 与 `apps/desktop/src/App.tsx`。
 
 ## 2026-12-18 收工交接（Phase 2 收尾 + Phase 3 全量 + 防线 2/3 完成）
 
