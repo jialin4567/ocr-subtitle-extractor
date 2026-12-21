@@ -17,6 +17,15 @@ use tauri::Manager;
 
 use crate::state::AppState;
 
+fn format_main_window_title(version: &str) -> String {
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        "OCR 字幕提取".to_string()
+    } else {
+        format!("OCR 字幕提取 v{trimmed}")
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -65,6 +74,12 @@ pub fn run() {
             app.manage(Arc::new(state));
             // AI 审阅取消表独立于任务状态，后台批次共享原子取消标记。
             app.manage(Arc::new(proof::ReviewRegistry::default()));
+            let title = format_main_window_title(&app.package_info().version.to_string());
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(err) = window.set_title(&title) {
+                    tracing::warn!(error = %err, "设置主窗口动态标题失败");
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -125,4 +140,29 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_main_window_title;
+
+    #[test]
+    fn test_format_main_window_title_version() {
+        assert_eq!(format_main_window_title("1.0.13"), "OCR 字幕提取 v1.0.13");
+    }
+
+    #[test]
+    fn test_format_main_window_title_strips_leading_v() {
+        assert_eq!(
+            format_main_window_title(" v1.0.13 "),
+            "OCR 字幕提取 v1.0.13"
+        );
+        assert_eq!(format_main_window_title("V1.0.13"), "OCR 字幕提取 v1.0.13");
+    }
+
+    #[test]
+    fn test_format_main_window_title_empty_fallback() {
+        assert_eq!(format_main_window_title(""), "OCR 字幕提取");
+        assert_eq!(format_main_window_title("  v "), "OCR 字幕提取");
+    }
 }
