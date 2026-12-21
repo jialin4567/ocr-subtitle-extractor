@@ -212,17 +212,17 @@ export interface ProviderProfileDto {
 
 /** VAD 配置（与 Rust `VadConfig` / `RunSettings.vad` 对齐）。 */
 export interface VadSettings {
-  /** 是否启用 VAD（旧配置缺省为 false）。 */
+  /** 是否启用 VAD（默认开启）。 */
   enabled: boolean;
-  /** 进入语音的概率阈值，范围 `0.05..=1.0`。 */
+  /** 进入语音的概率阈值，范围 `0.05..=1.0`，默认 `0.35`。 */
   threshold: number;
-  /** 迟滞宽度，范围 `0..=1.0`。 */
+  /** 迟滞宽度，范围 `0..=1.0`，默认 `0.12`。 */
   hysteresis: number;
-  /** 最短语音时长（ms），范围 `0..=60000`。 */
+  /** 最短语音时长（ms），范围 `0..=60000`，默认 `64`。 */
   min_speech_ms: number;
-  /** 最短静音时长（ms），范围 `0..=60000`。 */
+  /** 最短静音时长（ms），范围 `0..=60000`，默认 `100`。 */
   min_silence_ms: number;
-  /** 语音段前后扩展留白（ms），范围 `0..=10000`。 */
+  /** 语音段前后扩展留白（ms），范围 `0..=10000`，默认 `100`。 */
   pad_ms: number;
 }
 
@@ -250,7 +250,7 @@ export interface RunSettings {
   anchor_expand_x: number;
   /** 去重检测框纵向拓展系数（相对字幕行高，范围 0~5）。 */
   anchor_expand_y: number;
-  /** 人声检测（VAD）配置；旧配置缺省为关闭与默认参数。 */
+  /** 人声检测（VAD）配置；默认开启并采用短叹词调优参数。 */
   vad: VadSettings;
 }
 

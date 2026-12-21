@@ -704,7 +704,7 @@ pub struct RunSettings {
     /// 去重检测框纵向拓展系数（相对字幕行高）。
     #[serde(default = "default_anchor_expand_y")]
     pub anchor_expand_y: f32,
-    /// 人声检测（VAD）配置；旧 settings.json 缺省采用 core 默认（关闭）。
+    /// 人声检测（VAD）配置；旧 settings.json 缺省采用 core 默认（开启 + 调优参数）。
     #[serde(default = "default_run_vad")]
     pub vad: VadConfig,
 }
@@ -827,8 +827,14 @@ pub enum OutputPolicy {
     TaskDir,
 }
 
+/// 当前 VAD 默认值/迁移版本号；旧配置缺失该字段时反序列化为 0，触发一次性迁移。
+pub const VAD_DEFAULTS_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    /// 已完成 VAD 默认值迁移的版本号；0/缺失表示旧配置。
+    #[serde(default)]
+    pub vad_defaults_version: u32,
     #[serde(default)]
     pub api: ApiSettings,
     #[serde(default)]
@@ -904,6 +910,7 @@ pub fn default_preview_comparison_font_size() -> u32 {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            vad_defaults_version: VAD_DEFAULTS_VERSION,
             api: ApiSettings::default(),
             run: RunSettings::default(),
             export: ExportSettings::default(),
@@ -1716,8 +1723,8 @@ impl TryFrom<VadConfigDto> for VadConfig {
 
     fn try_from(dto: VadConfigDto) -> Result<Self, Self::Error> {
         let cfg = Self {
-            // 保持与共享 core 默认值一致：DTO 未显式指定开关时转为关闭。
-            enabled: dto.enabled.unwrap_or(false),
+            // 与共享 core 默认值一致：DTO 未显式指定开关时回退默认开启；显式 Some(false) 保留关闭。
+            enabled: dto.enabled.unwrap_or(VadConfig::default().enabled),
             threshold: dto.threshold,
             hysteresis: dto.hysteresis,
             min_speech_ms: dto.min_speech_ms,
@@ -2298,7 +2305,7 @@ mod tests {
         ] {
             assert!(vad.contains_key(key), "vad 缺少字段 {key}: {value}");
         }
-        assert_eq!(vad["enabled"], false);
+        assert_eq!(vad["enabled"], true);
 
         // 局部 vad JSON 只写 enabled，其余 5 项回退 core 默认。
         let partial: RunSettings = serde_json::from_value(serde_json::json!({
@@ -3162,20 +3169,26 @@ mod tests {
         assert_eq!(empty.min_speech_ms, expected_default.min_speech_ms);
         assert_eq!(empty.min_silence_ms, expected_default.min_silence_ms);
         assert_eq!(empty.pad_ms, expected_default.pad_ms);
-        // DTO 省略 enabled 时必须保持共享 core 默认开关（false）。
+        // DTO 省略 enabled 时必须回退共享 core 默认开关（开启 + 调优参数）。
+        assert!(expected_default.enabled);
         assert_eq!(VadConfig::try_from(empty).unwrap(), expected_default);
 
         let partial: VadConfigDto = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
         assert_eq!(partial.enabled, Some(true));
-        assert_eq!(partial.threshold, 0.50);
-        assert_eq!(partial.min_speech_ms, 250);
+        assert_eq!(partial.threshold, expected_default.threshold);
+        assert_eq!(partial.min_speech_ms, expected_default.min_speech_ms);
         assert!(VadConfig::try_from(partial).unwrap().enabled);
 
-        // 仅指定阈值时 enabled 仍保持未指定，转换到 core 不改变默认关闭。
+        // 显式 Some(false) 必须保留关闭，不得被默认 true 覆盖。
+        let explicit_off: VadConfigDto = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert_eq!(explicit_off.enabled, Some(false));
+        assert!(!VadConfig::try_from(explicit_off).unwrap().enabled);
+
+        // 仅指定阈值时 enabled 仍保持未指定，转换到 core 回退默认开启。
         let threshold_only: VadConfigDto = serde_json::from_str(r#"{"threshold":0.6}"#).unwrap();
         assert_eq!(threshold_only.enabled, None);
         let threshold_cfg = VadConfig::try_from(threshold_only).unwrap();
-        assert!(!threshold_cfg.enabled);
+        assert!(threshold_cfg.enabled);
         assert_eq!(threshold_cfg.threshold, 0.6);
 
         let cfg = VadConfig {
@@ -3192,7 +3205,7 @@ mod tests {
         assert_eq!(back, cfg);
         let back_default = VadConfig::default();
         let dto_default: VadConfigDto = back_default.clone().into();
-        assert_eq!(dto_default.enabled, Some(false));
+        assert_eq!(dto_default.enabled, Some(true));
         assert_eq!(VadConfig::try_from(dto_default).unwrap(), back_default);
 
         let mut bad = dto.clone();

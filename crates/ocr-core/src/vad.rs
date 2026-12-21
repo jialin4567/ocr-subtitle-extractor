@@ -59,34 +59,57 @@ type VadPlan = RunnableModel<TypedFact, Box<dyn TypedOp>>;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VadConfig {
-    /// 是否启用 VAD（默认关闭）。
+    /// 是否启用 VAD（默认开启）。
     pub enabled: bool,
-    /// 进入语音的概率阈值，默认 `0.50`，允许范围 `[0.05, 1.0]`。
+    /// 进入语音的概率阈值，默认 `0.35`，允许范围 `[0.05, 1.0]`。
     pub threshold: f32,
-    /// 迟滞宽度，默认 `0.15`；退出阈值 = `(threshold - hysteresis).clamp(0.01, threshold)`，恒不大于 `threshold`。
+    /// 迟滞宽度，默认 `0.12`（退出阈值 `0.23`）；退出阈值 = `(threshold - hysteresis).clamp(0.01, threshold)`，恒不大于 `threshold`。
     pub hysteresis: f32,
-    /// 最短语音时长（ms），默认 `250`；短于该值的脉冲视为噪声丢弃。
+    /// 最短语音时长（ms），默认 `64`（2 个 32ms 块即可成段，避免漏掉短叹词）。
     pub min_speech_ms: u64,
     /// 最短静音时长（ms），默认 `100`；连续静音达到该值才结束语音段。
     pub min_silence_ms: u64,
-    /// 语音段前后扩展留白（ms），默认 `30`。
+    /// 语音段前后扩展留白（ms），默认 `100`。
     pub pad_ms: u64,
 }
 
 impl Default for VadConfig {
     fn default() -> Self {
-        Self {
-            enabled: false,
-            threshold: 0.50,
-            hysteresis: 0.15,
-            min_speech_ms: 250,
-            min_silence_ms: 100,
-            pad_ms: 30,
-        }
+        Self::with_tuned_defaults(true)
     }
 }
 
 impl VadConfig {
+    /// 构造调优后的默认参数：降低进入阈值与最短语音时长以召回轻声/气声短叹词，
+    /// 并扩大前后留白覆盖短词起止边缘。
+    pub fn with_tuned_defaults(enabled: bool) -> Self {
+        Self {
+            enabled,
+            threshold: 0.35,
+            hysteresis: 0.12,
+            min_speech_ms: 64,
+            min_silence_ms: 100,
+            pad_ms: 100,
+        }
+    }
+
+    /// 将当前配置覆盖为调优后的参数，保留原有的 `enabled` 开关状态。
+    pub fn apply_tuned_defaults(&mut self) {
+        let enabled = self.enabled;
+        *self = Self::with_tuned_defaults(enabled);
+    }
+
+    /// 是否为旧版（v1）出厂默认参数组合，用于上层对旧配置做一次性迁移。
+    ///
+    /// 仅精确匹配旧版 5 个数值默认参数（浮点亦要求精确相等），不比较 `enabled`。
+    pub fn is_legacy_v1_params(&self) -> bool {
+        self.threshold == 0.50
+            && self.hysteresis == 0.15
+            && self.min_speech_ms == 250
+            && self.min_silence_ms == 100
+            && self.pad_ms == 30
+    }
+
     /// 校验配置参数是否为有限值并位于合理范围。
     pub fn validate(&self) -> Result<()> {
         if !self.threshold.is_finite() || self.threshold < 0.05 || self.threshold > 1.0 {
@@ -548,6 +571,7 @@ pub fn postprocess_vad_probs(
 ///
 /// - 状态机与语音段收口、最短语音时长均以 `audio_duration_ms` 为有效音频终点，
 ///   末块零填充不产生额外有效语音时长；
+/// - EOF 时仍处于语音态但已进入静音累计的尾段不计入最短语音时长（短静音仍桥接保留）；
 /// - 最后应用 `pad_ms` 留白时按 `clip_duration_ms` 截断（允许留白延伸进零填充尾）。
 pub fn postprocess_vad_probs_with_audio_end(
     probs: &[f32],
@@ -571,10 +595,11 @@ pub fn postprocess_vad_probs_with_audio_end(
     let audio_ms_f = audio_duration_ms as f64;
     let clip_ms_f = clip_duration_ms as f64;
 
-    let mut raw_segments: Vec<(f64, f64)> = Vec::new();
+    let mut raw_segments: Vec<(f64, f64, f64)> = Vec::new();
     let mut in_speech = false;
     let mut speech_start_ms = 0.0f64;
     let mut silence_run_ms = 0.0f64;
+    let mut silence_start_ms = 0.0f64;
 
     for (i, &raw_prob) in probs.iter().enumerate() {
         let prob = if raw_prob.is_finite() { raw_prob } else { 0.0 };
@@ -592,11 +617,13 @@ pub fn postprocess_vad_probs_with_audio_end(
         } else if prob >= neg_threshold {
             silence_run_ms = 0.0;
         } else {
+            if silence_run_ms == 0.0 {
+                silence_start_ms = chunk_start_ms;
+            }
             silence_run_ms += covered_ms;
             if silence_run_ms >= min_silence_ms {
                 // 连续静音达到门限：语音段在静音串起点收口。
-                let silence_start_ms = chunk_start_ms + covered_ms - silence_run_ms;
-                raw_segments.push((speech_start_ms, silence_start_ms));
+                raw_segments.push((speech_start_ms, silence_start_ms, silence_start_ms));
                 in_speech = false;
                 silence_run_ms = 0.0;
             }
@@ -604,16 +631,22 @@ pub fn postprocess_vad_probs_with_audio_end(
     }
     if in_speech {
         let eof_ms = (probs.len() as f64 * chunk_ms).min(audio_ms_f);
-        raw_segments.push((speech_start_ms, eof_ms));
+        let speech_end_ms = if silence_run_ms > 0.0 {
+            silence_start_ms
+        } else {
+            eof_ms
+        };
+        raw_segments.push((speech_start_ms, eof_ms, speech_end_ms));
     }
 
     let min_speech_ms = cfg.min_speech_ms as f64;
     let pad_ms = cfg.pad_ms as f64;
 
     let mut padded: Vec<(u64, u64)> = Vec::new();
-    for (start, end) in raw_segments {
+    for (start, end, speech_end) in raw_segments {
         let clamped_end = end.min(audio_ms_f);
-        if clamped_end - start < min_speech_ms || clamped_end <= start {
+        let speech_duration = (speech_end.min(audio_ms_f) - start).max(0.0);
+        if speech_duration < min_speech_ms || clamped_end <= start {
             continue;
         }
         let start_ms =
@@ -899,10 +932,15 @@ mod tests {
         hex
     }
 
+    /// 旧版出厂默认参数，用于固定既有边界测试的语义。
     fn base_cfg() -> VadConfig {
         VadConfig {
             enabled: true,
-            ..VadConfig::default()
+            threshold: 0.50,
+            hysteresis: 0.15,
+            min_speech_ms: 250,
+            min_silence_ms: 100,
+            pad_ms: 30,
         }
     }
 
@@ -946,12 +984,12 @@ mod tests {
     #[test]
     fn vad_config_defaults_and_validation() {
         let cfg = VadConfig::default();
-        assert!(!cfg.enabled);
-        assert_eq!(cfg.threshold, 0.50);
-        assert_eq!(cfg.hysteresis, 0.15);
-        assert_eq!(cfg.min_speech_ms, 250);
+        assert!(cfg.enabled);
+        assert_eq!(cfg.threshold, 0.35);
+        assert_eq!(cfg.hysteresis, 0.12);
+        assert_eq!(cfg.min_speech_ms, 64);
         assert_eq!(cfg.min_silence_ms, 100);
-        assert_eq!(cfg.pad_ms, 30);
+        assert_eq!(cfg.pad_ms, 100);
         cfg.validate().expect("默认配置应通过校验");
 
         let mut bad = cfg.clone();
@@ -1132,6 +1170,176 @@ mod tests {
     }
 
     #[test]
+    fn postprocess_recalls_soft_short_interjections_under_tuned_defaults() {
+        let tuned = VadConfig::default();
+        let legacy = base_cfg();
+        assert!(legacy.is_legacy_v1_params());
+        assert!(!tuned.is_legacy_v1_params());
+
+        // 80ms / 112ms / 160ms（3–5 块）轻声、气声短叹词（如「哼」「哎」），
+        // 概率处于 0.38–0.48，低于旧阈值 0.50 但高于新阈值 0.35。
+        for (chunk_count, prob) in [(3usize, 0.38f32), (4, 0.42), (5, 0.48)] {
+            let probs = vec![prob; chunk_count];
+            let audio_ms = chunk_count as u64 * 32;
+            let clip_ms = audio_ms + 100;
+            assert!(
+                postprocess_vad_probs(&probs, 32.0, audio_ms, &legacy).is_empty(),
+                "旧默认参数应丢弃 {audio_ms}ms 轻声短叹词"
+            );
+            assert_eq!(
+                postprocess_vad_probs_with_audio_end(&probs, 32.0, audio_ms, clip_ms, &tuned),
+                vec![SpeechSegment {
+                    start_ms: 0,
+                    end_ms: audio_ms + 100,
+                }],
+                "新默认参数应召回 {audio_ms}ms 轻声短叹词并附加 pad_ms=100 留白"
+            );
+        }
+
+        // 两段短叹词中间静音 128ms >= min_silence_ms(100) 会先断开，
+        // 但前后各 100ms 留白使区间重叠，最终应合并为一段。
+        let mut split_probs = vec![0.42f32; 4];
+        split_probs.extend([0.10f32; 4]);
+        split_probs.extend([0.42f32; 4]);
+        let audio_ms = split_probs.len() as u64 * 32;
+        let segs = postprocess_vad_probs_with_audio_end(
+            &split_probs,
+            32.0,
+            audio_ms,
+            audio_ms + 100,
+            &tuned,
+        );
+        assert_eq!(
+            segs,
+            vec![SpeechSegment {
+                start_ms: 0,
+                end_ms: audio_ms + 100,
+            }],
+            "重叠的 pad 区间应合并为单段"
+        );
+    }
+
+    #[test]
+    fn postprocess_tuned_min_speech_keeps_two_chunks_and_drops_single_pulse() {
+        let cfg = VadConfig::default();
+        // 64ms（2 块）恰好达到 min_speech_ms=64：保留并附加 100ms 尾部留白。
+        let two_chunks = [0.9f32; 2];
+        assert_eq!(
+            postprocess_vad_probs_with_audio_end(&two_chunks, 32.0, 64, 200, &cfg),
+            vec![SpeechSegment {
+                start_ms: 0,
+                end_ms: 164,
+            }]
+        );
+        // 32ms（1 块）孤立脉冲仍短于 min_speech_ms=64：过滤。
+        let one_chunk = [0.9f32; 1];
+        assert!(
+            postprocess_vad_probs_with_audio_end(&one_chunk, 32.0, 32, 200, &cfg).is_empty(),
+            "单块 32ms 孤立噪声脉冲仍应被过滤"
+        );
+    }
+
+    #[test]
+    fn postprocess_eof_trailing_silence_cannot_satisfy_min_speech() {
+        let cfg = VadConfig::default();
+        // 32ms 高概率语音 + 32ms 低概率尾段：低概率尾段不能补足 min_speech_ms=64。
+        assert!(
+            postprocess_vad_probs_with_audio_end(&[0.9f32, 0.1], 32.0, 64, 300, &cfg).is_empty(),
+            "EOF 静音尾段不应让 32ms 短脉冲通过最短语音过滤"
+        );
+        // 两块高概率语音仍应保留。
+        assert_eq!(
+            postprocess_vad_probs_with_audio_end(&[0.9f32, 0.9], 32.0, 64, 300, &cfg),
+            vec![SpeechSegment {
+                start_ms: 0,
+                end_ms: 164,
+            }],
+            "两块高概率语音应及时长 64ms 并附加 pad_ms=100 留白"
+        );
+    }
+
+    #[test]
+    fn is_legacy_v1_params_matches_only_exact_legacy_factory_values() {
+        let legacy = base_cfg();
+        assert!(legacy.is_legacy_v1_params());
+        assert!(
+            VadConfig {
+                enabled: false,
+                ..legacy.clone()
+            }
+            .is_legacy_v1_params(),
+            "辅助方法只比较 5 个数值参数，不受 enabled 影响"
+        );
+        assert!(!VadConfig::default().is_legacy_v1_params());
+        assert!(!VadConfig::with_tuned_defaults(false).is_legacy_v1_params());
+        assert!(
+            !VadConfig {
+                threshold: 0.5000005,
+                ..legacy.clone()
+            }
+            .is_legacy_v1_params(),
+            "仅落入旧容差内的自定义 threshold 不应视为旧默认"
+        );
+        assert!(
+            !VadConfig {
+                hysteresis: 0.1500005,
+                ..legacy.clone()
+            }
+            .is_legacy_v1_params(),
+            "仅落入旧容差内的自定义 hysteresis 不应视为旧默认"
+        );
+
+        let mutations: [(&str, VadConfig); 5] = [
+            (
+                "threshold",
+                VadConfig {
+                    threshold: 0.49,
+                    ..legacy.clone()
+                },
+            ),
+            (
+                "hysteresis",
+                VadConfig {
+                    hysteresis: 0.14,
+                    ..legacy.clone()
+                },
+            ),
+            (
+                "min_speech_ms",
+                VadConfig {
+                    min_speech_ms: 251,
+                    ..legacy.clone()
+                },
+            ),
+            (
+                "min_silence_ms",
+                VadConfig {
+                    min_silence_ms: 99,
+                    ..legacy.clone()
+                },
+            ),
+            (
+                "pad_ms",
+                VadConfig {
+                    pad_ms: 31,
+                    ..legacy.clone()
+                },
+            ),
+        ];
+        for (field, mutated) in mutations {
+            assert!(
+                !mutated.is_legacy_v1_params(),
+                "修改 {field} 后不应再被识别为旧版默认参数"
+            );
+        }
+
+        let mut applied = legacy.clone();
+        applied.enabled = false;
+        applied.apply_tuned_defaults();
+        assert_eq!(applied, VadConfig::with_tuned_defaults(false));
+    }
+
+    #[test]
     fn postprocess_hysteresis_keeps_speech_alive_at_040() {
         let cfg = base_cfg();
         let mut probs = vec![0.9f32; 8];
@@ -1231,6 +1439,7 @@ mod tests {
         let cfg = VadConfig {
             enabled: true,
             min_speech_ms: 250,
+            pad_ms: 30,
             ..VadConfig::default()
         };
         // 240ms 真实音频 = 8 个 32ms 分块（末块仅半块真实样本，其余零填充），全高概率。
@@ -1340,6 +1549,7 @@ mod tests {
         let cfg = VadConfig {
             enabled: true,
             min_speech_ms: 100,
+            pad_ms: 30,
             ..VadConfig::default()
         };
         // 3 个静音块后开始语音，EOF 时仍处于语音中，总时长人为截断为 300ms

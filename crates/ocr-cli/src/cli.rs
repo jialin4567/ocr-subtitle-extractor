@@ -213,36 +213,57 @@ pub struct RunArgs {
     /// 仅校验参数并打印执行计划，不触碰媒体与网络
     #[arg(long)]
     pub dry_run: bool,
-    /// 开启任务前 Silero VAD 人声预筛（默认关闭）
-    #[arg(long)]
+    /// Silero VAD 人声预筛（默认开启；保留显式开关以兼容既有脚本）
+    #[arg(long, conflicts_with = "no_vad")]
     pub vad: bool,
-    /// VAD 进入语音的概率阈值（[0.05, 1.0]）
+    /// 关闭 Silero VAD 人声预筛
+    #[arg(long, conflicts_with = "vad")]
+    pub no_vad: bool,
+    /// VAD 进入语音的概率阈值（[0.05, 1.0]，默认 0.35）
     #[arg(
         long,
-        default_value_t = 0.50,
+        default_value_t = 0.35,
         value_name = "PROB",
         allow_negative_numbers = true
     )]
     pub vad_threshold: f32,
-    /// VAD 迟滞宽度（[0, 1]）
+    /// VAD 迟滞宽度（[0, 1]，默认 0.12）
     #[arg(
         long,
-        default_value_t = 0.15,
+        default_value_t = 0.12,
         value_name = "PROB",
         allow_negative_numbers = true
     )]
     pub vad_hysteresis: f32,
-    /// VAD 最短语音时长（毫秒）
-    #[arg(long, default_value_t = 250, value_name = "MS")]
+    /// VAD 最短语音时长（毫秒，默认 64）
+    #[arg(long, default_value_t = 64, value_name = "MS")]
     pub vad_min_speech_ms: u64,
-    /// VAD 最短静音时长（毫秒）
+    /// VAD 最短静音时长（毫秒，默认 100）
     #[arg(long, default_value_t = 100, value_name = "MS")]
     pub vad_min_silence_ms: u64,
-    /// VAD 语音段前后扩展留白（毫秒）
-    #[arg(long, default_value_t = 30, value_name = "MS")]
+    /// VAD 语音段前后扩展留白（毫秒，默认 100）
+    #[arg(long, default_value_t = 100, value_name = "MS")]
     pub vad_pad_ms: u64,
     #[command(flatten)]
     pub api: ApiArgs,
+}
+
+impl RunArgs {
+    /// 是否启用 Silero VAD：默认开启，仅显式传 `--no-vad` 时关闭。
+    pub fn vad_enabled(&self) -> bool {
+        !self.no_vad
+    }
+
+    /// 显式 VAD 开关覆盖：`--vad` → `Some(true)`，`--no-vad` → `Some(false)`，均未传 → `None`。
+    pub fn explicit_vad_override(&self) -> Option<bool> {
+        if self.no_vad {
+            Some(false)
+        } else if self.vad {
+            Some(true)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Args, Clone)]
@@ -298,16 +319,54 @@ mod tests {
         assert_eq!(cfg.anchor_expand_y, 0.0_f32);
 
         assert!(!args.vad);
+        assert!(!args.no_vad);
+        assert!(args.vad_enabled(), "默认应开启 Silero VAD");
         assert_eq!(args.vad_threshold, vad.threshold);
-        assert_eq!(args.vad_threshold, 0.50_f32);
+        assert_eq!(args.vad_threshold, 0.35_f32);
         assert_eq!(args.vad_hysteresis, vad.hysteresis);
-        assert_eq!(args.vad_hysteresis, 0.15_f32);
+        assert_eq!(args.vad_hysteresis, 0.12_f32);
         assert_eq!(args.vad_min_speech_ms, vad.min_speech_ms);
-        assert_eq!(args.vad_min_speech_ms, 250);
+        assert_eq!(args.vad_min_speech_ms, 64);
         assert_eq!(args.vad_min_silence_ms, vad.min_silence_ms);
         assert_eq!(args.vad_min_silence_ms, 100);
         assert_eq!(args.vad_pad_ms, vad.pad_ms);
-        assert_eq!(args.vad_pad_ms, 30);
+        assert_eq!(args.vad_pad_ms, 100);
+    }
+
+    #[test]
+    fn run_args_vad_flag_default_and_conflict_semantics() {
+        // 未传参数：默认开启。
+        let args = parse_run(&[]);
+        assert!(args.vad_enabled());
+        assert!(!args.vad);
+        assert!(!args.no_vad);
+        assert_eq!(args.explicit_vad_override(), None);
+
+        // 显式 --vad：保持向后兼容，开启。
+        let args = parse_run(&["--vad"]);
+        assert!(args.vad);
+        assert!(!args.no_vad);
+        assert!(args.vad_enabled());
+        assert_eq!(args.explicit_vad_override(), Some(true));
+
+        // 显式 --no-vad：关闭。
+        let args = parse_run(&["--no-vad"]);
+        assert!(!args.vad);
+        assert!(args.no_vad);
+        assert!(!args.vad_enabled());
+        assert_eq!(args.explicit_vad_override(), Some(false));
+
+        // --vad 与 --no-vad 互斥。
+        let err = Cli::try_parse_from(["ocr", "run", "--vad", "--no-vad"]).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("--vad") || text.contains("--no-vad"),
+            "互斥错误应指向 VAD 开关：{text}"
+        );
+        assert!(
+            Cli::try_parse_from(["ocr", "run", "--no-vad", "--vad"]).is_err(),
+            "--no-vad 与 --vad 无论顺序都应互斥"
+        );
     }
 
     #[test]
@@ -351,6 +410,7 @@ mod tests {
         assert_eq!(args.anchor_expand_x, Some(0.25));
         assert_eq!(args.anchor_expand_y, Some(0.5));
         assert!(args.vad);
+        assert!(args.vad_enabled());
         assert_eq!(args.vad_threshold, 0.70);
         assert_eq!(args.vad_hysteresis, 0.20);
         assert_eq!(args.vad_min_speech_ms, 400);

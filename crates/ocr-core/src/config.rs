@@ -270,7 +270,7 @@ pub struct RunConfig {
     pub pgs_subtitle_index: Option<usize>,
     /// 只做参数校验与计划展示，不触碰媒体与网络。
     pub dry_run: bool,
-    /// 人声检测（VAD）配置；旧配置缺失该字段时回退默认值（默认关闭）。
+    /// 人声检测（VAD）配置；旧配置缺失该字段时回退默认值（默认开启）。
     #[serde(default)]
     pub vad: VadConfig,
 }
@@ -970,12 +970,34 @@ mod tests {
     fn legacy_config_json_defaults_vad_and_validate_rejects_invalid_vad() {
         let cfg = RunConfig::default();
         assert_eq!(cfg.vad, VadConfig::default());
-        assert!(!cfg.vad.enabled);
+        assert!(cfg.vad.enabled);
+        assert_eq!(cfg.vad.threshold, 0.35);
+        assert_eq!(cfg.vad.hysteresis, 0.12);
+        assert_eq!(cfg.vad.min_speech_ms, 64);
+        assert_eq!(cfg.vad.min_silence_ms, 100);
+        assert_eq!(cfg.vad.pad_ms, 100);
 
         let mut value = serde_json::to_value(&cfg).unwrap();
         value.as_object_mut().unwrap().remove("vad");
         let restored: RunConfig = serde_json::from_value(value).unwrap();
         assert_eq!(restored.vad, VadConfig::default());
+        assert!(restored.vad.enabled);
+
+        // 显式关闭 VAD 的旧配置必须继续尊重 enabled=false，其余字段回退调优默认值。
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("vad".into(), serde_json::json!({ "enabled": false }));
+        let restored: RunConfig = serde_json::from_value(value).unwrap();
+        assert!(!restored.vad.enabled);
+        assert_eq!(
+            restored.vad,
+            VadConfig {
+                enabled: false,
+                ..VadConfig::default()
+            }
+        );
 
         let mut cfg = RunConfig {
             resume_dir: Some(std::env::temp_dir()),

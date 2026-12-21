@@ -34,12 +34,12 @@ const run: RunSettings = {
   anchor_expand_x: 0.1,
   anchor_expand_y: 0,
   vad: {
-    enabled: false,
-    threshold: 0.5,
-    hysteresis: 0.15,
-    min_speech_ms: 250,
+    enabled: true,
+    threshold: 0.35,
+    hysteresis: 0.12,
+    min_speech_ms: 64,
     min_silence_ms: 100,
-    pad_ms: 30,
+    pad_ms: 100,
   },
 };
 

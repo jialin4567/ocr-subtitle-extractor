@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::dto::{IpcError, IpcResult, Settings};
+use crate::dto::{IpcError, IpcResult, Settings, VAD_DEFAULTS_VERSION};
 
 pub const SETTINGS_FILE: &str = "settings.json";
 
@@ -54,11 +54,32 @@ pub fn load_from(config_dir: &Path) -> IpcResult<Settings> {
     parse_settings_bytes(&raw)
 }
 
+/// 一次性把旧配置的 VAD 出厂默认值迁移到调优后的默认值。
+///
+/// - 仅当 `vad_defaults_version < VAD_DEFAULTS_VERSION` 时执行；迁移后写入当前版本号；
+/// - 仅精确匹配旧版 5 项数值参数（`is_legacy_v1_params`）才升级参数；旧出厂 `enabled=false`
+///   一并恢复为 `true`，旧 `enabled=true` 保持开启；
+/// - 用户自定义过任意数值参数时，参数与 `enabled` 均保持原样。
+fn migrate_legacy_vad_defaults(settings: &mut Settings) {
+    if settings.vad_defaults_version >= VAD_DEFAULTS_VERSION {
+        return;
+    }
+    if settings.run.vad.is_legacy_v1_params() {
+        let was_enabled = settings.run.vad.enabled;
+        settings.run.vad.apply_tuned_defaults();
+        if !was_enabled {
+            settings.run.vad.enabled = true;
+        }
+    }
+    settings.vad_defaults_version = VAD_DEFAULTS_VERSION;
+}
+
 fn parse_settings_bytes(raw: &[u8]) -> IpcResult<Settings> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| IpcError::new("config", "settings.json 不是合法 UTF-8"))?;
     let mut settings: Settings = serde_json::from_str(text)
         .map_err(|e| IpcError::new("config", format!("settings.json 解析失败：{e}")))?;
+    migrate_legacy_vad_defaults(&mut settings);
     // 活跃 OCR 档命中时同步旧 `api` 字段，保证升级后的运行时与旧前端一致。
     settings.sync_active_ocr_profile();
     settings.clamp_preview_comparison_font_size();
@@ -125,6 +146,8 @@ fn backup_corrupted_if_needed(config_dir: &Path, path: &Path) -> IpcResult<()> {
 pub fn save_to(config_dir: &Path, settings: &Settings) -> IpcResult<()> {
     // 落盘前也做一次同步，避免直接调用本函数的调用方写入不一致的 api/档位。
     let mut snapshot = settings.clone();
+    // 写盘始终标记为当前迁移版本，避免前端回传缺字段导致下次启动误迁移。
+    snapshot.vad_defaults_version = VAD_DEFAULTS_VERSION;
     snapshot.sync_active_ocr_profile();
     snapshot.clamp_preview_comparison_font_size();
     snapshot.validate()?;
@@ -449,6 +472,197 @@ mod tests {
             })
             .collect();
         assert_eq!(backups_after.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_tuned_vad(vad: &ocr_core::vad::VadConfig) {
+        assert_eq!(vad.threshold, 0.35);
+        assert_eq!(vad.hysteresis, 0.12);
+        assert_eq!(vad.min_speech_ms, 64);
+        assert_eq!(vad.min_silence_ms, 100);
+        assert_eq!(vad.pad_ms, 100);
+    }
+
+    fn run_json_with_vad(vad: &str, version: Option<u32>) -> String {
+        let version_field = version
+            .map(|v| format!(r#""vad_defaults_version":{v},"#))
+            .unwrap_or_default();
+        format!(
+            r#"{{
+                {version_field}
+                "run": {{
+                    "fps": 2.0,
+                    "dedup_mode": "iou",
+                    "iou_threshold": 0.8,
+                    "mad_threshold": 0.02,
+                    "stitch_width": 1280,
+                    "batch_size": 18,
+                    "mode": "auto",
+                    "vad": {vad}
+                }}
+            }}"#
+        )
+    }
+
+    #[test]
+    fn migration_missing_vad_uses_tuned_enabled_defaults() {
+        let dir = temp_dir("vad-missing");
+        fs::write(
+            settings_path(&dir),
+            br#"{
+                "run": {
+                    "fps": 2.0,
+                    "dedup_mode": "iou",
+                    "iou_threshold": 0.8,
+                    "mad_threshold": 0.02,
+                    "stitch_width": 1280,
+                    "batch_size": 18,
+                    "mode": "auto"
+                }
+            }"#,
+        )
+        .unwrap();
+        let settings = load_from(&dir).unwrap();
+        assert_eq!(settings.vad_defaults_version, VAD_DEFAULTS_VERSION);
+        assert!(settings.run.vad.enabled);
+        assert_tuned_vad(&settings.run.vad);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_legacy_factory_defaults_enables_vad_and_upgrades_params() {
+        let dir = temp_dir("vad-legacy-off");
+        let legacy_vad = r#"{
+            "enabled": false,
+            "threshold": 0.50,
+            "hysteresis": 0.15,
+            "min_speech_ms": 250,
+            "min_silence_ms": 100,
+            "pad_ms": 30
+        }"#;
+        fs::write(settings_path(&dir), run_json_with_vad(legacy_vad, None)).unwrap();
+        let settings = load_from(&dir).unwrap();
+        assert_eq!(settings.vad_defaults_version, VAD_DEFAULTS_VERSION);
+        assert!(settings.run.vad.enabled);
+        assert_tuned_vad(&settings.run.vad);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_legacy_enabled_defaults_upgrades_params_and_stays_enabled() {
+        let dir = temp_dir("vad-legacy-on");
+        let legacy_vad = r#"{
+            "enabled": true,
+            "threshold": 0.50,
+            "hysteresis": 0.15,
+            "min_speech_ms": 250,
+            "min_silence_ms": 100,
+            "pad_ms": 30
+        }"#;
+        fs::write(settings_path(&dir), run_json_with_vad(legacy_vad, Some(0))).unwrap();
+        let settings = load_from(&dir).unwrap();
+        assert_eq!(settings.vad_defaults_version, VAD_DEFAULTS_VERSION);
+        assert!(settings.run.vad.enabled);
+        assert_tuned_vad(&settings.run.vad);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_preserves_custom_vad_params_and_enabled() {
+        let dir = temp_dir("vad-custom-threshold");
+        let custom_vad = r#"{
+            "enabled": false,
+            "threshold": 0.60,
+            "hysteresis": 0.15,
+            "min_speech_ms": 250,
+            "min_silence_ms": 100,
+            "pad_ms": 30
+        }"#;
+        fs::write(settings_path(&dir), run_json_with_vad(custom_vad, Some(0))).unwrap();
+        let settings = load_from(&dir).unwrap();
+        assert_eq!(settings.vad_defaults_version, VAD_DEFAULTS_VERSION);
+        assert!(!settings.run.vad.enabled);
+        assert_eq!(settings.run.vad.threshold, 0.60);
+        assert_eq!(settings.run.vad.hysteresis, 0.15);
+        assert_eq!(settings.run.vad.min_speech_ms, 250);
+        assert_eq!(settings.run.vad.min_silence_ms, 100);
+        assert_eq!(settings.run.vad.pad_ms, 30);
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("vad-custom-min-speech");
+        let custom_vad = r#"{
+            "enabled": false,
+            "threshold": 0.50,
+            "hysteresis": 0.15,
+            "min_speech_ms": 180,
+            "min_silence_ms": 100,
+            "pad_ms": 30
+        }"#;
+        fs::write(settings_path(&dir), run_json_with_vad(custom_vad, Some(0))).unwrap();
+        let settings = load_from(&dir).unwrap();
+        assert_eq!(settings.vad_defaults_version, VAD_DEFAULTS_VERSION);
+        assert!(!settings.run.vad.enabled);
+        assert_eq!(settings.run.vad.threshold, 0.50);
+        assert_eq!(settings.run.vad.min_speech_ms, 180);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_preserves_near_legacy_threshold_custom_params_and_enabled() {
+        let dir = temp_dir("vad-near-legacy-threshold");
+        let near_legacy_vad = r#"{
+            "enabled": false,
+            "threshold": 0.5000005,
+            "hysteresis": 0.15,
+            "min_speech_ms": 250,
+            "min_silence_ms": 100,
+            "pad_ms": 30
+        }"#;
+        fs::write(
+            settings_path(&dir),
+            run_json_with_vad(near_legacy_vad, None),
+        )
+        .unwrap();
+        let settings = load_from(&dir).unwrap();
+        assert_eq!(settings.vad_defaults_version, VAD_DEFAULTS_VERSION);
+        assert!(!settings.run.vad.enabled);
+        assert_eq!(settings.run.vad.threshold, 0.5000005);
+        assert_eq!(settings.run.vad.hysteresis, 0.15);
+        assert_eq!(settings.run.vad.min_speech_ms, 250);
+        assert_eq!(settings.run.vad.min_silence_ms, 100);
+        assert_eq!(settings.run.vad.pad_ms, 30);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_stamps_version_and_manual_vad_disable_is_not_reopened() {
+        let dir = temp_dir("vad-save-disable");
+        let settings = Settings {
+            // 模拟前端回传未携带版本号：serde 缺省为 0，save_to 必须落盘为当前版本。
+            vad_defaults_version: 0,
+            run: RunSettings {
+                vad: ocr_core::vad::VadConfig {
+                    enabled: false,
+                    threshold: 0.50,
+                    hysteresis: 0.15,
+                    min_speech_ms: 250,
+                    min_silence_ms: 100,
+                    pad_ms: 30,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        save_to(&dir, &settings).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(settings_path(&dir)).unwrap()).unwrap();
+        assert_eq!(raw["vad_defaults_version"], VAD_DEFAULTS_VERSION);
+
+        let loaded = load_from(&dir).unwrap();
+        assert_eq!(loaded.vad_defaults_version, VAD_DEFAULTS_VERSION);
+        assert!(!loaded.run.vad.enabled);
+        assert_eq!(loaded.run.vad.threshold, 0.50);
+        assert_eq!(loaded.run.vad.min_speech_ms, 250);
         let _ = fs::remove_dir_all(&dir);
     }
 }

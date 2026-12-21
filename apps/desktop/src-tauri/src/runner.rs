@@ -2086,4 +2086,17 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn run_settings_from_manifest_restores_explicit_vad_enabled_false() {
+        let mut manifest = manifest_with(4, 1);
+        manifest.vad_enabled = Some(false);
+        let run = run_settings_from_manifest(&manifest);
+        assert!(!run.vad.enabled, "manifest 显式关闭 VAD 必须恢复为 false");
+        assert_eq!(run.vad.threshold, VadConfig::default().threshold);
+
+        manifest.vad_enabled = None;
+        let run = run_settings_from_manifest(&manifest);
+        assert!(run.vad.enabled, "缺省 manifest 应沿用新的默认开启");
+    }
 }

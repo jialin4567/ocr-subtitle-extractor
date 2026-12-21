@@ -85,7 +85,9 @@ fn build_run_config(
     args: RunArgs,
     ffmpeg_path: Option<std::path::PathBuf>,
     ffprobe_path: Option<std::path::PathBuf>,
-) -> Result<RunConfig> {
+) -> Result<(RunConfig, Option<bool>)> {
+    let vad_override = args.explicit_vad_override();
+    let vad_enabled = args.vad_enabled();
     let RunArgs {
         input,
         roi,
@@ -117,7 +119,8 @@ fn build_run_config(
         pgs_track,
         proxy,
         dry_run,
-        vad,
+        vad: _,
+        no_vad: _,
         vad_threshold,
         vad_hysteresis,
         vad_min_speech_ms,
@@ -131,60 +134,64 @@ fn build_run_config(
         ));
     }
     let defaults = RunConfig::default();
-    Ok(RunConfig {
-        input,
-        roi,
-        primary_alignment,
-        secondary_roi,
-        secondary_alignment,
-        primary_wrap: ocr_core::types::SubtitleWrap::new(primary_prefix, primary_suffix),
-        secondary_wrap: ocr_core::types::SubtitleWrap::new(secondary_prefix, secondary_suffix),
-        regions: Vec::new(),
-        mode,
-        target_language,
-        fps,
-        text_det_dedup: !no_text_det_dedup,
-        pixel_diff_thresh,
-        min_duration_ms: min_duration_ms.unwrap_or(defaults.min_duration_ms),
-        end_time_mode: end_time_mode.into(),
-        min_gap_ms,
-        anchor_expand_x: anchor_expand_x.unwrap_or(defaults.anchor_expand_x),
-        anchor_expand_y: anchor_expand_y.unwrap_or(defaults.anchor_expand_y),
-        dedup_mode,
-        dedup_iou_threshold: None,
-        dedup_mad_threshold: None,
-        stitch_width,
-        batch_size,
-        export,
-        encoding,
-        output,
-        resume_dir: resume,
-        task_dir,
-        api: merge_api(&api)?,
-        proxy_url: proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        ffmpeg_path,
-        ffprobe_path,
-        pgs_subtitle_index: pgs_track,
-        dry_run,
-        vad: VadConfig {
-            enabled: vad,
-            threshold: vad_threshold,
-            hysteresis: vad_hysteresis,
-            min_speech_ms: vad_min_speech_ms,
-            min_silence_ms: vad_min_silence_ms,
-            pad_ms: vad_pad_ms,
+    Ok((
+        RunConfig {
+            input,
+            roi,
+            primary_alignment,
+            secondary_roi,
+            secondary_alignment,
+            primary_wrap: ocr_core::types::SubtitleWrap::new(primary_prefix, primary_suffix),
+            secondary_wrap: ocr_core::types::SubtitleWrap::new(secondary_prefix, secondary_suffix),
+            regions: Vec::new(),
+            mode,
+            target_language,
+            fps,
+            text_det_dedup: !no_text_det_dedup,
+            pixel_diff_thresh,
+            min_duration_ms: min_duration_ms.unwrap_or(defaults.min_duration_ms),
+            end_time_mode: end_time_mode.into(),
+            min_gap_ms,
+            anchor_expand_x: anchor_expand_x.unwrap_or(defaults.anchor_expand_x),
+            anchor_expand_y: anchor_expand_y.unwrap_or(defaults.anchor_expand_y),
+            dedup_mode,
+            dedup_iou_threshold: None,
+            dedup_mad_threshold: None,
+            stitch_width,
+            batch_size,
+            export,
+            encoding,
+            output,
+            resume_dir: resume,
+            task_dir,
+            api: merge_api(&api)?,
+            proxy_url: proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            ffmpeg_path,
+            ffprobe_path,
+            pgs_subtitle_index: pgs_track,
+            dry_run,
+            vad: VadConfig {
+                enabled: vad_enabled,
+                threshold: vad_threshold,
+                hysteresis: vad_hysteresis,
+                min_speech_ms: vad_min_speech_ms,
+                min_silence_ms: vad_min_silence_ms,
+                pad_ms: vad_pad_ms,
+            },
         },
-    })
+        vad_override,
+    ))
 }
 
 fn apply_resume_manifest(
     cfg: &mut RunConfig,
     manifest: &ocr_core::types::Manifest,
     min_duration_explicit: bool,
+    vad_override: Option<bool>,
 ) {
     cfg.mode = manifest.mode;
     cfg.target_language = manifest.target_language.clone();
@@ -207,6 +214,11 @@ fn apply_resume_manifest(
     }
     // PGS 任务续跑：以 manifest 记录的轨道为准，避免丢失直出模式。
     cfg.pgs_subtitle_index = manifest.pgs_subtitle_index.or(cfg.pgs_subtitle_index);
+    // VAD 开关：CLI 显式覆盖优先；否则恢复 manifest；旧 manifest 缺省保持新默认开启。
+    cfg.vad.enabled = match vad_override {
+        Some(flag) => flag,
+        None => manifest.vad_enabled.unwrap_or(true),
+    };
 }
 
 fn cmd_run(
@@ -215,13 +227,13 @@ fn cmd_run(
     ffprobe_path: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let min_duration_explicit = args.min_duration_ms.is_some();
-    let mut cfg = build_run_config(args, ffmpeg_path, ffprobe_path)?;
+    let (mut cfg, vad_override) = build_run_config(args, ffmpeg_path, ffprobe_path)?;
     // 续跑：执行计划必须展示 manifest.json 中实际生效的参数，而非 CLI 默认值。
     if let Some(dir) = cfg.resume_dir.clone() {
         let store = TaskStore::open(&dir)?;
         if store.has_manifest() {
             let manifest = pipeline::load_and_validate_manifest(&store, &dir)?;
-            apply_resume_manifest(&mut cfg, &manifest, min_duration_explicit);
+            apply_resume_manifest(&mut cfg, &manifest, min_duration_explicit, vad_override);
         }
     }
     // 对最终生效参数（含 manifest 恢复值与显式覆盖值）统一校验。
@@ -552,7 +564,9 @@ mod tests {
     }
 
     fn build_cfg(extra: &[&str]) -> RunConfig {
-        build_run_config(parse_run_args(extra), None, None).expect("构建 RunConfig 应成功")
+        build_run_config(parse_run_args(extra), None, None)
+            .expect("构建 RunConfig 应成功")
+            .0
     }
 
     #[test]
@@ -569,6 +583,21 @@ mod tests {
         assert_eq!(cfg.anchor_expand_y, default.anchor_expand_y);
         assert_eq!(cfg.vad, default.vad);
         assert_eq!(cfg.vad, VadConfig::default());
+        assert!(cfg.vad.enabled, "缺省应默认开启 Silero VAD");
+    }
+
+    #[test]
+    fn build_run_config_no_vad_disables_vad() {
+        let cfg = build_cfg(&["--no-vad"]);
+        assert!(!cfg.vad.enabled, "--no-vad 应关闭 Silero VAD");
+        let expected = VadConfig {
+            enabled: false,
+            ..VadConfig::default()
+        };
+        assert_eq!(cfg.vad, expected);
+
+        let cfg = build_cfg(&["--vad"]);
+        assert!(cfg.vad.enabled, "显式 --vad 应保持开启并向后兼容");
     }
 
     #[test]
@@ -849,7 +878,7 @@ mod tests {
                 },
                 ..RunConfig::default()
             };
-            apply_resume_manifest(&mut cfg, &manifest, false);
+            apply_resume_manifest(&mut cfg, &manifest, false, None);
             assert_eq!(cfg.min_duration_ms, if legacy { 100 } else { 0 });
             cfg.validate().unwrap();
 
@@ -869,6 +898,60 @@ mod tests {
                 );
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn resume_preserves_vad_enabled_setting() {
+        use ocr_core::types::{DedupMode, Manifest, OcrMode, Roi, VideoMeta};
+
+        let make_manifest = |vad_enabled: Option<bool>| {
+            let mut manifest = Manifest::new(
+                VideoMeta {
+                    path: std::path::PathBuf::from("dummy.mp4"),
+                    width: 320,
+                    height: 240,
+                    duration_ms: 10_000,
+                    fps: 10.0,
+                    bit_depth: None,
+                    codec: None,
+                    pix_fmt: None,
+                    container: None,
+                    audio_codec: None,
+                    subtitle_streams: Vec::new(),
+                },
+                Roi::new(0.0, 0.8, 1.0, 0.2),
+                OcrMode::Bilingual,
+                2.0,
+                DedupMode::Iou,
+                512,
+                8,
+                Vec::new(),
+            );
+            manifest.vad_enabled = vad_enabled;
+            manifest
+        };
+
+        let cases: [(Option<bool>, &[&str], bool); 4] = [
+            // manifest 记录关闭，未传开关：恢复 manifest 的 false。
+            (Some(false), &[], false),
+            // manifest 记录开启，显式 --no-vad：CLI 显式值优先。
+            (Some(true), &["--no-vad"], false),
+            // manifest 记录关闭，显式 --vad：CLI 显式值优先。
+            (Some(false), &["--vad"], true),
+            // 远古 manifest 缺省，未传开关：保持新默认 true。
+            (None, &[], true),
+        ];
+
+        for (saved, extra, expected) in cases {
+            let (mut cfg, vad_override) =
+                build_run_config(parse_run_args(extra), None, None).expect("构建 RunConfig 应成功");
+            let manifest = make_manifest(saved);
+            apply_resume_manifest(&mut cfg, &manifest, false, vad_override);
+            assert_eq!(
+                cfg.vad.enabled, expected,
+                "manifest.vad_enabled={saved:?}, args={extra:?}"
+            );
         }
     }
 }

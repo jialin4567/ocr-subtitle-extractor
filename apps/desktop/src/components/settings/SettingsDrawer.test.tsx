@@ -120,7 +120,7 @@ describe("SettingsDrawer", () => {
     const input = screen.getByLabelText("人声阈值") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "" } });
     expect(input.value).toBe("");
-    expect(useSettings.getState().settings.run.vad.threshold).toBe(0.5);
+    expect(useSettings.getState().settings.run.vad.threshold).toBe(0.35);
     expect(screen.queryByText(/VAD threshold 必须在/)).not.toBeInTheDocument();
 
     fireEvent.change(input, { target: { value: "0.01" } });
@@ -242,14 +242,31 @@ describe("SettingsDrawer", () => {
     expect(screen.getByText("最短字幕时长应在 0~10000 ms")).toBeInTheDocument();
   });
 
-  it("开启 VAD 并修改 5 项参数写入设置", async () => {
+  it("VAD 默认开启并展示新默认参数，关闭再开启后修改 5 项参数写入设置", async () => {
     setSettings({});
     render(<SettingsDrawer open onClose={() => {}} />);
     await screen.findByText("便携模式");
     fireEvent.click(screen.getByRole("button", { name: "高级" }));
 
     const toggle = screen.getByRole("switch", { name: "任务开始前自动进行人声检测" });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(useSettings.getState().settings.run.vad.enabled).toBe(true);
+    expect((screen.getByLabelText("人声阈值") as HTMLInputElement).value).toBe("0.35");
+    expect((screen.getByLabelText("迟滞阈值") as HTMLInputElement).value).toBe("0.12");
+    expect((screen.getByLabelText("最短人声（ms）") as HTMLInputElement).value).toBe("64");
+    expect((screen.getByLabelText("最短静音（ms）") as HTMLInputElement).value).toBe("100");
+    expect((screen.getByLabelText("前后留白（ms）") as HTMLInputElement).value).toBe("100");
+    expect(screen.getByText("范围 0.05~1.0，默认 0.35")).toBeInTheDocument();
+    expect(screen.getByText("范围 0~1.0，默认 0.12")).toBeInTheDocument();
+    expect(screen.getByText("范围 0~60000 ms，默认 64")).toBeInTheDocument();
+    expect(screen.getByText("范围 0~60000 ms，默认 100")).toBeInTheDocument();
+    expect(screen.getByText("范围 0~10000 ms，默认 100")).toBeInTheDocument();
+
     fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(useSettings.getState().settings.run.vad.enabled).toBe(false);
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
     expect(useSettings.getState().settings.run.vad.enabled).toBe(true);
 
     fireEvent.change(screen.getByLabelText("人声阈值"), { target: { value: "0.6" } });
@@ -279,9 +296,51 @@ describe("SettingsDrawer", () => {
     });
     expect(screen.getByText("最短字幕时长应在 0~10000 ms")).toBeInTheDocument();
 
-    // 默认 VAD 关闭时，非法阈值同样需要展示错误并保持可调整。
+    // VAD 默认开启时，非法阈值同样需要展示错误并保持可调整。
     fireEvent.change(screen.getByLabelText("人声阈值"), { target: { value: "0.01" } });
     expect(screen.getByText(/VAD threshold 必须在 \[0\.05, 1\.0\] 范围内/)).toBeInTheDocument();
+  });
+
+  it("VAD 5 个数值输入框默认值通过原生步进校验，恢复默认后迟滞值合法", async () => {
+    setSettings({});
+    render(<SettingsDrawer open onClose={() => {}} />);
+    await screen.findByText("便携模式");
+    fireEvent.click(screen.getByRole("button", { name: "高级" }));
+
+    const defaultFields = [
+      ["人声阈值", "0.35"],
+      ["迟滞阈值", "0.12"],
+      ["最短人声（ms）", "64"],
+      ["最短静音（ms）", "100"],
+      ["前后留白（ms）", "100"],
+    ] as const;
+    for (const [label, expected] of defaultFields) {
+      const input = screen.getByLabelText(label) as HTMLInputElement;
+      expect(input.value).toBe(expected);
+      expect(input.validity.stepMismatch).toBe(false);
+      expect(input.checkValidity()).toBe(true);
+    }
+
+    // 区间内任意合法小数/整数输入也不得触发原生步进不匹配。
+    const threshold = screen.getByLabelText("人声阈值") as HTMLInputElement;
+    const hysteresis = screen.getByLabelText("迟滞阈值") as HTMLInputElement;
+    fireEvent.change(threshold, { target: { value: "0.37" } });
+    fireEvent.change(hysteresis, { target: { value: "0.123" } });
+    expect(threshold.validity.stepMismatch).toBe(false);
+    expect(threshold.checkValidity()).toBe(true);
+    expect(hysteresis.validity.stepMismatch).toBe(false);
+    expect(hysteresis.checkValidity()).toBe(true);
+
+    fireEvent.change(hysteresis, { target: { value: "0.2" } });
+    expect(hysteresis.value).toBe("0.2");
+    expect(hysteresis.validity.stepMismatch).toBe(false);
+    expect(hysteresis.checkValidity()).toBe(true);
+
+    const advancedGroup = screen.getByRole("button", { name: "高级" }).closest("section") as HTMLElement;
+    fireEvent.click(within(advancedGroup).getByRole("button", { name: "恢复默认" }));
+    expect(hysteresis.value).toBe("0.12");
+    expect(hysteresis.validity.stepMismatch).toBe(false);
+    expect(hysteresis.checkValidity()).toBe(true);
   });
 
   it("恢复默认重置所有新字段与 VAD 参数", async () => {

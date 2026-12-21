@@ -201,12 +201,12 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     expect(DEFAULT_SETTINGS.run.anchor_expand_x).toBe(0.1);
     expect(DEFAULT_SETTINGS.run.anchor_expand_y).toBe(0);
     expect(DEFAULT_SETTINGS.run.vad).toEqual({
-      enabled: false,
-      threshold: 0.5,
-      hysteresis: 0.15,
-      min_speech_ms: 250,
+      enabled: true,
+      threshold: 0.35,
+      hysteresis: 0.12,
+      min_speech_ms: 64,
       min_silence_ms: 100,
-      pad_ms: 30,
+      pad_ms: 100,
     });
     expect(DEFAULT_SETTINGS.review_concurrency).toBe(6);
     expect(DEFAULT_SETTINGS.review_batch_size).toBe(20);
@@ -275,19 +275,40 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     });
   });
 
+  it("load() 保留后端 run.vad.enabled=false，不被默认 true 覆盖", async () => {
+    const loaded: Settings = {
+      ...DEFAULT_SETTINGS,
+      run: {
+        ...DEFAULT_SETTINGS.run,
+        vad: { ...DEFAULT_SETTINGS.run.vad, enabled: false },
+      },
+    };
+    vi.mocked(ipc.loadSettings).mockResolvedValue(loaded);
+
+    await useSettings.getState().load();
+    expect(useSettings.getState().settings.run.vad).toEqual({
+      enabled: false,
+      threshold: 0.35,
+      hysteresis: 0.12,
+      min_speech_ms: 64,
+      min_silence_ms: 100,
+      pad_ms: 100,
+    });
+  });
+
   it("setRun / setVad 更新局部 vad 时不丢失其他字段", async () => {
     vi.mocked(ipc.loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
     await useSettings.getState().load();
-    useSettings.getState().setRun({ vad: { enabled: true } });
+    useSettings.getState().setRun({ vad: { enabled: false } });
     expect(useSettings.getState().settings.run.vad).toEqual({
       ...DEFAULT_SETTINGS.run.vad,
-      enabled: true,
+      enabled: false,
     });
 
     useSettings.getState().setVad({ threshold: 0.8, pad_ms: 50 });
     expect(useSettings.getState().settings.run.vad).toEqual({
       ...DEFAULT_SETTINGS.run.vad,
-      enabled: true,
+      enabled: false,
       threshold: 0.8,
       pad_ms: 50,
     });
@@ -369,14 +390,21 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
       ...DEFAULT_SETTINGS,
       run: {
         ...DEFAULT_SETTINGS.run,
-        vad: { ...DEFAULT_SETTINGS.run.vad, threshold: 0.8 },
+        vad: { ...DEFAULT_SETTINGS.run.vad, enabled: false, threshold: 0.8 },
       },
     };
     vi.mocked(ipc.loadSettings).mockResolvedValue(loaded);
     await useSettings.getState().load();
 
     useSettings.getState().resetRun();
-    expect(useSettings.getState().settings.run.vad).toEqual(DEFAULT_SETTINGS.run.vad);
+    expect(useSettings.getState().settings.run.vad).toEqual({
+      enabled: true,
+      threshold: 0.35,
+      hysteresis: 0.12,
+      min_speech_ms: 64,
+      min_silence_ms: 100,
+      pad_ms: 100,
+    });
     expect(useSettings.getState().settings.run.vad).not.toBe(DEFAULT_SETTINGS.run.vad);
   });
 

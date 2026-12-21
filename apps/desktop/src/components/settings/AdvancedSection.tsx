@@ -381,7 +381,7 @@ export function AdvancedSection() {
           />
         </div>
         <p className={styles.note}>
-          开启后先由 Silero VAD 识别语音段，再针对语音区间抽帧与识别；关闭后仍可调整下方参数。
+          默认开启。开启后先由 Silero VAD 识别语音段，再针对语音区间抽帧与识别，兼顾短促叹词召回与静音跳帧；关闭后仍可调整下方参数。
         </p>
         {errors.vad && (
           <p className={styles.errorText} role="alert">
@@ -393,7 +393,7 @@ export function AdvancedSection() {
           <Field
             label="人声阈值"
             htmlFor="settings-vad-threshold"
-            hint="范围 0.05~1.0，默认 0.50"
+            hint="范围 0.05~1.0，默认 0.35"
           >
             <input
               id="settings-vad-threshold"
@@ -401,7 +401,7 @@ export function AdvancedSection() {
               type="number"
               min={0.05}
               max={1}
-              step={0.05}
+              step="any"
               value={draftValue("vad_threshold", vad.threshold)}
               onChange={(event) =>
                 changeNumber("vad_threshold", event.target.value, (value) =>
@@ -414,7 +414,7 @@ export function AdvancedSection() {
           <Field
             label="迟滞阈值"
             htmlFor="settings-vad-hysteresis"
-            hint="范围 0~1.0，默认 0.15"
+            hint="范围 0~1.0，默认 0.12"
           >
             <input
               id="settings-vad-hysteresis"
@@ -422,7 +422,7 @@ export function AdvancedSection() {
               type="number"
               min={0}
               max={1}
-              step={0.05}
+              step="any"
               value={draftValue("vad_hysteresis", vad.hysteresis)}
               onChange={(event) =>
                 changeNumber("vad_hysteresis", event.target.value, (value) =>
@@ -438,7 +438,7 @@ export function AdvancedSection() {
           <Field
             label="最短人声（ms）"
             htmlFor="settings-vad-min-speech"
-            hint="范围 0~60000 ms，默认 250"
+            hint="范围 0~60000 ms，默认 64"
           >
             <input
               id="settings-vad-min-speech"
@@ -482,7 +482,7 @@ export function AdvancedSection() {
         <Field
           label="前后留白（ms）"
           htmlFor="settings-vad-pad"
-          hint="范围 0~10000 ms，默认 30"
+          hint="范围 0~10000 ms，默认 100"
         >
           <input
             id="settings-vad-pad"
