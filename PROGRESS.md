@@ -4,7 +4,7 @@
 
 ## 2026-12-22 v1.0.15 P2 统一混合区域选区重构（已正式发布）
 
-- **版本同步（`1.0.14` → `1.0.15`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-cli`/`ocr-core`/`ocr-desktop`）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json` 已同步至 `1.0.15`；更新 `CHANGELOG.md`。
+- **版本同步（`1.0.14` → `1.0.15`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-cli`/`ocr-core`/`ocr-desktop`）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json` 已同步至 `1.0.15`；更新 `CHANGELOG.md`；已提交发版 `chore(release): v1.0.15`（commit `a1bd70e`）、打附注标签 `v1.0.15` 并推送至 `origin/main` 与 `origin/v1.0.15`。
 - **核心提交**：`2ceecb1` `feat(regions): 实现同画布混合区域选区、跨区域去重排序与分区域诊断统计`。
 - **前置确认**：用户已确认 `v1.0.14` Windows 安装包实机验收无问题；更换硬盘挂载后昨日遗留的 `0000` 权限文件全部恢复正常读写。
 - **全 7 步完成明细（底层 `process_free` / `process_anchor` 识别逻辑零改动）**：
