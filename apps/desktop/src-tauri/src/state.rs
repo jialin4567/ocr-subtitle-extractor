@@ -887,6 +887,7 @@ mod tests {
             cancelled: true,
             batch_errors: 0,
             failed_batch_indices: Vec::new(),
+            regions: Vec::new(),
         };
         st.finish_with_report("p", base.clone());
         assert_eq!(st.task("p").unwrap().status, TaskStatus::Paused);

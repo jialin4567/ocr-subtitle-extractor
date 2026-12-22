@@ -6,6 +6,10 @@
   user-select: none;
 }
 
+.layerElevated {
+  z-index: 3;
+}
+
 .disabled {
   cursor: default;
 }
@@ -28,6 +32,19 @@
 /* 送 VLM 的安全保宽框：半透明虚线护城河。 */
 .ocrBox {
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28);
+}
+
+/* 外层辅助虚框默认不绘制，仅在选中/悬停/全局开关时淡显。 */
+.auxiliaryBox {
+  transition: opacity 120ms ease;
+}
+
+.passthroughOverlay {
+  pointer-events: none;
+}
+
+.passthroughOverlay .handle {
+  pointer-events: auto;
 }
 
 .anchor {

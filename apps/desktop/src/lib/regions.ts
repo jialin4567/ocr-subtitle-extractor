@@ -1,5 +1,11 @@
-import type { RoiDto, SubtitleAlignment, SubtitleWrap } from "../ipc/types";
-import { clampRoi, hasRoi } from "./roi";
+import type {
+  RegionAnchorLineDto,
+  RoiDto,
+  SubtitleAlignment,
+  SubtitleAnchorLineDto,
+  SubtitleWrap,
+} from "../ipc/types";
+import { clampRoi, hasRoi, MIN_ROI } from "./roi";
 import { EMPTY_SUBTITLE_WRAP, normalizeSubtitleWrap } from "./subtitleWrap";
 
 /** 同屏最多字幕框数量（自动框选默认最多 4 条）。 */
@@ -14,6 +20,9 @@ export type RegionLanguage = "auto" | "zh" | "zh-tw" | "en" | "ja" | "ko";
 
 export type RegionOrigin = "manual" | "auto" | "preset" | "legacy";
 
+/** 同画布混合区域类型：锚点行区域或自由框区域。 */
+export type SubtitleRegionKind = "anchor" | "box";
+
 export interface SubtitleRegion {
   id: string;
   slot: RegionSlot;
@@ -24,6 +33,251 @@ export interface SubtitleRegion {
   alignment: SubtitleAlignment;
   wrap: SubtitleWrap;
   origin?: RegionOrigin;
+  /** 工字锚点行区域携带的锚点行；自由框区域缺省。 */
+  anchor?: RegionAnchorLineDto;
+}
+
+const REGION_LANGUAGES: RegionLanguage[] = ["auto", "zh", "zh-tw", "en", "ja", "ko"];
+const MAX_ANCHOR_ID = 0xffffffff;
+/** 与 Rust `Roi::validate` 的 `1.0 + f32::EPSILON` 上限保持一致。 */
+const RUST_ROI_MAX_END = Math.fround(1 + 2 ** -23);
+
+function normalizeAnchorLanguage(language: string | null | undefined): RegionLanguage {
+  if (!language) return "auto";
+  const normalized = language.trim().toLowerCase();
+  return (REGION_LANGUAGES as string[]).includes(normalized)
+    ? (normalized as RegionLanguage)
+    : "auto";
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/** 与 App `validAnchorSafeRoi` 一致的锚点安全宽带归一化边界校验（含 f32 容差）。 */
+function validAnchorSafeRoi(roi: unknown): RoiDto | undefined {
+  if (!roi || typeof roi !== "object" || Array.isArray(roi)) return undefined;
+  const { x, y, w, h } = roi as Record<string, unknown>;
+  if (
+    typeof x !== "number" ||
+    typeof y !== "number" ||
+    typeof w !== "number" ||
+    typeof h !== "number"
+  ) {
+    return undefined;
+  }
+  const fx = Math.fround(x);
+  const fy = Math.fround(y);
+  const fw = Math.fround(w);
+  const fh = Math.fround(h);
+  if (![fx, fy, fw, fh].every(Number.isFinite)) return undefined;
+  if (fx < 0 || fy < 0 || fw <= 0 || fh <= 0) return undefined;
+  if (fx > 1 || fy > 1 || fw > 1 || fh > 1) return undefined;
+  if (
+    Math.fround(fx + fw) > RUST_ROI_MAX_END ||
+    Math.fround(fy + fh) > RUST_ROI_MAX_END
+  ) {
+    return undefined;
+  }
+  return { x, y, w, h };
+}
+
+/** 运行时锚点结构守卫：拒绝字符串、缺必填字段、NaN 坐标或非法嵌套 ROI。 */
+export function isValidRegionAnchor(value: unknown): value is RegionAnchorLineDto {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const { id, cx, cy, height } = record;
+  if (
+    !isFiniteNumber(id) ||
+    !Number.isInteger(id) ||
+    id < 1 ||
+    id > MAX_ANCHOR_ID ||
+    !isFiniteNumber(cx) ||
+    cx < 0 ||
+    cx > 1 ||
+    !isFiniteNumber(cy) ||
+    cy < 0 ||
+    cy > 1 ||
+    !isFiniteNumber(height) ||
+    height <= 0 ||
+    height > 1
+  ) {
+    return false;
+  }
+  if (
+    record.language !== undefined &&
+    record.language !== null &&
+    typeof record.language !== "string"
+  ) {
+    return false;
+  }
+  if (
+    record.dedup_expand_x !== undefined &&
+    !isFiniteNumber(record.dedup_expand_x)
+  ) {
+    return false;
+  }
+  if (
+    record.dedup_expand_y !== undefined &&
+    !isFiniteNumber(record.dedup_expand_y)
+  ) {
+    return false;
+  }
+  if (
+    record.vlm_safe_roi !== undefined &&
+    record.vlm_safe_roi !== null &&
+    validAnchorSafeRoi(record.vlm_safe_roi) === undefined
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function cloneAnchorLine(anchor: RegionAnchorLineDto): RegionAnchorLineDto {
+  const copy: RegionAnchorLineDto = { ...anchor };
+  if (anchor.vlm_safe_roi) copy.vlm_safe_roi = { ...anchor.vlm_safe_roi };
+  return copy;
+}
+
+export function getRegionKind(region: Pick<SubtitleRegion, "anchor">): SubtitleRegionKind {
+  return isValidRegionAnchor(region.anchor) ? "anchor" : "box";
+}
+
+export function isAnchorRegion(region: Pick<SubtitleRegion, "anchor">): boolean {
+  return getRegionKind(region) === "anchor";
+}
+
+export function isBoxRegion(region: Pick<SubtitleRegion, "anchor">): boolean {
+  return getRegionKind(region) === "box";
+}
+
+/**
+ * 锚点行 → 兼容提取区域 ROI：优先使用合法的安全宽带，
+ * 缺失/退化时按锚点纵坐标与行高构造全宽安全水平带（与 App 现有一致）。
+ */
+export function anchorToBandRoi(
+  anchor: Pick<SubtitleAnchorLineDto, "cx" | "cy" | "height" | "vlm_safe_roi">,
+): RoiDto {
+  const safe = validAnchorSafeRoi(anchor.vlm_safe_roi);
+  if (safe) return safe;
+
+  const cy = Number.isFinite(anchor.cy) ? Math.min(1, Math.max(0, anchor.cy)) : 0.9;
+  const height = Number.isFinite(anchor.height)
+    ? Math.min(1, Math.max(0.01, anchor.height))
+    : 0.06;
+  const half = height * 0.65;
+  const y0 = Math.min(1, Math.max(0, cy - half));
+  const y1 = Math.min(1, Math.max(0, cy + half));
+  if (y1 - y0 < MIN_ROI) {
+    const top = Math.min(1 - MIN_ROI, Math.max(0, cy - MIN_ROI / 2));
+    return { x: 0, y: top, w: 1, h: MIN_ROI };
+  }
+  return { x: 0, y: y0, w: 1, h: y1 - y0 };
+}
+
+export function createAnchorRegion(
+  anchor: SubtitleAnchorLineDto,
+  slot: number,
+  overrides?: Partial<
+    Pick<SubtitleRegion, "id" | "alignment" | "wrap" | "origin" | "language">
+  >,
+): SubtitleRegion {
+  const region = createRegion({
+    id: overrides?.id ?? `anchor-${anchor.id}`,
+    slot: normalizeSlot(slot) ?? 1,
+    roi: anchorToBandRoi(anchor),
+    language: overrides?.language ?? normalizeAnchorLanguage(anchor.language),
+    alignment: overrides?.alignment,
+    wrap: overrides?.wrap,
+    origin: overrides?.origin ?? "auto",
+  });
+  if (isValidRegionAnchor(anchor)) region.anchor = cloneAnchorLine(anchor);
+  return region;
+}
+
+export interface MigrateLegacySelectionInput {
+  selectionMode?: "anchor" | "box";
+  anchorLines?: SubtitleAnchorLineDto[];
+  regions?: SubtitleRegion[];
+}
+
+/**
+ * 旧工程/旧状态 → 混合区域数组：
+ * - 显式锚点模式优先由 anchorLines 生成锚点区域；
+ * - 显式自由框模式保留纯 box 区域并清除残留 anchor；
+ * - 未指定模式时保留既有混合区域，同时存在 anchorLines 与 regions 时按 id 去重合并；
+ * - 统一规范化槽位并限制在 MAX_REGIONS 以内。
+ */
+export function migrateLegacySelectionToMixedRegions(
+  input: MigrateLegacySelectionInput,
+): SubtitleRegion[] {
+  const { selectionMode, anchorLines, regions } = input;
+  const hasRegions = Array.isArray(regions) && regions.length > 0;
+  const hasAnchors = Array.isArray(anchorLines) && anchorLines.length > 0;
+
+  const fromAnchors = (lines: SubtitleAnchorLineDto[]): SubtitleRegion[] =>
+    lines
+      .filter(isValidRegionAnchor)
+      .slice(0, MAX_REGIONS)
+      .map((line, index) => createAnchorRegion(line, index + 1));
+
+  const stripAnchor = (list: SubtitleRegion[]): SubtitleRegion[] =>
+    list.map((region) => {
+      const copy: SubtitleRegion = { ...region };
+      delete copy.anchor;
+      return copy;
+    });
+
+  const uniqueIds = (list: SubtitleRegion[]): SubtitleRegion[] => {
+    const seen = new Set<string>();
+    return list.map((region) => {
+      if (!seen.has(region.id)) {
+        seen.add(region.id);
+        return region;
+      }
+      let suffix = 2;
+      let id = `${region.id}-${suffix}`;
+      while (seen.has(id)) {
+        suffix += 1;
+        id = `${region.id}-${suffix}`;
+      }
+      seen.add(id);
+      return { ...region, id };
+    });
+  };
+
+  if (selectionMode === "anchor") {
+    if (hasAnchors) return uniqueIds(normalizeRegions(fromAnchors(anchorLines)));
+    if (hasRegions) return uniqueIds(normalizeRegions(regions));
+    return [];
+  }
+
+  if (selectionMode === "box") {
+    if (hasRegions) return uniqueIds(normalizeRegions(stripAnchor(regions)));
+    return [];
+  }
+
+  if (hasRegions) {
+    const normalized = normalizeRegions(regions);
+    if (!hasAnchors) return uniqueIds(normalized);
+
+    const merged = [...normalized];
+    const usedSlots = new Set(merged.map((region) => region.slot));
+    for (const line of anchorLines) {
+      if (!isValidRegionAnchor(line)) continue;
+      if (merged.length >= MAX_REGIONS) break;
+      const id = `anchor-${line.id}`;
+      const slot = ALL_SLOTS.find((candidate) => !usedSlots.has(candidate));
+      if (slot === undefined) break;
+      const created = createAnchorRegion(line, slot, { id });
+      merged.push(created);
+      usedSlots.add(created.slot);
+    }
+    return uniqueIds(normalizeRegions(merged));
+  }
+
+  if (hasAnchors) return uniqueIds(normalizeRegions(fromAnchors(anchorLines)));
+  return [];
 }
 
 /** 检测叠加层预留类型（P1-c 使用）。 */
@@ -186,17 +440,55 @@ export function createRegion(input: CreateRegionInput): SubtitleRegion {
 
 function withRegion(region: SubtitleRegion, patch: Partial<SubtitleRegion>): SubtitleRegion {
   const merged = { ...region, ...patch, id: region.id, slot: region.slot };
-  return {
+  const next: SubtitleRegion = {
     ...merged,
     roi: clampRoi(merged.roi),
     language: merged.language ?? "auto",
     alignment: merged.alignment ?? alignmentForRoi(merged.roi),
     wrap: normalizeSubtitleWrap(merged.wrap),
   };
+  if (isValidRegionAnchor(merged.anchor)) {
+    next.anchor = cloneAnchorLine(merged.anchor);
+  } else {
+    delete next.anchor;
+  }
+  return next;
 }
 
 /**
- * 规范化一整个框组：过滤非法槽位/重复槽位、夹紧 ROI、补齐缺省字段、按槽位排序、上限 6。
+ * 同一画布内所有合法 anchor 区域的数字 `anchor.id` 必须互不重复：
+ * 保留每个 id 的首个出现项，其余冲突项分配最小未占用正整数（含保留的既有 id），
+ * 不覆盖已有合法且不冲突的 id，且分配结果不超过 u32 上限。
+ */
+function ensureUniqueAnchorIds(regions: SubtitleRegion[]): void {
+  const reserved = new Set<number>();
+  for (const region of regions) {
+    if (isValidRegionAnchor(region.anchor)) reserved.add(region.anchor.id);
+  }
+  const used = new Set<number>();
+  for (const region of regions) {
+    if (!isValidRegionAnchor(region.anchor)) continue;
+    const anchor = region.anchor;
+    if (!used.has(anchor.id)) {
+      used.add(anchor.id);
+      continue;
+    }
+    let candidate = 1;
+    while (
+      candidate <= MAX_ANCHOR_ID &&
+      (reserved.has(candidate) || used.has(candidate))
+    ) {
+      candidate += 1;
+    }
+    if (candidate > MAX_ANCHOR_ID) continue;
+    anchor.id = candidate;
+    used.add(candidate);
+  }
+}
+
+/**
+ * 规范化一整个框组：过滤非法槽位/重复槽位、夹紧 ROI、补齐缺省字段、按槽位排序、上限 6，
+ * 并保证同画布内合法锚点行的 `anchor.id` 严格唯一。
  * 供 `replaceRegions`（自动框选 / 预设 / 撤销恢复）使用。
  */
 export function normalizeRegions(regions: SubtitleRegion[]): SubtitleRegion[] {
@@ -209,12 +501,95 @@ export function normalizeRegions(regions: SubtitleRegion[]): SubtitleRegion[] {
     out.push(withRegion(raw, { slot }));
     if (out.length >= MAX_REGIONS) break;
   }
+  ensureUniqueAnchorIds(out);
   return sortRegions(out);
 }
 
 /** 复制一框组并为每个框生成新 id（跨视频应用）。 */
 export function copyRegions(regions: SubtitleRegion[]): SubtitleRegion[] {
-  return sortRegions(regions).map((region) => ({ ...region, id: newRegionId(), roi: { ...region.roi } }));
+  return sortRegions(regions).map((region) => {
+    const copy: SubtitleRegion = { ...region, id: newRegionId(), roi: { ...region.roi } };
+    if (isValidRegionAnchor(region.anchor)) {
+      copy.anchor = cloneAnchorLine(region.anchor);
+    } else {
+      delete copy.anchor;
+    }
+    return copy;
+  });
+}
+
+export const REGION_OVERLAP_IOU_THRESHOLD = 0.5;
+
+export interface RegionOverlapWarning {
+  regionAId: string;
+  regionBId: string;
+  slotA: number;
+  slotB: number;
+  iou: number;
+}
+
+function isValidOverlapRoi(roi: RoiDto | null | undefined): roi is RoiDto {
+  if (!roi) return false;
+  const { x, y, w, h } = roi;
+  if (![x, y, w, h].every((value) => typeof value === "number" && Number.isFinite(value))) {
+    return false;
+  }
+  return w > 0 && h > 0;
+}
+
+export function computeRoiIoU(a: RoiDto, b: RoiDto): number {
+  if (!isValidOverlapRoi(a) || !isValidOverlapRoi(b)) return 0;
+  const left = Math.max(a.x, b.x);
+  const top = Math.max(a.y, b.y);
+  const right = Math.min(a.x + a.w, b.x + b.w);
+  const bottom = Math.min(a.y + a.h, b.y + b.h);
+  const interW = Math.max(0, right - left);
+  const interH = Math.max(0, bottom - top);
+  const intersection = interW * interH;
+  const union = a.w * a.h + b.w * b.h - intersection;
+  if (union <= 0) return 0;
+  return intersection / union;
+}
+
+/**
+ * 编辑期区域重叠检测：仅在 IoU 严格大于阈值时产出警告，
+ * 支持外部传入的探测 ROI 覆盖（如拖拽中的临时框），结果按 (slotA, slotB) 稳定排序。
+ */
+export function findOverlappingRegions(
+  regions: SubtitleRegion[],
+  threshold = REGION_OVERLAP_IOU_THRESHOLD,
+  probeRoisById?: Record<string, RoiDto | undefined>,
+): RegionOverlapWarning[] {
+  const items = sortRegions(regions)
+    .map((region) => {
+      const probe = probeRoisById?.[region.id];
+      const roi = isValidOverlapRoi(probe)
+        ? probe
+        : isValidOverlapRoi(region.roi)
+          ? region.roi
+          : undefined;
+      return roi ? { region, roi } : undefined;
+    })
+    .filter((item): item is { region: SubtitleRegion; roi: RoiDto } => item !== undefined);
+
+  const warnings: RegionOverlapWarning[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    for (let j = i + 1; j < items.length; j += 1) {
+      const a = items[i];
+      const b = items[j];
+      const iou = computeRoiIoU(a.roi, b.roi);
+      if (iou > threshold + 1e-9) {
+        warnings.push({
+          regionAId: a.region.id,
+          regionBId: b.region.id,
+          slotA: a.region.slot,
+          slotB: b.region.slot,
+          iou,
+        });
+      }
+    }
+  }
+  return warnings.sort((a, b) => a.slotA - b.slotA || a.slotB - b.slotB);
 }
 
 /** 旧版单/双框字段：`useProject` 与 `TaskDto` 的兼容入口。 */

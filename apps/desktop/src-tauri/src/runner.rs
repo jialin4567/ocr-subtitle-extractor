@@ -7,14 +7,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ocr_core::config::{EndTimeMode, RunConfig};
 use ocr_core::error::OcrError;
-use ocr_core::pipeline::{count_valid_batches, PipelineHooks, PipelineStage, ProgressEvent};
+use ocr_core::pipeline::{
+    count_valid_batches, PipelineHooks, PipelineStage, ProgressEvent, RegionKind,
+    RegionPipelineReport,
+};
 use ocr_core::store::TaskStore;
-use ocr_core::types::Manifest;
+use ocr_core::types::{
+    Manifest, Roi, SubtitleAlignment, SubtitleRegionConfig, MAX_SUBTITLE_REGIONS,
+};
 use tauri::{AppHandle, Emitter};
 
 use crate::dto::{
     ExportSettings, IpcError, LogPayload, OutputPolicy, PipelineReportDto, ProgressPayload,
-    ResumableTaskDto, RunSettings, Settings, TaskDto, TaskProgress, TaskStatus,
+    RegionPipelineReportDto, ResumableTaskDto, RunSettings, Settings, TaskDto, TaskProgress,
+    TaskStatePayload, TaskStatus,
 };
 use crate::state::AppState;
 
@@ -230,7 +236,251 @@ pub fn report_to_dto(report: &ocr_core::pipeline::PipelineReport) -> PipelineRep
         cancelled: report.cancelled,
         batch_errors: report.batch_errors,
         failed_batch_indices: report.failed_batch_indices.clone(),
+        regions: report.regions.iter().map(region_report_to_dto).collect(),
     }
+}
+
+fn region_report_to_dto(row: &RegionPipelineReport) -> RegionPipelineReportDto {
+    RegionPipelineReportDto {
+        slot: row.slot,
+        kind: row.kind.as_str().to_string(),
+        det_frames: row.det_frames,
+        blank_frames_filtered: row.blank_frames_filtered,
+        cloud_keyframes: row.cloud_keyframes,
+        cloud_batches: row.cloud_batches,
+        segments_exported: row.segments_exported,
+    }
+}
+
+fn region_kind_label(kind: RegionKind) -> &'static str {
+    match kind {
+        RegionKind::Anchor => "字幕行",
+        RegionKind::Box => "区域框",
+    }
+}
+
+fn format_roi_brief(roi: &Roi) -> String {
+    format!(
+        "x={:.3} y={:.3} w={:.3} h={:.3}",
+        roi.x, roi.y, roi.w, roi.h
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LoggedRegionContext {
+    pgs_subtitle_index: Option<usize>,
+    regions: Vec<SubtitleRegionConfig>,
+}
+
+fn resolve_task_dir_for_log(cfg: &RunConfig) -> Option<PathBuf> {
+    cfg.resume_dir.clone().or_else(|| cfg.task_dir.clone())
+}
+
+fn load_primary_manifest_for_log(cfg: &RunConfig) -> Option<Manifest> {
+    cfg.resume_dir.as_ref()?;
+    let dir = resolve_task_dir_for_log(cfg)?;
+    let store = TaskStore::open(&dir).ok()?;
+    if !store.has_manifest() {
+        return None;
+    }
+    store.load_manifest().ok()
+}
+
+/// 与 core `resolve_effective_regions` 对齐：续跑时优先主 manifest 的显式 `regions`，
+/// 否则回退主 manifest ROI + 显式/主 manifest `secondary_roi` + 已有 `secondary/manifest.json`。
+fn resolve_resume_log_regions(
+    cfg: &RunConfig,
+    manifest: &Manifest,
+    task_dir: &Path,
+) -> Vec<SubtitleRegionConfig> {
+    if !manifest.regions.is_empty() {
+        let mut regions: Vec<_> = manifest
+            .regions
+            .iter()
+            .take(MAX_SUBTITLE_REGIONS)
+            .cloned()
+            .collect();
+        if let Some(first) = regions.first_mut() {
+            if cfg.primary_alignment != SubtitleAlignment::An2 {
+                first.alignment = cfg.primary_alignment;
+            }
+            if !cfg.primary_wrap.is_empty() {
+                first.wrap = cfg.primary_wrap.clone();
+            }
+        }
+        if let Some(second) = regions.get_mut(1) {
+            if cfg.secondary_alignment != SubtitleAlignment::An8 {
+                second.alignment = cfg.secondary_alignment;
+            }
+            if !cfg.secondary_wrap.is_empty() {
+                second.wrap = cfg.secondary_wrap.clone();
+            }
+        }
+        return regions;
+    }
+
+    let primary_roi = cfg.roi.unwrap_or(manifest.roi);
+    let primary_alignment = if cfg.primary_alignment != SubtitleAlignment::An2 {
+        cfg.primary_alignment
+    } else {
+        manifest.primary_alignment
+    };
+    let primary_wrap = if !cfg.primary_wrap.is_empty() {
+        cfg.primary_wrap.clone()
+    } else {
+        manifest.primary_wrap.clone()
+    };
+    let mut regions = vec![SubtitleRegionConfig {
+        slot: 1,
+        roi: primary_roi,
+        mode: Some(manifest.mode),
+        alignment: primary_alignment,
+        wrap: primary_wrap,
+        anchor: None,
+    }];
+
+    let secondary_dir = task_dir.join("secondary");
+    let has_secondary_manifest = secondary_dir.join(ocr_core::MANIFEST_FILE).is_file();
+    let secondary_roi = cfg.secondary_roi.or(manifest.secondary_roi);
+    if secondary_roi.is_some() || has_secondary_manifest {
+        let roi = secondary_roi.unwrap_or_else(|| {
+            TaskStore::open(&secondary_dir)
+                .ok()
+                .and_then(|store| store.load_manifest().ok())
+                .map(|m| m.roi)
+                .unwrap_or(primary_roi)
+        });
+        let alignment = if cfg.secondary_alignment != SubtitleAlignment::An8 {
+            cfg.secondary_alignment
+        } else {
+            manifest.secondary_alignment
+        };
+        let wrap = if !cfg.secondary_wrap.is_empty() {
+            cfg.secondary_wrap.clone()
+        } else {
+            manifest.secondary_wrap.clone()
+        };
+        regions.push(SubtitleRegionConfig {
+            slot: (regions.len() + 1) as u8,
+            roi,
+            mode: Some(manifest.mode),
+            alignment,
+            wrap,
+            anchor: None,
+        });
+    }
+    regions
+}
+
+fn resolve_logged_region_context(cfg: &RunConfig) -> LoggedRegionContext {
+    let resuming = cfg.resume_dir.is_some();
+    let primary_manifest = load_primary_manifest_for_log(cfg);
+    let pgs_subtitle_index = cfg
+        .pgs_subtitle_index
+        .or_else(|| primary_manifest.as_ref().and_then(|m| m.pgs_subtitle_index));
+    let regions = if !cfg.regions.is_empty() {
+        cfg.regions
+            .iter()
+            .take(MAX_SUBTITLE_REGIONS)
+            .cloned()
+            .collect()
+    } else if !resuming {
+        cfg.effective_regions()
+    } else if let Some(manifest) = &primary_manifest {
+        let task_dir = resolve_task_dir_for_log(cfg).unwrap_or_default();
+        resolve_resume_log_regions(cfg, manifest, &task_dir)
+    } else {
+        cfg.effective_regions()
+    };
+    LoggedRegionContext {
+        pgs_subtitle_index,
+        regions,
+    }
+}
+
+fn format_region_start_summary_for_context(ctx: &LoggedRegionContext) -> String {
+    if ctx.pgs_subtitle_index.is_some() {
+        return "框区：PGS 直出模式，不启用主/副框区".to_string();
+    }
+    if ctx.regions.is_empty() {
+        return "框区：未启用任何字幕区域".to_string();
+    }
+    let items: Vec<String> = ctx
+        .regions
+        .iter()
+        .map(|region| {
+            let kind = if region.anchor.is_some() {
+                "字幕行"
+            } else {
+                "区域框"
+            };
+            format!(
+                "#{} {}（{}）",
+                region.slot,
+                kind,
+                format_roi_brief(&region.roi)
+            )
+        })
+        .collect();
+    format!(
+        "框区：共 {} 个区域：{}",
+        ctx.regions.len(),
+        items.join("；")
+    )
+}
+
+/// 任务开始时的有效区域摘要：PGS 判定（含续跑主 manifest）与有效区域来源均与 core 对齐，
+/// 兼容旧单/双框、旧续跑 secondary manifest 与 1~6 个混合区域。
+pub fn format_region_start_summary(cfg: &RunConfig) -> String {
+    format_region_start_summary_for_context(&resolve_logged_region_context(cfg))
+}
+
+fn format_region_metrics(region: &RegionPipelineReport) -> String {
+    format!(
+        "本地检测 {} 帧，空框拦截 {} 帧，云端识别关键帧总数 {} 帧 / 计划批次 {} 批，产出字幕 {} 条",
+        region.det_frames,
+        region.blank_frames_filtered,
+        region.cloud_keyframes,
+        region.cloud_batches,
+        region.segments_exported
+    )
+}
+
+/// 单个区域 5 项诊断摘要：编号/类型、本地检测帧、空框拦截、云端关键帧总量/计划批次、产出条数。
+pub fn format_region_report_line(region: &RegionPipelineReport) -> String {
+    format!(
+        "按区域诊断 #{} {}：{}",
+        region.slot,
+        region_kind_label(region.kind),
+        format_region_metrics(region)
+    )
+}
+
+/// 逐区域诊断摘要行；PGS 直出模式使用 PGS 专用标签且不显示框区类型。
+pub fn format_region_report_lines_for(
+    regions: &[RegionPipelineReport],
+    pgs_subtitle_index: Option<usize>,
+) -> Vec<String> {
+    if let Some(index) = pgs_subtitle_index {
+        regions
+            .iter()
+            .map(|region| {
+                format!(
+                    "按区域诊断 PGS 轨 #{}（统计槽位 #{}）：{}",
+                    index,
+                    region.slot,
+                    format_region_metrics(region)
+                )
+            })
+            .collect()
+    } else {
+        regions.iter().map(format_region_report_line).collect()
+    }
+}
+
+/// 逐区域诊断摘要行（空列表返回空；非 PGS 模式）。
+pub fn format_region_report_lines(regions: &[RegionPipelineReport]) -> Vec<String> {
+    format_region_report_lines_for(regions, None)
 }
 
 fn status_for_stage(stage: PipelineStage) -> TaskStatus {
@@ -723,7 +973,8 @@ async fn run_task_inner(
         .map(|hw| hw.label())
         .collect::<Vec<_>>()
         .join(" → ");
-    if let Some(index) = cfg.pgs_subtitle_index {
+    let region_ctx = resolve_logged_region_context(&cfg);
+    if let Some(index) = region_ctx.pgs_subtitle_index {
         log(
             app,
             state,
@@ -754,37 +1005,15 @@ async fn run_task_inner(
             &format!("检测到断点，已从第 {resumed_from} 批之后续接"),
         );
     }
-    if cfg.pgs_subtitle_index.is_some() {
-        log(
-            app,
-            state,
-            "info",
-            Some(task_id),
-            Some("task"),
-            "框区：PGS 直出模式，不启用主/副框区",
-        );
-    } else if cfg.secondary_roi.is_some() {
-        log(
-            app,
-            state,
-            "info",
-            Some(task_id),
-            Some("task"),
-            &format!(
-                "双框区：主框 {} + 副框 {}（副框独立输出）",
-                cfg.primary_alignment, cfg.secondary_alignment
-            ),
-        );
-    } else {
-        log(
-            app,
-            state,
-            "info",
-            Some(task_id),
-            Some("task"),
-            &format!("单框区：主框 {}（未启用副框区）", cfg.primary_alignment),
-        );
-    }
+    let region_summary = format_region_start_summary_for_context(&region_ctx);
+    log(
+        app,
+        state,
+        "info",
+        Some(task_id),
+        Some("task"),
+        &region_summary,
+    );
 
     // 清理可能残留的旧完成标记（例如同一目录重新运行/续跑）。
     if let Some(dir) = cfg.resume_dir.as_ref().or(cfg.task_dir.as_ref()) {
@@ -805,75 +1034,38 @@ async fn run_task_inner(
             // 仅当完整导出 SRT 成功且无批/行级失败时，写入 `.completed` 标记并按开关清理 `frames/`。
             let report_for_finalize = report.clone();
             let auto_clean = state.settings_snapshot().auto_clean_frames;
+            let mut finalize_messages: Vec<(&'static str, String)> = Vec::new();
             if let Ok((_, info_msg, warn_msg)) = tokio::task::spawn_blocking(move || {
                 finalize_completed_dir(&report_for_finalize, auto_clean)
             })
             .await
             {
                 if let Some(msg) = info_msg {
-                    log(app, state, "info", Some(task_id), Some("task"), &msg);
+                    finalize_messages.push(("info", msg));
                 }
                 if let Some(msg) = warn_msg {
-                    log(app, state, "warn", Some(task_id), Some("task"), &msg);
+                    finalize_messages.push(("warn", msg));
                 }
             }
-            let done = dto.batches_done();
-            let output = report
-                .output
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<未生成>".into());
-            let text = if report.cancelled {
-                format!(
-                    "已暂停：完成 {}/{} 批，已保留已完成批次，可随时续跑",
-                    done, report.batches_total
-                )
-            } else if report.batch_errors > 0 {
-                format!(
-                    "部分失败：{} 批失败（可续跑补齐），导出 {} 条字幕，{} token，总耗时 {} ms，输出 {}",
-                    report.batch_errors,
-                    report.segments_exported,
-                    report.usage.total_tokens,
-                    report.total.as_millis(),
-                    output
-                )
-            } else {
-                format!(
-                    "完成：{} 条字幕，{} token，总耗时 {} ms，输出 {}",
-                    report.segments_exported,
-                    report.usage.total_tokens,
-                    report.total.as_millis(),
-                    output
-                )
+            // 异步收尾期间可能已续跑并切换 run_id：旧执行器静默退出，不写摘要/区域日志或发终态事件。
+            let Some(plan) = build_terminal_success_plan(
+                state,
+                task_id,
+                run_id,
+                &report,
+                &dto,
+                region_ctx.pgs_subtitle_index,
+                finalize_messages,
+                resumed_opt,
+                &model,
+            ) else {
+                return;
             };
-            log(app, state, "info", Some(task_id), Some("task"), &text);
-            emit_state(app, state, task_id);
-            let final_status = state
-                .task(task_id)
-                .map(|t| t.status)
-                .unwrap_or(TaskStatus::Done);
-            let final_decoder = state.task(task_id).and_then(|t| t.progress.decoder);
-            let _ = app.emit(
-                EVENT_PROGRESS,
-                &ProgressPayload {
-                    task_id: task_id.to_string(),
-                    stage: "done".into(),
-                    status: final_status,
-                    frames_extracted: report.frames_extracted,
-                    frames_kept: report.frames_kept,
-                    batches_done: done,
-                    batches_total: report.batches_total,
-                    tokens: report.usage.total_tokens,
-                    prompt_tokens: report.usage.prompt_tokens,
-                    completion_tokens: report.usage.completion_tokens,
-                    resumed_from: resumed_opt,
-                    message: Some(text),
-                    failed_batches: report.batch_errors,
-                    failed_batch_indices: report.failed_batch_indices.clone(),
-                    model: Some(model),
-                    decoder: final_decoder,
-                },
-            );
+            for (level, text) in &plan.logs {
+                log(app, state, level, Some(task_id), Some("task"), text);
+            }
+            let _ = app.emit(EVENT_STATE, &plan.state_payload);
+            let _ = app.emit(EVENT_PROGRESS, &plan.progress_payload);
         }
         Err(err) => {
             let ipc = IpcError::from(err);
@@ -893,15 +1085,106 @@ async fn run_task_inner(
     }
 }
 
+pub fn state_payload_for_task(
+    task: &TaskDto,
+    report: Option<PipelineReportDto>,
+) -> TaskStatePayload {
+    TaskStatePayload {
+        task_id: task.task_id.clone(),
+        status: task.status,
+        report,
+        error: task.error.clone(),
+        progress: Some(task.progress.clone()),
+    }
+}
+
+struct TerminalSuccessPlan {
+    logs: Vec<(&'static str, String)>,
+    state_payload: TaskStatePayload,
+    progress_payload: ProgressPayload,
+}
+
+/// 收尾后的单一发布计划：先校验 `run_id` 仍归属当前执行，再生成终态摘要/区域日志、
+/// 携带完整报告的 `task://state` 与 `task://progress` 负载。
+#[allow(clippy::too_many_arguments)]
+fn build_terminal_success_plan(
+    state: &AppState,
+    task_id: &str,
+    run_id: u64,
+    report: &ocr_core::pipeline::PipelineReport,
+    dto: &PipelineReportDto,
+    pgs_subtitle_index: Option<usize>,
+    finalize_messages: Vec<(&'static str, String)>,
+    resumed_opt: Option<usize>,
+    model: &str,
+) -> Option<TerminalSuccessPlan> {
+    if state.run_id(task_id) != Some(run_id) {
+        return None;
+    }
+    let task = state.task(task_id)?;
+    let done = dto.batches_done();
+    let output = report
+        .output
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<未生成>".into());
+    let text = if report.cancelled {
+        format!(
+            "已暂停：完成 {}/{} 批，已保留已完成批次，可随时续跑",
+            done, report.batches_total
+        )
+    } else if report.batch_errors > 0 {
+        format!(
+            "部分失败：{} 批失败（可续跑补齐），导出 {} 条字幕，{} token，总耗时 {} ms，输出 {}",
+            report.batch_errors,
+            report.segments_exported,
+            report.usage.total_tokens,
+            report.total.as_millis(),
+            output
+        )
+    } else {
+        format!(
+            "完成：{} 条字幕，{} token，总耗时 {} ms，输出 {}",
+            report.segments_exported,
+            report.usage.total_tokens,
+            report.total.as_millis(),
+            output
+        )
+    };
+    let mut logs = finalize_messages;
+    logs.push(("info", text.clone()));
+    for line in format_region_report_lines_for(&report.regions, pgs_subtitle_index) {
+        logs.push(("info", line));
+    }
+    let state_payload = state_payload_for_task(&task, Some(dto.clone()));
+    let progress_payload = ProgressPayload {
+        task_id: task.task_id.clone(),
+        stage: "done".into(),
+        status: task.status,
+        frames_extracted: report.frames_extracted,
+        frames_kept: report.frames_kept,
+        batches_done: done,
+        batches_total: report.batches_total,
+        tokens: report.usage.total_tokens,
+        prompt_tokens: report.usage.prompt_tokens,
+        completion_tokens: report.usage.completion_tokens,
+        resumed_from: resumed_opt,
+        message: Some(text),
+        failed_batches: report.batch_errors,
+        failed_batch_indices: report.failed_batch_indices.clone(),
+        model: Some(model.to_string()),
+        decoder: task.progress.decoder.clone(),
+    };
+    Some(TerminalSuccessPlan {
+        logs,
+        state_payload,
+        progress_payload,
+    })
+}
+
 pub fn emit_state(app: &AppHandle, state: &AppState, task_id: &str) {
     if let Some(task) = state.task(task_id) {
-        let payload = crate::dto::TaskStatePayload {
-            task_id: task.task_id,
-            status: task.status,
-            report: None,
-            error: task.error,
-            progress: Some(task.progress),
-        };
+        let payload = state_payload_for_task(&task, None);
         let _ = app.emit(EVENT_STATE, &payload);
     }
 }
@@ -1037,10 +1320,11 @@ mod tests {
     use crate::dto::{ExportSettings, RoiDto, RunSettings, SubtitleRegionDto};
     use ocr_core::config::EndTimeMode;
     use ocr_core::types::{
-        BatchRecord, FrameEntry, Manifest, OcrMode, Roi, SubtitleItem, VideoMeta,
+        BatchRecord, FrameEntry, Manifest, OcrMode, Roi, SubtitleAnchorLine, SubtitleItem,
+        SubtitleRegionConfig, VideoMeta,
     };
     use ocr_core::vad::VadConfig;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -2098,5 +2382,529 @@ mod tests {
         manifest.vad_enabled = None;
         let run = run_settings_from_manifest(&manifest);
         assert!(run.vad.enabled, "缺省 manifest 应沿用新的默认开启");
+    }
+
+    fn cfg_for_region_logs(tag: &str) -> RunConfig {
+        let dir = temp_dir(tag);
+        let settings = settings_with_valid_api();
+        let task = task_for(
+            &dir,
+            Some(RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }),
+        );
+        let cfg = cfg_from_task(&task, &settings, false).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        cfg
+    }
+
+    fn region_config(slot: u8, roi: Roi, anchor: bool) -> SubtitleRegionConfig {
+        let mut region =
+            SubtitleRegionConfig::new(slot, roi, ocr_core::types::SubtitleAlignment::default());
+        if anchor {
+            region.anchor = Some(SubtitleAnchorLine::default());
+        }
+        region
+    }
+
+    #[test]
+    fn region_start_summary_covers_single_dual_and_mixed_regions() {
+        // PGS 直出模式保留独立分支。
+        let mut pgs_cfg = cfg_for_region_logs("region-log-pgs");
+        pgs_cfg.pgs_subtitle_index = Some(0);
+        assert_eq!(
+            format_region_start_summary(&pgs_cfg),
+            "框区：PGS 直出模式，不启用主/副框区"
+        );
+
+        // 单区：旧字段 roi 回退为 1 个区域框。
+        let mut single_cfg = cfg_for_region_logs("region-log-single");
+        single_cfg.regions.clear();
+        single_cfg.roi = Some(Roi::new(0.1, 0.8, 0.8, 0.1));
+        single_cfg.secondary_roi = None;
+        let single = format_region_start_summary(&single_cfg);
+        assert!(single.contains("共 1 个区域"), "{single}");
+        assert!(single.contains("#1 区域框"), "{single}");
+        assert!(
+            single.contains("x=0.100 y=0.800 w=0.800 h=0.100"),
+            "{single}"
+        );
+
+        // 双区：旧字段 primary + secondary 回退为 2 个区域框。
+        let mut dual_cfg = cfg_for_region_logs("region-log-dual");
+        dual_cfg.regions.clear();
+        dual_cfg.roi = Some(Roi::new(0.1, 0.8, 0.8, 0.1));
+        dual_cfg.secondary_roi = Some(Roi::new(0.1, 0.05, 0.8, 0.1));
+        let dual = format_region_start_summary(&dual_cfg);
+        assert!(dual.contains("共 2 个区域"), "{dual}");
+        assert!(dual.contains("#1 区域框"), "{dual}");
+        assert!(dual.contains("#2 区域框"), "{dual}");
+        assert!(dual.contains("y=0.050"), "{dual}");
+
+        // 3+ 混合区域：字幕行（anchor）与区域框（box）混合枚举。
+        let mut mixed_cfg = cfg_for_region_logs("region-log-mixed");
+        mixed_cfg.regions = vec![
+            region_config(1, Roi::new(0.1, 0.85, 0.8, 0.08), true),
+            region_config(2, Roi::new(0.1, 0.70, 0.8, 0.08), false),
+            region_config(3, Roi::new(0.1, 0.05, 0.8, 0.08), true),
+        ];
+        let mixed = format_region_start_summary(&mixed_cfg);
+        assert!(mixed.contains("共 3 个区域"), "{mixed}");
+        assert!(mixed.contains("#1 字幕行"), "{mixed}");
+        assert!(mixed.contains("#2 区域框"), "{mixed}");
+        assert!(mixed.contains("#3 字幕行"), "{mixed}");
+        assert!(mixed.contains("y=0.050"), "{mixed}");
+    }
+
+    #[test]
+    fn region_report_lines_include_all_five_metrics() {
+        let regions = vec![
+            RegionPipelineReport {
+                slot: 1,
+                kind: RegionKind::Anchor,
+                det_frames: 120,
+                blank_frames_filtered: 30,
+                cloud_keyframes: 90,
+                cloud_batches: 5,
+                segments_exported: 17,
+            },
+            RegionPipelineReport {
+                slot: 2,
+                kind: RegionKind::Box,
+                det_frames: 80,
+                blank_frames_filtered: 10,
+                cloud_keyframes: 60,
+                cloud_batches: 4,
+                segments_exported: 9,
+            },
+        ];
+        let lines = format_region_report_lines(&regions);
+        assert_eq!(lines.len(), 2);
+        for needle in [
+            "#1 字幕行",
+            "本地检测 120 帧",
+            "空框拦截 30 帧",
+            "云端识别关键帧总数 90 帧",
+            "计划批次 5 批",
+            "产出字幕 17 条",
+        ] {
+            assert!(lines[0].contains(needle), "缺少 {needle}：{}", lines[0]);
+        }
+        for needle in [
+            "#2 区域框",
+            "本地检测 80 帧",
+            "空框拦截 10 帧",
+            "云端识别关键帧总数 60 帧",
+            "计划批次 4 批",
+            "产出字幕 9 条",
+        ] {
+            assert!(lines[1].contains(needle), "缺少 {needle}：{}", lines[1]);
+        }
+        assert!(format_region_report_lines(&[]).is_empty());
+    }
+
+    #[test]
+    fn region_report_lines_use_total_and_plan_wording_for_resume_and_cancel() {
+        let resumed = RegionPipelineReport {
+            slot: 1,
+            kind: RegionKind::Anchor,
+            det_frames: 0,
+            blank_frames_filtered: 0,
+            cloud_keyframes: 12,
+            cloud_batches: 3,
+            segments_exported: 12,
+        };
+        let canceled = RegionPipelineReport {
+            slot: 2,
+            kind: RegionKind::Box,
+            det_frames: 4,
+            blank_frames_filtered: 1,
+            cloud_keyframes: 0,
+            cloud_batches: 4,
+            segments_exported: 0,
+        };
+        let lines = format_region_report_lines(&[resumed, canceled]);
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].contains("云端识别关键帧总数 12 帧 / 计划批次 3 批"),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[0].contains("送云端关键帧"), "{}", lines[0]);
+        assert!(
+            lines[1].contains("云端识别关键帧总数 0 帧 / 计划批次 4 批"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[1].contains("产出字幕 0 条"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn report_to_dto_maps_region_stats() {
+        let report = ocr_core::pipeline::PipelineReport {
+            regions: vec![
+                RegionPipelineReport {
+                    slot: 2,
+                    kind: RegionKind::Box,
+                    det_frames: 15,
+                    blank_frames_filtered: 3,
+                    cloud_keyframes: 12,
+                    cloud_batches: 2,
+                    segments_exported: 4,
+                },
+                RegionPipelineReport {
+                    slot: 1,
+                    kind: RegionKind::Anchor,
+                    det_frames: 20,
+                    blank_frames_filtered: 8,
+                    cloud_keyframes: 10,
+                    cloud_batches: 1,
+                    segments_exported: 7,
+                },
+            ],
+            ..Default::default()
+        };
+        let dto = report_to_dto(&report);
+        assert_eq!(dto.regions.len(), 2);
+        assert_eq!(dto.regions[0].slot, 2);
+        assert_eq!(dto.regions[0].kind, "box");
+        assert_eq!(dto.regions[0].det_frames, 15);
+        assert_eq!(dto.regions[0].blank_frames_filtered, 3);
+        assert_eq!(dto.regions[0].cloud_keyframes, 12);
+        assert_eq!(dto.regions[0].cloud_batches, 2);
+        assert_eq!(dto.regions[0].segments_exported, 4);
+        assert_eq!(dto.regions[1].slot, 1);
+        assert_eq!(dto.regions[1].kind, "anchor");
+        assert_eq!(dto.regions[1].segments_exported, 7);
+    }
+
+    fn test_state() -> AppState {
+        AppState::new(
+            Settings::default(),
+            PathBuf::from("/tmp/ocr-runner-settings.json"),
+            PathBuf::from("/tmp/ocr-runner-tasks"),
+            PathBuf::from("/tmp/ocr-runner-exe"),
+        )
+    }
+
+    fn terminal_region_row() -> RegionPipelineReport {
+        RegionPipelineReport {
+            slot: 2,
+            kind: RegionKind::Box,
+            det_frames: 80,
+            blank_frames_filtered: 10,
+            cloud_keyframes: 60,
+            cloud_batches: 4,
+            segments_exported: 9,
+        }
+    }
+
+    #[test]
+    fn terminal_state_report_carries_regions_for_done_partial_and_paused() {
+        let cases = [
+            (false, 0, TaskStatus::Done),
+            (false, 1, TaskStatus::Partial),
+            (true, 0, TaskStatus::Paused),
+        ];
+        for (idx, (cancelled, batch_errors, expected_status)) in cases.into_iter().enumerate() {
+            let st = test_state();
+            let dir = temp_dir(&format!("terminal-state-report-{idx}"));
+            let task = task_for(&dir, None);
+            let task_id = task.task_id.clone();
+            st.insert_task(task, Arc::new(AtomicBool::new(false)));
+            let run_id = st.run_id(&task_id).expect("run_id");
+            let report = ocr_core::pipeline::PipelineReport {
+                cancelled,
+                batch_errors,
+                regions: vec![terminal_region_row()],
+                ..Default::default()
+            };
+            let dto = report_to_dto(&report);
+            assert!(st.finish_with_report_if(&task_id, run_id, dto.clone()));
+            let plan = build_terminal_success_plan(
+                &st,
+                &task_id,
+                run_id,
+                &report,
+                &dto,
+                None,
+                Vec::new(),
+                None,
+                "mock-model",
+            )
+            .expect("当前 run 应生成终态发布计划");
+            assert_eq!(plan.state_payload.status, expected_status);
+            let emitted = plan
+                .state_payload
+                .report
+                .expect("终态 state 必须携带 report");
+            assert_eq!(emitted.regions.len(), 1);
+            let row = &emitted.regions[0];
+            assert_eq!(row.slot, 2);
+            assert_eq!(row.kind, "box");
+            assert_eq!(row.det_frames, 80);
+            assert_eq!(row.blank_frames_filtered, 10);
+            assert_eq!(row.cloud_keyframes, 60);
+            assert_eq!(row.cloud_batches, 4);
+            assert_eq!(row.segments_exported, 9);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn terminal_state_report_empty_regions_kept_out_of_json_and_stage_report_omitted() {
+        let st = test_state();
+        let dir = temp_dir("terminal-state-report-empty");
+        let task = task_for(&dir, None);
+        let task_id = task.task_id.clone();
+        st.insert_task(task, Arc::new(AtomicBool::new(false)));
+        let run_id = st.run_id(&task_id).expect("run_id");
+        let report = ocr_core::pipeline::PipelineReport::default();
+        let dto = report_to_dto(&report);
+        assert!(dto.regions.is_empty());
+        assert!(st.finish_with_report_if(&task_id, run_id, dto.clone()));
+        let plan = build_terminal_success_plan(
+            &st,
+            &task_id,
+            run_id,
+            &report,
+            &dto,
+            None,
+            Vec::new(),
+            None,
+            "mock-model",
+        )
+        .expect("当前 run 应生成终态发布计划");
+        let terminal_json = serde_json::to_value(&plan.state_payload).unwrap();
+        assert!(terminal_json.get("report").is_some(), "{terminal_json}");
+        assert!(
+            terminal_json["report"].get("regions").is_none(),
+            "空 regions 必须从 JSON 省略：{terminal_json}"
+        );
+
+        let task = st.task(&task_id).unwrap();
+        let stage_payload = state_payload_for_task(&task, None);
+        let stage_json = serde_json::to_value(&stage_payload).unwrap();
+        assert!(
+            stage_json.get("report").is_none(),
+            "普通阶段事件不得携带 report：{stage_json}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn region_log_pgs_start_and_terminal_use_pgs_label_with_all_metrics() {
+        let dir = temp_dir("region-log-pgs-core");
+        let settings = settings_with_valid_api();
+        let task = task_for(&dir, None);
+        let task_id = task.task_id.clone();
+        let mut pgs_task = task.clone();
+        pgs_task.pgs_subtitle_index = Some(0);
+        let cfg = cfg_from_task(&pgs_task, &settings, false).unwrap();
+        let ctx = resolve_logged_region_context(&cfg);
+        assert_eq!(ctx.pgs_subtitle_index, Some(0));
+
+        let start = format_region_start_summary(&cfg);
+        assert!(start.contains("PGS 直出模式"), "{start}");
+        assert!(!start.contains("#1 区域框"), "{start}");
+
+        let rows = vec![RegionPipelineReport {
+            slot: 1,
+            kind: RegionKind::Box,
+            det_frames: 120,
+            blank_frames_filtered: 30,
+            cloud_keyframes: 90,
+            cloud_batches: 5,
+            segments_exported: 17,
+        }];
+        let report = ocr_core::pipeline::PipelineReport {
+            regions: rows.clone(),
+            ..Default::default()
+        };
+        let dto = report_to_dto(&report);
+        assert_eq!(dto.regions[0].kind, "box", "DTO kind 必须保持 core 原值");
+
+        let st = test_state();
+        st.insert_task(task, Arc::new(AtomicBool::new(false)));
+        let run_id = st.run_id(&task_id).expect("run_id");
+        assert!(st.finish_with_report_if(&task_id, run_id, dto.clone()));
+        let plan = build_terminal_success_plan(
+            &st,
+            &task_id,
+            run_id,
+            &report,
+            &dto,
+            ctx.pgs_subtitle_index,
+            Vec::new(),
+            None,
+            "mock-model",
+        )
+        .expect("当前 run 应生成终态发布计划");
+        let pgs_lines: Vec<_> = plan
+            .logs
+            .iter()
+            .filter(|(_, text)| text.starts_with("按区域诊断"))
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(pgs_lines.len(), 1, "{:?}", plan.logs);
+        let line = pgs_lines[0];
+        assert!(line.contains("按区域诊断 PGS 轨 #0"), "{line}");
+        for needle in [
+            "本地检测 120 帧",
+            "空框拦截 30 帧",
+            "云端识别关键帧总数 90 帧",
+            "计划批次 5 批",
+            "产出字幕 17 条",
+        ] {
+            assert!(line.contains(needle), "缺少 {needle}：{line}");
+        }
+        assert!(!line.contains("#1 区域框"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn region_log_legacy_resume_restores_secondary_manifest_regions() {
+        let root = temp_dir("region-log-legacy-resume");
+        let dir = root.join("1700000000003-000004-legacy-dual");
+        std::fs::create_dir_all(&dir).unwrap();
+        let primary = manifest_with(4, 1);
+        TaskStore::open(&dir)
+            .unwrap()
+            .save_manifest(&primary)
+            .unwrap();
+        let secondary_dir = dir.join("secondary");
+        std::fs::create_dir_all(&secondary_dir).unwrap();
+        let mut secondary = manifest_with(4, 1);
+        secondary.roi = Roi::new(0.2, 0.05, 0.6, 0.1);
+        TaskStore::open(&secondary_dir)
+            .unwrap()
+            .save_manifest(&secondary)
+            .unwrap();
+
+        let settings = settings_with_valid_api();
+        let task = task_for(&dir, None);
+        let cfg = cfg_from_task(&task, &settings, true).unwrap();
+        assert_eq!(cfg.resume_dir.as_deref(), Some(dir.as_path()));
+        assert!(cfg.regions.is_empty());
+        assert!(cfg.secondary_roi.is_none());
+
+        let ctx = resolve_logged_region_context(&cfg);
+        assert_eq!(ctx.regions.len(), 2, "旧续跑应还原主/副两区");
+        assert_eq!(ctx.regions[0].slot, 1);
+        assert_eq!(ctx.regions[1].slot, 2);
+        assert_eq!(ctx.regions[0].roi, Roi::new(0.1, 0.8, 0.8, 0.1));
+        assert_eq!(ctx.regions[1].roi, Roi::new(0.2, 0.05, 0.6, 0.1));
+
+        let summary = format_region_start_summary(&cfg);
+        assert!(summary.contains("共 2 个区域"), "{summary}");
+        assert!(summary.contains("#1 区域框"), "{summary}");
+        assert!(summary.contains("#2 区域框"), "{summary}");
+        assert!(
+            summary.contains("x=0.100 y=0.800 w=0.800 h=0.100"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("x=0.200 y=0.050 w=0.600 h=0.100"),
+            "{summary}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_terminal_diagnostics_skips_old_run_after_resume_switch() {
+        let st = test_state();
+        let task = task_for(Path::new("/tmp/ocr-runner-stale-old"), None);
+        let task_id = task.task_id.clone();
+        st.insert_task(task, Arc::new(AtomicBool::new(false)));
+        let old_run = st.run_id(&task_id).expect("old run_id");
+        let report = ocr_core::pipeline::PipelineReport {
+            cancelled: true,
+            regions: vec![terminal_region_row()],
+            ..Default::default()
+        };
+        let dto = report_to_dto(&report);
+        assert!(st.finish_with_report_if(&task_id, old_run, dto.clone()));
+
+        // 挂起旧执行的异步收尾，期间用户续跑并切换 run_id。
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let finalize = std::thread::spawn(move || {
+            release_rx.recv().unwrap();
+            vec![("info", "旧收尾日志".to_string())]
+        });
+        let resumed = st.try_resume_task(&task_id).expect("续跑应重置等待状态");
+        assert_eq!(resumed.status, TaskStatus::Waiting);
+        let new_run = st.run_id(&task_id).expect("new run_id");
+        assert_ne!(old_run, new_run);
+
+        release_tx.send(()).unwrap();
+        let finalize_messages = finalize.join().unwrap();
+        let plan = build_terminal_success_plan(
+            &st,
+            &task_id,
+            old_run,
+            &report,
+            &dto,
+            None,
+            finalize_messages,
+            None,
+            "mock-model",
+        );
+        assert!(plan.is_none(), "旧 run 不得生成终态日志或报告事件");
+        assert!(st.logs_snapshot(None, None, Some(&task_id)).is_empty());
+        assert_eq!(st.task(&task_id).unwrap().status, TaskStatus::Waiting);
+    }
+
+    #[test]
+    fn stale_terminal_diagnostics_emits_paused_summary_region_and_state_once() {
+        let st = test_state();
+        let task = task_for(Path::new("/tmp/ocr-runner-current-paused"), None);
+        let task_id = task.task_id.clone();
+        st.insert_task(task, Arc::new(AtomicBool::new(false)));
+        let run_id = st.run_id(&task_id).expect("run_id");
+        let report = ocr_core::pipeline::PipelineReport {
+            cancelled: true,
+            regions: vec![terminal_region_row()],
+            ..Default::default()
+        };
+        let dto = report_to_dto(&report);
+        assert!(st.finish_with_report_if(&task_id, run_id, dto.clone()));
+        let plan = build_terminal_success_plan(
+            &st,
+            &task_id,
+            run_id,
+            &report,
+            &dto,
+            None,
+            vec![("info", "收尾信息".to_string())],
+            None,
+            "mock-model",
+        )
+        .expect("当前 run 应正常发布终态");
+        let summary_count = plan
+            .logs
+            .iter()
+            .filter(|(_, text)| text.starts_with("已暂停："))
+            .count();
+        assert_eq!(summary_count, 1, "{:?}", plan.logs);
+        let region_count = plan
+            .logs
+            .iter()
+            .filter(|(_, text)| text.starts_with("按区域诊断"))
+            .count();
+        assert_eq!(region_count, 1, "{:?}", plan.logs);
+        assert_eq!(plan.state_payload.status, TaskStatus::Paused);
+        assert_eq!(
+            plan.state_payload.report.as_ref().map(|r| r.regions.len()),
+            Some(1)
+        );
+        assert_eq!(plan.progress_payload.status, TaskStatus::Paused);
+        assert!(plan
+            .progress_payload
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("已暂停：")));
     }
 }

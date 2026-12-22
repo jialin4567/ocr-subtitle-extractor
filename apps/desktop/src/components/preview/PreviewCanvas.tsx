@@ -26,7 +26,13 @@ import {
   routeCuesToRegions,
 } from "../../lib/comparison";
 import { formatDuration } from "../../lib/format";
-import { regionColor, regionLabel, type SubtitleRegion } from "../../lib/regions";
+import {
+  isAnchorRegion,
+  isBoxRegion,
+  regionColor,
+  regionLabel,
+  type SubtitleRegion,
+} from "../../lib/regions";
 import { hasRoi, roiToPixels } from "../../lib/roi";
 import {
   clampPreviewComparisonFontSize,
@@ -34,7 +40,11 @@ import {
 } from "../../lib/settings";
 import type { SelectionMode } from "../../store/useProject";
 import { Button } from "../ui/Button";
-import { AnchorLayer, type AnchorPatch } from "./AnchorLayer";
+import {
+  AnchorLayer,
+  type AnchorDragContext,
+  type AnchorPatch,
+} from "./AnchorLayer";
 import { RoiLayer } from "./RoiLayer";
 import styles from "./PreviewCanvas.module.css";
 
@@ -66,6 +76,10 @@ export interface PreviewCanvasProps {
   onRegionChange?: (id: string, roi: RoiDto) => void;
   /** 选择模式：默认 "anchor" 工字锚点行；"box" 时为自由框选。 */
   selectionMode?: SelectionMode;
+  /** 混合同画布渲染：忽略 selectionMode 互斥，按 regions 拆分字幕行与自由框并统一单选。 */
+  unifiedSelection?: boolean;
+  /** 全局显示字幕行外层辅助虚框；统一模式默认关闭，选中/悬停时仍按需淡显。 */
+  showAuxiliaryBoxes?: boolean;
   /** 工字锚点行（selectionMode === "anchor" 时渲染）。 */
   anchorLines?: SubtitleAnchorLineDto[];
   activeAnchorId?: number | null;
@@ -78,6 +92,16 @@ export interface PreviewCanvasProps {
   onSelectAnchor?: (id: number) => void;
   onUpdateAnchor?: (id: number, patch: AnchorPatch) => void;
   onCommitAnchor?: (id: number) => void;
+  /** 统一拖拽会话键（路径/激活代次组合）；缺省回退 video.path。 */
+  dragSessionKey?: string;
+  /** 当前视频区域实例戳（regionId → stamp），用于拖动失效校验。 */
+  anchorInstanceStamps?: Readonly<Record<string, number>>;
+  onUpdateAnchorWithContext?: (
+    id: number,
+    patch: AnchorPatch,
+    context: AnchorDragContext,
+  ) => void;
+  onCommitAnchorWithContext?: (id: number, context: AnchorDragContext) => void;
   onRetry: () => void;
   /** 本地播放 <video> 的 ref。 */
   videoRef?: RefObject<HTMLVideoElement | null>;
@@ -190,6 +214,8 @@ export function PreviewCanvas({
   onSelectRegion,
   onRegionChange,
   selectionMode = "anchor",
+  unifiedSelection = false,
+  showAuxiliaryBoxes,
   anchorLines,
   activeAnchorId = null,
   frameAnchorProbes,
@@ -199,6 +225,10 @@ export function PreviewCanvas({
   onSelectAnchor,
   onUpdateAnchor,
   onCommitAnchor,
+  dragSessionKey,
+  anchorInstanceStamps,
+  onUpdateAnchorWithContext,
+  onCommitAnchorWithContext,
   onRetry,
   videoRef,
   playbackUrl,
@@ -251,11 +281,89 @@ export function PreviewCanvas({
         .filter((item): item is RoiDto => item !== null),
     [frameDetectedBoxes],
   );
-  const showFrameDetections =
-    selectionMode === "anchor" &&
-    (anchorLines?.length ?? 0) === 0 &&
-    !hideDetections &&
-    sanitizedDetectedBoxes.length > 0;
+  const unifiedBoxRegions = useMemo<SubtitleRegion[] | undefined>(() => {
+    if (!unifiedSelection) return regions;
+    return (regions ?? []).filter(isBoxRegion);
+  }, [regions, unifiedSelection]);
+  const unifiedAnchorRegions = useMemo<SubtitleRegion[]>(() => {
+    if (!unifiedSelection) return [];
+    return (regions ?? []).filter(isAnchorRegion);
+  }, [regions, unifiedSelection]);
+  const effectiveAnchorLines = useMemo<SubtitleAnchorLineDto[]>(() => {
+    if (!unifiedSelection) return anchorLines ?? [];
+    // 统一模式以混合 regions 为主源；调用方未传 regions 时兼容回退旧 anchorLines。
+    if (regions === undefined) return anchorLines ?? [];
+    return unifiedAnchorRegions.flatMap((region) => {
+      const anchor = region.anchor;
+      if (!anchor) return [];
+      return [
+        {
+          ...anchor,
+          dedup_expand_x: anchor.dedup_expand_x ?? 0,
+          dedup_expand_y: anchor.dedup_expand_y ?? 0,
+        },
+      ];
+    });
+  }, [anchorLines, regions, unifiedAnchorRegions, unifiedSelection]);
+  const anchorRegionIdByAnchorId = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const region of unifiedAnchorRegions) {
+      if (region.anchor) map.set(region.anchor.id, region.id);
+    }
+    return map;
+  }, [unifiedAnchorRegions]);
+  const anchorInstanceStampByAnchorId = useMemo(() => {
+    if (!anchorInstanceStamps) return undefined;
+    const map = new Map<number, number>();
+    for (const region of unifiedAnchorRegions) {
+      if (!region.anchor) continue;
+      const stamp = anchorInstanceStamps[region.id];
+      if (stamp !== undefined) map.set(region.anchor.id, stamp);
+    }
+    return map;
+  }, [anchorInstanceStamps, unifiedAnchorRegions]);
+  const unifiedSelectedRegion =
+    unifiedSelection && selectedRegionId !== undefined
+      ? regions?.find((region) => region.id === selectedRegionId)
+      : undefined;
+  const effectiveActiveAnchorId = unifiedSelection
+    ? selectedRegionId !== undefined
+      ? unifiedSelectedRegion && isAnchorRegion(unifiedSelectedRegion)
+        ? (unifiedSelectedRegion.anchor?.id ?? null)
+        : null
+      : (activeAnchorId ?? null)
+    : (activeAnchorId ?? null);
+  const activeBoxSelected =
+    unifiedSelection &&
+    selectedRegionId !== undefined &&
+    (unifiedBoxRegions ?? []).some(
+      (region) => region.id === selectedRegionId && hasRoi(region.roi),
+    );
+  const hasValidUnifiedBox =
+    unifiedBoxRegions?.some((region) => hasRoi(region.roi)) ?? false;
+  const hasUnifiedAnchor = effectiveAnchorLines.length > 0;
+  const showFrameDetections = unifiedSelection
+    ? !hasValidUnifiedBox &&
+      !hasUnifiedAnchor &&
+      !hideDetections &&
+      sanitizedDetectedBoxes.length > 0
+    : selectionMode === "anchor" &&
+      (anchorLines?.length ?? 0) === 0 &&
+      !hideDetections &&
+      sanitizedDetectedBoxes.length > 0;
+  // 旧调用方（未启用统一模式）保持外层辅助框默认可见；统一画布默认仅选中/悬停淡显。
+  const resolvedShowAuxiliaryBoxes = showAuxiliaryBoxes ?? !unifiedSelection;
+
+  const handleSelectAnchor = (id: number) => {
+    if (unifiedSelection) {
+      const regionId = anchorRegionIdByAnchorId.get(id);
+      if (regionId !== undefined) {
+        onSelectRegion?.(regionId);
+        return;
+      }
+    }
+    onSelectAnchor?.(id);
+  };
   const fontSize = clampPreviewComparisonFontSize(comparisonFontSize);
   const overlayStyle = {
     ...(overlayAbove
@@ -385,12 +493,46 @@ export function PreviewCanvas({
               {formatDuration(timeMs)} / {formatDuration(video.duration_ms)}
             </span>
           )}
-          {selectionMode === "anchor" ? (
+          {unifiedSelection ? (
+            <>
+              <RoiLayer
+                roi={roi}
+                onChange={onRoiChange}
+                secondaryRoi={dualRoi ? secondaryRoi : undefined}
+                onSecondaryChange={dualRoi ? onSecondaryRoiChange : undefined}
+                regions={unifiedBoxRegions}
+                selectedRegionId={selectedRegionId}
+                onSelectRegion={onSelectRegion}
+                onRegionChange={onRegionChange}
+                strictSelection
+                elevated={activeBoxSelected}
+                backgroundPassthrough={activeBoxSelected}
+              />
+              <AnchorLayer
+                anchors={effectiveAnchorLines}
+                activeAnchorId={effectiveActiveAnchorId}
+                probes={frameAnchorProbes}
+                hideDetections={hideAnchorDetections}
+                showAuxiliaryBoxes={resolvedShowAuxiliaryBoxes}
+                passthroughOverlay
+                elevated={!activeBoxSelected}
+                onSelectAnchor={handleSelectAnchor}
+                onChangeAnchor={onUpdateAnchor ?? (() => {})}
+                onCommitAnchor={onCommitAnchor}
+                dragSessionKey={dragSessionKey ?? video?.path}
+                anchorRegionIdByAnchorId={anchorRegionIdByAnchorId}
+                anchorInstanceStampByAnchorId={anchorInstanceStampByAnchorId}
+                onChangeAnchorWithContext={onUpdateAnchorWithContext}
+                onCommitAnchorWithContext={onCommitAnchorWithContext}
+              />
+            </>
+          ) : selectionMode === "anchor" ? (
             <AnchorLayer
               anchors={anchorLines ?? []}
               activeAnchorId={activeAnchorId}
               probes={frameAnchorProbes}
               hideDetections={hideAnchorDetections}
+              showAuxiliaryBoxes={resolvedShowAuxiliaryBoxes}
               onSelectAnchor={onSelectAnchor ?? (() => {})}
               onChangeAnchor={onUpdateAnchor ?? (() => {})}
               onCommitAnchor={onCommitAnchor}

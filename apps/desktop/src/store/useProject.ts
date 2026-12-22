@@ -8,6 +8,7 @@ import type {
   FrameAnchorProbeItemDto,
   PrepareVideoPlaybackResponse,
   PreviewFrameDto,
+  RegionAnchorLineDto,
   RoiDto,
   SubtitleAlignment,
   SubtitleAnchorLineDto,
@@ -17,15 +18,23 @@ import type {
 import {
   MAX_REGIONS,
   alignmentForRoi,
+  anchorToBandRoi,
   canAddRegion,
   copyRegions,
+  createAnchorRegion,
   createRegion,
   defaultRegionRoi,
+  getRegionKind,
+  isAnchorRegion,
+  isValidRegionAnchor,
+  migrateLegacySelectionToMixedRegions,
   nextFreeSlot,
   normalizeRegions,
+  normalizeSlot,
   regionsFromLegacy,
   sortRegions,
   type DetectedBox,
+  type MigrateLegacySelectionInput,
   type RegionLanguage,
   type SubtitleRegion,
 } from "../lib/regions";
@@ -49,6 +58,7 @@ export type SelectionMode = "box" | "anchor";
 const MIN_PLAYBACK_RATE = 0.25;
 const MAX_PLAYBACK_RATE = 4;
 const MAX_ANCHOR_EXPAND_RATIO = 5;
+const MAX_SUBTITLE_REGIONS = MAX_REGIONS;
 const MAX_ANCHOR_ID = 0xffffffff;
 const MIN_ANCHOR_HEIGHT = 0.01;
 const DEFAULT_ANCHOR_CX = 0.5;
@@ -194,6 +204,106 @@ function probeParamsEqual(a: SubtitleAnchorLineDto, b: SubtitleAnchorLineDto): b
   );
 }
 
+/** 混合区域锚点几何指纹：用于判断探测缓存是否失效。 */
+function anchorProbeGeometryKey(anchor: RegionAnchorLineDto): string {
+  const safe = anchor.vlm_safe_roi
+    ? [
+        anchor.vlm_safe_roi.x,
+        anchor.vlm_safe_roi.y,
+        anchor.vlm_safe_roi.w,
+        anchor.vlm_safe_roi.h,
+      ]
+    : null;
+  return JSON.stringify([
+    anchor.cx,
+    anchor.cy,
+    anchor.height,
+    anchor.dedup_expand_x,
+    anchor.dedup_expand_y,
+    safe,
+  ]);
+}
+
+function collectAnchorProbeState(regions: SubtitleRegion[]): {
+  signatures: string[];
+  geometryById: Map<number, string>;
+} {
+  const signatures: string[] = [];
+  const geometryById = new Map<number, string>();
+  for (const region of regions) {
+    if (!isValidRegionAnchor(region.anchor)) continue;
+    const geometry = anchorProbeGeometryKey(region.anchor);
+    geometryById.set(region.anchor.id, geometry);
+    signatures.push(JSON.stringify([region.anchor.id, geometry]));
+  }
+  signatures.sort();
+  return { signatures, geometryById };
+}
+
+const REGION_LANGUAGES: RegionLanguage[] = ["auto", "zh", "zh-tw", "en", "ja", "ko"];
+
+function normalizeRegionLanguage(value: string | null | undefined): RegionLanguage {
+  if (!value) return "auto";
+  const normalized = value.trim().toLowerCase();
+  return (REGION_LANGUAGES as string[]).includes(normalized)
+    ? (normalized as RegionLanguage)
+    : "auto";
+}
+
+/** 有效混合区域：合法 anchor 区域不看 ROI 最小尺寸，自由框区域按 hasRoi 判定（排除 0×0 占位框）。 */
+function isEffectiveRegion(region: SubtitleRegion): boolean {
+  if (isAnchorRegion(region)) return isValidRegionAnchor(region.anchor);
+  return hasRoi(region.roi);
+}
+
+/** 区域深拷贝：ROI、wrap 与合法 anchor（含 vlm_safe_roi）均不共享引用。 */
+function cloneRegion(region: SubtitleRegion): SubtitleRegion {
+  const copy: SubtitleRegion = {
+    ...region,
+    roi: { ...region.roi },
+    wrap: { ...region.wrap },
+  };
+  if (region.anchor && isValidRegionAnchor(region.anchor)) {
+    const anchor: RegionAnchorLineDto = { ...region.anchor };
+    if (anchor.vlm_safe_roi) anchor.vlm_safe_roi = { ...anchor.vlm_safe_roi };
+    copy.anchor = anchor;
+  } else {
+    delete copy.anchor;
+  }
+  return copy;
+}
+
+function cloneRegions(regions: SubtitleRegion[]): SubtitleRegion[] {
+  return regions.map(cloneRegion);
+}
+
+function uniqueRegionId(preferred: string, used: Set<string>): string {
+  if (!used.has(preferred)) return preferred;
+  let suffix = 2;
+  let candidate = `${preferred}-${suffix}`;
+  while (used.has(candidate)) {
+    suffix += 1;
+    candidate = `${preferred}-${suffix}`;
+  }
+  return candidate;
+}
+
+/**
+ * 规范化外部传入的锚点行列表：过滤非法 ID、夹紧数值并限制上限。
+ * 重复 ID 不在此丢弃：由 `replaceAnchorRegions` 经 `normalizeRegions` 为冲突项重分配。
+ */
+function sanitizeRegionAnchorLines(lines: SubtitleAnchorLineDto[]): SubtitleAnchorLineDto[] {
+  const out: SubtitleAnchorLineDto[] = [];
+  for (const raw of lines) {
+    if (!raw || !isValidAnchorId(raw.id)) continue;
+    const line = sanitizeAnchorLine(raw);
+    if (!isValidRegionAnchor(line)) continue;
+    out.push(line);
+    if (out.length >= MAX_SUBTITLE_REGIONS) break;
+  }
+  return out;
+}
+
 export interface ImportFailure {
   path: string;
   message: string;
@@ -250,22 +360,30 @@ interface ProjectState extends LegacySnapshot {
   /** 自动框选检测结果（预留）。 */
   detectedBoxesByVideo: Record<string, DetectedBox[]>;
   hideDetections: boolean;
-  /** 编辑模式：默认工字锚点行模式（空锚点回落逐帧探测）。 */
+  /** 辅助框（自由矩形框）叠加层全局显隐；默认关闭。 */
+  showAuxiliaryBoxes: boolean;
+  /** @deprecated 旧版编辑模式，待 Step 5 统一移除；请以混合区域 `regions` 为单一真源。 */
   selectionMode: SelectionMode;
-  /** 多行工字字幕锚点（最多 MAX_REGIONS 条）。 */
+  /** @deprecated 旧版多行工字字幕锚点（最多 MAX_REGIONS 条），待 Step 5 统一移除。 */
   anchorLines: SubtitleAnchorLineDto[];
-  /** 按视频路径隔离的锚点快照。 */
+  /** @deprecated 旧版按视频路径隔离的锚点快照，待 Step 5 统一移除。 */
   anchorLinesByVideo: Record<string, SubtitleAnchorLineDto[]>;
-  /** 当前选中的锚点 ID；无选中为 null。 */
+  /** @deprecated 旧版当前选中的锚点 ID；无选中为 null，待 Step 5 统一移除。 */
   activeAnchorId: number | null;
   /** 当前帧多锚点实时探测框。 */
   frameAnchorProbes: FrameAnchorProbeItemDto[];
   /** 探测请求代次：切帧/锚点变化时递增，用于拒绝过期响应。 */
   anchorProbeGeneration: number;
+  /** 播放时间往返代次：仅时间实际变化时递增，用于拒绝同时间返程的旧探测响应。 */
+  playbackFrameEpoch: number;
   /** 当前帧实时紧贴行框（逐帧探测白框数据源）。 */
   frameDetectedBoxes: RoiDto[];
   /** 单帧探测代次：切帧/切视频/清空时递增，用于拒绝旧帧响应。 */
   frameDetectionGeneration: number;
+  /** 区域实例戳分配单调计数（只增不减）。 */
+  regionInstanceEpoch: number;
+  /** 「视频路径\\0区域 ID」→ 实例戳；缺失时由界面使用负值兼容兜底。 */
+  regionInstanceTokens: Record<string, number>;
   /** 是否隐藏当前帧锚点检测框叠加。 */
   hideAnchorDetections: boolean;
   timeMs: number;
@@ -283,7 +401,10 @@ interface ProjectState extends LegacySnapshot {
   /** 预览请求序号：丢弃过期响应。 */
   requestId: number;
   detect: (overrides?: DetectFfmpegRequest) => Promise<DetectFfmpegResult | undefined>;
-  addVideos: (paths: string[]) => Promise<ImportResult>;
+  addVideos: (
+    paths: string[],
+    options?: { activate?: boolean },
+  ) => Promise<ImportResult>;
   /** 从待开始列表移除视频；删除当前预览视频时自动切到下一个，空列表则清空预览。 */
   removeVideos: (paths: string[]) => Promise<void>;
   openVideo: (path: string) => Promise<void>;
@@ -319,21 +440,87 @@ interface ProjectState extends LegacySnapshot {
   replaceRegions: (regions: SubtitleRegion[]) => void;
   /** 一键清空全部字幕框：只保留槽位 1 的 0×0 空白占位框。 */
   resetRegions: () => void;
+  /**
+   * 新增一条工字字幕锚点区域（混合 `regions` 真源）；满 6 个返回 null。
+   * 自动分配最小空闲槽位与未占用的正整数锚点 ID，默认几何与 `addAnchorLine` 一致。
+   */
+  addAnchorRegion: (
+    input?: Partial<
+      Pick<
+        RegionAnchorLineDto,
+        | "cx"
+        | "cy"
+        | "height"
+        | "language"
+        | "dedup_expand_x"
+        | "dedup_expand_y"
+        | "vlm_safe_roi"
+      >
+    > & {
+      alignment?: SubtitleAlignment;
+      wrap?: SubtitleWrap;
+      origin?: SubtitleRegion["origin"];
+    },
+  ) => SubtitleRegion | null;
+  /** 局部更新混合列表中的锚点区域；非法合并结果拒绝写回并返回 false。 */
+  updateAnchorRegion: (
+    regionId: string,
+    patch: Partial<
+      Pick<
+        RegionAnchorLineDto,
+        | "cx"
+        | "cy"
+        | "height"
+        | "language"
+        | "dedup_expand_x"
+        | "dedup_expand_y"
+        | "vlm_safe_roi"
+      >
+    >,
+  ) => boolean;
+  /** 新增一个无 anchor 的标准矩形区域框；满 6 个返回 null。 */
+  addBoxRegion: (
+    roi?: RoiDto,
+    overrides?: Partial<Pick<SubtitleRegion, "language" | "alignment" | "wrap" | "origin">>,
+  ) => SubtitleRegion | null;
+  /**
+   * 用新的锚点行列表替换（分析字幕落盘）；默认保留已有自由框区域，
+   * 新锚点优先占槽位，总上限 6，槽位与 id 唯一。
+   * `preferExistingBoxes` 为 true 时改为优先保留既有有效 box，仅用剩余槽位接纳锚点。
+   */
+  replaceAnchorRegions: (
+    anchors: SubtitleAnchorLineDto[],
+    options?: {
+      preserveBoxRegions?: boolean;
+      preferExistingBoxes?: boolean;
+      videoPath?: string;
+    },
+  ) => SubtitleRegion[];
+  /** 旧版选择状态迁移为混合区域列表并写入目标视频。 */
+  migrateLegacySelection: (
+    input: MigrateLegacySelectionInput,
+    videoPath?: string,
+    options?: { silent?: boolean },
+  ) => SubtitleRegion[];
   /** 把当前视频的框组复制到指定视频，返回复制数量、比例告警与撤销快照。 */
   applyRegionsToVideos: (targetVideoPaths: string[]) => ApplyRegionsResult;
   setDetectedBoxes: (path: string, boxes: DetectedBox[]) => void;
   setHideDetections: (hidden: boolean) => void;
-  /** 切换自由框 / 工字锚点编辑模式。 */
+  /** 设置辅助框叠加层显隐。 */
+  setShowAuxiliaryBoxes: (show: boolean) => void;
+  /** 切换辅助框叠加层显隐。 */
+  toggleAuxiliaryBoxes: () => void;
+  /** @deprecated 旧版编辑模式切换，待 Step 5 统一移除。 */
   setSelectionMode: (mode: SelectionMode) => void;
-  /** 整组替换锚点行：按 ID 去重保序、截断到上限、维持合法选中态并清理过期探针。 */
+  /** @deprecated 旧版整组替换锚点行，待 Step 5 统一移除；请使用 `replaceAnchorRegions`。 */
   replaceAnchorLines: (lines: SubtitleAnchorLineDto[]) => void;
-  /** 新增一条锚点行；满 6 条返回 null。 */
+  /** @deprecated 旧版新增锚点行，待 Step 5 统一移除；请使用 `addAnchorRegion`。 */
   addAnchorLine: (partial?: Partial<Omit<SubtitleAnchorLineDto, "id">>) => number | null;
-  /** 局部更新锚点行；数值做边界夹紧并忽略非有限数。 */
+  /** @deprecated 旧版局部更新锚点行，待 Step 5 统一移除。 */
   updateAnchorLine: (id: number, patch: Partial<Omit<SubtitleAnchorLineDto, "id">>) => void;
-  /** 删除指定锚点并清理其当前帧探针。 */
+  /** @deprecated 旧版删除指定锚点行，待 Step 5 统一移除。 */
   removeAnchorLine: (id: number) => void;
-  /** 选中锚点；传 null 取消选中，不存在的 ID 忽略。 */
+  /** @deprecated 旧版选中锚点行，待 Step 5 统一移除。 */
   selectAnchorLine: (id: number | null) => void;
   setFrameAnchorProbes: (
     probes: FrameAnchorProbeItemDto[],
@@ -393,6 +580,112 @@ function legacyOfState(state: LegacySnapshot): LegacySnapshot {
   };
 }
 
+interface RegionTokenState {
+  regionInstanceEpoch: number;
+  regionInstanceTokens: Record<string, number>;
+}
+
+type FreshRegionInstances = boolean | ReadonlySet<string>;
+
+function shouldRefreshRegionInstance(
+  fresh: FreshRegionInstances | undefined,
+  id: string,
+): boolean {
+  if (fresh === true) return true;
+  if (fresh === undefined || fresh === false) return false;
+  return fresh.has(id);
+}
+
+/** 删除被移除视频路径下的全部区域实例戳，保持单调计数不复用旧戳。 */
+function pruneRegionTokens(
+  state: RegionTokenState,
+  removedPaths: ReadonlySet<string>,
+): RegionTokenState {
+  if (removedPaths.size === 0) {
+    return {
+      regionInstanceEpoch: state.regionInstanceEpoch,
+      regionInstanceTokens: state.regionInstanceTokens,
+    };
+  }
+  const tokens = { ...state.regionInstanceTokens };
+  let changed = false;
+  for (const key of Object.keys(tokens)) {
+    const separator = key.indexOf("\u0000");
+    const path = separator >= 0 ? key.slice(0, separator) : key;
+    if (removedPaths.has(path)) {
+      delete tokens[key];
+      changed = true;
+    }
+  }
+  return {
+    regionInstanceEpoch: state.regionInstanceEpoch,
+    regionInstanceTokens: changed ? tokens : state.regionInstanceTokens,
+  };
+}
+
+/**
+ * 同步某一视频路径的区域实例戳：
+ * - 清理已不在框组中的旧 region ID；
+ * - `freshInstances` 指定或本次新增的 region ID 分配新戳；
+ * - 其余既有 region ID 保留原戳（缺失时不补造，交给界面负值兼容兜底）。
+ */
+function syncRegionInstanceTokens(
+  state: RegionTokenState,
+  path: string | undefined,
+  regions: SubtitleRegion[],
+  options?: {
+    freshInstances?: FreshRegionInstances;
+    previousRegionIds?: ReadonlySet<string>;
+  },
+): RegionTokenState {
+  if (!path) {
+    return {
+      regionInstanceEpoch: state.regionInstanceEpoch,
+      regionInstanceTokens: state.regionInstanceTokens,
+    };
+  }
+  const tokens = { ...state.regionInstanceTokens };
+  let epoch = state.regionInstanceEpoch;
+  let changed = false;
+  const prefix = `${path}\u0000`;
+  const liveIds = new Set(regions.map((region) => region.id));
+  for (const key of Object.keys(tokens)) {
+    if (!key.startsWith(prefix)) continue;
+    const id = key.slice(prefix.length);
+    if (!liveIds.has(id)) {
+      delete tokens[key];
+      changed = true;
+    }
+  }
+  for (const region of regions) {
+    const key = `${prefix}${region.id}`;
+    const isFresh = shouldRefreshRegionInstance(
+      options?.freshInstances,
+      region.id,
+    );
+    const isNewRegion = options?.previousRegionIds
+      ? !options.previousRegionIds.has(region.id)
+      : false;
+    if (isFresh || isNewRegion) {
+      epoch += 1;
+      tokens[key] = epoch;
+      changed = true;
+    }
+  }
+  return {
+    regionInstanceEpoch: epoch,
+    regionInstanceTokens: changed ? tokens : state.regionInstanceTokens,
+  };
+}
+
+function nextPlaybackFrameEpoch(
+  currentEpoch: number,
+  currentTimeMs: number,
+  targetTimeMs: number,
+): number {
+  return currentTimeMs === targetTimeMs ? currentEpoch : currentEpoch + 1;
+}
+
 /**
  * 提交新的框组：同步当前视频的 `regions`、按视频的存档，以及旧版派生字段。
  * 没有视频时写入项目默认框组（首次导入视频前的编辑）。
@@ -401,20 +694,50 @@ function commitRegions(
   state: ProjectState,
   next: SubtitleRegion[],
   activeRegionId?: string,
+  options?: { freshInstances?: FreshRegionInstances },
 ): Partial<ProjectState> {
-  const sorted = sortRegions(next);
+  const normalized = normalizeRegions(next);
+  const sorted = sortRegions(normalized);
+  const committed = cloneRegions(sorted);
   const path = state.video?.path;
+  const tokenPatch = syncRegionInstanceTokens(state, path, committed, {
+    freshInstances: options?.freshInstances,
+    previousRegionIds: new Set(state.regions.map((region) => region.id)),
+  });
   const active = activeRegionId ?? state.activeRegionId;
-  const secondary = sorted[1];
+  const secondary = committed[1];
+  const beforeAnchors = collectAnchorProbeState(state.regions);
+  const afterAnchors = collectAnchorProbeState(committed);
+  const anchorsChanged =
+    beforeAnchors.signatures.length !== afterAnchors.signatures.length ||
+    beforeAnchors.signatures.some(
+      (signature, index) => signature !== afterAnchors.signatures[index],
+    );
+  const probePatch: Partial<ProjectState> = {};
+  if (anchorsChanged) {
+    const retainedIds = new Set<number>();
+    for (const [id, geometry] of afterAnchors.geometryById) {
+      if (beforeAnchors.geometryById.get(id) === geometry) retainedIds.add(id);
+    }
+    probePatch.frameAnchorProbes =
+      afterAnchors.geometryById.size === 0
+        ? []
+        : state.frameAnchorProbes.filter((probe) => retainedIds.has(probe.anchor_id));
+    probePatch.anchorProbeGeneration = state.anchorProbeGeneration + 1;
+  }
   return {
-    regions: sorted,
-    defaultRegions: sorted,
-    regionsByVideo: path ? { ...state.regionsByVideo, [path]: sorted } : state.regionsByVideo,
-    activeRegionId: sorted.some((region) => region.id === active) ? active : undefined,
+    ...tokenPatch,
+    regions: committed,
+    defaultRegions: cloneRegions(committed),
+    regionsByVideo: path
+      ? { ...state.regionsByVideo, [path]: cloneRegions(committed) }
+      : state.regionsByVideo,
+    activeRegionId: committed.some((region) => region.id === active) ? active : undefined,
     secondaryDefaults: secondary
-      ? { roi: secondary.roi, alignment: secondary.alignment, wrap: secondary.wrap }
+      ? { roi: { ...secondary.roi }, alignment: secondary.alignment, wrap: { ...secondary.wrap } }
       : state.secondaryDefaults,
-    ...legacyOf(sorted, legacyOfState(state)),
+    ...legacyOf(committed, legacyOfState(state)),
+    ...probePatch,
   };
 }
 
@@ -438,7 +761,7 @@ function updateSecondaryDefaults(
 
 /** 切换视频时重新装载它的框组与锚点快照（没配置过则回到项目默认/空锚点）。 */
 function activateRegions(state: ProjectState, path: string): Partial<ProjectState> {
-  const regions = state.regionsByVideo[path] ?? state.defaultRegions;
+  const regions = cloneRegions(state.regionsByVideo[path] ?? state.defaultRegions);
   const anchorLines = path ? (state.anchorLinesByVideo[path] ?? []) : [];
   return {
     regions,
@@ -458,8 +781,18 @@ export const useProject = create<ProjectState>((set, get) => {
   let activeImports = 0;
 
   const requestPreview = async (video: VideoMetaDto, timeMs: number): Promise<void> => {
-    const requestId = get().requestId + 1;
-    set({ timeMs, requestId, previewLoading: true });
+    const before = get();
+    const requestId = before.requestId + 1;
+    set({
+      timeMs,
+      playbackFrameEpoch: nextPlaybackFrameEpoch(
+        before.playbackFrameEpoch,
+        before.timeMs,
+        timeMs,
+      ),
+      requestId,
+      previewLoading: true,
+    });
     try {
       const preview = await ipc.extractPreview({
         path: video.path,
@@ -482,18 +815,24 @@ export const useProject = create<ProjectState>((set, get) => {
       window.clearTimeout(pending);
       pending = undefined;
     }
+    const current = get();
     set({
       video,
       timeMs,
+      playbackFrameEpoch: nextPlaybackFrameEpoch(
+        current.playbackFrameEpoch,
+        current.timeMs,
+        timeMs,
+      ),
       preview: undefined,
       previewError: undefined,
       isPlaying: false,
       playbackSession: null,
       playbackLoading: false,
       playbackError: null,
-      videoActivationId: get().videoActivationId + 1,
-      requestId: get().requestId + 1,
-      ...activateRegions(get(), video.path),
+      videoActivationId: current.videoActivationId + 1,
+      requestId: current.requestId + 1,
+      ...activateRegions(current, video.path),
     });
     await requestPreview(video, timeMs);
   };
@@ -513,14 +852,18 @@ export const useProject = create<ProjectState>((set, get) => {
     },
     detectedBoxesByVideo: {},
     hideDetections: false,
+    showAuxiliaryBoxes: false,
     selectionMode: "anchor",
     anchorLines: [],
     anchorLinesByVideo: {},
     activeAnchorId: null,
     frameAnchorProbes: [],
     anchorProbeGeneration: 0,
+    playbackFrameEpoch: 0,
     frameDetectedBoxes: [],
     frameDetectionGeneration: 0,
+    regionInstanceEpoch: 0,
+    regionInstanceTokens: {},
     hideAnchorDetections: false,
     roi: { ...DEFAULT_PRIMARY_ROI },
     dualRoi: false,
@@ -555,7 +898,8 @@ export const useProject = create<ProjectState>((set, get) => {
         return undefined;
       }
     },
-    addVideos: async (paths) => {
+    addVideos: async (paths, options) => {
+      const activate = options?.activate !== false;
       // 同一次导入内的重复路径先按原顺序去重。
       const unique = [...new Set(paths)];
       if (unique.length === 0) return { added: [], failed: [] };
@@ -605,7 +949,11 @@ export const useProject = create<ProjectState>((set, get) => {
           // 宽高比检查失败不影响导入。
         }
       }
-      if (newOnes.length > 0 && get().videos.some((v) => v.path === newOnes[0].path)) {
+      if (
+        activate &&
+        newOnes.length > 0 &&
+        get().videos.some((v) => v.path === newOnes[0].path)
+      ) {
         await loadVideo(newOnes[0]);
       }
       return { added: newOnes, failed };
@@ -634,6 +982,7 @@ export const useProject = create<ProjectState>((set, get) => {
       for (const [path, lines] of Object.entries(state.anchorLinesByVideo)) {
         if (!removing.has(path)) anchorLinesByVideo[path] = lines;
       }
+      const tokenPatch = pruneRegionTokens(state, removing);
       const current = state.video;
       if (!current || !removing.has(current.path)) {
         set({
@@ -642,6 +991,7 @@ export const useProject = create<ProjectState>((set, get) => {
           regionsByVideo,
           detectedBoxesByVideo,
           anchorLinesByVideo,
+          ...tokenPatch,
         });
         return;
       }
@@ -655,6 +1005,7 @@ export const useProject = create<ProjectState>((set, get) => {
         regionsByVideo,
         detectedBoxesByVideo,
         anchorLinesByVideo,
+        ...tokenPatch,
       });
       if (!next) {
         if (pending !== undefined) {
@@ -667,6 +1018,8 @@ export const useProject = create<ProjectState>((set, get) => {
           previewError: undefined,
           previewLoading: false,
           timeMs: 0,
+          playbackFrameEpoch:
+            s.timeMs === 0 ? s.playbackFrameEpoch : s.playbackFrameEpoch + 1,
           isPlaying: false,
           playbackSession: null,
           playbackLoading: false,
@@ -693,6 +1046,7 @@ export const useProject = create<ProjectState>((set, get) => {
         requestId,
         ...(s.timeMs !== target
           ? {
+              playbackFrameEpoch: s.playbackFrameEpoch + 1,
               frameAnchorProbes: [],
               anchorProbeGeneration: s.anchorProbeGeneration + 1,
               frameDetectedBoxes: [],
@@ -729,7 +1083,12 @@ export const useProject = create<ProjectState>((set, get) => {
       const raw = Number.isFinite(timeMs) ? Math.round(timeMs) : 0;
       const target = Math.max(0, Math.min(duration, raw));
       if (get().timeMs === target) return;
-      set({ timeMs: target });
+      // 时间跳变后清空当前帧实时探测框显示；代次保持兼容既有播放控制契约。
+      set((s) => ({
+        timeMs: target,
+        playbackFrameEpoch: s.timeMs === target ? s.playbackFrameEpoch : s.playbackFrameEpoch + 1,
+        ...(s.frameAnchorProbes.length > 0 ? { frameAnchorProbes: [] } : {}),
+      }));
     },
     setPlaybackRate: (rate) => {
       if (!Number.isFinite(rate)) return;
@@ -918,7 +1277,7 @@ export const useProject = create<ProjectState>((set, get) => {
     replaceRegions: (regions) =>
       set((s) => {
         const next = normalizeRegions(regions).slice(0, MAX_REGIONS);
-        return commitRegions(s, next, s.activeRegionId);
+        return commitRegions(s, next, s.activeRegionId, { freshInstances: true });
       }),
     resetRegions: () =>
       set((s) => {
@@ -929,8 +1288,228 @@ export const useProject = create<ProjectState>((set, get) => {
           wrap: s.primaryWrap,
           origin: "manual",
         });
-        return commitRegions(s, [blank], blank.id);
+        return commitRegions(s, [blank], blank.id, { freshInstances: true });
       }),
+    addAnchorRegion: (input) => {
+      const s = get();
+      const effectiveRegions = s.regions.filter(isEffectiveRegion);
+      if (effectiveRegions.length >= MAX_SUBTITLE_REGIONS) return null;
+      const slot = nextFreeSlot(effectiveRegions);
+      if (slot === undefined) return null;
+      const anchorRegions: SubtitleRegion[] = [];
+      const used = new Set<number>();
+      let maxUsed = 0;
+      for (const region of effectiveRegions) {
+        if (getRegionKind(region) !== "anchor" || !region.anchor) continue;
+        anchorRegions.push(region);
+        used.add(region.anchor.id);
+        if (region.anchor.id > maxUsed) maxUsed = region.anchor.id;
+      }
+      let anchorId: number;
+      if (maxUsed < MAX_ANCHOR_ID) {
+        anchorId = maxUsed + 1;
+      } else {
+        anchorId = 1;
+        while (used.has(anchorId) && anchorId <= MAX_ANCHOR_ID) anchorId += 1;
+      }
+      if (!isValidAnchorId(anchorId)) return null;
+      const index = anchorRegions.length;
+      const base: SubtitleAnchorLineDto = {
+        id: anchorId,
+        cx: DEFAULT_ANCHOR_CX,
+        cy: clampFinite(0.9 - index * ANCHOR_VERTICAL_STEP, DEFAULT_ANCHOR_CY, 0, 1),
+        height: DEFAULT_ANCHOR_HEIGHT,
+        dedup_expand_x: DEFAULT_ANCHOR_EXPAND_X,
+        dedup_expand_y: DEFAULT_ANCHOR_EXPAND_Y,
+      };
+      const line = patchAnchorLine(base, {
+        cx: input?.cx,
+        cy: input?.cy,
+        height: input?.height,
+        language: input?.language,
+        dedup_expand_x: input?.dedup_expand_x,
+        dedup_expand_y: input?.dedup_expand_y,
+        vlm_safe_roi: input?.vlm_safe_roi,
+      });
+      if (!isValidRegionAnchor(line)) return null;
+      const usedRegionIds = new Set(effectiveRegions.map((region) => region.id));
+      const regionId = uniqueRegionId(`anchor-${anchorId}`, usedRegionIds);
+      const region = createAnchorRegion(line, slot, {
+        id: regionId,
+        alignment: input?.alignment,
+        wrap: input?.wrap,
+        origin: input?.origin ?? "manual",
+      });
+      set(commitRegions(s, [...effectiveRegions, region], region.id));
+      return region;
+    },
+    updateAnchorRegion: (regionId, patch) => {
+      const s = get();
+      const target = s.regions.find((region) => region.id === regionId);
+      if (!target || getRegionKind(target) !== "anchor" || !target.anchor) return false;
+      const current = target.anchor;
+      const nextAnchor: RegionAnchorLineDto = { ...current, ...patch, id: current.id };
+      const geometryChanged =
+        nextAnchor.cy !== current.cy || nextAnchor.height !== current.height;
+      if (geometryChanged && patch.vlm_safe_roi === undefined) {
+        nextAnchor.vlm_safe_roi = undefined;
+      }
+      if (nextAnchor.vlm_safe_roi) {
+        nextAnchor.vlm_safe_roi = { ...nextAnchor.vlm_safe_roi };
+      }
+      if (!isValidRegionAnchor(nextAnchor)) return false;
+      const nextRegion: SubtitleRegion = {
+        ...target,
+        anchor: nextAnchor,
+        roi: anchorToBandRoi(nextAnchor),
+      };
+      if (patch.language !== undefined) {
+        nextRegion.language = normalizeRegionLanguage(patch.language);
+      }
+      set(
+        commitRegions(
+          s,
+          s.regions.map((region) => (region.id === regionId ? nextRegion : region)),
+          s.activeRegionId,
+        ),
+      );
+      return true;
+    },
+    addBoxRegion: (roi, overrides) => {
+      const s = get();
+      // 与 `addRegion` 一致：清理 0×0 空白占位框，避免新框落到槽位 2 而槽位 1 幽灵残留；
+      // 合法窄锚点区域按 `isEffectiveRegion` 保留，不得因 ROI 小于 hasRoi 阈值被误删。
+      const effectiveRegions = s.regions.filter(isEffectiveRegion);
+      if (effectiveRegions.length >= MAX_SUBTITLE_REGIONS) return null;
+      const slot = nextFreeSlot(effectiveRegions);
+      if (slot === undefined) return null;
+      const nextRoi = clampRoi(roi ?? defaultRegionRoi(effectiveRegions));
+      const region = createRegion({
+        slot,
+        roi: nextRoi,
+        language: overrides?.language,
+        alignment: overrides?.alignment,
+        wrap: overrides?.wrap,
+        origin: overrides?.origin ?? "manual",
+      });
+      set(commitRegions(s, [...effectiveRegions, region], region.id));
+      return region;
+    },
+    replaceAnchorRegions: (anchors, options) => {
+      const s = get();
+      const preserve = options?.preserveBoxRegions ?? true;
+      const preferBoxes = preserve && options?.preferExistingBoxes === true;
+      const path = options?.videoPath ?? s.video?.path;
+      const isActive = !path || path === s.video?.path;
+      const existing = path
+        ? isActive
+          ? s.regions
+          : (s.regionsByVideo[path] ?? s.defaultRegions)
+        : s.regions;
+      const result: SubtitleRegion[] = [];
+      const usedIds = new Set<string>();
+
+      const pushBoxes = (preserveBoxSlots: boolean) => {
+        const boxes = existing.filter(
+          (region) => getRegionKind(region) === "box" && isEffectiveRegion(region),
+        );
+        for (const box of boxes) {
+          if (result.length >= MAX_SUBTITLE_REGIONS) break;
+          const usedSlots = new Set(result.map((region) => region.slot));
+          const preferredSlot = preserveBoxSlots ? normalizeSlot(box.slot) : undefined;
+          const slot =
+            preferredSlot !== undefined && !usedSlots.has(preferredSlot)
+              ? preferredSlot
+              : nextFreeSlot(result);
+          if (slot === undefined) break;
+          const id = uniqueRegionId(box.id, usedIds);
+          usedIds.add(id);
+          const copy = cloneRegion(box);
+          copy.id = id;
+          copy.slot = slot;
+          copy.roi = clampRoi(copy.roi);
+          copy.language = copy.language ?? "auto";
+          copy.wrap = normalizeSubtitleWrap(copy.wrap);
+          delete copy.anchor;
+          result.push(copy);
+        }
+      };
+
+      const pushAnchors = (source: SubtitleAnchorLineDto[], strictValidity: boolean) => {
+        const validAnchors = strictValidity
+          ? source.filter((line) => isValidRegionAnchor(line))
+          : source;
+        for (const anchor of sanitizeRegionAnchorLines(validAnchors)) {
+          if (result.length >= MAX_SUBTITLE_REGIONS) break;
+          const slot = nextFreeSlot(result);
+          if (slot === undefined) break;
+          const id = uniqueRegionId(`anchor-${anchor.id}`, usedIds);
+          usedIds.add(id);
+          result.push(createAnchorRegion(anchor, slot, { id }));
+        }
+      };
+
+      if (preferBoxes) {
+        pushBoxes(true);
+        pushAnchors(anchors, true);
+      } else {
+        pushAnchors(anchors, false);
+        if (preserve) pushBoxes(false);
+      }
+      const sorted = normalizeRegions(result);
+      if (isActive) {
+        const activeId = sorted.some((region) => region.id === s.activeRegionId)
+          ? s.activeRegionId
+          : sorted[0]?.id;
+        set(commitRegions(s, sorted, activeId, { freshInstances: true }));
+      } else if (path) {
+        set((current) => ({
+          ...syncRegionInstanceTokens(current, path, sorted, {
+            freshInstances: true,
+          }),
+          regionsByVideo: {
+            ...current.regionsByVideo,
+            [path]: cloneRegions(sorted),
+          },
+        }));
+      }
+      return sorted;
+    },
+    migrateLegacySelection: (input, videoPath, options) => {
+      const regions = migrateLegacySelectionToMixedRegions(input);
+      const path = videoPath ?? get().video?.path;
+      if (options?.silent) {
+        if (!path) return regions;
+        set((current) => ({
+          ...syncRegionInstanceTokens(current, path, regions, {
+            freshInstances: true,
+          }),
+          regionsByVideo: {
+            ...current.regionsByVideo,
+            [path]: cloneRegions(regions),
+          },
+        }));
+        return regions;
+      }
+      const s = get();
+      if (!path || path === s.video?.path) {
+        const activeId = regions.some((region) => region.id === s.activeRegionId)
+          ? s.activeRegionId
+          : regions[0]?.id;
+        set(commitRegions(s, regions, activeId, { freshInstances: true }));
+      } else {
+        set((current) => ({
+          ...syncRegionInstanceTokens(current, path, regions, {
+            freshInstances: true,
+          }),
+          regionsByVideo: {
+            ...current.regionsByVideo,
+            [path]: cloneRegions(regions),
+          },
+        }));
+      }
+      return regions;
+    },
     applyRegionsToVideos: (targetVideoPaths) => {
       const state = get();
       const source = state.regions;
@@ -945,6 +1524,10 @@ export const useProject = create<ProjectState>((set, get) => {
       if (source.length === 0) return result;
 
       const next = { ...state.regionsByVideo };
+      let tokenState: RegionTokenState = {
+        regionInstanceEpoch: state.regionInstanceEpoch,
+        regionInstanceTokens: state.regionInstanceTokens,
+      };
       const sourceAspect =
         sourceMeta && sourceMeta.width > 0 && sourceMeta.height > 0
           ? sourceMeta.width / sourceMeta.height
@@ -957,8 +1540,11 @@ export const useProject = create<ProjectState>((set, get) => {
           result.missing.push(path);
           continue;
         }
-        result.previousMap[path] = next[path] ?? state.defaultRegions;
-        next[path] = copyRegions(source);
+        result.previousMap[path] = cloneRegions(next[path] ?? state.defaultRegions);
+        next[path] = cloneRegions(copyRegions(source));
+        tokenState = syncRegionInstanceTokens(tokenState, path, next[path], {
+          freshInstances: true,
+        });
         result.applied.push(path);
         result.count += 1;
         if (sourceAspect && meta.width > 0 && meta.height > 0) {
@@ -968,7 +1554,7 @@ export const useProject = create<ProjectState>((set, get) => {
         }
       }
 
-      if (result.count > 0) set({ regionsByVideo: next });
+      if (result.count > 0) set({ regionsByVideo: next, ...tokenState });
       return result;
     },
     setDetectedBoxes: (path, boxes) =>
@@ -979,6 +1565,9 @@ export const useProject = create<ProjectState>((set, get) => {
         },
       })),
     setHideDetections: (hideDetections) => set({ hideDetections }),
+    setShowAuxiliaryBoxes: (showAuxiliaryBoxes) => set({ showAuxiliaryBoxes }),
+    toggleAuxiliaryBoxes: () =>
+      set((s) => ({ showAuxiliaryBoxes: !s.showAuxiliaryBoxes })),
     setSelectionMode: (selectionMode) =>
       set((s) => ({
         selectionMode,
@@ -1117,7 +1706,13 @@ export const useProject = create<ProjectState>((set, get) => {
         ) {
           return {};
         }
-        const validIds = new Set(s.anchorLines.map((line) => line.id));
+        const validIds = new Set<number>();
+        for (const region of s.regions) {
+          if (isValidRegionAnchor(region.anchor)) validIds.add(region.anchor.id);
+        }
+        for (const line of s.anchorLines) {
+          if (isValidRegionAnchor(line)) validIds.add(line.id);
+        }
         return {
           frameAnchorProbes: probes.filter((probe) => validIds.has(probe.anchor_id)),
         };
@@ -1135,12 +1730,14 @@ export const useProject = create<ProjectState>((set, get) => {
         previewError: undefined,
         previewLoading: false,
         timeMs: 0,
+        playbackFrameEpoch: 0,
         isPlaying: false,
         playbackSession: null,
         playbackLoading: false,
         playbackError: null,
         videoActivationId: s.videoActivationId + 1,
         requestId: s.requestId + 1,
+        regionInstanceTokens: {},
         ...activateRegions(s, ""),
         // 重置项目时恢复初始锚点状态，避免跨视频串帧。
         selectionMode: "anchor",
@@ -1149,6 +1746,7 @@ export const useProject = create<ProjectState>((set, get) => {
         activeAnchorId: null,
         frameAnchorProbes: [],
         hideAnchorDetections: false,
+        showAuxiliaryBoxes: false,
       }));
     },
   };

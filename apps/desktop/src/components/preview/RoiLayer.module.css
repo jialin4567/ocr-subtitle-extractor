@@ -8,6 +8,15 @@
   cursor: crosshair;
 }
 
+.layerElevated {
+  z-index: 3;
+}
+
+/* 选中自由框时仅框体与缩放手柄接收指针，背景穿透给下层锚点层。 */
+.backgroundPassthrough {
+  pointer-events: none;
+}
+
 .layer:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
@@ -36,6 +45,7 @@
   outline-offset: 1px;
   box-shadow: 0 0 0 9999px var(--roi-mask);
   cursor: move;
+  pointer-events: auto;
 }
 
 /* 副框区：橙色描边；不再叠加第二层遮罩，避免画面被压黑两次。 */
@@ -121,6 +131,7 @@
   border-radius: var(--r-sm);
   background: transparent;
   transform: translate(-50%, -50%);
+  pointer-events: auto;
 }
 
 .handle::after {

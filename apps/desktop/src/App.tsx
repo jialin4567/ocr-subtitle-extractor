@@ -17,10 +17,10 @@ import { ProofWorkbench } from "./components/proof/ProofWorkbench";
 import { UnsavedConfirmDialog } from "./components/proof/UnsavedConfirmDialog";
 import { QueuePanel, type QueuePanelTab } from "./components/queue/QueuePanel";
 import { TopBar, type WorkbenchView } from "./components/TopBar";
-import { AnchorControlsBar } from "./components/preview/AnchorControlsBar";
 import { PreviewCanvas } from "./components/preview/PreviewCanvas";
+import type { AnchorDragContext } from "./components/preview/AnchorLayer";
 import { PreviewOcrBar } from "./components/preview/PreviewOcrBar";
-import { RegionSettingsBar } from "./components/preview/RegionSettingsBar";
+import { UnifiedRegionBar } from "./components/preview/UnifiedRegionBar";
 import { SubtitleStreamsBanner } from "./components/preview/SubtitleStreamsBanner";
 import { Timeline } from "./components/preview/Timeline";
 import { VideoInfoBar } from "./components/preview/VideoInfoBar";
@@ -29,7 +29,6 @@ import { ToastViewport } from "./components/ui/Toast";
 import { hasOpenModal, isEditableTarget, useHotkeys } from "./hooks/useHotkeys";
 import {
   analyzeSubtitleAnchors,
-  autoDetectRoi,
   detectFrameRois,
   isTauriRuntime,
   prepareVideoPlayback,
@@ -39,8 +38,7 @@ import {
 import { subscribeTaskEvents } from "./ipc/events";
 import type {
   Appearance,
-  OcrMode,
-  RegionAnchorLineInput,
+  RegionAnchorLineDto,
   RoiDto,
   RunSettings,
   SubtitleAnchorLineDto,
@@ -61,19 +59,22 @@ import { findActiveCues } from "./lib/comparison";
 import { cueSeekTargetMs, stripAssTags } from "./lib/proof";
 import {
   MAX_REGIONS,
-  createRegion,
-  nextFreeSlot,
-  roiOverlapRatio,
+  createAnchorRegion,
+  getRegionKind,
+  isAnchorRegion,
+  isValidRegionAnchor,
+  regionsFromLegacy,
+  type MigrateLegacySelectionInput,
   type RegionLanguage,
   type RegionSlot,
   type SubtitleRegion,
 } from "./lib/regions";
-import { clampRoi, hasRoi, MIN_ROI } from "./lib/roi";
+import { hasRoi } from "./lib/roi";
 import { baseFileName, saveProofWithGuard } from "./lib/proofSave";
 import { firstMissingApiField, validateRun } from "./lib/settings";
 import { formatDuration } from "./lib/format";
 import { useLog } from "./store/useLog";
-import { useProject, type SelectionMode } from "./store/useProject";
+import { useProject } from "./store/useProject";
 import { useProof, type OpenFileOptions } from "./store/useProof";
 import { useQueue } from "./store/useQueue";
 import { useSettings } from "./store/useSettings";
@@ -111,30 +112,20 @@ function stateAnnouncement(status: TaskStatus): string {
   }
 }
 
-function roiModeFilterLabel(mode: OcrMode): string | undefined {
-  if (mode === "zh") return "仅中文";
-  if (mode === "en") return "仅外文";
-  return undefined;
-}
-
-function formatModeEmptyDetails(
-  mode: OcrMode,
-  fallbackHint: string | null,
-  defaultDetail: string,
-): string {
-  const label = roiModeFilterLabel(mode);
-  if (label) {
-    return `当前为「${label}」模式，未检测到符合该识别模式的字幕区域，可在设置中切换识别模式或手动框选`;
-  }
-  return fallbackHint ?? defaultDetail;
-}
-
 const REGION_LANGUAGES: RegionLanguage[] = ["auto", "zh", "zh-tw", "en", "ja", "ko"];
 const MAX_ANCHOR_EXPAND_RATIO = 5;
 const MAX_ANCHOR_ID = 0xffffffff;
 const MIN_ANCHOR_HEIGHT = 0.01;
 
-type EnqueueRegion = SubtitleRegion & { anchor?: RegionAnchorLineInput };
+type EnqueueRegion = SubtitleRegion;
+
+/** 有效混合区域：合法锚点行不看最小 ROI；自由框需具备 hasRoi（排除 0×0 占位框）。 */
+function isEffectiveRegion(region: SubtitleRegion): boolean {
+  if (getRegionKind(region) === "anchor") {
+    return isValidRegionAnchor(region.anchor);
+  }
+  return hasRoi(region.roi);
+}
 
 function normalizeAnchorLanguage(language: string | null | undefined): RegionLanguage {
   if (!language) return "auto";
@@ -192,12 +183,12 @@ function anchorLineHeight(value: unknown): number {
 
 /** 锚点行 → 区域锚点入参；省略 dedup_expand_x/y，交由后端回退全局设置。 */
 function anchorLineInput(
-  line: SubtitleAnchorLineDto,
-): RegionAnchorLineInput | undefined {
+  line: RegionAnchorLineDto,
+): RegionAnchorLineDto | undefined {
   if (!Number.isInteger(line.id) || line.id < 1 || line.id > MAX_ANCHOR_ID) {
     return undefined;
   }
-  const input: RegionAnchorLineInput = {
+  const input: RegionAnchorLineDto = {
     id: line.id,
     cx: clampAnchorNumber(line.cx, 0.5, 0, 1),
     cy: clampAnchorNumber(line.cy, 0.9, 0, 1),
@@ -210,30 +201,38 @@ function anchorLineInput(
   return input;
 }
 
-/** 锚点模式入队区域：复用 H4 区域映射，并逐条附带有效锚点入参。 */
-function anchorRegionsForEnqueue(lines: SubtitleAnchorLineDto[]): EnqueueRegion[] {
-  const limited = lines.slice(0, MAX_REGIONS);
-  const regions = anchorLinesToRegions(limited);
-  const out: EnqueueRegion[] = [];
-  regions.forEach((region, index) => {
-    const line = limited[index];
-    if (!line || !hasRoi(region.roi)) return;
-    const anchor = anchorLineInput(line);
-    if (!anchor) return;
-    out.push({ ...region, anchor });
-  });
-  return out;
+/** 区域锚点 DTO → 实时探测所需完整锚点行（缺省拓展系数回退 0）。 */
+function anchorLineFromRegion(anchor: RegionAnchorLineDto): SubtitleAnchorLineDto {
+  return {
+    ...anchor,
+    dedup_expand_x: anchor.dedup_expand_x ?? 0,
+    dedup_expand_y: anchor.dedup_expand_y ?? 0,
+  };
 }
 
-/** 自由框入队区域：过滤 0×0 占位框，并确保不携带 anchor 字段。 */
-function freeRegionsForEnqueue(regions: SubtitleRegion[]): EnqueueRegion[] {
+/** 混合有效锚点区域 → 锚点行列表（按区域槽位顺序）。 */
+function anchorLinesFromRegions(regions: SubtitleRegion[]): SubtitleAnchorLineDto[] {
   return regions
-    .filter((region) => hasRoi(region.roi))
-    .map((region) => {
-      const copy: EnqueueRegion = { ...region };
-      delete copy.anchor;
-      return copy;
-    });
+    .filter((region) => isAnchorRegion(region) && isValidRegionAnchor(region.anchor))
+    .map((region) => anchorLineFromRegion(region.anchor!));
+}
+
+/** 混合有效区域 → 入队区域：锚点区域附带合法 anchor，自由框区域删除 anchor。 */
+function mixedRegionsForEnqueue(regions: SubtitleRegion[]): EnqueueRegion[] {
+  const out: EnqueueRegion[] = [];
+  for (const region of regions) {
+    if (!isEffectiveRegion(region)) continue;
+    if (isAnchorRegion(region) && isValidRegionAnchor(region.anchor)) {
+      const anchor = anchorLineInput(region.anchor);
+      if (!anchor) continue;
+      out.push({ ...region, anchor });
+      continue;
+    }
+    const copy: EnqueueRegion = { ...region };
+    delete copy.anchor;
+    out.push(copy);
+  }
+  return out;
 }
 
 interface EnqueueBatch {
@@ -256,13 +255,10 @@ interface EnqueuePlan {
 interface EnqueuePlanInput {
   videos: VideoMetaDto[];
   pgsTracks: Record<string, number>;
-  selectionMode: SelectionMode;
   currentPath: string | undefined;
   regions: SubtitleRegion[];
   defaultRegions: SubtitleRegion[];
   regionsByVideo: Record<string, SubtitleRegion[]>;
-  anchorLines: SubtitleAnchorLineDto[];
-  anchorLinesByVideo: Record<string, SubtitleAnchorLineDto[]>;
 }
 
 function hasOwnKey<T>(record: Record<string, T>, key: string): boolean {
@@ -289,44 +285,23 @@ function buildEnqueuePlan(input: EnqueuePlanInput): EnqueuePlan {
       continue;
     }
 
-    let regionsForVideo: EnqueueRegion[];
-    if (input.selectionMode === "anchor") {
-      const hasEntry = hasOwnKey(input.anchorLinesByVideo, item.path);
-      const lines = hasEntry
-        ? (input.anchorLinesByVideo[item.path] ?? [])
-        : item.path === input.currentPath
-          ? input.anchorLines
-          : [];
-      regionsForVideo = anchorRegionsForEnqueue(lines);
-      if (regionsForVideo.length === 0) {
-        skipped.push({
-          path: item.path,
-          reason:
-            lines.length === 0
-              ? "未配置工字锚点行"
-              : "锚点行缺少有效 ID 或字幕区域",
-        });
-        continue;
-      }
-    } else {
-      const hasEntry = hasOwnKey(input.regionsByVideo, item.path);
-      const source = hasEntry
-        ? (input.regionsByVideo[item.path] ?? [])
-        : item.path === input.currentPath
-          ? input.regions
-          : input.defaultRegions;
-      regionsForVideo = freeRegionsForEnqueue(source);
-      if (regionsForVideo.length === 0) {
-        skipped.push({
-          path: item.path,
-          reason: hasEntry
-            ? source.length === 0
-              ? "字幕框组为空"
-              : "字幕框组仅含 0×0 等无效占位框"
-            : "项目默认字幕框组为空或仅含 0×0 等无效占位框",
-        });
-        continue;
-      }
+    const hasEntry = hasOwnKey(input.regionsByVideo, item.path);
+    const source = hasEntry
+      ? (input.regionsByVideo[item.path] ?? [])
+      : item.path === input.currentPath
+        ? input.regions
+        : input.defaultRegions;
+    const regionsForVideo = mixedRegionsForEnqueue(source);
+    if (regionsForVideo.length === 0) {
+      skipped.push({
+        path: item.path,
+        reason: hasEntry
+          ? source.length === 0
+            ? "字幕框组为空"
+            : "未配置有效字幕行或区域框"
+          : "项目默认字幕框组为空或仅含 0×0 等无效占位框",
+      });
+      continue;
     }
 
     const key = `roi:${JSON.stringify(regionsForVideo)}`;
@@ -375,14 +350,18 @@ function anchorProbeKey(
   path: string,
   timeMs: number,
   generation: number,
+  frameEpoch: number,
   expand: ProbeExpandSnapshot,
+  anchorsKey = "",
 ): string {
   return JSON.stringify([
     path,
     Math.round(timeMs),
     generation,
+    frameEpoch,
     expand.x ?? null,
     expand.y ?? null,
+    anchorsKey,
   ]);
 }
 
@@ -398,42 +377,42 @@ function probeAnchorsWithSettings(
   }));
 }
 
+/** 实时探测请求快照签名：锚点几何、安全宽带与拓展系数任一变化都应重测。 */
+function anchorsProbeSignature(
+  anchors: SubtitleAnchorLineDto[],
+  expand: ProbeExpandSnapshot,
+): string {
+  return JSON.stringify(
+    probeAnchorsWithSettings(anchors, expand).map((line) => [
+      line.id,
+      line.cx,
+      line.cy,
+      line.height,
+      line.dedup_expand_x,
+      line.dedup_expand_y,
+      line.vlm_safe_roi ?? null,
+    ]),
+  );
+}
+
 /**
- * 工字锚点行 → 兼容提取区域：优先使用合法的 vlm_safe_roi，
- * 缺失/退化时按锚点纵坐标与行高构造全宽安全水平带。
+ * 工字锚点行 → 混合锚点区域：保留合法 anchor 字段，
+ * 并兼容旧测试仅校验提取宽带 ROI 的用法。
  */
+function anchorForRegion(line: SubtitleAnchorLineDto): SubtitleAnchorLineDto {
+  const safeRoi = validAnchorSafeRoi(line.vlm_safe_roi);
+  const copy: SubtitleAnchorLineDto = { ...line };
+  if (safeRoi) copy.vlm_safe_roi = safeRoi;
+  else delete copy.vlm_safe_roi;
+  return copy;
+}
+
 export function anchorLinesToRegions(lines: SubtitleAnchorLineDto[]): SubtitleRegion[] {
-  return lines.slice(0, MAX_REGIONS).map((line, index) => {
-    const slot = (index + 1) as RegionSlot;
-    const safe = line.vlm_safe_roi ? clampRoi(line.vlm_safe_roi) : undefined;
-    let roi: RoiDto;
-    if (safe && hasRoi(safe)) {
-      roi = safe;
-    } else {
-      const cy = Number.isFinite(line.cy) ? Math.min(1, Math.max(0, line.cy)) : 0.9;
-      const height = Number.isFinite(line.height)
-        ? Math.min(1, Math.max(0.01, line.height))
-        : 0.06;
-      const half = height * 0.65;
-      const y0 = Math.min(1, Math.max(0, cy - half));
-      const y1 = Math.min(1, Math.max(0, cy + half));
-      if (y1 - y0 < MIN_ROI) {
-        // 最小行高或贴边锚点不足 MIN_ROI 时，直接确定最终高度再约束起点，
-        // 避免用 y1 - y0 反算高度时因浮点舍入略低于 MIN_ROI。
-        const top = Math.min(1 - MIN_ROI, Math.max(0, cy - MIN_ROI / 2));
-        roi = { x: 0, y: top, w: 1, h: MIN_ROI };
-      } else {
-        roi = { x: 0, y: y0, w: 1, h: y1 - y0 };
-      }
-    }
-    return createRegion({
-      id: `anchor-${line.id}`,
-      slot,
-      roi,
-      language: normalizeAnchorLanguage(line.language),
-      origin: "auto",
-    });
-  });
+  return lines
+    .slice(0, MAX_REGIONS)
+    .map((line, index) =>
+      createAnchorRegion(anchorForRegion(line), (index + 1) as RegionSlot),
+    );
 }
 
 export default function App() {
@@ -453,6 +432,7 @@ export default function App() {
   const detecting = useProject((s) => s.detecting);
   const videos = useProject((s) => s.videos);
   const video = useProject((s) => s.video);
+  const videoActivationId = useProject((s) => s.videoActivationId);
   const preview = useProject((s) => s.preview);
   const previewLoading = useProject((s) => s.previewLoading);
   const previewError = useProject((s) => s.previewError);
@@ -471,31 +451,26 @@ export default function App() {
   const timeMs = useProject((s) => s.timeMs);
   const setRoi = useProject((s) => s.setRoi);
   const setSecondaryRoi = useProject((s) => s.setSecondaryRoi);
-  const addRegion = useProject((s) => s.addRegion);
   const removeRegion = useProject((s) => s.removeRegion);
   const selectRegion = useProject((s) => s.selectRegion);
   const updateRegion = useProject((s) => s.updateRegion);
   const resetRegions = useProject((s) => s.resetRegions);
-  const replaceRegions = useProject((s) => s.replaceRegions);
-  const selectionMode = useProject((s) => s.selectionMode);
-  const anchorLines = useProject((s) => s.anchorLines);
-  const anchorLinesByVideo = useProject((s) => s.anchorLinesByVideo);
-  const activeAnchorId = useProject((s) => s.activeAnchorId);
+  const showAuxiliaryBoxes = useProject((s) => s.showAuxiliaryBoxes);
   const frameAnchorProbes = useProject((s) => s.frameAnchorProbes);
-  const hideAnchorDetections = useProject((s) => s.hideAnchorDetections);
   const hideDetections = useProject((s) => s.hideDetections);
   const anchorProbeGeneration = useProject((s) => s.anchorProbeGeneration);
+  const playbackFrameEpoch = useProject((s) => s.playbackFrameEpoch);
   const frameDetectedBoxes = useProject((s) => s.frameDetectedBoxes);
   const frameDetectionGeneration = useProject((s) => s.frameDetectionGeneration);
   const setFrameDetectedBoxes = useProject((s) => s.setFrameDetectedBoxes);
-  const setSelectionMode = useProject((s) => s.setSelectionMode);
-  const replaceAnchorLines = useProject((s) => s.replaceAnchorLines);
-  const addAnchorLine = useProject((s) => s.addAnchorLine);
-  const updateAnchorLine = useProject((s) => s.updateAnchorLine);
-  const removeAnchorLine = useProject((s) => s.removeAnchorLine);
-  const selectAnchorLine = useProject((s) => s.selectAnchorLine);
+  const addAnchorRegion = useProject((s) => s.addAnchorRegion);
+  const addBoxRegion = useProject((s) => s.addBoxRegion);
+  const updateAnchorRegion = useProject((s) => s.updateAnchorRegion);
+  const replaceAnchorRegions = useProject((s) => s.replaceAnchorRegions);
+  const migrateLegacySelection = useProject((s) => s.migrateLegacySelection);
+  const setShowAuxiliaryBoxes = useProject((s) => s.setShowAuxiliaryBoxes);
+  const setHideDetections = useProject((s) => s.setHideDetections);
   const setFrameAnchorProbes = useProject((s) => s.setFrameAnchorProbes);
-  const setHideAnchorDetections = useProject((s) => s.setHideAnchorDetections);
   const addVideos = useProject((s) => s.addVideos);
   const selectVideo = useProject((s) => s.selectVideo);
   const seek = useProject((s) => s.seek);
@@ -527,10 +502,8 @@ export default function App() {
   const loadLogs = useLog((s) => s.load);
 
   const [view, setView] = useState<WorkbenchView>("extract");
-  const [autoDetecting, setAutoDetecting] = useState(false);
-  const [frameDetecting, setFrameDetecting] = useState(false);
   const [analyzingAnchors, setAnalyzingAnchors] = useState(false);
-  const [probingAnchors, setProbingAnchors] = useState(false);
+  const [, setProbingAnchors] = useState(false);
   const anchorProbeSeqRef = useRef(0);
   const anchorAnalyzeSeqRef = useRef(0);
   const anchorProbeTimerRef = useRef<number | undefined>(undefined);
@@ -553,6 +526,13 @@ export default function App() {
   const [pendingWindowClose, setPendingWindowClose] = useState(false);
   const allowWindowCloseRef = useRef(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const selectTaskSeqRef = useRef(0);
+  const selectTaskPathSeqRef = useRef<Record<string, number>>({});
+  const regionInstanceStampsRef = useRef<Map<string, number>>(new Map());
+  const regionStampCounterRef = useRef(0);
+  const [regionInstanceStamps, setRegionInstanceStamps] = useState<
+    Record<string, number>
+  >({});
   const playbackSeqRef = useRef(0);
   const activeSessionSeqRef = useRef(0);
   const pendingSeekOnLoadRef = useRef<number | null>(null);
@@ -758,6 +738,53 @@ export default function App() {
     if (proofFilePath) setRightTab("results");
   }, [proofFilePath]);
 
+  // 为每个「视频路径 + 区域实例 ID」维护单调递增实例戳：
+  // 优先采用 store 的实例戳（整组替换/新建时分配），缺失时用负值兜底以保持
+  // 直接注入测试状态与原地编辑的实例身份稳定。
+  useEffect(() => {
+    const sync = (state: ReturnType<typeof useProject.getState>) => {
+      const map = regionInstanceStampsRef.current;
+      const liveKeys = new Set<string>();
+      let changed = false;
+      const collect = (path: string | undefined, list: SubtitleRegion[] | undefined) => {
+        if (!path || !list) return;
+        const prefix = `${path}\u0000`;
+        for (const region of list) {
+          const key = `${prefix}${region.id}`;
+          liveKeys.add(key);
+          const token = state.regionInstanceTokens[key];
+          const existing = map.get(key);
+          if (typeof token === "number" && Number.isFinite(token)) {
+            if (existing !== token) {
+              map.set(key, token);
+              changed = true;
+            }
+          } else if (existing === undefined || existing >= 0) {
+            regionStampCounterRef.current += 1;
+            map.set(key, -regionStampCounterRef.current);
+            changed = true;
+          }
+        }
+      };
+      collect(state.video?.path, state.regions);
+      for (const [path, list] of Object.entries(state.regionsByVideo)) {
+        collect(path, list);
+      }
+      for (const key of [...map.keys()]) {
+        if (!liveKeys.has(key)) {
+          map.delete(key);
+          changed = true;
+        }
+      }
+      if (!changed) return;
+      setRegionInstanceStamps(
+        Object.fromEntries(map.entries()) as Record<string, number>,
+      );
+    };
+    sync(useProject.getState());
+    return useProject.subscribe(sync);
+  }, []);
+
   // 视频被移出待开始列表后清理其 PGS 选择，避免路径复用时串用旧轨道。
   useEffect(() => {
     setPgsTracks((prev) => {
@@ -777,51 +804,59 @@ export default function App() {
       buildEnqueuePlan({
         videos,
         pgsTracks,
-        selectionMode,
         currentPath: video?.path,
         regions,
         defaultRegions,
         regionsByVideo,
-        anchorLines,
-        anchorLinesByVideo,
       }),
-    [
-      videos,
-      pgsTracks,
-      selectionMode,
-      video?.path,
-      regions,
-      defaultRegions,
-      regionsByVideo,
-      anchorLines,
-      anchorLinesByVideo,
-    ],
+    [videos, pgsTracks, video?.path, regions, defaultRegions, regionsByVideo],
   );
   const effectiveRegions = useMemo(
-    () =>
-      selectionMode === "anchor"
-        ? anchorLines.length > 0
-          ? anchorLinesToRegions(anchorLines)
-          : []
-        : regions,
-    [anchorLines, regions, selectionMode],
+    () => regions.filter((region) => isEffectiveRegion(region)),
+    [regions],
   );
   const selectedRegion = useMemo(
-    () => regions.find((region) => region.id === activeRegionId) ?? regions[0],
-    [activeRegionId, regions],
+    () =>
+      regions.find((region) => region.id === activeRegionId) ??
+      effectiveRegions[0] ??
+      regions[0],
+    [activeRegionId, effectiveRegions, regions],
   );
-  const validRegions = useMemo(
-    () => effectiveRegions.filter((region) => hasRoi(region.roi)),
+  const validRegions = effectiveRegions;
+  const effectiveAnchorLines = useMemo(
+    () => anchorLinesFromRegions(effectiveRegions),
     [effectiveRegions],
   );
+  const probeRoisById = useMemo(() => {
+    const byAnchorId = new Map<number, RoiDto>();
+    for (const probe of frameAnchorProbes) {
+      if (probe.dedup_roi && hasRoi(probe.dedup_roi)) {
+        byAnchorId.set(probe.anchor_id, probe.dedup_roi);
+      }
+    }
+    const map: Record<string, RoiDto | undefined> = {};
+    for (const region of regions) {
+      if (!isAnchorRegion(region) || !isValidRegionAnchor(region.anchor)) continue;
+      const probeRoi = byAnchorId.get(region.anchor.id);
+      if (probeRoi) map[region.id] = probeRoi;
+    }
+    return map;
+  }, [frameAnchorProbes, regions]);
   const ffmpegReady = Boolean(ffmpeg?.ok);
-  const roiReady =
-    selectionMode === "anchor"
-      ? validRegions.length > 0
-      : validRegions.length > 0 || (regions.length === 0 && hasRoi(roi));
+  const roiReady = validRegions.length > 0;
   const pgsSubtitleIndex = video ? pgsTracks[video.path] : undefined;
   const pgsSubtitleIndexRef = useRef(pgsSubtitleIndex);
   pgsSubtitleIndexRef.current = pgsSubtitleIndex;
+  const currentVideoInstanceStamps = useMemo(() => {
+    const path = video?.path;
+    if (!path) return undefined;
+    const prefix = `${path}\u0000`;
+    const stamps: Record<string, number> = {};
+    for (const [key, stamp] of Object.entries(regionInstanceStamps)) {
+      if (key.startsWith(prefix)) stamps[key.slice(prefix.length)] = stamp;
+    }
+    return stamps;
+  }, [regionInstanceStamps, video?.path]);
 
   const updatePgsSubtitleIndex = useCallback(
     (index: number | undefined) => {
@@ -1252,9 +1287,7 @@ export default function App() {
       : enqueuePlan.batches.length === 0
         ? (() => {
             const base =
-              selectionMode === "anchor"
-                ? "请先分析字幕行或手动添加字幕行（或为所有视频开启 PGS 直出）"
-                : "请先框选字幕区域（或为所有视频开启 PGS 直出）";
+              "请先分析字幕或添加字幕行/区域框（或为所有视频开启 PGS 直出）";
             return enqueuePlan.skipped.length > 0
               ? `${base}；已跳过：${skippedSummary(enqueuePlan.skipped)}`
               : base;
@@ -1335,187 +1368,6 @@ export default function App() {
   }, [proofCues.length, proofVideoPath, video, proofFilePath, queueTasks]);
   const comparisonText =
     comparisonAvailable && comparisonCue ? stripAssTags(comparisonCue.text) : "";
-  // 锚点模式受锚点栏「隐藏检测框」控制；自由框模式硬性不渲染逐帧白框，仅保留 hideDetections 偏好供切回沿用。
-  const effectiveHideFrameDetections =
-    selectionMode === "anchor" ? hideAnchorDetections : hideDetections;
-
-  const handleAutoDetect = useCallback(async () => {
-    if (!video || autoDetecting) return;
-    const mode = settings.run.mode;
-    const modeLabel = roiModeFilterLabel(mode);
-    setAutoDetecting(true);
-    try {
-      const result = await autoDetectRoi({ path: video.path, mode });
-      const current = useProject.getState();
-      if (current.video?.path === video.path && result.regions.length > 0) {
-        current.replaceRegions(result.regions);
-        const first = useProject.getState().regions[0];
-        if (first) current.selectRegion(first.id);
-      }
-      let targetMs: number | undefined;
-      if (current.video?.path === video.path) {
-        const rep = result.representative_time_ms;
-        if (typeof rep === "number" && Number.isFinite(rep) && rep >= 0) {
-          targetMs = rep;
-        } else {
-          const sample = result.samples.find((item) =>
-            item.boxes.some((box) => box.band_index != null),
-          );
-          if (
-            sample &&
-            typeof sample.time_ms === "number" &&
-            Number.isFinite(sample.time_ms) &&
-            sample.time_ms >= 0
-          ) {
-            targetMs = sample.time_ms;
-          }
-        }
-        if (targetMs !== undefined) {
-          targetMs = Math.max(0, Math.min(video.duration_ms, Math.round(targetMs)));
-          void current.seek(targetMs);
-        }
-      }
-      const jumpNote =
-        targetMs !== undefined ? `已跳转到代表帧 ${formatDuration(targetMs)}` : undefined;
-      if (result.regions.length === 0) {
-        const detail = formatModeEmptyDetails(
-          mode,
-          result.fallback_hint,
-          "未检测到字幕区，请手动框选",
-        );
-        toast.info(
-          modeLabel ? "自动框选未检测到符合当前识别模式的字幕区" : "自动框选未完成",
-          jumpNote ? `${detail} · ${jumpNote}` : detail,
-        );
-      } else if (result.fallback_hint) {
-        toast.info(
-          "自动框选未完成",
-          jumpNote ? `${result.fallback_hint} · ${jumpNote}` : result.fallback_hint,
-        );
-      } else {
-        const modeSuffix = modeLabel ? `（已按「${modeLabel}」过滤）` : "";
-        toast.success(
-          `自动框选完成：${result.regions.length} 个字幕框${modeSuffix}`,
-          jumpNote,
-        );
-      }
-    } catch (err) {
-      const e = err as { message?: string; hint?: string };
-      const detail = e?.hint
-        ? `${e.message ?? "自动框选失败"}（${e.hint}）`
-        : String(e?.message ?? err);
-      toast.error("自动框选失败", detail);
-    } finally {
-      setAutoDetecting(false);
-    }
-  }, [autoDetecting, settings.run.mode, video]);
-
-  const handleDetectFrame = useCallback(async () => {
-    if (!video || frameDetecting) return;
-    const mode = settings.run.mode;
-    const modeLabel = roiModeFilterLabel(mode);
-    const modeSuffix = modeLabel ? `（已按「${modeLabel}」过滤）` : "";
-    const targetTimeMs = Math.round(timeMs);
-    const expectedGeneration = useProject.getState().frameDetectionGeneration;
-    setFrameDetecting(true);
-    try {
-      const result = await detectFrameRois({
-        path: video.path,
-        time_ms: targetTimeMs,
-        mode,
-      });
-      const current = useProject.getState();
-      if (
-        current.video?.path !== video.path ||
-        current.frameDetectionGeneration !== expectedGeneration ||
-        Math.round(current.timeMs) !== targetTimeMs
-      ) {
-        return;
-      }
-      const existingAll = current.regions;
-      const existingValid = existingAll.filter((region) => hasRoi(region.roi));
-      const detectedValid = result.regions.filter((detected) => hasRoi(detected.roi));
-
-      if (existingValid.length === 0) {
-        if (detectedValid.length > 0) {
-          const created = detectedValid.slice(0, MAX_REGIONS).map((detected, index) =>
-            createRegion({
-              slot: (index + 1) as RegionSlot,
-              roi: detected.roi,
-              language: detected.language,
-              detectedLanguage: detected.detectedLanguage,
-              alignment: detected.alignment,
-              wrap: detected.wrap,
-              origin: "auto",
-            }),
-          );
-          current.replaceRegions(created);
-          current.selectRegion(created[0].id);
-          toast.success(`框选当前帧完成：新增 ${created.length} 个字幕框${modeSuffix}`);
-        } else if (result.regions.length === 0) {
-          toast.info(
-            modeLabel
-              ? "框选当前帧未检测到符合当前识别模式的字幕框"
-              : "框选当前帧未检测到字幕框",
-            formatModeEmptyDetails(mode, result.fallback_hint, "未检测到文字框，请手动框选"),
-          );
-        } else {
-          toast.info("框选当前帧无新增字幕框", "检测到的框与现有框重复或已达 6 框上限");
-        }
-        return;
-      }
-
-      const next = [...existingValid];
-      for (const detected of detectedValid) {
-        if (next.length >= MAX_REGIONS) break;
-        if (next.some((region) => roiOverlapRatio(region.roi, detected.roi) > 0.6)) {
-          continue;
-        }
-        const slot = nextFreeSlot(next);
-        if (slot === undefined) break;
-        next.push(
-          createRegion({
-            slot,
-            roi: detected.roi,
-            language: detected.language,
-            detectedLanguage: detected.detectedLanguage,
-            alignment: detected.alignment,
-            wrap: detected.wrap,
-            origin: "auto",
-          }),
-        );
-      }
-      const added = next.slice(existingValid.length);
-      const removedPlaceholders = existingAll.length !== existingValid.length;
-      if (added.length > 0) {
-        current.replaceRegions(next);
-        current.selectRegion(added[0].id);
-        toast.success(`框选当前帧完成：新增 ${added.length} 个字幕框${modeSuffix}`);
-      } else if (removedPlaceholders) {
-        // 即使没有新增，也不保留任何 0×0 幽灵占位框。
-        current.replaceRegions(next);
-        current.selectRegion(existingValid[0]?.id);
-        toast.info("框选当前帧无新增字幕框", "检测到的框与现有框重复或已达 6 框上限");
-      } else if (result.regions.length === 0) {
-        toast.info(
-          modeLabel
-            ? "框选当前帧未检测到符合当前识别模式的字幕框"
-            : "框选当前帧未检测到字幕框",
-          formatModeEmptyDetails(mode, result.fallback_hint, "未检测到文字框，请手动框选"),
-        );
-      } else {
-        toast.info("框选当前帧无新增字幕框", "检测到的框与现有框重复或已达 6 框上限");
-      }
-    } catch (err) {
-      const e = err as { message?: string; hint?: string };
-      const detail = e?.hint
-        ? `${e.message ?? "框选当前帧失败"}（${e.hint}）`
-        : String(e?.message ?? err);
-      toast.error("框选当前帧失败", detail);
-    } finally {
-      setFrameDetecting(false);
-    }
-  }, [frameDetecting, settings.run.mode, timeMs, video]);
 
   // 分析/探测请求在切视频与卸载时立即失效，避免跨视频锁按钮与过期响应。
   // 订阅 store 同步感知路径切换，覆盖同一批次内 A→B→A 合并为一次提交的情况。
@@ -1556,18 +1408,23 @@ export default function App() {
       const current = useProject.getState();
       const targetPath = current.video?.path;
       if (!targetPath) return;
-      const targetAnchors = options?.anchorsOverride ?? current.anchorLines;
+      const targetAnchors =
+        options?.anchorsOverride ?? anchorLinesFromRegions(current.regions);
       if (targetAnchors.length === 0) return;
       const expectedGen = current.anchorProbeGeneration;
+      const expectedFrameEpoch = current.playbackFrameEpoch;
       const targetTimeMs = Math.round(current.timeMs);
       // 同一份设置快照同时生成请求参数、去重 key 与响应校验快照。
       const latestRun = useSettings.getState().settings.run;
       const expand = probeExpandSnapshot(latestRun);
+      const anchorsKey = anchorsProbeSignature(targetAnchors, expand);
       const probeKey = anchorProbeKey(
         targetPath,
         targetTimeMs,
         expectedGen,
+        expectedFrameEpoch,
         expand,
+        anchorsKey,
       );
       const seq = anchorProbeSeqRef.current + 1;
       anchorProbeSeqRef.current = seq;
@@ -1583,6 +1440,14 @@ export default function App() {
           lastAnchorProbeSeqRef.current = undefined;
         }
       };
+      const matchesCurrentAnchors = (
+        state: ReturnType<typeof useProject.getState>,
+        expandSnap: ProbeExpandSnapshot,
+      ) =>
+        anchorsProbeSignature(
+          anchorLinesFromRegions(state.regions),
+          expandSnap,
+        ) === anchorsKey;
       setProbingAnchors(true);
       try {
         const result = await probeFrameAnchors({
@@ -1597,8 +1462,12 @@ export default function App() {
         if (
           anchorProbeSeqRef.current !== seq ||
           latest.video?.path !== targetPath ||
+          Math.round(latest.timeMs) !== targetTimeMs ||
+          latest.isPlaying ||
           latest.anchorProbeGeneration !== expectedGen ||
-          !expandSnapshotsEqual(expand, currentExpand)
+          latest.playbackFrameEpoch !== expectedFrameEpoch ||
+          !expandSnapshotsEqual(expand, currentExpand) ||
+          !matchesCurrentAnchors(latest, currentExpand)
         ) {
           releaseOwnProbeKey();
           return;
@@ -1612,8 +1481,12 @@ export default function App() {
         if (
           anchorProbeSeqRef.current !== seq ||
           latest.video?.path !== targetPath ||
+          Math.round(latest.timeMs) !== targetTimeMs ||
+          latest.isPlaying ||
           latest.anchorProbeGeneration !== expectedGen ||
-          !expandSnapshotsEqual(expand, currentExpand)
+          latest.playbackFrameEpoch !== expectedFrameEpoch ||
+          !expandSnapshotsEqual(expand, currentExpand) ||
+          !matchesCurrentAnchors(latest, currentExpand)
         ) {
           releaseOwnProbeKey();
           return;
@@ -1688,19 +1561,34 @@ export default function App() {
       }
       let normalizedLines: SubtitleAnchorLineDto[] = [];
       let shouldProbeCurrentFrame = false;
+      let localTruncatedCount = 0;
       if (result.lines.length > 0) {
-        replaceAnchorLines(result.lines);
+        // 保留既有自由框区域并优先占位，仅用剩余槽位接纳新锚点行。
+        // 先剔除不合法的安全宽带，避免整条锚点因非法嵌套 ROI 被丢弃。
+        const candidateAnchors = result.lines.map(anchorForRegion);
+        const beforeReplace = useProject.getState();
+        const existingBoxes = beforeReplace.regions.filter(
+          (region) => getRegionKind(region) === "box" && hasRoi(region.roi),
+        );
+        const legalAnchorCount = candidateAnchors.filter(isValidRegionAnchor).length;
+        const remainingSlots = Math.max(0, MAX_REGIONS - existingBoxes.length);
+        localTruncatedCount = Math.max(0, legalAnchorCount - remainingSlots);
+        replaceAnchorRegions(candidateAnchors, {
+          preserveBoxRegions: true,
+          preferExistingBoxes: true,
+          videoPath: targetPath,
+        });
+        if (legalAnchorCount > 0 && remainingSlots === 0) {
+          toast.info("区域数已达上限（6 个），未写入新字幕行");
+          return;
+        }
         const latest = useProject.getState();
-        normalizedLines = latest.anchorLines;
-        // 分析期间若已切回自由框，只保留锚点数据，不覆盖自由框与选中态，也不触发锚点探测。
-        if (normalizedLines.length > 0 && latest.selectionMode === "anchor") {
-          replaceRegions(
-            result.regions.length > 0
-              ? result.regions
-              : anchorLinesToRegions(normalizedLines),
+        normalizedLines = anchorLinesFromRegions(latest.regions);
+        if (normalizedLines.length > 0) {
+          const firstAnchorRegion = latest.regions.find(
+            (region) => isAnchorRegion(region) && isValidRegionAnchor(region.anchor),
           );
-          const firstRegion = useProject.getState().regions[0];
-          if (firstRegion) selectRegion(firstRegion.id);
+          if (firstAnchorRegion) selectRegion(firstAnchorRegion.id);
           shouldProbeCurrentFrame = true;
         }
       }
@@ -1733,7 +1621,14 @@ export default function App() {
         if (result.truncated_line_count > 0) {
           extras.push(`超出上限已截断 ${result.truncated_line_count} 条`);
         }
-        if (result.fallback_hint || result.truncated_line_count > 0) {
+        if (localTruncatedCount > 0) {
+          extras.push(`本地截断 ${localTruncatedCount} 条`);
+        }
+        if (
+          result.fallback_hint ||
+          result.truncated_line_count > 0 ||
+          localTruncatedCount > 0
+        ) {
           toast.info(summary, extras.join(" · "));
         } else {
           toast.success(
@@ -1760,80 +1655,73 @@ export default function App() {
   }, [
     analyzingAnchors,
     handleProbeFrameAnchors,
-    replaceAnchorLines,
-    replaceRegions,
+    replaceAnchorRegions,
     selectRegion,
   ]);
 
-  const handleSelectionModeChange = useCallback(
-    (mode: SelectionMode) => {
-      if (mode === "anchor") {
-        const current = useProject.getState();
-        // 工字锚点模式以 anchorLines 为权威真源；空锚点不覆盖自由框数据。
-        if (current.anchorLines.length > 0) {
-          replaceRegions(anchorLinesToRegions(current.anchorLines));
+  const resolveAnchorRegion = useCallback(
+    (anchorId: number, context?: AnchorDragContext) => {
+      const current = useProject.getState();
+      const currentPath = current.video?.path;
+      if (!currentPath) return undefined;
+      if (context) {
+        if (
+          context.sessionKey !== `${currentPath}\u0000${current.videoActivationId}`
+        ) {
+          return undefined;
         }
+        if (
+          context.regionId === undefined ||
+          context.instanceStamp === undefined
+        ) {
+          return undefined;
+        }
+        const region = current.regions.find(
+          (item) => item.id === context.regionId,
+        );
+        if (
+          !region ||
+          !isAnchorRegion(region) ||
+          !isValidRegionAnchor(region.anchor) ||
+          region.anchor.id !== anchorId
+        ) {
+          return undefined;
+        }
+        const stamp = regionInstanceStampsRef.current.get(
+          `${currentPath}\u0000${region.id}`,
+        );
+        if (stamp === undefined || stamp !== context.instanceStamp) {
+          return undefined;
+        }
+        return region;
       }
-      setSelectionMode(mode);
+      return current.regions.find(
+        (item) =>
+          isAnchorRegion(item) &&
+          isValidRegionAnchor(item.anchor) &&
+          item.anchor.id === anchorId,
+      );
     },
-    [replaceRegions, setSelectionMode],
+    [],
   );
-
-  const handleAddAnchor = useCallback(() => {
-    const id = addAnchorLine();
-    if (id === null) return;
-    const current = useProject.getState();
-    if (current.selectionMode === "anchor" && current.anchorLines.length > 0) {
-      replaceRegions(anchorLinesToRegions(current.anchorLines));
-    }
-  }, [addAnchorLine, replaceRegions]);
 
   const handleUpdateAnchor = useCallback(
-    (id: number, patch: Partial<Omit<SubtitleAnchorLineDto, "id">>) => {
-      const current = useProject.getState();
-      const existing = current.anchorLines.find((line) => line.id === id);
-      let nextPatch = patch;
-      if (
-        existing &&
-        patch.vlm_safe_roi === undefined &&
-        existing.vlm_safe_roi != null &&
-        ((patch.cy !== undefined &&
-          Number.isFinite(patch.cy) &&
-          patch.cy !== existing.cy) ||
-          (patch.height !== undefined &&
-            Number.isFinite(patch.height) &&
-            patch.height !== existing.height))
-      ) {
-        // 纵坐标/行高变化后旧安全带不再贴合，清空以让提取区域跟随新位置。
-        nextPatch = { ...patch, vlm_safe_roi: null };
-      }
-      updateAnchorLine(id, nextPatch);
-      const latest = useProject.getState();
-      if (latest.selectionMode === "anchor" && latest.anchorLines.length > 0) {
-        replaceRegions(anchorLinesToRegions(latest.anchorLines));
-      }
+    (
+      anchorId: number,
+      patch: Partial<Omit<SubtitleAnchorLineDto, "id">>,
+      context?: AnchorDragContext,
+    ) => {
+      const region = resolveAnchorRegion(anchorId, context);
+      if (!region) return;
+      updateAnchorRegion(region.id, patch);
     },
-    [replaceRegions, updateAnchorLine],
-  );
-
-  const handleRemoveAnchor = useCallback(
-    (id: number) => {
-      removeAnchorLine(id);
-      const latest = useProject.getState();
-      if (latest.selectionMode === "anchor") {
-        if (latest.anchorLines.length > 0) {
-          replaceRegions(anchorLinesToRegions(latest.anchorLines));
-        } else {
-          // 删空锚点时清掉同步区域，避免残留幽灵框并错误放行开始提取。
-          resetRegions();
-        }
-      }
-    },
-    [removeAnchorLine, replaceRegions, resetRegions],
+    [resolveAnchorRegion, updateAnchorRegion],
   );
 
   const handleCommitAnchor = useCallback(
-    (_id: number) => {
+    (anchorId: number, context?: AnchorDragContext) => {
+      const target = resolveAnchorRegion(anchorId, context);
+      if (!target) return;
       if (anchorProbeTimerRef.current !== undefined) {
         window.clearTimeout(anchorProbeTimerRef.current);
         anchorProbeTimerRef.current = undefined;
@@ -1841,36 +1729,45 @@ export default function App() {
       const current = useProject.getState();
       const currentPath = current.video?.path;
       if (!currentPath) return;
+      const currentAnchors = anchorLinesFromRegions(current.regions);
+      if (currentAnchors.length === 0) return;
       const expand = probeExpandSnapshot(useSettings.getState().settings.run);
       const key = anchorProbeKey(
         currentPath,
         current.timeMs,
         current.anchorProbeGeneration,
+        current.playbackFrameEpoch,
         expand,
+        anchorsProbeSignature(currentAnchors, expand),
       );
       // 拖拽停顿已由防抖探测过同一状态（含有效拓展系数）时，松手不再重复发送。
       if (lastAnchorProbeKeyRef.current === key) return;
-      void handleProbeFrameAnchors({ silent: true });
+      void handleProbeFrameAnchors({
+        silent: true,
+        anchorsOverride: currentAnchors,
+      });
     },
-    [handleProbeFrameAnchors],
+    [handleProbeFrameAnchors, resolveAnchorRegion],
   );
 
-  // 工字锚点模式下：切帧/切视频/锚点变化后 200ms 防抖静默探测当前帧。
+  // 混合模式存在有效锚点行：切帧/切视频/锚点变化后 200ms 防抖静默探测当前帧。
   useEffect(() => {
     if (
-      selectionMode !== "anchor" ||
       !video?.path ||
-      anchorLines.length === 0 ||
+      effectiveAnchorLines.length === 0 ||
       analyzingAnchors ||
       isPlaying
     ) {
       return;
     }
+    const anchorsKey = anchorsProbeSignature(effectiveAnchorLines, probeExpand);
     const key = anchorProbeKey(
       video.path,
       timeMs,
       anchorProbeGeneration,
+      playbackFrameEpoch,
       probeExpand,
+      anchorsKey,
     );
     if (lastAnchorProbeKeyRef.current === key) return;
     if (anchorProbeTimerRef.current !== undefined) {
@@ -1879,13 +1776,9 @@ export default function App() {
     anchorProbeTimerRef.current = window.setTimeout(() => {
       anchorProbeTimerRef.current = undefined;
       const current = useProject.getState();
-      if (
-        current.selectionMode !== "anchor" ||
-        !current.video?.path ||
-        current.anchorLines.length === 0
-      ) {
-        return;
-      }
+      if (!current.video?.path) return;
+      const currentAnchors = anchorLinesFromRegions(current.regions);
+      if (currentAnchors.length === 0) return;
       const currentExpand = probeExpandSnapshot(
         useSettings.getState().settings.run,
       );
@@ -1893,7 +1786,9 @@ export default function App() {
         current.video.path,
         current.timeMs,
         current.anchorProbeGeneration,
+        current.playbackFrameEpoch,
         currentExpand,
+        anchorsProbeSignature(currentAnchors, currentExpand),
       );
       if (lastAnchorProbeKeyRef.current === currentKey) return;
       void handleProbeFrameAnchors({ silent: true });
@@ -1905,29 +1800,27 @@ export default function App() {
       }
     };
   }, [
-    selectionMode,
     video?.path,
     timeMs,
     anchorProbeGeneration,
-    anchorLines.length,
+    playbackFrameEpoch,
+    effectiveAnchorLines,
     probeExpand,
     analyzingAnchors,
     isPlaying,
     handleProbeFrameAnchors,
   ]);
 
-  // 空锚点模式：切帧/切视频/模式变化后 200ms 防抖静默探测当前帧紧贴行框。
-  // 自由框模式不触发后台逐帧探测，避免与自由框叠层混用。
+  // 混合模式无有效区域：切帧/切视频后 200ms 防抖静默探测当前帧紧贴行框。
+  // 添加任意字幕行或区域框后立即清空/停止。
   useEffect(() => {
     const active =
       Boolean(video?.path) &&
       pgsSubtitleIndex === undefined &&
-      !effectiveHideFrameDetections &&
-      !autoDetecting &&
+      !hideDetections &&
       !analyzingAnchors &&
       !isPlaying &&
-      selectionMode === "anchor" &&
-      anchorLines.length === 0;
+      validRegions.length === 0;
     if (!active || !video?.path) {
       if (frameDetectTimerRef.current !== undefined) {
         window.clearTimeout(frameDetectTimerRef.current);
@@ -1962,13 +1855,10 @@ export default function App() {
           latest.frameDetectionGeneration === expectedGen &&
           Math.round(latest.timeMs) === targetTimeMs &&
           !latest.isPlaying &&
-          !(latest.selectionMode === "anchor"
-            ? latest.hideAnchorDetections
-            : latest.hideDetections) &&
+          !latest.hideDetections &&
           useSettings.getState().settings.run.mode === mode &&
           pgsSubtitleIndexRef.current === undefined &&
-          latest.selectionMode === "anchor" &&
-          latest.anchorLines.length === 0
+          latest.regions.filter((region) => isEffectiveRegion(region)).length === 0
         );
       };
       if (!isCurrent()) return;
@@ -2006,12 +1896,10 @@ export default function App() {
   }, [
     video?.path,
     pgsSubtitleIndex,
-    effectiveHideFrameDetections,
-    autoDetecting,
+    hideDetections,
     analyzingAnchors,
     isPlaying,
-    selectionMode,
-    anchorLines.length,
+    validRegions.length,
     timeMs,
     frameDetectionGeneration,
     settings.run.mode,
@@ -2024,13 +1912,10 @@ export default function App() {
     const plan = buildEnqueuePlan({
       videos,
       pgsTracks,
-      selectionMode: project.selectionMode,
       currentPath: project.video?.path,
       regions: project.regions,
       defaultRegions: project.defaultRegions,
       regionsByVideo: project.regionsByVideo,
-      anchorLines: project.anchorLines,
-      anchorLinesByVideo: project.anchorLinesByVideo,
     });
     if (!ffmpegReady || videos.length === 0 || plan.batches.length === 0) {
       toast.error("还缺少开始条件", startHint);
@@ -2115,17 +2000,116 @@ export default function App() {
 
   const selectTask = useCallback(
     async (task: TaskDto) => {
-      const existing = useProject.getState().videos.find((v) => v.path === task.path);
-      if (existing) {
-        await selectVideo(task.path);
-        return;
-      }
-      const result = await addVideos([task.path]);
-      if (result.failed.length > 0) {
-        toast.error("无法打开任务视频", result.failed[0].message);
+      const seq = ++selectTaskSeqRef.current;
+      selectTaskPathSeqRef.current[task.path] = seq;
+      const initial = useProject.getState();
+      const existing = initial.videos.find((v) => v.path === task.path);
+      let activated = false;
+      let selfActivating = false;
+      let ownActivationId: number | undefined;
+      let externalActivationObserved = false;
+      let externalActivatedTargetPath = false;
+      let lastActivationId = initial.videoActivationId;
+      let lastPath = initial.video?.path;
+
+      const activateTargetVideo = async () => {
+        activated = true;
+        selfActivating = true;
+        let promise: Promise<void>;
+        try {
+          promise = selectVideo(task.path);
+        } finally {
+          selfActivating = false;
+        }
+        await promise;
+      };
+
+      // 导入/切视频期间追踪非本任务发起的激活（含同路径外部重选与跨路径切换）。
+      const unsubscribe = useProject.subscribe((state) => {
+        const activationChanged =
+          state.videoActivationId !== lastActivationId ||
+          state.video?.path !== lastPath;
+        if (!activationChanged) return;
+        lastActivationId = state.videoActivationId;
+        lastPath = state.video?.path;
+        if (selfActivating && state.video?.path === task.path) {
+          selfActivating = false;
+          ownActivationId = state.videoActivationId;
+          return;
+        }
+        externalActivationObserved = true;
+        if (state.video?.path === task.path) {
+          externalActivatedTargetPath = true;
+        }
+      });
+
+      try {
+        if (existing) {
+          await activateTargetVideo();
+        } else {
+          const result = await addVideos([task.path], { activate: false });
+          if (result.failed.length > 0) {
+            toast.error("无法打开任务视频", result.failed[0].message);
+            return;
+          }
+          if (selectTaskPathSeqRef.current[task.path] !== seq) return;
+          if (!useProject.getState().videos.some((v) => v.path === task.path)) {
+            return;
+          }
+          const canActivate =
+            seq === selectTaskSeqRef.current &&
+            !externalActivationObserved &&
+            !externalActivatedTargetPath;
+          if (canActivate && !activated) {
+            await activateTargetVideo();
+          }
+        }
+
+        // 同路径后续任务点击或外部激活已接管该路径：旧任务不得再改写区域或激活状态。
+        if (selectTaskPathSeqRef.current[task.path] !== seq) return;
+        if (externalActivatedTargetPath) return;
+        if (!useProject.getState().videos.some((v) => v.path === task.path)) {
+          return;
+        }
+        if (task.pgs_subtitle_index !== undefined) return;
+
+        const latest = useProject.getState();
+        const ownsActive =
+          seq === selectTaskSeqRef.current &&
+          !externalActivationObserved &&
+          ownActivationId !== undefined &&
+          latest.videoActivationId === ownActivationId &&
+          latest.video?.path === task.path;
+
+        let migration: MigrateLegacySelectionInput | undefined;
+        if (task.regions && task.regions.length > 0) {
+          migration = { regions: task.regions as SubtitleRegion[] };
+        } else if (task.roi) {
+          const legacy = regionsFromLegacy({
+            roi: task.roi,
+            dualRoi: Boolean(task.secondary_roi),
+            secondaryRoi: task.secondary_roi,
+            primaryAlignment: task.primary_alignment,
+            secondaryAlignment: task.secondary_alignment,
+            primaryWrap: task.primary_wrap,
+            secondaryWrap: task.secondary_wrap,
+          });
+          if (legacy.length > 0) {
+            migration = { selectionMode: "box", regions: legacy };
+          }
+        }
+        if (migration) {
+          if (ownsActive) {
+            migrateLegacySelection(migration, task.path);
+          } else if (latest.video?.path !== task.path) {
+            migrateLegacySelection(migration, task.path, { silent: true });
+          }
+        }
+      } finally {
+        unsubscribe();
       }
     },
-    [addVideos, selectVideo],
+    [addVideos, migrateLegacySelection, selectVideo],
   );
 
   const loadProofreadTask = useCallback(
@@ -2388,45 +2372,62 @@ export default function App() {
                     ffmpegPath={settings.ffmpeg_path}
                     ffprobePath={settings.ffprobe_path}
                   />
-                  {pgsSubtitleIndex === undefined &&
-                    (selectionMode === "anchor" ? (
-                      <AnchorControlsBar
-                        anchors={anchorLines}
-                        activeAnchorId={activeAnchorId}
-                        videoWidth={video.width}
-                        videoHeight={video.height}
-                        hideDetections={hideAnchorDetections}
-                        analyzing={analyzingAnchors}
-                        probing={probingAnchors}
-                        onSelectMode={handleSelectionModeChange}
-                        onAnalyzeAnchors={() => void handleAnalyzeAnchors()}
-                        onAddAnchor={handleAddAnchor}
-                        onProbeFrame={() => void handleProbeFrameAnchors()}
-                        onToggleHideDetections={setHideAnchorDetections}
-                        onSelectAnchor={selectAnchorLine}
-                        onUpdateAnchor={handleUpdateAnchor}
-                        onRemoveAnchor={handleRemoveAnchor}
-                      />
-                    ) : (
-                      <RegionSettingsBar
-                        video={video}
-                        regions={regions}
-                        selectedRegionId={selectedRegion?.id}
-                        onSelectRegion={selectRegion}
-                        onAddRegion={() => {
-                          addRegion();
-                        }}
-                        onRemoveRegion={removeRegion}
-                        onUpdateRegion={updateRegion}
-                        onResetRegions={resetRegions}
-                        onAutoDetect={() => void handleAutoDetect()}
-                        autoDetecting={autoDetecting}
-                        onDetectFrame={() => void handleDetectFrame()}
-                        frameDetecting={frameDetecting}
-                        selectionMode={selectionMode}
-                        onSelectionModeChange={handleSelectionModeChange}
-                      />
-                    ))}
+                  {pgsSubtitleIndex === undefined && (
+                    <UnifiedRegionBar
+                      regions={regions}
+                      selectedRegionId={selectedRegion?.id}
+                      videoWidth={video.width}
+                      videoHeight={video.height}
+                      showAuxiliaryBoxes={showAuxiliaryBoxes}
+                      analyzing={analyzingAnchors}
+                      probeRoisById={probeRoisById}
+                      hideDetections={hideDetections}
+                      videoCount={videos.length}
+                      onAnalyzeSubtitles={() => void handleAnalyzeAnchors()}
+                      onAddAnchorRegion={() => {
+                        addAnchorRegion();
+                      }}
+                      onAddBoxRegion={() => {
+                        addBoxRegion();
+                      }}
+                      onToggleAuxiliaryBoxes={setShowAuxiliaryBoxes}
+                      onSelectRegion={selectRegion}
+                      onRemoveRegion={removeRegion}
+                      onChangeLanguage={(id, language) =>
+                        updateRegion(id, { language })
+                      }
+                      onChangeAlignment={(id, alignment) =>
+                        updateRegion(id, { alignment })
+                      }
+                      onChangeWrap={(id, wrap) => updateRegion(id, { wrap })}
+                      onUpdateAnchorRegion={updateAnchorRegion}
+                      onUpdateRegionRoi={(id, nextRoi) =>
+                        updateRegion(id, { roi: nextRoi })
+                      }
+                      onCopyToAll={() => {
+                        const state = useProject.getState();
+                        const currentPath = state.video?.path;
+                        if (!currentPath) return;
+                        const targetPaths = state.videos
+                          .map((item) => item.path)
+                          .filter((path) => path !== currentPath);
+                        if (targetPaths.length === 0) return;
+                        const result = state.applyRegionsToVideos(targetPaths);
+                        if (result.count > 0) {
+                          const detail =
+                            result.aspectWarnings.length > 0
+                              ? `有 ${result.aspectWarnings.length} 个视频宽高比差异较大，请核对区域位置`
+                              : undefined;
+                          toast.success(
+                            `已应用到 ${result.count} 个其他视频`,
+                            detail,
+                          );
+                        }
+                      }}
+                      onClearRegions={resetRegions}
+                      onToggleHideDetections={setHideDetections}
+                    />
+                  )}
                   <PreviewCanvas
                     preview={preview}
                     video={video}
@@ -2448,16 +2449,20 @@ export default function App() {
                     selectedRegionId={selectedRegion?.id}
                     onSelectRegion={selectRegion}
                     onRegionChange={(id, nextRoi) => updateRegion(id, { roi: nextRoi })}
-                    selectionMode={selectionMode}
-                    anchorLines={anchorLines}
-                    activeAnchorId={activeAnchorId}
+                    unifiedSelection
+                    showAuxiliaryBoxes={showAuxiliaryBoxes}
                     frameAnchorProbes={frameAnchorProbes}
-                    hideAnchorDetections={hideAnchorDetections}
+                    hideAnchorDetections={hideDetections}
                     frameDetectedBoxes={frameDetectedBoxes}
-                    hideDetections={effectiveHideFrameDetections}
-                    onSelectAnchor={selectAnchorLine}
-                    onUpdateAnchor={handleUpdateAnchor}
-                    onCommitAnchor={handleCommitAnchor}
+                    hideDetections={hideDetections}
+                    dragSessionKey={
+                      video
+                        ? `${video.path}\u0000${videoActivationId}`
+                        : undefined
+                    }
+                    anchorInstanceStamps={currentVideoInstanceStamps}
+                    onUpdateAnchorWithContext={handleUpdateAnchor}
+                    onCommitAnchorWithContext={handleCommitAnchor}
                     onRetry={() => void retryPreview()}
                     videoRef={videoRef}
                     playbackUrl={playbackSession?.url ?? null}

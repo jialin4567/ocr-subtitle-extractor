@@ -113,7 +113,7 @@ export interface RegionAnchorLineInput {
 }
 
 /** 多字幕框配置 DTO（与 Rust `SubtitleRegionDto` 对齐，含可选锚点行）。 */
-export interface SubtitleRegionDto extends SubtitleRegion {
+export interface SubtitleRegionDto extends Omit<SubtitleRegion, "anchor"> {
   /** 可选工字字幕锚点行；旧请求缺省为空。 */
   anchor?: RegionAnchorLineDto;
 }
@@ -380,6 +380,16 @@ export interface TaskDto {
   resumable: boolean;
 }
 
+export interface RegionPipelineReportDto {
+  slot: number;
+  kind: "anchor" | "box" | string;
+  det_frames: number;
+  blank_frames_filtered: number;
+  cloud_keyframes: number;
+  cloud_batches: number;
+  segments_exported: number;
+}
+
 export interface PipelineReportDto {
   total_ms: number;
   probe_ms: number;
@@ -403,6 +413,7 @@ export interface PipelineReportDto {
   cancelled: boolean;
   batch_errors: number;
   failed_batch_indices?: number[];
+  regions?: RegionPipelineReportDto[];
 }
 
 export interface ProgressPayload {

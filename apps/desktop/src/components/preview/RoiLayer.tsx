@@ -50,6 +50,12 @@ export interface RoiLayerProps {
   selectedRegionId?: string;
   onSelectRegion?: (id: string) => void;
   onRegionChange?: (id: string, roi: RoiDto) => void;
+  /** 严格按 selectedRegionId 命中：统一画布下不因省略/失效 id 回退首个自由框。 */
+  strictSelection?: boolean;
+  /** 选中自由框时提升整层叠放优先级，压过置顶锚点层。 */
+  elevated?: boolean;
+  /** 选中自由框时让空白背景穿透，仅自由框本体与缩放手柄接收指针事件。 */
+  backgroundPassthrough?: boolean;
 }
 
 type Drag = ReturnType<typeof useRoiDrag>;
@@ -117,9 +123,11 @@ function RoiBox({
         top: `${viewRoi.y * 100}%`,
         width: `${viewRoi.w * 100}%`,
         height: `${viewRoi.h * 100}%`,
+        pointerEvents: "auto",
         ...slotColor,
       }}
       data-selected={selected || undefined}
+      data-masked={masked ? "true" : undefined}
       onPointerDown={(event) => onBegin("move", event)}
       aria-label={`字幕区域（${label}）`}
       role="group"
@@ -155,6 +163,7 @@ function RoiBox({
             left: handle.left,
             top: handle.top,
             cursor: handle.cursor,
+            pointerEvents: "auto",
             ...(color ? ({ "--region-color": color } as CSSProperties) : undefined),
           }}
           onPointerDown={(event) => onBegin(handle.id, event)}
@@ -175,6 +184,9 @@ export function RoiLayer({
   selectedRegionId,
   onSelectRegion,
   onRegionChange,
+  strictSelection = false,
+  elevated = false,
+  backgroundPassthrough = false,
 }: RoiLayerProps) {
   const boundsRef = useRef<HTMLDivElement>(null);
   const controller = useRoiDrag({ roi: EMPTY_ROI, onChange: noop, boundsRef });
@@ -213,10 +225,14 @@ export function RoiLayer({
           : []),
       ];
 
+  // 旧多框模式失配/省略时回退首个自由框；严格模式（统一画布）仅按 ID 命中，
+  // 选中字幕行或其他非自由框时不高亮、不投射遮罩。
   const selectedItem = multi
-    ? items.find((item) => item.id === selectedRegionId) ?? items[0]
+    ? (items.find((item) => item.id === selectedRegionId) ??
+      (strictSelection ? undefined : items[0]))
     : items[0];
   const hasDrawable = items.some((item) => hasRoi(item.roi));
+  const backgroundPassingThrough = backgroundPassthrough && !controller.dragging;
 
   const beginFor = (item: RoiItem, mode: Parameters<Drag["begin"]>[0], event: ReactPointerEvent<HTMLElement>) => {
     if (item.selectable) onSelectRegion?.(item.id);
@@ -249,7 +265,15 @@ export function RoiLayer({
   return (
     <div
       ref={boundsRef}
-      className={styles.layer}
+      className={`${styles.layer} ${elevated ? styles.layerElevated : ""} ${
+        backgroundPassingThrough ? styles.backgroundPassthrough : ""
+      }`}
+      style={{
+        zIndex: elevated ? 3 : 2,
+        pointerEvents: backgroundPassingThrough ? "none" : "auto",
+      }}
+      data-elevated={elevated ? "true" : undefined}
+      data-background-passthrough={backgroundPassingThrough ? "true" : undefined}
       role="application"
       aria-label="字幕区域选择"
       tabIndex={0}

@@ -1243,6 +1243,68 @@ pub struct StageTimings {
     pub export: Duration,
 }
 
+/// 字幕区域类型：普通区域框或工字锚点行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RegionKind {
+    #[default]
+    Box,
+    Anchor,
+}
+
+impl RegionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RegionKind::Box => "box",
+            RegionKind::Anchor => "anchor",
+        }
+    }
+}
+
+/// 单个区域的导出期诊断统计。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RegionPipelineReport {
+    pub slot: u8,
+    pub kind: RegionKind,
+    /// 本地检测执行帧数 = `ExtractionDiagnostics.det_calls`。
+    pub det_frames: u64,
+    /// 空框拦截数 = `ExtractionDiagnostics.det_blank_filtered`。
+    pub blank_frames_filtered: u64,
+    /// 送云端关键帧数 = `region_report.frames_kept`。
+    pub cloud_keyframes: usize,
+    /// 送云端批次数 = `region_report.batches_total`。
+    pub cloud_batches: usize,
+    /// 最终进入导出的字幕条数。
+    pub segments_exported: usize,
+}
+
+type RegionRunMeta = (u8, RegionKind, ExtractionDiagnostics, u64, usize);
+
+/// 将各区域统计统一构造成按 `slot` 升序的诊断行。
+/// `exported_by_slot` 为 `None`（取消/未导出）时所有行导出条数均为 0。
+fn build_region_pipeline_reports(
+    region_run_meta: Vec<RegionRunMeta>,
+    exported_by_slot: Option<&BTreeMap<u8, usize>>,
+) -> Vec<RegionPipelineReport> {
+    let mut rows: Vec<RegionPipelineReport> = region_run_meta
+        .into_iter()
+        .map(
+            |(slot, kind, diagnostics, frames_kept, batches_total)| RegionPipelineReport {
+                slot,
+                kind,
+                det_frames: diagnostics.det_calls,
+                blank_frames_filtered: diagnostics.det_blank_filtered as u64,
+                cloud_keyframes: frames_kept as usize,
+                cloud_batches: batches_total,
+                segments_exported: exported_by_slot
+                    .and_then(|counts| counts.get(&slot).copied())
+                    .unwrap_or(0),
+            },
+        )
+        .collect();
+    rows.sort_by_key(|row| row.slot);
+    rows
+}
+
 /// 一次完整流水线的统计摘要。
 #[derive(Debug, Clone, Default)]
 pub struct PipelineReport {
@@ -1263,6 +1325,8 @@ pub struct PipelineReport {
     /// 成功解析（非 `[OCR_FAILED]`）的字幕条数。
     pub items_parsed: usize,
     pub segments_exported: usize,
+    /// 按区域拆分的导出期诊断统计（按 slot 升序）。
+    pub regions: Vec<RegionPipelineReport>,
     pub output: Option<PathBuf>,
     pub task_dir: PathBuf,
     pub cancelled: bool,
@@ -1692,18 +1756,42 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             };
         }
         let anchor = regions.first().and_then(|r| r.anchor.clone());
-        let (report, _) =
+        let (mut report, _entries, _raw_segments, _confidences, diagnostics) =
             run_single(&single_cfg, hooks, alignment, true, 0, anchor, vad_segments).await?;
+        let (slot, kind) = match regions.first() {
+            Some(region) => (
+                region.slot,
+                if region.anchor.is_some() {
+                    RegionKind::Anchor
+                } else {
+                    RegionKind::Box
+                },
+            ),
+            None => (1, RegionKind::Box),
+        };
+        report.regions = vec![RegionPipelineReport {
+            slot,
+            kind,
+            det_frames: diagnostics.det_calls,
+            blank_frames_filtered: diagnostics.det_blank_filtered as u64,
+            cloud_keyframes: report.frames_kept as usize,
+            cloud_batches: report.batches_total,
+            segments_exported: report.segments_exported,
+        }];
         return Ok(report);
     }
 
     // ---- 多框区（2~6 个）：逐区域独立识别，最后按时间轴合并导出同一份 SRT ----
     let started = Instant::now();
     let mut report: Option<PipelineReport> = None;
-    let mut entries: Vec<AlignedSegment> = Vec::new();
+    let mut region_segment_entries: Vec<srt::RegionSegmentEntry> = Vec::new();
+    let mut region_run_meta: Vec<RegionRunMeta> = Vec::new();
     let mut base = ProgressBase::default();
 
     for (index, region) in regions.iter().enumerate() {
+        if hooks.is_cancelled() {
+            break;
+        }
         let region_dir = region_task_dir(&task_dir, index);
         let mut region_cfg = cfg.clone();
         region_cfg.roi = Some(region.roi);
@@ -1756,7 +1844,13 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         }
 
         let region_hooks = offset_progress_hooks(&hooks, &base);
-        let (mut region_report, region_entries) = run_single(
+        let (
+            mut region_report,
+            region_entries,
+            raw_region_segments,
+            region_confidences,
+            region_diagnostics,
+        ) = run_single(
             &region_cfg,
             region_hooks,
             region.alignment,
@@ -1766,7 +1860,42 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             vad_segments.clone(),
         )
         .await?;
-        entries.extend(region_entries);
+        let kind = if region.anchor.is_some() {
+            RegionKind::Anchor
+        } else {
+            RegionKind::Box
+        };
+        let (center_x, center_y) = match &region.anchor {
+            Some(anchor) => (anchor.cx as f32, anchor.cy as f32),
+            None => (
+                region.roi.x + region.roi.w / 2.0,
+                region.roi.y + region.roi.h / 2.0,
+            ),
+        };
+        for (order_index, aligned) in region_entries.into_iter().enumerate() {
+            let confidence = region_confidences.get(order_index).copied().unwrap_or(0.0);
+            let raw_segment = raw_region_segments
+                .get(order_index)
+                .cloned()
+                .unwrap_or_else(|| aligned.segment.clone());
+            region_segment_entries.push(srt::RegionSegmentEntry {
+                aligned,
+                raw_segment: Some(raw_segment),
+                slot: region.slot,
+                is_anchor: kind == RegionKind::Anchor,
+                center_x,
+                center_y,
+                confidence,
+                order_index,
+            });
+        }
+        region_run_meta.push((
+            region.slot,
+            kind,
+            region_diagnostics,
+            region_report.frames_kept,
+            region_report.batches_total,
+        ));
 
         let region_batches_done = region_report.batches_skipped + region_report.batches_run;
         let region_batches_total = region_report.batches_total;
@@ -1839,7 +1968,11 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
 
     let mut report = report.unwrap_or_default();
     report.task_dir = task_dir.clone();
-    if report.cancelled {
+    if report.cancelled || hooks.is_cancelled() {
+        report.cancelled = true;
+        report.regions = build_region_pipeline_reports(region_run_meta, None);
+        report.segments_exported = 0;
+        report.output = None;
         report.total = started.elapsed();
         hooks.emit(ProgressEvent {
             stage: PipelineStage::Recognize,
@@ -1858,11 +1991,12 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         return Ok(report);
     }
 
-    // ---- 合并所有框区条目：按 (start_ms, end_ms) 排序后导出同一份 SRT ----
+    // ---- 合并所有框区条目：跨区域去重仲裁后确定位置顺序并导出同一份 SRT ----
     let started_export = Instant::now();
-    srt::sort_aligned(&mut entries);
+    let (entries, exported_by_slot) =
+        srt::dedup_and_sort_cross_region(region_segment_entries, cfg.export);
     let output = resolve_output_path(cfg, &task_dir);
-    let exported_count = srt::count_exported_segments(&entries, cfg.export);
+    let exported_count: usize = exported_by_slot.values().sum();
     {
         let out = output.clone();
         let entries = entries.clone();
@@ -1876,6 +2010,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     }
     report.stages.export += started_export.elapsed();
     report.segments_exported = exported_count;
+    report.regions = build_region_pipeline_reports(region_run_meta, Some(&exported_by_slot));
     report.output = Some(output.clone());
     report.task_dir = task_dir.clone();
     report.total = started.elapsed();
@@ -2080,7 +2215,13 @@ async fn run_single(
     region_index: usize,
     anchor: Option<SubtitleAnchorLine>,
     vad_segments: Option<Vec<SpeechSegment>>,
-) -> Result<(PipelineReport, Vec<AlignedSegment>)> {
+) -> Result<(
+    PipelineReport,
+    Vec<AlignedSegment>,
+    Vec<Segment>,
+    Vec<f32>,
+    ExtractionDiagnostics,
+)> {
     let started = Instant::now();
     let task_dir = resolve_task_dir(cfg);
     let store = TaskStore::open(&task_dir)?;
@@ -2102,7 +2243,13 @@ async fn run_single(
     if hooks.is_cancelled() {
         report.cancelled = true;
         report.total = started.elapsed();
-        return Ok((report, Vec::new()));
+        return Ok((
+            report,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            extraction_diagnostics,
+        ));
     }
     // 实际生效的解码器：新跑时由抽帧探测得出，续跑时未知。
     let mut resolved_decoder: Option<String> = None;
@@ -2206,7 +2353,13 @@ async fn run_single(
             report.frames_extracted = extraction.frames_extracted;
             report.stages = stages;
             report.total = started.elapsed();
-            return Ok((report, Vec::new()));
+            return Ok((
+                report,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                extraction_diagnostics,
+            ));
         }
 
         if extraction.frames.is_empty() {
@@ -2662,7 +2815,13 @@ async fn run_single(
             decoder: resolved_decoder.clone(),
             ..Default::default()
         });
-        return Ok((report, Vec::new()));
+        return Ok((
+            report,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            extraction_diagnostics,
+        ));
     }
 
     // 识别总计：所有批次完成后输出真实字幕/空白/失败批次统计。
@@ -2716,16 +2875,18 @@ async fn run_single(
     // 时间轴收口按单轨道独立执行：多框区各自完成本区收口后再跨区域合并排序，
     // 避免双语上下行同时出现时被 min_gap_ms 互相裁剪。
     let video_duration_ms = manifest.video.duration_ms;
-    let segments = if pgs_mode {
+    let (segments, segment_metas): (Vec<Segment>, Vec<Option<FrameDetectionMeta>>) = if pgs_mode {
         let mut segments: Vec<Segment> = items.into_iter().map(|item| item.segment).collect();
         // PGS 仅合并 <= 50ms 且文本完全相同的相邻帧，保留真实间隔重复台词。
         srt::merge_adjacent_pgs(&mut segments);
         // PGS 自带精确轨道时间戳：豁免最短时长过滤与普通 OCR 轨的间隔退让，
         // 只保留已知片长下的合法性裁断。
-        srt::apply_timeline_rules(segments, 0, 0, video_duration_ms)
+        let segments = srt::apply_timeline_rules(segments, 0, 0, video_duration_ms);
+        let metas = vec![None; segments.len()];
+        (segments, metas)
     } else {
         merge_adjacent_with_meta(&mut items);
-        let (mut segments, segment_metas): (Vec<Segment>, Vec<Option<FrameDetectionMeta>>) = items
+        let (mut segments, metas): (Vec<Segment>, Vec<Option<FrameDetectionMeta>>) = items
             .into_iter()
             .map(|item| (item.segment, item.meta))
             .unzip();
@@ -2767,7 +2928,7 @@ async fn run_single(
                     "VAD 后置时间轴精修完成"
                 );
                 for detail in &stats.details {
-                    let meta = segment_metas
+                    let meta = metas
                         .get(detail.segment_index)
                         .and_then(|meta| meta.as_ref());
                     let (max_det_confidence, frame_count) = frame_detection_meta_summary(meta);
@@ -2788,14 +2949,23 @@ async fn run_single(
                 }
             }
         }
-        srt::apply_timeline_rules(
-            segments,
+        let indexed = srt::apply_timeline_rules_indexed(
+            &segments,
             cfg.min_duration_ms,
             cfg.min_gap_ms,
             video_duration_ms,
-        )
+        );
+        let mut kept_segments = Vec::with_capacity(indexed.len());
+        let mut kept_metas = Vec::with_capacity(indexed.len());
+        for (idx, segment) in indexed {
+            kept_metas.push(metas.get(idx).cloned().unwrap_or(None));
+            kept_segments.push(segment);
+        }
+        (kept_segments, kept_metas)
     };
     let merged_count = segments.len();
+    // 保留未包装正文供跨区域比较；最终导出仍使用包装后的条目。
+    let unwrapped_segments = segments.clone();
     // 先按行套壳，再注入 `{\anN}`，保证最终形如 `{\an8}(文本)`。
     let segments = srt::apply_wrap(segments, &cfg.primary_wrap);
     let entries = srt::with_alignment(segments, alignment);
@@ -2856,7 +3026,17 @@ async fn run_single(
     stages.export = started_export.elapsed();
     report.stages = stages;
     report.total = started.elapsed();
-    Ok((report, entries))
+    let max_det_confidences: Vec<f32> = segment_metas
+        .iter()
+        .map(|meta| frame_detection_meta_summary(meta.as_ref()).0)
+        .collect();
+    Ok((
+        report,
+        entries,
+        unwrapped_segments,
+        max_det_confidences,
+        extraction_diagnostics,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -3603,6 +3783,22 @@ mod tests {
             merge_summary_line(12),
             "merge 完成：相邻相同字幕合并后 12 条"
         );
+    }
+
+    #[test]
+    fn region_pipeline_report_defaults_and_kind_labels() {
+        let default_kind = RegionKind::default();
+        assert_eq!(default_kind, RegionKind::Box);
+        assert_eq!(RegionKind::Box.as_str(), "box");
+        assert_eq!(RegionKind::Anchor.as_str(), "anchor");
+        let report = RegionPipelineReport::default();
+        assert_eq!(report.slot, 0);
+        assert_eq!(report.kind, RegionKind::Box);
+        assert_eq!(report.det_frames, 0);
+        assert_eq!(report.blank_frames_filtered, 0);
+        assert_eq!(report.cloud_keyframes, 0);
+        assert_eq!(report.cloud_batches, 0);
+        assert_eq!(report.segments_exported, 0);
     }
 
     fn test_api() -> crate::config::ApiConfig {
@@ -7135,12 +7331,12 @@ mod tests {
         assert_eq!(report.segments_exported, 3);
         let srt = std::fs::read_to_string(&output).unwrap();
         assert!(
-            srt.contains("1\n00:00:01,000 --> 00:00:01,999\n上行一\n\n"),
-            "主轨相邻同轨段应退让 1ms：{srt}"
+            srt.contains("1\n00:00:01,000 --> 00:00:03,000\n{\\an8}下行一\n\n"),
+            "副轨位于画面上方应排在最前，且不得被主轨相邻段误裁剪：{srt}"
         );
         assert!(
-            srt.contains("2\n00:00:01,000 --> 00:00:03,000\n{\\an8}下行一\n\n"),
-            "副轨双语行不得被主轨相邻段误裁剪：{srt}"
+            srt.contains("2\n00:00:01,000 --> 00:00:01,999\n上行一\n\n"),
+            "主轨相邻同轨段应退让 1ms：{srt}"
         );
         assert!(
             srt.contains("3\n00:00:02,000 --> 00:00:03,000\n上行二\n\n"),
@@ -8807,6 +9003,540 @@ exit 0
         );
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn single_region_run_populates_region_pipeline_report() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-single-region-report-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let task_dir = dir.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        let rel = PathBuf::from("frames/000001.jpg");
+        std::fs::write(task_dir.join(&rel), b"stub").unwrap();
+        let entries = vec![FrameEntry {
+            id: 1,
+            start_ms: 1000,
+            end_ms: 2000,
+            image: rel,
+        }];
+        let mut region = crate::types::SubtitleRegionConfig::new(
+            1,
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            SubtitleAlignment::An2,
+        );
+        region.mode = Some(OcrMode::Zh);
+        region.anchor = Some(test_anchor());
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: dir.join("dummy.mp4"),
+                width: 320,
+                height: 240,
+                duration_ms: 4000,
+                fps: 24.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+                container: None,
+                audio_codec: None,
+            },
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            entries,
+        )
+        .with_regions(vec![region]);
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "单区字幕".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+        let output = dir.join("out.srt");
+        let cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(output.clone()),
+            export: ExportMode::Zh,
+            api: test_api(),
+            ..Default::default()
+        };
+        let report = run(&cfg).await.expect("单区域续跑导出应成功");
+        assert_eq!(report.segments_exported, 1);
+        assert_eq!(report.regions.len(), 1);
+        let row = &report.regions[0];
+        assert_eq!(row.slot, 1);
+        assert_eq!(row.kind, RegionKind::Anchor);
+        assert_eq!(row.det_frames, 0);
+        assert_eq!(row.blank_frames_filtered, 0);
+        assert_eq!(row.cloud_keyframes, 1);
+        assert_eq!(row.cloud_batches, 1);
+        assert_eq!(row.segments_exported, 1);
+        assert!(std::fs::read_to_string(&output)
+            .unwrap()
+            .contains("单区字幕"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_region_run_aggregates_sorted_reports_and_cross_region_dedup() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-multi-region-report-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let secondary_dir = dir.join("secondary");
+        std::fs::create_dir_all(dir.join("frames")).unwrap();
+        std::fs::create_dir_all(secondary_dir.join("frames")).unwrap();
+        std::fs::write(dir.join("frames/000001.jpg"), b"stub").unwrap();
+        std::fs::write(secondary_dir.join("frames/000001.jpg"), b"stub").unwrap();
+        let video_meta = VideoMeta {
+            path: dir.join("dummy.mp4"),
+            width: 320,
+            height: 240,
+            duration_ms: 8000,
+            fps: 24.0,
+            bit_depth: None,
+            codec: None,
+            pix_fmt: None,
+            subtitle_streams: Vec::new(),
+            container: None,
+            audio_codec: None,
+        };
+        let primary_manifest = Manifest::new(
+            video_meta.clone(),
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: PathBuf::from("frames/000001.jpg"),
+            }],
+        )
+        .with_dual_roi(
+            SubtitleAlignment::An2,
+            Some(Roi::new(0.1, 0.05, 0.8, 0.1)),
+            SubtitleAlignment::An8,
+        );
+        let primary_store = TaskStore::open(&dir).unwrap();
+        primary_store.save_manifest(&primary_manifest).unwrap();
+        primary_store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "跨区重复字幕".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+        let secondary_manifest = Manifest::new(
+            video_meta,
+            Roi::new(0.1, 0.05, 0.8, 0.1),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: PathBuf::from("frames/000001.jpg"),
+            }],
+        );
+        let secondary_store = TaskStore::open(&secondary_dir).unwrap();
+        secondary_store.save_manifest(&secondary_manifest).unwrap();
+        secondary_store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "跨区重复字幕".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+        let output = dir.join("out.srt");
+        let cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(output.clone()),
+            export: ExportMode::Zh,
+            api: test_api(),
+            ..Default::default()
+        };
+        let report = run(&cfg).await.expect("多区域续跑导出应成功");
+        assert_eq!(report.segments_exported, 1, "跨区域重复应只保留一条");
+        assert_eq!(report.regions.len(), 2, "每个区域必须挂入一条诊断统计");
+        assert_eq!(report.regions[0].slot, 1);
+        assert_eq!(report.regions[1].slot, 2);
+        assert_eq!(report.regions[0].kind, RegionKind::Box);
+        assert_eq!(report.regions[1].kind, RegionKind::Box);
+        assert_eq!(report.regions[0].segments_exported, 1);
+        assert_eq!(report.regions[1].segments_exported, 0);
+        assert_eq!(report.regions[0].cloud_keyframes, 1);
+        assert_eq!(report.regions[1].cloud_keyframes, 1);
+        assert_eq!(report.regions[0].cloud_batches, 1);
+        assert_eq!(report.regions[1].cloud_batches, 1);
+        assert_eq!(
+            report
+                .regions
+                .iter()
+                .map(|r| r.segments_exported)
+                .sum::<usize>(),
+            report.segments_exported
+        );
+        let srt_text = std::fs::read_to_string(&output).unwrap();
+        assert_eq!(srt_text.matches("跨区重复字幕").count(), 1, "{srt_text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_region_cancel_preserves_region_reports() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-multi-region-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let secondary_dir = dir.join("secondary");
+        std::fs::create_dir_all(dir.join("frames")).unwrap();
+        std::fs::create_dir_all(secondary_dir.join("frames")).unwrap();
+        std::fs::write(dir.join("frames/000001.jpg"), b"stub").unwrap();
+        std::fs::write(secondary_dir.join("frames/000001.jpg"), b"stub").unwrap();
+        let video_meta = VideoMeta {
+            path: dir.join("dummy.mp4"),
+            width: 320,
+            height: 240,
+            duration_ms: 8000,
+            fps: 24.0,
+            bit_depth: None,
+            codec: None,
+            pix_fmt: None,
+            subtitle_streams: Vec::new(),
+            container: None,
+            audio_codec: None,
+        };
+        let primary_manifest = Manifest::new(
+            video_meta.clone(),
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: PathBuf::from("frames/000001.jpg"),
+            }],
+        )
+        .with_dual_roi(
+            SubtitleAlignment::An2,
+            Some(Roi::new(0.1, 0.05, 0.8, 0.1)),
+            SubtitleAlignment::An8,
+        );
+        let primary_store = TaskStore::open(&dir).unwrap();
+        primary_store.save_manifest(&primary_manifest).unwrap();
+        primary_store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "主区已完成字幕".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        let secondary_manifest = Manifest::new(
+            video_meta,
+            Roi::new(0.1, 0.05, 0.8, 0.1),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: PathBuf::from("frames/000001.jpg"),
+            }],
+        );
+        let secondary_store = TaskStore::open(&secondary_dir).unwrap();
+        secondary_store.save_manifest(&secondary_manifest).unwrap();
+
+        let output = dir.join("out.srt");
+        let cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(output.clone()),
+            export: ExportMode::Zh,
+            api: test_api(),
+            ..Default::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = cancel.clone();
+        let recognize_started = Arc::new(AtomicBool::new(false));
+        let started_cb = recognize_started.clone();
+        let hooks = PipelineHooks::default()
+            .with_cancel(cancel)
+            .with_progress(move |ev| {
+                if ev.stage == PipelineStage::Recognize
+                    && ev
+                        .message
+                        .as_deref()
+                        .is_some_and(|message| message.contains("识别阶段启动"))
+                    && started_cb.swap(true, Ordering::SeqCst)
+                {
+                    cancel_cb.store(true, Ordering::Relaxed);
+                }
+            });
+        let report = run_with(&cfg, hooks).await.expect("多区域取消应返回报告");
+        assert!(report.cancelled);
+        assert!(report.output.is_none());
+        assert!(!output.exists(), "取消时不得写出 SRT");
+        assert_eq!(report.segments_exported, 0);
+        assert_eq!(report.regions.len(), 2);
+        assert_eq!(
+            report
+                .regions
+                .iter()
+                .map(|row| row.slot)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(
+            report.regions.iter().all(|row| row.segments_exported == 0),
+            "{:?}",
+            report.regions
+        );
+        let slot1 = report
+            .regions
+            .iter()
+            .find(|row| row.slot == 1)
+            .expect("应保留已完成区域统计");
+        assert_eq!(slot1.cloud_keyframes, 1);
+        assert_eq!(slot1.cloud_batches, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn completed_dual_region_resume_fixture(tag: &str) -> (PathBuf, PathBuf, RunConfig) {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pipeline-multi-region-cancel-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let secondary_dir = dir.join("secondary");
+        std::fs::create_dir_all(dir.join("frames")).unwrap();
+        std::fs::create_dir_all(secondary_dir.join("frames")).unwrap();
+        std::fs::write(dir.join("frames/000001.jpg"), b"stub").unwrap();
+        std::fs::write(secondary_dir.join("frames/000001.jpg"), b"stub").unwrap();
+        let video_meta = VideoMeta {
+            path: dir.join("dummy.mp4"),
+            width: 320,
+            height: 240,
+            duration_ms: 8000,
+            fps: 24.0,
+            bit_depth: None,
+            codec: None,
+            pix_fmt: None,
+            subtitle_streams: Vec::new(),
+            container: None,
+            audio_codec: None,
+        };
+        let primary_manifest = Manifest::new(
+            video_meta.clone(),
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: PathBuf::from("frames/000001.jpg"),
+            }],
+        )
+        .with_dual_roi(
+            SubtitleAlignment::An2,
+            Some(Roi::new(0.1, 0.05, 0.8, 0.1)),
+            SubtitleAlignment::An8,
+        );
+        let primary_store = TaskStore::open(&dir).unwrap();
+        primary_store.save_manifest(&primary_manifest).unwrap();
+        primary_store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "主区已完成字幕".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        let secondary_manifest = Manifest::new(
+            video_meta,
+            Roi::new(0.1, 0.05, 0.8, 0.1),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: PathBuf::from("frames/000001.jpg"),
+            }],
+        );
+        let secondary_store = TaskStore::open(&secondary_dir).unwrap();
+        secondary_store.save_manifest(&secondary_manifest).unwrap();
+        secondary_store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "副区已完成字幕".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        let output = dir.join("out.srt");
+        let cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(output.clone()),
+            export: ExportMode::Zh,
+            api: test_api(),
+            ..Default::default()
+        };
+        (dir, output, cfg)
+    }
+
+    async fn run_dual_region_cancel_at_summary(
+        tag: &str,
+        cancel_on_summary: usize,
+    ) -> (PipelineReport, PathBuf, PathBuf) {
+        let (dir, output, cfg) = completed_dual_region_resume_fixture(tag);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = cancel.clone();
+        let summaries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let summaries_cb = summaries.clone();
+        let hooks = PipelineHooks::default()
+            .with_cancel(cancel)
+            .with_progress(move |ev| {
+                if ev.stage == PipelineStage::Recognize
+                    && ev
+                        .message
+                        .as_deref()
+                        .is_some_and(|message| message.starts_with("ocr 完成："))
+                    && summaries_cb.fetch_add(1, Ordering::SeqCst) + 1 == cancel_on_summary
+                {
+                    cancel_cb.store(true, Ordering::Relaxed);
+                }
+            });
+        let report = run_with(&cfg, hooks)
+            .await
+            .expect("多区域汇总事件取消应返回报告");
+        (report, dir, output)
+    }
+
+    #[tokio::test]
+    async fn multi_region_cancel_at_first_region_summary_stops_before_next_region() {
+        let (report, dir, output) = run_dual_region_cancel_at_summary("first-summary", 1).await;
+        assert!(report.cancelled);
+        assert!(report.output.is_none());
+        assert!(!output.exists(), "首区取消不得写出 SRT");
+        assert_eq!(report.segments_exported, 0);
+        assert_eq!(report.regions.len(), 1);
+        assert_eq!(report.regions[0].slot, 1);
+        assert_eq!(report.regions[0].cloud_keyframes, 1);
+        assert_eq!(report.regions[0].cloud_batches, 1);
+        assert_eq!(report.regions[0].segments_exported, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_region_cancel_at_last_region_summary_skips_final_export() {
+        let (report, dir, output) = run_dual_region_cancel_at_summary("last-summary", 2).await;
+        assert!(report.cancelled);
+        assert!(report.output.is_none());
+        assert!(!output.exists(), "末区取消不得写出 SRT");
+        assert_eq!(report.segments_exported, 0);
+        assert_eq!(
+            report
+                .regions
+                .iter()
+                .map(|row| row.slot)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(
+            report.regions.iter().all(|row| row.segments_exported == 0),
+            "{:?}",
+            report.regions
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

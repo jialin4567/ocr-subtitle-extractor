@@ -1353,3 +1353,605 @@ describe("useProject 工字锚点", () => {
     expect(useProject.getState().anchorLines).toEqual([]);
   });
 });
+
+describe("useProject 混合区域与辅助框", () => {
+  const wide: VideoMetaDto = {
+    path: "/tmp/mixed-ep01.mkv",
+    width: 1920,
+    height: 1080,
+    duration_ms: 120_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
+  const narrow: VideoMetaDto = {
+    path: "/tmp/mixed-ep02.mkv",
+    width: 1440,
+    height: 1080,
+    duration_ms: 120_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
+
+  const makeLine = (
+    id: number,
+    extra: Partial<SubtitleAnchorLineDto> = {},
+  ): SubtitleAnchorLineDto => ({
+    id,
+    cx: 0.5,
+    cy: 0.9,
+    height: 0.06,
+    dedup_expand_x: 0.1,
+    dedup_expand_y: 0,
+    ...extra,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(ipc.extractPreview).mockResolvedValue(preview("mixed-frame"));
+    useProject.setState({
+      videos: [wide, narrow],
+      video: wide,
+      regions: [],
+      defaultRegions: [],
+      regionsByVideo: {},
+      activeRegionId: undefined,
+      showAuxiliaryBoxes: false,
+      selectionMode: "anchor",
+      anchorLines: [],
+      anchorLinesByVideo: {},
+      activeAnchorId: null,
+      frameAnchorProbes: [],
+      anchorProbeGeneration: 0,
+      frameDetectedBoxes: [],
+      frameDetectionGeneration: 0,
+      hideAnchorDetections: false,
+      hideDetections: false,
+      timeMs: 0,
+      requestId: 0,
+      isPlaying: false,
+      playbackRate: 1,
+      volume: 1,
+      muted: false,
+      playbackSession: null,
+      playbackLoading: false,
+      playbackError: null,
+    });
+  });
+
+  it("同画布混合添加锚点字幕行与区域框，分配槽位/锚点 ID 且总数不超过 6", () => {
+    const first = useProject.getState().addAnchorRegion();
+    expect(first).not.toBeNull();
+    expect(first!.slot).toBe(1);
+    expect(first!.anchor).toMatchObject({
+      id: 1,
+      cx: 0.5,
+      cy: 0.9,
+      height: 0.06,
+      dedup_expand_x: 0.1,
+      dedup_expand_y: 0,
+    });
+    expect(first!.language).toBe("auto");
+    expect(first!.origin).toBe("manual");
+
+    const box = useProject
+      .getState()
+      .addBoxRegion(
+        { x: 0.1, y: 0.2, w: 0.5, h: 0.12 },
+        { language: "en", alignment: "an5", wrap: { prefix: "<", suffix: ">" }, origin: "preset" },
+      );
+    expect(box).not.toBeNull();
+    expect(box!.slot).toBe(2);
+    expect(box!.anchor).toBeUndefined();
+    expect(box!.language).toBe("en");
+    expect(box!.alignment).toBe("an5");
+    expect(box!.wrap).toEqual({ prefix: "<", suffix: ">" });
+    expect(box!.origin).toBe("preset");
+    expect(useProject.getState().activeRegionId).toBe(box!.id);
+
+    const second = useProject.getState().addAnchorRegion({
+      cy: 0.75,
+      language: "zh",
+      alignment: "an8",
+      wrap: { prefix: "(", suffix: ")" },
+      origin: "manual",
+    });
+    expect(second).not.toBeNull();
+    expect(second!.slot).toBe(3);
+    expect(second!.anchor).toMatchObject({ id: 2, cy: 0.75, language: "zh" });
+    expect(second!.language).toBe("zh");
+    expect(second!.alignment).toBe("an8");
+    expect(second!.wrap).toEqual({ prefix: "(", suffix: ")" });
+
+    for (let i = 0; i < 3; i += 1) {
+      expect(
+        useProject.getState().addBoxRegion({ x: 0.1 + i * 0.05, y: 0.3, w: 0.4, h: 0.1 }),
+      ).not.toBeNull();
+    }
+    let state = useProject.getState();
+    expect(state.regions).toHaveLength(6);
+    expect(new Set(state.regions.map((region) => region.slot)).size).toBe(6);
+    expect(new Set(state.regions.map((region) => region.id)).size).toBe(6);
+    const anchors = state.regions.filter((region) => region.anchor);
+    expect(anchors).toHaveLength(2);
+    expect(anchors.map((region) => region.anchor!.id)).toEqual([1, 2]);
+    expect(state.regionsByVideo[wide.path]).toEqual(state.regions);
+    expect(state.regionsByVideo[wide.path]).not.toBe(state.regions);
+
+    expect(useProject.getState().addAnchorRegion()).toBeNull();
+    expect(useProject.getState().addBoxRegion()).toBeNull();
+    state = useProject.getState();
+    expect(state.regions).toHaveLength(6);
+  });
+
+  it("updateAnchorRegion 更新 cy/height 清除旧 vlm_safe_roi 并重算 roi，非法合并拒绝", () => {
+    const safe = { x: 0.1, y: 0.7, w: 0.8, h: 0.1 };
+    const created = useProject.getState().addAnchorRegion({
+      language: "zh",
+      vlm_safe_roi: safe,
+      alignment: "an8",
+      wrap: { prefix: "[", suffix: "]" },
+    })!;
+    expect(created).not.toBeNull();
+
+    let region = useProject.getState().regions.find((item) => item.id === created.id)!;
+    expect(region.language).toBe("zh");
+    expect(region.anchor?.vlm_safe_roi).toEqual(safe);
+    expect(region.anchor?.vlm_safe_roi).not.toBe(safe);
+    expect(region.roi).toEqual(safe);
+
+    expect(useProject.getState().updateAnchorRegion(created.id, { language: null })).toBe(true);
+    region = useProject.getState().regions.find((item) => item.id === created.id)!;
+    expect(region.language).toBe("auto");
+    expect(region.anchor?.vlm_safe_roi).toEqual(safe);
+
+    // cy 变化且未显式提供新安全宽带：清空旧值并重算全宽行带 ROI。
+    expect(useProject.getState().updateAnchorRegion(created.id, { cy: 0.5 })).toBe(true);
+    region = useProject.getState().regions.find((item) => item.id === created.id)!;
+    expect(region.anchor?.cy).toBe(0.5);
+    expect(region.anchor?.vlm_safe_roi).toBeUndefined();
+    expect(region.roi).not.toEqual(safe);
+    expect(region.roi).toMatchObject({ x: 0, w: 1 });
+    expect(region.alignment).toBe("an8");
+    expect(region.wrap).toEqual({ prefix: "[", suffix: "]" });
+
+    const nextSafe = { x: 0.2, y: 0.3, w: 0.5, h: 0.1 };
+    expect(
+      useProject.getState().updateAnchorRegion(created.id, {
+        height: 0.12,
+        vlm_safe_roi: nextSafe,
+      }),
+    ).toBe(true);
+    region = useProject.getState().regions.find((item) => item.id === created.id)!;
+    expect(region.anchor?.height).toBe(0.12);
+    expect(region.anchor?.vlm_safe_roi).toEqual(nextSafe);
+    expect(region.anchor?.vlm_safe_roi).not.toBe(nextSafe);
+    expect(region.roi).toEqual(nextSafe);
+
+    // height 变化且未显式提供新安全宽带：同样清空旧值。
+    expect(useProject.getState().updateAnchorRegion(created.id, { height: 0.2 })).toBe(true);
+    region = useProject.getState().regions.find((item) => item.id === created.id)!;
+    expect(region.anchor?.height).toBe(0.2);
+    expect(region.anchor?.vlm_safe_roi).toBeUndefined();
+    expect(region.roi).toMatchObject({ x: 0, w: 1 });
+
+    // 非法合并结果被拒绝，原状态保持不变。
+    const before = structuredClone(region);
+    expect(useProject.getState().updateAnchorRegion(created.id, { cx: 2 })).toBe(false);
+    expect(useProject.getState().updateAnchorRegion(created.id, { height: 0 })).toBe(false);
+    expect(
+      useProject.getState().updateAnchorRegion(created.id, { cy: Number.NaN }),
+    ).toBe(false);
+    expect(
+      useProject.getState().updateAnchorRegion(created.id, {
+        language: 123 as unknown as string,
+      }),
+    ).toBe(false);
+    expect(
+      useProject.getState().updateAnchorRegion(created.id, {
+        vlm_safe_roi: { x: Number.NaN, y: 0, w: 1, h: 1 },
+      }),
+    ).toBe(false);
+    const afterInvalid = useProject.getState().regions.find((item) => item.id === created.id)!;
+    expect(afterInvalid).toEqual(before);
+
+    const box = useProject.getState().addBoxRegion({ x: 0.1, y: 0.3, w: 0.4, h: 0.1 })!;
+    expect(useProject.getState().updateAnchorRegion(box.id, { cy: 0.4 })).toBe(false);
+    expect(useProject.getState().updateAnchorRegion("missing-id", { cy: 0.4 })).toBe(false);
+  });
+
+  it("replaceAnchorRegions 默认保留自由框、优先新锚点并限制上限且 slot/id 唯一", () => {
+    for (let i = 0; i < 5; i += 1) {
+      expect(
+        useProject.getState().addBoxRegion({ x: 0.05 + i * 0.02, y: 0.2, w: 0.5, h: 0.1 }),
+      ).not.toBeNull();
+    }
+    const existingBoxes = useProject.getState().regions;
+    expect(existingBoxes).toHaveLength(5);
+
+    const result = useProject.getState().replaceAnchorRegions([
+      makeLine(1, { cy: 0.85 }),
+      makeLine(2, { cy: 0.75 }),
+    ]);
+    expect(result).toHaveLength(6);
+    const anchors = result.filter((region) => region.anchor);
+    const boxes = result.filter((region) => !region.anchor);
+    expect(anchors).toHaveLength(2);
+    expect(boxes).toHaveLength(4);
+    expect(anchors.map((region) => region.anchor!.id)).toEqual([1, 2]);
+    // 新锚点优先占槽位，既有 box 按原序填充剩余槽位，第 5 个 box 受 6 上限裁剪。
+    expect(boxes.map((region) => region.id)).toEqual(
+      existingBoxes.slice(0, 4).map((region) => region.id),
+    );
+    expect(result.map((region) => region.slot)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(new Set(result.map((region) => region.id)).size).toBe(6);
+
+    let state = useProject.getState();
+    expect(state.regions).toEqual(result);
+    expect(state.regionsByVideo[wide.path]).toEqual(result);
+    expect(state.activeRegionId && state.regions.some((r) => r.id === state.activeRegionId)).toBe(
+      true,
+    );
+
+    const pure = useProject
+      .getState()
+      .replaceAnchorRegions([makeLine(5, { cy: 0.8 }), makeLine(6, { cy: 0.7 })], {
+        preserveBoxRegions: false,
+      });
+    expect(pure).toHaveLength(2);
+    expect(pure.every((region) => region.anchor)).toBe(true);
+    expect(pure.map((region) => region.slot)).toEqual([1, 2]);
+    state = useProject.getState();
+    expect(state.regions).toEqual(pure);
+    expect(state.regions.every((region) => region.anchor)).toBe(true);
+
+    // 指定非当前视频时只更新其存档，不影响当前视频。
+    const beforeCurrent = useProject.getState().regions;
+    const forNarrow = useProject
+      .getState()
+      .replaceAnchorRegions([makeLine(9, { cy: 0.6 })], { videoPath: narrow.path });
+    expect(forNarrow).toHaveLength(1);
+    expect(useProject.getState().regions).toEqual(beforeCurrent);
+    expect(useProject.getState().regionsByVideo[narrow.path]).toEqual(forNarrow);
+  });
+
+  it("replaceAnchorRegions preferExistingBoxes 优先保留既有 box 并仅用剩余槽位接纳锚点", () => {
+    const box = useProject.getState().addBoxRegion(
+      { x: 0.12, y: 0.34, w: 0.56, h: 0.12 },
+      {
+        language: "en",
+        alignment: "an5",
+        wrap: { prefix: "<", suffix: ">" },
+        origin: "preset",
+      },
+    )!;
+    expect(box).not.toBeNull();
+
+    const sixLines = [1, 2, 3, 4, 5, 6].map((id) =>
+      makeLine(id, { cy: 0.1 + id * 0.1 }),
+    );
+    const result = useProject.getState().replaceAnchorRegions(sixLines, {
+      preserveBoxRegions: true,
+      preferExistingBoxes: true,
+    });
+    expect(result).toHaveLength(6);
+    const boxes = result.filter((region) => !region.anchor);
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0]).toMatchObject({
+      id: box.id,
+      roi: box.roi,
+      language: "en",
+      alignment: "an5",
+      wrap: { prefix: "<", suffix: ">" },
+      origin: "preset",
+    });
+    const anchors = result.filter((region) => region.anchor);
+    expect(anchors).toHaveLength(5);
+    expect(anchors.map((region) => region.anchor!.id)).toEqual([1, 2, 3, 4, 5]);
+    expect(result.map((region) => region.slot)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(new Set(result.map((region) => region.id)).size).toBe(6);
+    expect(new Set(anchors.map((region) => region.anchor!.id)).size).toBe(5);
+    expect(useProject.getState().regions).toEqual(result);
+    expect(useProject.getState().regionsByVideo[wide.path]).toEqual(result);
+
+    // 6 个有效 box + 1 条合法锚点：保留全部 6 个 box，不新增锚点。
+    useProject.setState({
+      regions: [],
+      defaultRegions: [],
+      regionsByVideo: {},
+      activeRegionId: undefined,
+    });
+    for (let i = 0; i < 6; i += 1) {
+      expect(
+        useProject
+          .getState()
+          .addBoxRegion({ x: 0.05 + i * 0.02, y: 0.2, w: 0.5, h: 0.1 }),
+      ).not.toBeNull();
+    }
+    const fullBoxes = useProject.getState().regions;
+    expect(fullBoxes).toHaveLength(6);
+
+    const unchanged = useProject.getState().replaceAnchorRegions(
+      [makeLine(1, { cy: 0.85 })],
+      { preserveBoxRegions: true, preferExistingBoxes: true },
+    );
+    expect(unchanged).toEqual(fullBoxes);
+    expect(unchanged.every((region) => !region.anchor)).toBe(true);
+    expect(useProject.getState().regions).toEqual(fullBoxes);
+    expect(useProject.getState().regionsByVideo[wide.path]).toEqual(fullBoxes);
+  });
+
+  it("混合区域删除锚点并复用同一数字 ID 时清理探测缓存并推进代次", () => {
+    const box = useProject
+      .getState()
+      .addBoxRegion({ x: 0.1, y: 0.2, w: 0.5, h: 0.1 })!;
+    const anchor = useProject.getState().addAnchorRegion()!;
+    expect(box).not.toBeNull();
+    expect(anchor).not.toBeNull();
+    expect(anchor.anchor?.id).toBe(1);
+
+    useProject.getState().setFrameAnchorProbes(
+      [{ anchor_id: 1, matched: true, matched_boxes: [] }],
+      useProject.getState().anchorProbeGeneration,
+    );
+    expect(useProject.getState().frameAnchorProbes).toHaveLength(1);
+
+    const genBeforeRemove = useProject.getState().anchorProbeGeneration;
+    useProject.getState().removeRegion(anchor.id);
+    let state = useProject.getState();
+    expect(state.regions).toHaveLength(1);
+    expect(state.regions[0].id).toBe(box.id);
+    expect(state.frameAnchorProbes).toEqual([]);
+    expect(state.anchorProbeGeneration).toBeGreaterThan(genBeforeRemove);
+
+    // 同帧立刻新增同数字 anchor.id = 1 的新锚点：旧缓存不得复活。
+    const replacement = useProject.getState().addAnchorRegion();
+    expect(replacement?.anchor?.id).toBe(1);
+    state = useProject.getState();
+    expect(state.frameAnchorProbes).toEqual([]);
+    expect(state.frameAnchorProbes.some((probe) => probe.anchor_id === 1)).toBe(false);
+    expect(state.anchorProbeGeneration).toBeGreaterThan(genBeforeRemove + 1);
+
+    // 旧代次响应不得写回新锚点。
+    useProject.getState().setFrameAnchorProbes(
+      [{ anchor_id: 1, matched: true, matched_boxes: [] }],
+      genBeforeRemove,
+    );
+    expect(useProject.getState().frameAnchorProbes).toEqual([]);
+  });
+
+  it("migrateLegacySelection 兼容旧 anchor 模式与 box 模式并写入目标视频", () => {
+    const lines = [makeLine(2, { cy: 0.8 }), makeLine(5, { cy: 0.7 })];
+    const migratedAnchor = useProject.getState().migrateLegacySelection({
+      selectionMode: "anchor",
+      anchorLines: lines,
+    });
+    expect(migratedAnchor).toHaveLength(2);
+    expect(migratedAnchor.every((region) => region.anchor)).toBe(true);
+    expect(migratedAnchor.map((region) => region.anchor!.id)).toEqual([2, 5]);
+    expect(useProject.getState().regions).toEqual(migratedAnchor);
+    expect(useProject.getState().regionsByVideo[wide.path]).toEqual(migratedAnchor);
+
+    const box = useProject.getState().addBoxRegion({ x: 0.1, y: 0.2, w: 0.6, h: 0.1 })!;
+    const contaminated = { ...box, anchor: makeLine(9) };
+    const beforeCurrent = useProject.getState().regions;
+    const migratedBox = useProject.getState().migrateLegacySelection(
+      { selectionMode: "box", regions: [contaminated] },
+      narrow.path,
+    );
+    expect(migratedBox).toHaveLength(1);
+    expect(migratedBox[0].anchor).toBeUndefined();
+    expect(migratedBox[0].id).toBe(box.id);
+    expect(useProject.getState().regionsByVideo[narrow.path]).toEqual(migratedBox);
+    expect(useProject.getState().regions).toEqual(beforeCurrent);
+  });
+
+  it("replaceAnchorRegions / migrateLegacySelection 遇到重复 anchor.id 保留两行且 anchor.id 唯一", () => {
+    const duplicates = [
+      makeLine(1, { cx: 0.5, cy: 0.2, height: 0.08, dedup_expand_x: 0.1, dedup_expand_y: 0 }),
+      makeLine(1, { cx: 0.5, cy: 0.8, height: 0.08, dedup_expand_x: 0.1, dedup_expand_y: 0 }),
+    ];
+    const replaced = useProject
+      .getState()
+      .replaceAnchorRegions(duplicates, { preserveBoxRegions: false });
+    expect(replaced).toHaveLength(2);
+    expect(replaced.every((region) => region.anchor)).toBe(true);
+    expect(new Set(replaced.map((region) => region.id)).size).toBe(2);
+    const replacedAnchorIds = replaced.map((region) => region.anchor!.id);
+    expect(new Set(replacedAnchorIds).size).toBe(2);
+    for (const anchorId of replacedAnchorIds) {
+      expect(Number.isInteger(anchorId)).toBe(true);
+      expect(anchorId).toBeGreaterThanOrEqual(1);
+      expect(anchorId).toBeLessThanOrEqual(0xffffffff);
+    }
+    expect([...replacedAnchorIds].sort((a, b) => a - b)).toEqual([1, 2]);
+    expect(useProject.getState().regions).toEqual(replaced);
+
+    const migrated = useProject.getState().migrateLegacySelection({
+      anchorLines: duplicates,
+    });
+    expect(migrated).toHaveLength(2);
+    expect(new Set(migrated.map((region) => region.id)).size).toBe(2);
+    const migratedAnchorIds = migrated.map((region) => region.anchor!.id);
+    expect(new Set(migratedAnchorIds).size).toBe(2);
+    for (const anchorId of migratedAnchorIds) {
+      expect(Number.isInteger(anchorId)).toBe(true);
+      expect(anchorId).toBeGreaterThanOrEqual(1);
+      expect(anchorId).toBeLessThanOrEqual(0xffffffff);
+    }
+    expect([...migratedAnchorIds].sort((a, b) => a - b)).toEqual([1, 2]);
+    expect(useProject.getState().regions).toEqual(migrated);
+  });
+
+  it("切换视频、修改字段、复制到全部视频与删除区域时 anchor 完整深拷贝保留", async () => {
+    const safe = { x: 0.1, y: 0.7, w: 0.8, h: 0.1 };
+    const created = useProject.getState().addAnchorRegion({
+      language: "zh",
+      vlm_safe_roi: safe,
+      alignment: "an8",
+      wrap: { prefix: "(", suffix: ")" },
+    })!;
+    const box = useProject.getState().addBoxRegion({ x: 0.1, y: 0.3, w: 0.5, h: 0.1 })!;
+    expect(useProject.getState().regions[0].anchor?.vlm_safe_roi).toEqual(safe);
+    expect(useProject.getState().regions[0].anchor?.vlm_safe_roi).not.toBe(safe);
+    expect(useProject.getState().regions[0].anchor?.vlm_safe_roi).not.toBe(
+      useProject.getState().regionsByVideo[wide.path][0].anchor?.vlm_safe_roi,
+    );
+
+    // 修改对齐 / 语言 / 首尾包装：anchor 完整保留。
+    useProject.getState().updateRegion(created.id, {
+      alignment: "an5",
+      language: "en",
+      wrap: { prefix: "[", suffix: "]" },
+    });
+    let region = useProject.getState().regions.find((item) => item.id === created.id)!;
+    expect(region.alignment).toBe("an5");
+    expect(region.language).toBe("en");
+    expect(region.wrap).toEqual({ prefix: "[", suffix: "]" });
+    expect(region.anchor).toEqual(
+      expect.objectContaining({ id: 1, cy: 0.9, height: 0.06, language: "zh" }),
+    );
+    expect(region.anchor?.vlm_safe_roi).toEqual(safe);
+
+    // 切换视频：重新装载深拷贝，anchor 不丢且不共享引用。
+    const wideBefore = useProject.getState().regions;
+    const wideStoredBefore = useProject.getState().regionsByVideo[wide.path];
+    await useProject.getState().selectVideo(narrow.path);
+    const narrowAnchor = useProject.getState().regions.find((item) => item.anchor)!;
+    const wideAnchor = wideBefore.find((item) => item.anchor)!;
+    expect(narrowAnchor.anchor).toEqual(wideAnchor.anchor);
+    expect(narrowAnchor.anchor).not.toBe(wideAnchor.anchor);
+    expect(narrowAnchor.anchor?.vlm_safe_roi).not.toBe(wideAnchor.anchor?.vlm_safe_roi);
+
+    await useProject.getState().selectVideo(wide.path);
+    const restored = useProject.getState().regions.find((item) => item.id === created.id)!;
+    expect(restored.anchor).toEqual(region.anchor);
+    expect(restored.anchor?.vlm_safe_roi).toEqual(safe);
+    expect(restored.anchor?.vlm_safe_roi).not.toBe(
+      wideStoredBefore.find((item) => item.id === created.id)?.anchor?.vlm_safe_roi,
+    );
+
+    // 应用到其他视频：混合区域连同 anchor 深拷贝且重新生成 id，无引用共享。
+    const applied = useProject.getState().applyRegionsToVideos([narrow.path]);
+    expect(applied.count).toBe(1);
+    const copied = useProject.getState().regionsByVideo[narrow.path];
+    expect(copied).toHaveLength(2);
+    const sourceAnchorRegion = useProject.getState().regions.find((item) => item.anchor)!;
+    const copiedAnchorRegion = copied.find((item) => item.anchor)!;
+    expect(copiedAnchorRegion.anchor).toEqual(sourceAnchorRegion.anchor);
+    expect(copiedAnchorRegion.id).not.toBe(sourceAnchorRegion.id);
+    expect(copiedAnchorRegion.anchor).not.toBe(sourceAnchorRegion.anchor);
+    expect(copiedAnchorRegion.anchor?.vlm_safe_roi).not.toBe(
+      sourceAnchorRegion.anchor?.vlm_safe_roi,
+    );
+    expect(copiedAnchorRegion.roi).not.toBe(sourceAnchorRegion.roi);
+    expect(copiedAnchorRegion.wrap).not.toBe(sourceAnchorRegion.wrap);
+
+    // 移除单个框区域：剩余锚点区域保留并深拷贝。
+    useProject.getState().removeRegion(box.id);
+    const afterRemove = useProject.getState().regions.find((item) => item.anchor)!;
+    expect(afterRemove.anchor).toEqual(sourceAnchorRegion.anchor);
+    expect(afterRemove.anchor).not.toBe(
+      useProject.getState().regionsByVideo[wide.path].find((item) => item.anchor)?.anchor,
+    );
+    expect(afterRemove.anchor?.vlm_safe_roi).toEqual(safe);
+  });
+
+  it("addAnchorRegion 清理 resetRegions 的 0x0 占位框并正确计算容量与槽位", () => {
+    useProject.getState().resetRegions();
+    expect(useProject.getState().regions).toHaveLength(1);
+    expect(hasRoi(useProject.getState().regions[0].roi)).toBe(false);
+
+    const created = useProject.getState().addAnchorRegion();
+    expect(created).not.toBeNull();
+    expect(created!.slot).toBe(1);
+    const afterOne = useProject.getState();
+    expect(afterOne.regions).toHaveLength(1);
+    expect(afterOne.regions[0].anchor).toBeTruthy();
+    expect(afterOne.regions.some((region) => !hasRoi(region.roi) && !region.anchor)).toBe(false);
+
+    useProject.getState().resetRegions();
+    for (let i = 0; i < 6; i += 1) {
+      expect(useProject.getState().addAnchorRegion()).not.toBeNull();
+    }
+    const afterSix = useProject.getState();
+    expect(afterSix.regions).toHaveLength(6);
+    expect(afterSix.regions.every((region) => region.anchor)).toBe(true);
+    expect(afterSix.regions.map((region) => region.slot)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(useProject.getState().addAnchorRegion()).toBeNull();
+  });
+
+  it("replaceAnchorRegions 保留 box 时排除 0x0 占位框且空结果清理 activeRegionId", () => {
+    useProject.getState().resetRegions();
+    const result = useProject.getState().replaceAnchorRegions([makeLine(1)]);
+    expect(result).toHaveLength(1);
+    expect(result[0].slot).toBe(1);
+    expect(result[0].anchor).toBeTruthy();
+    expect(result.some((region) => region.roi.w === 0 || region.roi.h === 0)).toBe(false);
+
+    const beforeEmpty = useProject.getState().activeRegionId;
+    expect(beforeEmpty).toBe(result[0].id);
+    const empty = useProject
+      .getState()
+      .replaceAnchorRegions([], { preserveBoxRegions: false });
+    expect(empty).toEqual([]);
+    expect(useProject.getState().regions).toEqual([]);
+    expect(useProject.getState().activeRegionId).toBeUndefined();
+  });
+
+  it("addBoxRegion 不会误删合法窄锚点区域并同步保留在 regionsByVideo", () => {
+    const anchor = useProject.getState().addAnchorRegion({
+      vlm_safe_roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.01 },
+    });
+    expect(anchor).not.toBeNull();
+    expect(hasRoi(anchor!.roi)).toBe(false);
+
+    const box = useProject.getState().addBoxRegion({ x: 0.1, y: 0.2, w: 0.5, h: 0.1 });
+    expect(box).not.toBeNull();
+    const state = useProject.getState();
+    expect(state.regions.some((region) => region.id === anchor!.id)).toBe(true);
+    expect(
+      (state.regionsByVideo[wide.path] ?? []).some((region) => region.id === anchor!.id),
+    ).toBe(true);
+    expect(state.regions.find((region) => region.id === anchor!.id)?.anchor?.vlm_safe_roi).toEqual({
+      x: 0.1,
+      y: 0.8,
+      w: 0.8,
+      h: 0.01,
+    });
+  });
+
+  it("addAnchorRegion 生成区域 id 时协调整组唯一性，避免与既有 box id 冲突", () => {
+    useProject.getState().replaceRegions([
+      createRegion({
+        id: "anchor-1",
+        slot: 1,
+        roi: { x: 0.1, y: 0.2, w: 0.5, h: 0.1 },
+      }),
+    ]);
+    const anchor = useProject.getState().addAnchorRegion();
+    expect(anchor).not.toBeNull();
+    expect(anchor!.id).not.toBe("anchor-1");
+    expect(anchor!.anchor?.id).toBe(1);
+    const state = useProject.getState();
+    const ids = state.regions.map((region) => region.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toContain("anchor-1");
+    expect(state.regions.some((region) => region.id === anchor!.id && region.anchor)).toBe(true);
+    expect(
+      (state.regionsByVideo[wide.path] ?? []).map((region) => region.id).sort(),
+    ).toEqual([...ids].sort());
+  });
+
+  it("showAuxiliaryBoxes 默认 false，可显隐切换并在 clear 时重置", () => {
+    expect(useProject.getState().showAuxiliaryBoxes).toBe(false);
+    useProject.getState().setShowAuxiliaryBoxes(true);
+    expect(useProject.getState().showAuxiliaryBoxes).toBe(true);
+    useProject.getState().toggleAuxiliaryBoxes();
+    expect(useProject.getState().showAuxiliaryBoxes).toBe(false);
+    useProject.getState().toggleAuxiliaryBoxes();
+    expect(useProject.getState().showAuxiliaryBoxes).toBe(true);
+
+    useProject.getState().clear();
+    expect(useProject.getState().showAuxiliaryBoxes).toBe(false);
+  });
+});

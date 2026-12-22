@@ -1130,6 +1130,26 @@ impl TaskDto {
     }
 }
 
+/// 单个字幕区域的导出期诊断统计（与 `ocr-core::pipeline::RegionPipelineReport` 对应）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionPipelineReportDto {
+    #[serde(default)]
+    pub slot: u8,
+    /// 区域类型：`"anchor"`（字幕行）或 `"box"`（区域框）。
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub det_frames: u64,
+    #[serde(default)]
+    pub blank_frames_filtered: u64,
+    #[serde(default)]
+    pub cloud_keyframes: usize,
+    #[serde(default)]
+    pub cloud_batches: usize,
+    #[serde(default)]
+    pub segments_exported: usize,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PipelineReportDto {
     pub total_ms: u64,
@@ -1158,6 +1178,9 @@ pub struct PipelineReportDto {
     pub batch_errors: usize,
     #[serde(default)]
     pub failed_batch_indices: Vec<usize>,
+    /// 按区域拆分的诊断统计（旧版 JSON 缺省为空）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<RegionPipelineReportDto>,
 }
 
 impl PipelineReportDto {
@@ -2418,6 +2441,46 @@ mod tests {
             };
             assert_eq!(report.batches_done(), expected, "{skipped}+{run}/{total}");
         }
+    }
+
+    #[test]
+    fn pipeline_report_regions_roundtrip_and_legacy_default() {
+        let dto = PipelineReportDto {
+            regions: vec![
+                RegionPipelineReportDto {
+                    slot: 1,
+                    kind: "anchor".into(),
+                    det_frames: 120,
+                    blank_frames_filtered: 30,
+                    cloud_keyframes: 90,
+                    cloud_batches: 5,
+                    segments_exported: 17,
+                },
+                RegionPipelineReportDto {
+                    slot: 2,
+                    kind: "box".into(),
+                    det_frames: 80,
+                    blank_frames_filtered: 10,
+                    cloud_keyframes: 60,
+                    cloud_batches: 4,
+                    segments_exported: 9,
+                },
+            ],
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(value["regions"][0]["slot"], 1);
+        assert_eq!(value["regions"][0]["kind"], "anchor");
+        assert_eq!(value["regions"][0]["det_frames"], 120);
+        assert_eq!(value["regions"][1]["kind"], "box");
+        let back: PipelineReportDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back.regions, dto.regions);
+
+        // 旧版 JSON 不含 regions 字段：序列化应省略空列表，反序列化缺省为空。
+        let legacy = serde_json::to_value(PipelineReportDto::default()).unwrap();
+        assert!(legacy.get("regions").is_none());
+        let back: PipelineReportDto = serde_json::from_value(legacy).unwrap();
+        assert!(back.regions.is_empty());
     }
 
     #[test]

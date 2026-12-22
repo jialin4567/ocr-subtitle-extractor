@@ -1,12 +1,52 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { RoiDto } from "../../ipc/types";
+import { createRegion } from "../../lib/regions";
 import { RoiLayer } from "./RoiLayer";
 
 const ROI: RoiDto = { x: 0.1, y: 0.7, w: 0.8, h: 0.15 };
 
+class TestPointerEvent extends MouseEvent {
+  pointerId: number;
+
+  constructor(type: string, init: PointerEventInit = {}) {
+    super(type, init);
+    this.pointerId = init.pointerId ?? 0;
+  }
+}
+
+beforeAll(() => {
+  // jsdom 未实现 PointerEvent，用 MouseEvent 扩展补上 clientX/clientY 与 pointerId。
+  Object.defineProperty(window, "PointerEvent", {
+    configurable: true,
+    writable: true,
+    value: TestPointerEvent,
+  });
+});
+
+afterAll(() => {
+  delete (window as unknown as { PointerEvent?: unknown }).PointerEvent;
+});
+
 afterEach(cleanup);
+
+function mockRoiLayerRect(width = 1000, height = 500): HTMLElement {
+  const layer = screen.getByRole("application", { name: "字幕区域选择" });
+  layer.getBoundingClientRect = () =>
+    ({
+      left: 0,
+      top: 0,
+      width,
+      height,
+      right: width,
+      bottom: height,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    }) as DOMRect;
+  return layer;
+}
 
 describe("RoiLayer 框外标签与控制点", () => {
   it("框标签位于框外左上角，并渲染 8 个可键盘微调的控制点", () => {
@@ -59,5 +99,99 @@ describe("RoiLayer 框外标签与控制点", () => {
 
     expect(screen.getByText("在画面上拖拽，框选字幕区域")).toBeInTheDocument();
     expect(screen.queryAllByRole("slider")).toHaveLength(0);
+  });
+
+  it("非统一模式省略 selectedRegionId 时回退首框高亮与遮罩，并响应画布 ArrowRight", () => {
+    const region = createRegion({
+      id: "box-first",
+      slot: 1,
+      roi: { x: 0.1, y: 0.1, w: 0.4, h: 0.1 },
+    });
+    const onRegionChange = vi.fn();
+    render(<RoiLayer regions={[region]} onRegionChange={onRegionChange} />);
+
+    const box = screen.getByLabelText("字幕区域（框1）");
+    expect(box).toHaveAttribute("data-selected", "true");
+    expect(box).toHaveAttribute("data-masked", "true");
+
+    const layer = screen.getByRole("application", { name: "字幕区域选择" });
+    fireEvent.keyDown(layer, { key: "ArrowRight" });
+    expect(onRegionChange).toHaveBeenCalledTimes(1);
+    const [id, next] = onRegionChange.mock.calls[0] as [string, RoiDto];
+    expect(id).toBe("box-first");
+    expect(next.x).toBeCloseTo(0.105);
+    expect(next.w).toBeCloseTo(0.4);
+  });
+
+  it("非统一模式失配 selectedRegionId 且首框为空时从背景拖拽通过首框 ID 提交有效 ROI", () => {
+    const region = createRegion({
+      id: "box-empty",
+      slot: 1,
+      roi: { x: 0, y: 0, w: 0, h: 0 },
+    });
+    const onRegionChange = vi.fn();
+    render(
+      <RoiLayer
+        regions={[region]}
+        selectedRegionId="stale-id"
+        onRegionChange={onRegionChange}
+      />,
+    );
+
+    expect(screen.getByText("在画面上拖拽，框选字幕区域")).toBeInTheDocument();
+    const layer = mockRoiLayerRect();
+    fireEvent.pointerDown(layer, {
+      button: 0,
+      pointerId: 11,
+      clientX: 100,
+      clientY: 100,
+    });
+    fireEvent.pointerMove(layer, {
+      pointerId: 11,
+      clientX: 300,
+      clientY: 200,
+    });
+    fireEvent.pointerUp(layer, {
+      pointerId: 11,
+      clientX: 300,
+      clientY: 200,
+    });
+
+    expect(onRegionChange).toHaveBeenCalled();
+    const [id, next] = onRegionChange.mock.calls[0] as [string, RoiDto];
+    expect(id).toBe("box-empty");
+    expect(next.x).toBeCloseTo(0.1);
+    expect(next.y).toBeCloseTo(0.2);
+    expect(next.w).toBeCloseTo(0.2);
+    expect(next.h).toBeCloseTo(0.2);
+  });
+
+  it("strictSelection 选中非自由框 ID 时不高亮任何自由框也不投射遮罩", () => {
+    const regions = [
+      createRegion({
+        id: "box-1",
+        slot: 1,
+        roi: { x: 0.1, y: 0.1, w: 0.4, h: 0.1 },
+      }),
+      createRegion({
+        id: "box-2",
+        slot: 2,
+        roi: { x: 0.1, y: 0.5, w: 0.4, h: 0.1 },
+      }),
+    ];
+    render(
+      <RoiLayer
+        regions={regions}
+        selectedRegionId="anchor-1"
+        strictSelection
+        onSelectRegion={vi.fn()}
+      />,
+    );
+
+    for (const label of ["字幕区域（框1）", "字幕区域（框2）"]) {
+      const box = screen.getByLabelText(label);
+      expect(box).not.toHaveAttribute("data-selected");
+      expect(box).not.toHaveAttribute("data-masked");
+    }
   });
 });

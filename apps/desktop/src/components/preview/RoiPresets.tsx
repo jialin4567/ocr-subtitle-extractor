@@ -12,9 +12,16 @@ export interface RoiPresetsProps {
   onChange: (roi: RoiDto) => void;
   /** 「重置」：一键清空全部字幕框；未提供时退回仅清空当前框 ROI。 */
   onReset?: () => void;
+  /** 可选：禁用时全部按钮原生 disabled 且不触发变更。 */
+  disabled?: boolean;
 }
 
-export function RoiPresets({ roi, onChange, onReset }: RoiPresetsProps) {
+export function RoiPresets({
+  roi,
+  onChange,
+  onReset,
+  disabled = false,
+}: RoiPresetsProps) {
   const same = (a: RoiDto, b: RoiDto) =>
     Math.abs(a.x - b.x) < 0.001 &&
     Math.abs(a.y - b.y) < 0.001 &&
@@ -29,7 +36,11 @@ export function RoiPresets({ roi, onChange, onReset }: RoiPresetsProps) {
           size="sm"
           variant={same(roi, preset.roi) ? "secondary" : "ghost"}
           aria-pressed={same(roi, preset.roi)}
-          onClick={() => onChange(preset.roi)}
+          disabled={disabled}
+          onClick={() => {
+            if (disabled) return;
+            onChange(preset.roi);
+          }}
         >
           {preset.label}
         </Button>
@@ -37,7 +48,12 @@ export function RoiPresets({ roi, onChange, onReset }: RoiPresetsProps) {
       <Button
         size="sm"
         variant="ghost"
-        onClick={() => (onReset ? onReset() : onChange({ x: 0, y: 0, w: 0, h: 0 }))}
+        disabled={disabled}
+        onClick={() => {
+          if (disabled) return;
+          if (onReset) onReset();
+          else onChange({ x: 0, y: 0, w: 0, h: 0 });
+        }}
       >
         重置
       </Button>

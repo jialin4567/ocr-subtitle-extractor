@@ -21,15 +21,41 @@ export interface AnchorPatch {
   height?: number;
 }
 
+/** 统一拖拽会话上下文：用于父层校验路径/激活代次、区域身份与实例戳。 */
+export interface AnchorDragContext {
+  sessionKey?: string;
+  regionId?: string;
+  instanceStamp?: number;
+}
+
 export interface AnchorLayerProps {
   anchors: SubtitleAnchorLineDto[];
   activeAnchorId: number | null;
   probes?: FrameAnchorProbeItemDto[];
   hideDetections?: boolean;
+  /** 全局显示外层辅助虚框（ocr_roi）；默认仅选中或悬停当前行时淡显。 */
+  showAuxiliaryBoxes?: boolean;
+  /** 混合同画布模式下容器不拦截指针事件，仅保留手柄等交互主体可命中。 */
+  passthroughOverlay?: boolean;
+  /** 选中字幕行或未选中自由框时置于自由框层之上。 */
+  elevated?: boolean;
   disabled?: boolean;
   onSelectAnchor: (id: number) => void;
   onChangeAnchor: (id: number, patch: AnchorPatch) => void;
   onCommitAnchor?: (id: number) => void;
+  /** 统一拖拽会话键（路径/激活组合）；变化时取消活动拖拽且不提交。 */
+  dragSessionKey?: string;
+  /** 锚点数字 ID → 对应区域实例 ID；拖动期间身份变化即取消会话。 */
+  anchorRegionIdByAnchorId?: ReadonlyMap<number, string>;
+  /** 锚点数字 ID → 区域实例戳；删除后复用同 ID 时递增以区分新旧实例。 */
+  anchorInstanceStampByAnchorId?: ReadonlyMap<number, number>;
+  /** 带上下文回调；提供时优先于旧回调，避免旧测试精确参数断言受影响。 */
+  onChangeAnchorWithContext?: (
+    id: number,
+    patch: AnchorPatch,
+    context: AnchorDragContext,
+  ) => void;
+  onCommitAnchorWithContext?: (id: number, context: AnchorDragContext) => void;
 }
 
 const ANCHOR_COLORS = [
@@ -92,6 +118,9 @@ export interface HandleIntervals {
 interface DragSession {
   pointerId: number;
   anchorId: number;
+  sessionKey?: string;
+  regionId?: string;
+  instanceStamp?: number;
   baseGeometry: DragGeometry;
   mode: DragMode;
   startX: number;
@@ -101,6 +130,11 @@ interface DragSession {
   captureElement: HTMLElement | null;
   changed: boolean;
   lastGeometry: DragGeometry;
+}
+
+interface HoveredAnchorSnapshot {
+  anchor: SubtitleAnchorLineDto;
+  geometry: DragGeometry;
 }
 
 const GEOMETRY_EPSILON = 1e-9;
@@ -210,14 +244,24 @@ export function AnchorLayer({
   activeAnchorId,
   probes,
   hideDetections = false,
+  showAuxiliaryBoxes = false,
+  passthroughOverlay = false,
+  elevated = false,
   disabled = false,
   onSelectAnchor,
   onChangeAnchor,
   onCommitAnchor,
+  dragSessionKey,
+  anchorRegionIdByAnchorId,
+  anchorInstanceStampByAnchorId,
+  onChangeAnchorWithContext,
+  onCommitAnchorWithContext,
 }: AnchorLayerProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragSession | null>(null);
   const [frameHeight, setFrameHeight] = useState(0);
+  const [hoveredAnchor, setHoveredAnchor] =
+    useState<HoveredAnchorSnapshot | null>(null);
 
   useLayoutEffect(() => {
     const element = rootRef.current;
@@ -235,12 +279,37 @@ export function AnchorLayer({
     return () => observer.disconnect();
   }, []);
 
-  useEffect(() => {
-    if (!disabled) return;
+  const cancelDrag = (release = true) => {
     const session = dragRef.current;
     dragRef.current = null;
-    if (session) releasePointerCapture(session);
+    if (session && release) releasePointerCapture(session);
+  };
+
+  const isDragSessionValid = (session: DragSession): boolean => {
+    if (session.sessionKey !== dragSessionKey) return false;
+    if (!anchors.some((anchor) => anchor.id === session.anchorId)) return false;
+    const currentRegionId = anchorRegionIdByAnchorId?.get(session.anchorId);
+    if (session.regionId !== currentRegionId) return false;
+    const currentStamp = anchorInstanceStampByAnchorId?.get(session.anchorId);
+    if (session.instanceStamp !== currentStamp) return false;
+    return true;
+  };
+
+  useEffect(() => {
+    if (!disabled) return;
+    cancelDrag();
   }, [disabled]);
+
+  useEffect(() => {
+    const session = dragRef.current;
+    if (!session) return;
+    if (!isDragSessionValid(session)) cancelDrag();
+  }, [
+    anchors,
+    dragSessionKey,
+    anchorRegionIdByAnchorId,
+    anchorInstanceStampByAnchorId,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -249,6 +318,28 @@ export function AnchorLayer({
       if (session) releasePointerCapture(session);
     };
   }, []);
+
+  useEffect(() => {
+    setHoveredAnchor((prev) =>
+      prev && anchors.includes(prev.anchor) ? prev : null,
+    );
+  }, [anchors]);
+
+  const markAnchorHovered = (anchor: SubtitleAnchorLineDto) => {
+    setHoveredAnchor({
+      anchor,
+      geometry: normalizeAnchorGeometry(anchor),
+    });
+  };
+
+  const clearAnchorHovered = (anchor: SubtitleAnchorLineDto) => {
+    setHoveredAnchor((prev) => (prev?.anchor === anchor ? null : prev));
+  };
+
+  const isAnchorHovered = (anchor: SubtitleAnchorLineDto) =>
+    hoveredAnchor !== null &&
+    hoveredAnchor.anchor === anchor &&
+    geometryEquals(hoveredAnchor.geometry, normalizeAnchorGeometry(anchor));
 
   const probeById = new Map<number, FrameAnchorProbeItemDto>();
   for (const probe of probes ?? []) {
@@ -259,10 +350,20 @@ export function AnchorLayer({
     const session = dragRef.current;
     if (!session) return;
     if (event && event.pointerId !== session.pointerId) return;
+    if (disabled || !isDragSessionValid(session)) {
+      cancelDrag();
+      return;
+    }
     dragRef.current = null;
     releasePointerCapture(session);
-    if (disabled || !session.changed) return;
-    onCommitAnchor?.(session.anchorId);
+    if (!session.changed) return;
+    const context: AnchorDragContext = {
+      sessionKey: session.sessionKey,
+      regionId: session.regionId,
+      instanceStamp: session.instanceStamp,
+    };
+    if (onCommitAnchorWithContext) onCommitAnchorWithContext(session.anchorId, context);
+    else onCommitAnchor?.(session.anchorId);
   };
 
   const beginDrag = (
@@ -270,7 +371,7 @@ export function AnchorLayer({
     mode: DragMode,
     event: ReactPointerEvent<HTMLElement>,
   ) => {
-    if (event.button !== 0) return;
+    if (Number.isFinite(event.button) && event.button !== 0) return;
     if (dragRef.current) return;
     event.preventDefault();
     event.stopPropagation();
@@ -289,6 +390,9 @@ export function AnchorLayer({
     dragRef.current = {
       pointerId: event.pointerId,
       anchorId: anchor.id,
+      sessionKey: dragSessionKey,
+      regionId: anchorRegionIdByAnchorId?.get(anchor.id),
+      instanceStamp: anchorInstanceStampByAnchorId?.get(anchor.id),
       baseGeometry,
       mode,
       startX: event.clientX,
@@ -304,7 +408,10 @@ export function AnchorLayer({
   const handlePointerMove = (event: ReactPointerEvent<HTMLElement>) => {
     const session = dragRef.current;
     if (!session || event.pointerId !== session.pointerId) return;
-    if (disabled) return;
+    if (disabled || !isDragSessionValid(session)) {
+      cancelDrag();
+      return;
+    }
     const dx = (event.clientX - session.startX) / session.rectWidth;
     const dy = (event.clientY - session.startY) / session.rectHeight;
     const base = session.baseGeometry;
@@ -313,7 +420,16 @@ export function AnchorLayer({
       if (geometryEquals(session.lastGeometry, nextGeometry)) return;
       session.lastGeometry = nextGeometry;
       session.changed = true;
-      onChangeAnchor(session.anchorId, patch);
+      const context: AnchorDragContext = {
+        sessionKey: session.sessionKey,
+        regionId: session.regionId,
+        instanceStamp: session.instanceStamp,
+      };
+      if (onChangeAnchorWithContext) {
+        onChangeAnchorWithContext(session.anchorId, patch, context);
+      } else {
+        onChangeAnchor(session.anchorId, patch);
+      }
     };
 
     if (session.mode === "center") {
@@ -356,7 +472,15 @@ export function AnchorLayer({
   return (
     <div
       ref={rootRef}
-      className={`${styles.layer} ${disabled ? styles.disabled : ""}`}
+      className={`${styles.layer} ${disabled ? styles.disabled : ""} ${
+        passthroughOverlay ? styles.passthroughOverlay : ""
+      } ${elevated ? styles.layerElevated : ""}`}
+      style={{
+        zIndex: elevated ? 3 : 2,
+        ...(passthroughOverlay ? { pointerEvents: "none" as const } : undefined),
+      }}
+      data-passthrough-overlay={passthroughOverlay ? "true" : undefined}
+      data-elevated={elevated ? "true" : undefined}
       role="application"
       aria-label="字幕锚点选择"
       aria-disabled={disabled || undefined}
@@ -372,6 +496,9 @@ export function AnchorLayer({
           if (!probe?.matched) return null;
           const color = anchorLineColor(index);
           const colorStyle = { "--anchor-color": color } as CSSProperties;
+          const active = activeAnchorId === anchor.id;
+          const hovered = isAnchorHovered(anchor);
+          const showAuxiliary = active || hovered || showAuxiliaryBoxes;
           return (
             <Fragment key={`detection-${anchor.id}`}>
               {probe.dedup_roi && (
@@ -389,10 +516,11 @@ export function AnchorLayer({
                   }
                 />
               )}
-              {probe.ocr_roi && (
+              {probe.ocr_roi && showAuxiliary && (
                 <div
-                  className={`${styles.detection} ${styles.ocrBox}`}
+                  className={`${styles.detection} ${styles.ocrBox} ${styles.auxiliaryBox}`}
                   data-testid={`anchor-ocr-box-${anchor.id}`}
+                  data-auxiliary-box="true"
                   aria-hidden="true"
                   style={
                     {
@@ -435,6 +563,7 @@ export function AnchorLayer({
               transform: "translate(-50%, 0%)",
               cursor: "ns-resize",
               zIndex: 1,
+              pointerEvents: "auto",
             }
           : {
               left: cxPercent,
@@ -443,6 +572,7 @@ export function AnchorLayer({
               height: "18px",
               transform: "translate(-50%, -100%)",
               cursor: "ns-resize",
+              pointerEvents: "auto",
             };
         const bottomHandleStyle: CSSProperties = intervals
           ? {
@@ -453,6 +583,7 @@ export function AnchorLayer({
               transform: "translate(-50%, 0%)",
               cursor: "ns-resize",
               zIndex: 1,
+              pointerEvents: "auto",
             }
           : {
               left: cxPercent,
@@ -461,6 +592,7 @@ export function AnchorLayer({
               height: "18px",
               transform: "translate(-50%, 0%)",
               cursor: "ns-resize",
+              pointerEvents: "auto",
             };
         const centerHandleStyle: CSSProperties = intervals
           ? {
@@ -471,6 +603,7 @@ export function AnchorLayer({
               transform: "translate(-50%, 0%)",
               cursor: "move",
               zIndex: 2,
+              pointerEvents: "auto",
             }
           : {
               left: cxPercent,
@@ -479,6 +612,7 @@ export function AnchorLayer({
               height: "12px",
               transform: "translate(-50%, -50%)",
               cursor: "move",
+              pointerEvents: "auto",
             };
         return (
           <div
@@ -487,6 +621,10 @@ export function AnchorLayer({
             style={centerStyle}
             data-testid={`anchor-${anchor.id}`}
             data-active={active || undefined}
+            onPointerEnter={() => markAnchorHovered(anchor)}
+            onPointerLeave={() => clearAnchorHovered(anchor)}
+            onMouseEnter={() => markAnchorHovered(anchor)}
+            onMouseLeave={() => clearAnchorHovered(anchor)}
           >
             <span
               className={styles.line}

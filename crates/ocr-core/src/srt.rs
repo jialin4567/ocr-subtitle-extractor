@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -477,7 +478,7 @@ pub fn apply_timeline_rules(
 }
 
 /// 与 [`apply_timeline_rules`] 共用同一套收口逻辑，并保留每条幸存段在输入中的原始下标。
-fn apply_timeline_rules_indexed(
+pub(crate) fn apply_timeline_rules_indexed(
     segments: &[Segment],
     min_duration_ms: u64,
     min_gap_ms: u64,
@@ -607,6 +608,501 @@ pub fn apply_wrap(segments: Vec<Segment>, wrap: &SubtitleWrap) -> Vec<Segment> {
             segment
         })
         .collect()
+}
+
+/// 跨区域合并前的字幕条目：携带来源区域槽位、类型、位置与置信度。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegionSegmentEntry {
+    pub aligned: AlignedSegment,
+    /// `apply_wrap` 之前的原始正文；为 `None` 时回退到 `aligned.segment`。
+    pub raw_segment: Option<Segment>,
+    pub slot: u8,
+    pub is_anchor: bool,
+    pub center_x: f32,
+    pub center_y: f32,
+    pub confidence: f32,
+    pub order_index: usize,
+}
+
+/// 按导出模式保留语言侧边界的比较文本；双语两侧绝不跨侧拼接。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
+struct CompareText {
+    zh: String,
+    en: String,
+}
+
+impl CompareText {
+    fn is_empty(&self) -> bool {
+        self.zh.is_empty() && self.en.is_empty()
+    }
+
+    fn norm_chars(&self) -> usize {
+        self.zh.chars().count() + self.en.chars().count()
+    }
+}
+
+fn comparison_segment(entry: &RegionSegmentEntry) -> &Segment {
+    entry.raw_segment.as_ref().unwrap_or(&entry.aligned.segment)
+}
+
+fn comparison_text(segment: &Segment, mode: ExportMode) -> CompareText {
+    match mode {
+        ExportMode::Zh => CompareText {
+            zh: normalize_for_compare(&segment.zh),
+            en: String::new(),
+        },
+        ExportMode::En => CompareText {
+            zh: String::new(),
+            en: normalize_for_compare(&segment.en),
+        },
+        ExportMode::Bilingual => CompareText {
+            zh: normalize_for_compare(&segment.zh),
+            en: normalize_for_compare(&segment.en),
+        },
+    }
+}
+
+fn comparison_raw_chars(segment: &Segment, mode: ExportMode) -> usize {
+    match mode {
+        ExportMode::Zh => segment.zh.chars().count(),
+        ExportMode::En => segment.en.chars().count(),
+        ExportMode::Bilingual => segment.zh.chars().count() + segment.en.chars().count(),
+    }
+}
+
+fn levenshtein_chars(a: &[char], b: &[char]) -> usize {
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn similar_export_text(norm_a: &str, norm_b: &str) -> bool {
+    if norm_a == norm_b {
+        return true;
+    }
+    let chars_a: Vec<char> = norm_a.chars().collect();
+    let chars_b: Vec<char> = norm_b.chars().collect();
+    let max_len = chars_a.len().max(chars_b.len());
+    if max_len == 0 {
+        return false;
+    }
+    let min_len = chars_a.len().min(chars_b.len());
+    let dist = levenshtein_chars(&chars_a, &chars_b);
+    let similarity = 1.0 - (dist as f64) / (max_len as f64);
+    if similarity >= 0.85 {
+        return true;
+    }
+    if min_len >= 2 {
+        let (shorter, longer) = if chars_a.len() <= chars_b.len() {
+            (&chars_a, &chars_b)
+        } else {
+            (&chars_b, &chars_a)
+        };
+        if (min_len as f64) / (max_len as f64) >= 0.70 {
+            let is_substring = longer
+                .windows(shorter.len())
+                .any(|window| window == shorter.as_slice());
+            if is_substring {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn similar_compare_side(a: &str, b: &str) -> bool {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => true,
+        (false, false) => similar_export_text(a, b),
+        _ => false,
+    }
+}
+
+fn similar_comparison_text(a: &CompareText, b: &CompareText) -> bool {
+    similar_compare_side(&a.zh, &b.zh) && similar_compare_side(&a.en, &b.en)
+}
+
+fn time_windows_overlap(a: &Segment, b: &Segment) -> bool {
+    if a.end_ms < a.start_ms || b.end_ms < b.start_ms {
+        return false;
+    }
+    let dur_a = a.end_ms - a.start_ms;
+    let dur_b = b.end_ms - b.start_ms;
+    let min_dur = dur_a.min(dur_b);
+    let overlap = a
+        .end_ms
+        .min(b.end_ms)
+        .saturating_sub(a.start_ms.max(b.start_ms));
+    let overlap_match = min_dur > 0 && (overlap as u128) * 100 >= (min_dur as u128) * 60;
+    let bounds_close = a.start_ms.abs_diff(b.start_ms) <= 300 && a.end_ms.abs_diff(b.end_ms) <= 300;
+    overlap_match || bounds_close
+}
+
+fn is_cross_region_duplicate(
+    a: &RegionSegmentEntry,
+    text_a: &CompareText,
+    b: &RegionSegmentEntry,
+    text_b: &CompareText,
+) -> bool {
+    if a.slot == b.slot {
+        return false;
+    }
+    let seg_a = comparison_segment(a);
+    let seg_b = comparison_segment(b);
+    if seg_a.is_failure() || seg_b.is_failure() {
+        return false;
+    }
+    if text_a.is_empty() || text_b.is_empty() {
+        return false;
+    }
+    time_windows_overlap(seg_a, seg_b) && similar_comparison_text(text_a, text_b)
+}
+
+fn finite_confidence(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn y_bucket(center_y: f32) -> i32 {
+    let clamped = if center_y.is_nan() {
+        0.0
+    } else {
+        center_y.clamp(0.0, 1.0)
+    };
+    (clamped / 0.04).round() as i32
+}
+
+fn x_bucket(center_x: f32) -> i32 {
+    let clamped = if center_x.is_nan() {
+        0.0
+    } else {
+        center_x.clamp(0.0, 1.0)
+    };
+    (clamped * 1000.0).round() as i32
+}
+
+struct PreparedRegionEntry {
+    entry: RegionSegmentEntry,
+    compare: CompareText,
+    norm_chars: usize,
+    raw_chars: usize,
+    confidence: f32,
+}
+
+/// 相邻跨区域冲突对的成对优先规则（仅用于直接冲突边，不用于 `sort_by`）。
+fn region_entry_beats(a: &PreparedRegionEntry, b: &PreparedRegionEntry) -> bool {
+    if a.entry.is_anchor != b.entry.is_anchor {
+        return a.entry.is_anchor;
+    }
+    if (a.confidence - b.confidence).abs() > 0.05 {
+        return a.confidence > b.confidence;
+    }
+    if a.norm_chars != b.norm_chars {
+        return a.norm_chars > b.norm_chars;
+    }
+    if a.raw_chars != b.raw_chars {
+        return a.raw_chars > b.raw_chars;
+    }
+    if a.entry.slot != b.entry.slot {
+        return a.entry.slot < b.entry.slot;
+    }
+    if a.entry.order_index != b.entry.order_index {
+        return a.entry.order_index < b.entry.order_index;
+    }
+    a.compare < b.compare
+}
+
+/// 确定性全序：用于在多个未支配候选中选唯一最优，及容差环路的兜底。
+fn region_entry_full_order(a: &PreparedRegionEntry, b: &PreparedRegionEntry) -> std::cmp::Ordering {
+    b.entry
+        .is_anchor
+        .cmp(&a.entry.is_anchor)
+        .then_with(|| b.norm_chars.cmp(&a.norm_chars))
+        .then_with(|| b.confidence.total_cmp(&a.confidence))
+        .then_with(|| b.raw_chars.cmp(&a.raw_chars))
+        .then_with(|| a.entry.slot.cmp(&b.entry.slot))
+        .then_with(|| a.entry.order_index.cmp(&b.entry.order_index))
+        .then_with(|| a.compare.cmp(&b.compare))
+        .then_with(|| {
+            a.entry
+                .aligned
+                .segment
+                .start_ms
+                .cmp(&b.entry.aligned.segment.start_ms)
+        })
+        .then_with(|| {
+            a.entry
+                .aligned
+                .segment
+                .end_ms
+                .cmp(&b.entry.aligned.segment.end_ms)
+        })
+        .then_with(|| a.entry.center_y.total_cmp(&b.entry.center_y))
+        .then_with(|| a.entry.center_x.total_cmp(&b.entry.center_x))
+}
+
+/// 在剩余节点的有向 `beats` 图上求源强连通分量（无来自其他 SCC 的入边）节点集合。
+/// 仅用于“无未支配节点”的环路兜底，防止下游节点绕过成对规则入选。
+fn source_scc_candidates(
+    prepared: &[PreparedRegionEntry],
+    adjacency: &[Vec<usize>],
+    remaining: &[usize],
+    alive: &[bool],
+) -> Vec<usize> {
+    let len = prepared.len();
+    let mut directed = vec![Vec::new(); len];
+    let mut reverse = vec![Vec::new(); len];
+    for &node in remaining {
+        for &neighbor in &adjacency[node] {
+            if alive[neighbor] && region_entry_beats(&prepared[node], &prepared[neighbor]) {
+                directed[node].push(neighbor);
+                reverse[neighbor].push(node);
+            }
+        }
+    }
+
+    let mut visited = vec![false; len];
+    let mut finish_order = Vec::with_capacity(remaining.len());
+    for &start in remaining {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut stack = vec![(start, 0usize)];
+        while let Some(&(node, edge_index)) = stack.last() {
+            if edge_index < directed[node].len() {
+                let next = directed[node][edge_index];
+                if let Some(top) = stack.last_mut() {
+                    top.1 = edge_index + 1;
+                }
+                if !visited[next] {
+                    visited[next] = true;
+                    stack.push((next, 0));
+                }
+            } else {
+                finish_order.push(node);
+                stack.pop();
+            }
+        }
+    }
+
+    let mut component = vec![usize::MAX; len];
+    let mut component_count = 0usize;
+    for &start in finish_order.iter().rev() {
+        if component[start] != usize::MAX {
+            continue;
+        }
+        let id = component_count;
+        component_count += 1;
+        component[start] = id;
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            for &previous in &reverse[node] {
+                if component[previous] == usize::MAX {
+                    component[previous] = id;
+                    stack.push(previous);
+                }
+            }
+        }
+    }
+
+    let mut has_incoming = vec![false; component_count];
+    for &node in remaining {
+        for &neighbor in &directed[node] {
+            let from = component[node];
+            let to = component[neighbor];
+            if from != to {
+                has_incoming[to] = true;
+            }
+        }
+    }
+    remaining
+        .iter()
+        .copied()
+        .filter(|&node| !has_incoming[component[node]])
+        .collect()
+}
+
+/// 跨区域去重仲裁并按确定性位置顺序排序；返回最终条目与每个 slot 的幸存导出条数。
+///
+/// 去重仅发生在不同 slot 之间，同区域字幕绝不互相删除，失败占位也豁免。
+/// 先建立跨区域冲突图，再在每个连通分量内按成对规则局部淘汰，保证无关字幕
+/// 不改变冲突对结果且与输入顺序无关。
+pub fn dedup_and_sort_cross_region(
+    entries: Vec<RegionSegmentEntry>,
+    export: ExportMode,
+) -> (Vec<AlignedSegment>, BTreeMap<u8, usize>) {
+    let mut counts: BTreeMap<u8, usize> = BTreeMap::new();
+    for entry in &entries {
+        counts.entry(entry.slot).or_insert(0);
+    }
+    if entries.is_empty() {
+        return (Vec::new(), counts);
+    }
+
+    let prepared: Vec<PreparedRegionEntry> = entries
+        .into_iter()
+        .map(|entry| {
+            let (compare, raw_chars) = {
+                let segment = comparison_segment(&entry);
+                (
+                    comparison_text(segment, export),
+                    comparison_raw_chars(segment, export),
+                )
+            };
+            let norm_chars = compare.norm_chars();
+            let confidence = finite_confidence(entry.confidence);
+            PreparedRegionEntry {
+                entry,
+                compare,
+                norm_chars,
+                raw_chars,
+                confidence,
+            }
+        })
+        .collect();
+    let len = prepared.len();
+
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); len];
+    for i in 0..len {
+        for j in (i + 1)..len {
+            if is_cross_region_duplicate(
+                &prepared[i].entry,
+                &prepared[i].compare,
+                &prepared[j].entry,
+                &prepared[j].compare,
+            ) {
+                adjacency[i].push(j);
+                adjacency[j].push(i);
+            }
+        }
+    }
+
+    let mut visited = vec![false; len];
+    let mut survives = vec![false; len];
+    for start in 0..len {
+        if visited[start] {
+            continue;
+        }
+        let mut component = Vec::new();
+        let mut stack = vec![start];
+        visited[start] = true;
+        while let Some(node) = stack.pop() {
+            component.push(node);
+            for &neighbor in &adjacency[node] {
+                if !visited[neighbor] {
+                    visited[neighbor] = true;
+                    stack.push(neighbor);
+                }
+            }
+        }
+
+        let mut alive = vec![false; len];
+        for &node in &component {
+            alive[node] = true;
+        }
+        let mut remaining = component;
+        while !remaining.is_empty() {
+            let mut winner: Option<usize> = None;
+            for &candidate in &remaining {
+                let dominated = adjacency[candidate].iter().any(|&neighbor| {
+                    alive[neighbor] && region_entry_beats(&prepared[neighbor], &prepared[candidate])
+                });
+                if dominated {
+                    continue;
+                }
+                winner = Some(match winner {
+                    None => candidate,
+                    Some(current) => {
+                        if region_entry_full_order(&prepared[candidate], &prepared[current])
+                            == std::cmp::Ordering::Less
+                        {
+                            candidate
+                        } else {
+                            current
+                        }
+                    }
+                });
+            }
+            let winner = winner.unwrap_or_else(|| {
+                let sources = source_scc_candidates(&prepared, &adjacency, &remaining, &alive);
+                sources
+                    .into_iter()
+                    .min_by(|&a, &b| region_entry_full_order(&prepared[a], &prepared[b]))
+                    .expect("源强连通分量非空")
+            });
+            survives[winner] = true;
+
+            for &node in &remaining {
+                alive[node] = false;
+            }
+            let mut next = Vec::with_capacity(remaining.len().saturating_sub(1));
+            for &node in &remaining {
+                if node == winner || adjacency[winner].contains(&node) {
+                    continue;
+                }
+                alive[node] = true;
+                next.push(node);
+            }
+            remaining = next;
+        }
+    }
+
+    let mut kept: Vec<PreparedRegionEntry> = prepared
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, item)| survives[index].then_some(item))
+        .collect();
+
+    kept.sort_by(|a, b| {
+        (
+            a.entry.aligned.segment.start_ms,
+            y_bucket(a.entry.center_y),
+            x_bucket(a.entry.center_x),
+            a.entry.aligned.segment.end_ms,
+            a.entry.slot,
+            a.entry.order_index,
+        )
+            .cmp(&(
+                b.entry.aligned.segment.start_ms,
+                y_bucket(b.entry.center_y),
+                x_bucket(b.entry.center_x),
+                b.entry.aligned.segment.end_ms,
+                b.entry.slot,
+                b.entry.order_index,
+            ))
+            .then_with(|| a.compare.cmp(&b.compare))
+            .then_with(|| a.entry.is_anchor.cmp(&b.entry.is_anchor))
+            .then_with(|| a.confidence.total_cmp(&b.confidence))
+            .then_with(|| a.entry.center_y.total_cmp(&b.entry.center_y))
+            .then_with(|| a.entry.center_x.total_cmp(&b.entry.center_x))
+    });
+
+    let mut aligned_entries = Vec::with_capacity(kept.len());
+    for item in kept {
+        if compose_body(&item.entry.aligned.segment, export).is_some() {
+            *counts.entry(item.entry.slot).or_insert(0) += 1;
+        }
+        aligned_entries.push(item.entry.aligned);
+    }
+    (aligned_entries, counts)
 }
 
 /// 将多组字幕按 `(start_ms, end_ms)` 合并排序；稳定排序保证同一时间的先后顺序。
@@ -1753,5 +2249,388 @@ mod tests {
         let out = apply_timeline_rules(segs, 100, 0, 0);
         assert!(out.iter().any(|s| s.zh == "A"), "{out:?}");
         assert!(out.iter().any(|s| s.zh == "B"), "{out:?}");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn region_entry(
+        slot: u8,
+        is_anchor: bool,
+        start_ms: u64,
+        end_ms: u64,
+        text: &str,
+        confidence: f32,
+        center_x: f32,
+        center_y: f32,
+        order_index: usize,
+    ) -> RegionSegmentEntry {
+        RegionSegmentEntry {
+            aligned: AlignedSegment::from(seg(start_ms, end_ms, text)),
+            raw_segment: None,
+            slot,
+            is_anchor,
+            center_x,
+            center_y,
+            confidence,
+            order_index,
+        }
+    }
+
+    #[test]
+    fn cross_region_dedup_prefers_anchor_and_time_overlap() {
+        let mut anchor_entry = region_entry(2, true, 1200, 2800, "同一句字幕", 0.40, 0.5, 0.8, 0);
+        anchor_entry.aligned.alignment = SubtitleAlignment::An8;
+        let entries = vec![
+            region_entry(1, false, 1000, 3000, "同一句字幕", 0.99, 0.5, 0.8, 0),
+            anchor_entry,
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].alignment, SubtitleAlignment::An8, "anchor 必须胜出");
+        assert_eq!(counts.get(&1), Some(&0));
+        assert_eq!(counts.get(&2), Some(&1));
+
+        // 起止差均 <= 300ms 直接命中时间窗口。
+        let entries = vec![
+            region_entry(1, false, 0, 100, "极短字幕", 0.9, 0.5, 0.5, 0),
+            region_entry(2, false, 300, 400, "极短字幕", 0.5, 0.5, 0.5, 0),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 1);
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&0));
+
+        // 文本重叠 >= 60% 命中时间窗口（即使起止差超过 300ms）。
+        let entries = vec![
+            region_entry(1, false, 1000, 2000, "重叠比例字幕", 0.9, 0.5, 0.5, 0),
+            region_entry(2, false, 1300, 3000, "重叠比例字幕", 0.5, 0.5, 0.5, 0),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 1);
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&0));
+    }
+
+    #[test]
+    fn cross_region_dedup_arbitrates_confidence_completeness_and_ties() {
+        // 置信度差 > 0.05：高置信度胜出。
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "同文本", 0.90, 0.5, 0.5, 0),
+            region_entry(2, false, 0, 1000, "同文本", 0.70, 0.5, 0.5, 0),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 1);
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&0));
+
+        // 置信度差 <= 0.05：保留归一化文本更完整（字符数更长）者。
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "abcdefg", 0.80, 0.5, 0.5, 0),
+            region_entry(2, false, 0, 1000, "abcdefghij", 0.78, 0.5, 0.5, 0),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].segment.zh, "abcdefghij");
+        assert_eq!(counts.get(&1), Some(&0));
+        assert_eq!(counts.get(&2), Some(&1));
+
+        // 完全平手时按 slot 更小确定性决胜。
+        let mut slot2 = region_entry(2, false, 0, 1000, "平手字幕", 0.80, 0.5, 0.5, 0);
+        slot2.aligned.alignment = SubtitleAlignment::An8;
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "平手字幕", 0.80, 0.5, 0.5, 9),
+            slot2,
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].alignment, SubtitleAlignment::default());
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&0));
+
+        // 输入顺序反转不得改变仲裁结果。
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "abcdefg", 0.80, 0.5, 0.5, 0),
+            region_entry(2, false, 0, 1000, "abcdefghij", 0.78, 0.5, 0.5, 0),
+        ];
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        let (out_a, _) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        let (out_b, _) = dedup_and_sort_cross_region(reversed, ExportMode::Zh);
+        let texts_a: Vec<_> = out_a.iter().map(|e| e.segment.zh.as_str()).collect();
+        let texts_b: Vec<_> = out_b.iter().map(|e| e.segment.zh.as_str()).collect();
+        assert_eq!(texts_a, texts_b);
+        assert_eq!(texts_a, vec!["abcdefghij"]);
+    }
+
+    #[test]
+    fn cross_region_dedup_handles_similar_text_same_region_and_failures() {
+        // 字符级编辑距离相似度 >= 0.85。
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "abcdefghij", 0.80, 0.5, 0.5, 0),
+            region_entry(2, false, 0, 1000, "abcdefghix", 0.80, 0.5, 0.5, 0),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 1);
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&0));
+
+        // 子串且较短串 >= 2 字符、长度比 >= 0.70。
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "这是一个字幕", 0.80, 0.5, 0.5, 0),
+            region_entry(2, false, 0, 1000, "这是一个字幕节目", 0.80, 0.5, 0.5, 0),
+        ];
+        let (out, _) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 1);
+
+        // 同时间不同文本必须都保留。
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "甲", 0.80, 0.5, 0.5, 0),
+            region_entry(2, false, 0, 1000, "乙", 0.80, 0.5, 0.5, 0),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 2);
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&1));
+
+        // 同一区域内的重复字幕绝不互相删除。
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "同区重复", 0.80, 0.5, 0.5, 0),
+            region_entry(1, false, 0, 1000, "同区重复", 0.80, 0.5, 0.5, 1),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 2);
+        assert_eq!(counts.get(&1), Some(&2));
+
+        // OCR_FAILED 失败占位不参与去重，跨区域也不得被吞。
+        let entries = vec![
+            region_entry(1, false, 0, 1000, OCR_FAILED_MARKER, 0.0, 0.5, 0.5, 0),
+            region_entry(2, false, 0, 1000, OCR_FAILED_MARKER, 0.0, 0.5, 0.5, 0),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 2);
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&1));
+    }
+
+    #[test]
+    fn cross_region_dedup_sorts_same_time_by_y_then_x_deterministically() {
+        let entries = vec![
+            region_entry(3, false, 1000, 2000, "底部主字幕", 0.9, 0.5, 0.90, 0),
+            region_entry(1, false, 1000, 2000, "左上角短信", 0.9, 0.15, 0.10, 0),
+            region_entry(2, false, 1000, 2000, "右上角信息", 0.9, 0.85, 0.10, 0),
+        ];
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        let (out_a, counts_a) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        let (out_b, counts_b) = dedup_and_sort_cross_region(reversed, ExportMode::Zh);
+        let texts_a: Vec<_> = out_a.iter().map(|e| e.segment.zh.as_str()).collect();
+        let texts_b: Vec<_> = out_b.iter().map(|e| e.segment.zh.as_str()).collect();
+        assert_eq!(texts_a, vec!["左上角短信", "右上角信息", "底部主字幕"]);
+        assert_eq!(texts_a, texts_b);
+        assert_eq!(counts_a, counts_b);
+        assert_eq!(counts_a.get(&1), Some(&1));
+        assert_eq!(counts_a.get(&2), Some(&1));
+        assert_eq!(counts_a.get(&3), Some(&1));
+
+        // 同一纵带内左右两框按横向从左到右排列。
+        let entries = vec![
+            region_entry(1, false, 0, 500, "右侧", 0.8, 0.85, 0.50, 0),
+            region_entry(2, false, 0, 500, "左侧", 0.8, 0.15, 0.50, 0),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        let texts: Vec<_> = out.iter().map(|e| e.segment.zh.as_str()).collect();
+        assert_eq!(texts, vec!["左侧", "右侧"]);
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&1));
+    }
+
+    #[test]
+    fn cross_region_dedup_reports_exact_export_counts_and_skips_empty_projection() {
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "重复文本", 0.9, 0.5, 0.5, 0),
+            region_entry(1, false, 2000, 3000, "独立文本", 0.9, 0.5, 0.5, 1),
+            region_entry(2, false, 0, 1000, "重复文本", 0.5, 0.5, 0.5, 0),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 2);
+        assert_eq!(counts.get(&1), Some(&2));
+        assert_eq!(counts.get(&2), Some(&0));
+
+        // 导出投影为空（En 模式仅中文）不计入导出条数。
+        let entries = vec![region_entry(
+            1,
+            false,
+            0,
+            1000,
+            "只有中文",
+            0.9,
+            0.5,
+            0.5,
+            0,
+        )];
+        let (_out, counts) = dedup_and_sort_cross_region(entries, ExportMode::En);
+        assert_eq!(counts.get(&1), Some(&0));
+
+        let (out, counts) = dedup_and_sort_cross_region(Vec::new(), ExportMode::Zh);
+        assert!(out.is_empty());
+        assert!(counts.is_empty());
+    }
+
+    #[test]
+    fn cross_region_dedup_arbitrates_isolated_high_confidence_without_changing_pair() {
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "abcdefg", 0.89, 0.5, 0.5, 0),
+            region_entry(2, false, 0, 1000, "abcdefghij", 0.85, 0.5, 0.5, 0),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].segment.zh, "abcdefghij");
+        assert_eq!(counts.get(&1), Some(&0));
+        assert_eq!(counts.get(&2), Some(&1));
+
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "abcdefg", 0.89, 0.5, 0.5, 0),
+            region_entry(2, false, 0, 1000, "abcdefghij", 0.85, 0.5, 0.5, 0),
+            region_entry(3, false, 10000, 11000, "unrelated", 0.93, 0.5, 0.5, 0),
+        ];
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        let (out_a, counts_a) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        let (out_b, counts_b) = dedup_and_sort_cross_region(reversed, ExportMode::Zh);
+        let survivors: Vec<u8> = counts_a
+            .iter()
+            .filter_map(|(&slot, &count)| (count > 0).then_some(slot))
+            .collect();
+        assert_eq!(survivors, vec![2, 3]);
+        assert_eq!(counts_a.get(&1), Some(&0));
+        assert_eq!(counts_a, counts_b);
+        let texts_a: Vec<_> = out_a.iter().map(|e| e.segment.zh.as_str()).collect();
+        let texts_b: Vec<_> = out_b.iter().map(|e| e.segment.zh.as_str()).collect();
+        assert_eq!(texts_a, vec!["abcdefghij", "unrelated"]);
+        assert_eq!(texts_a, texts_b);
+    }
+
+    #[test]
+    fn cross_region_dedup_preserves_text_identity() {
+        let raw = seg(0, 1000, "你好");
+        let mut anchor = region_entry(2, true, 0, 1000, "场景注释：你好", 0.40, 0.5, 0.8, 0);
+        anchor.aligned.alignment = SubtitleAlignment::An8;
+        anchor.raw_segment = Some(raw.clone());
+        let mut box_entry = region_entry(1, false, 0, 1000, "你好", 0.99, 0.5, 0.2, 0);
+        box_entry.raw_segment = Some(raw);
+        let (out, counts) = dedup_and_sort_cross_region(vec![box_entry, anchor], ExportMode::Zh);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].alignment, SubtitleAlignment::An8);
+        assert_eq!(counts.get(&1), Some(&0));
+        assert_eq!(counts.get(&2), Some(&1));
+        let rendered = render_srt_aligned(&out, ExportMode::Zh);
+        assert!(rendered.contains("场景注释：你好"), "{rendered}");
+
+        let mut first = region_entry(1, false, 0, 1000, "", 0.80, 0.5, 0.5, 0);
+        first.aligned.segment.zh = "甲乙".into();
+        first.aligned.segment.en = "丙".into();
+        let mut second = region_entry(2, false, 0, 1000, "", 0.80, 0.5, 0.5, 0);
+        second.aligned.segment.zh = "甲".into();
+        second.aligned.segment.en = "乙丙".into();
+        let (out, counts) = dedup_and_sort_cross_region(vec![first, second], ExportMode::Bilingual);
+        assert_eq!(out.len(), 2);
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&1));
+        assert_eq!(counts.values().sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn cross_region_dedup_time_boundaries() {
+        let mut anchor = region_entry(2, true, 1100, 1050, "倒挂同文", 0.99, 0.5, 0.8, 0);
+        anchor.aligned.alignment = SubtitleAlignment::An8;
+        let box_entry = region_entry(1, false, 1000, 1250, "倒挂同文", 0.10, 0.5, 0.2, 0);
+        let (out, counts) = dedup_and_sort_cross_region(vec![anchor, box_entry], ExportMode::Zh);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().any(|entry| {
+            entry.segment.zh == "倒挂同文" && entry.alignment == SubtitleAlignment::default()
+        }));
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&1));
+
+        let entries = vec![
+            region_entry(
+                1,
+                false,
+                0,
+                10_000_000_000_000_000_000,
+                "极值同文",
+                0.80,
+                0.5,
+                0.5,
+                0,
+            ),
+            region_entry(
+                2,
+                false,
+                4_000_000_000_000_000_001,
+                14_000_000_000_000_000_001,
+                "极值同文",
+                0.80,
+                0.5,
+                0.5,
+                0,
+            ),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 2);
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&1));
+
+        let entries = vec![
+            region_entry(
+                1,
+                false,
+                0,
+                10_000_000_000_000_000_000,
+                "极值同文",
+                0.80,
+                0.5,
+                0.5,
+                0,
+            ),
+            region_entry(
+                2,
+                false,
+                4_000_000_000_000_000_000,
+                14_000_000_000_000_000_000,
+                "极值同文",
+                0.80,
+                0.5,
+                0.5,
+                0,
+            ),
+        ];
+        let (out, counts) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        assert_eq!(out.len(), 1);
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&0));
+    }
+
+    #[test]
+    fn cross_region_dedup_arbitrates_cycle_fallback_within_source_scc_only() {
+        let entries = vec![
+            region_entry(1, false, 0, 1000, "abcdefghij", 0.80, 0.5, 0.5, 0),
+            region_entry(2, false, 0, 1000, "abcdefghij", 0.84, 0.5, 0.5, 0),
+            region_entry(3, false, 300, 1300, "abcdefghij", 0.88, 0.5, 0.5, 0),
+            region_entry(4, false, 650, 1650, "abcdefghijk", 0.70, 0.5, 0.5, 0),
+        ];
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        let (out_a, counts_a) = dedup_and_sort_cross_region(entries, ExportMode::Zh);
+        let (out_b, counts_b) = dedup_and_sort_cross_region(reversed, ExportMode::Zh);
+        assert_eq!(out_a.len(), 1);
+        assert_eq!(counts_a.get(&1), Some(&0));
+        assert_eq!(counts_a.get(&2), Some(&0));
+        assert_eq!(counts_a.get(&3), Some(&1));
+        assert_eq!(counts_a.get(&4), Some(&0));
+        assert_eq!(counts_a, counts_b);
+        let texts_a: Vec<_> = out_a.iter().map(|e| e.segment.zh.as_str()).collect();
+        let texts_b: Vec<_> = out_b.iter().map(|e| e.segment.zh.as_str()).collect();
+        assert_eq!(texts_a, vec!["abcdefghij"]);
+        assert_eq!(texts_a, texts_b);
     }
 }

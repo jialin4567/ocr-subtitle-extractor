@@ -1,0 +1,846 @@
+import { useEffect, useRef, useState } from "react";
+
+import type {
+  RegionAnchorLineDto,
+  RoiDto,
+  SubtitleAlignment,
+  SubtitleWrap,
+} from "../../ipc/types";
+import {
+  MAX_REGIONS,
+  REGION_OVERLAP_IOU_THRESHOLD,
+  canAddRegion,
+  findOverlappingRegions,
+  getRegionKind,
+  isAnchorRegion,
+  isBoxRegion,
+  isValidRegionAnchor,
+  regionColor,
+  sortRegions,
+  type RegionLanguage,
+  type SubtitleRegion,
+} from "../../lib/regions";
+import { hasRoi, roiFromPixels, roiToPixels } from "../../lib/roi";
+import { Button } from "../ui/Button";
+import { AlignmentPicker } from "./AlignmentPicker";
+import { RoiPresets } from "./RoiPresets";
+import { SubtitleWrapPicker } from "./SubtitleWrapPicker";
+import styles from "./UnifiedRegionBar.module.css";
+
+const LANGUAGE_OPTIONS: { value: RegionLanguage; label: string }[] = [
+  { value: "auto", label: "自动" },
+  { value: "zh", label: "简体中文" },
+  { value: "zh-tw", label: "繁体中文" },
+  { value: "en", label: "英语" },
+  { value: "ja", label: "日语" },
+  { value: "ko", label: "韩语" },
+];
+
+const LANGUAGE_SHORT_LABELS: Record<RegionLanguage, string> = {
+  auto: "自动",
+  zh: "中文",
+  "zh-tw": "繁中",
+  en: "英文",
+  ja: "日文",
+  ko: "韩文",
+};
+
+/** 与画布一致的锚点最小行高。 */
+const MIN_ANCHOR_HEIGHT = 0.01;
+
+export const EMPTY_REGIONS_HINT =
+  "还没有字幕区域：点击「分析字幕」自动识别，或用「+ 字幕行」「+ 区域框」手动添加";
+
+function regionKindLabel(region: Pick<SubtitleRegion, "anchor">): string {
+  return getRegionKind(region) === "anchor" ? "字幕行" : "区域框";
+}
+
+function regionDisplayName(region: SubtitleRegion): string {
+  return `${regionKindLabel(region)} ${region.slot}`;
+}
+
+/** 有效混合区域：合法锚点行不看最小 ROI；自由框需具备 hasRoi（排除 0×0 占位框）。 */
+function isEffectiveRegion(region: SubtitleRegion): boolean {
+  if (getRegionKind(region) === "anchor") {
+    return isValidRegionAnchor(region.anchor);
+  }
+  return hasRoi(region.roi);
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
+
+function parsePixelField(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function validDimension(value: number): boolean {
+  return Number.isFinite(value) && value > 0;
+}
+
+interface AnchorPixelDraft {
+  x: string;
+  y: string;
+  height: string;
+}
+
+type AnchorPixelField = keyof AnchorPixelDraft;
+
+/** 锚点有效几何与 AnchorLayer 一致：高度夹紧到 [0.01, 1]，cy 保持半高约束。 */
+function effectiveAnchorGeometry(anchor: Pick<RegionAnchorLineDto, "cy" | "height">): {
+  cy: number;
+  height: number;
+} {
+  const height = clamp(
+    Number.isFinite(anchor.height) ? anchor.height : MIN_ANCHOR_HEIGHT,
+    MIN_ANCHOR_HEIGHT,
+    1,
+  );
+  const halfH = height / 2;
+  const cy = clamp(Number.isFinite(anchor.cy) ? anchor.cy : 0.5, halfH, 1 - halfH);
+  return { cy, height };
+}
+
+function anchorCanEditField(
+  field: AnchorPixelField,
+  videoWidth: number,
+  videoHeight: number,
+): boolean {
+  if (field === "x") return validDimension(videoWidth);
+  return validDimension(videoHeight);
+}
+
+function anchorToPixelDraft(
+  anchor: RegionAnchorLineDto,
+  videoWidth: number,
+  videoHeight: number,
+): AnchorPixelDraft {
+  const { cy, height } = effectiveAnchorGeometry(anchor);
+  return {
+    x: validDimension(videoWidth) ? String(Math.round(anchor.cx * videoWidth)) : "",
+    y: validDimension(videoHeight) ? String(Math.round(cy * videoHeight)) : "",
+    height: validDimension(videoHeight) ? String(Math.round(height * videoHeight)) : "",
+  };
+}
+
+interface AnchorPixelInputsProps {
+  label: string;
+  anchor: RegionAnchorLineDto;
+  videoWidth: number;
+  videoHeight: number;
+  disabled: boolean;
+  onUpdateAnchor: (patch: Partial<Omit<RegionAnchorLineDto, "id">>) => void;
+}
+
+interface PendingAnchorCommit {
+  cx: number;
+  cy: number;
+  height: number;
+  videoWidth: number;
+  videoHeight: number;
+}
+
+/** 选中字幕行（锚点）的中心 X / 中心 Y / 字高像素微调。 */
+function AnchorPixelInputs({
+  label,
+  anchor,
+  videoWidth,
+  videoHeight,
+  disabled,
+  onUpdateAnchor,
+}: AnchorPixelInputsProps) {
+  const [draft, setDraft] = useState<AnchorPixelDraft>(() =>
+    anchorToPixelDraft(anchor, videoWidth, videoHeight),
+  );
+  const editingFieldRef = useRef<AnchorPixelField | null>(null);
+  const lastCommittedRef = useRef<PendingAnchorCommit | null>(null);
+
+  useEffect(() => {
+    const next = anchorToPixelDraft(anchor, videoWidth, videoHeight);
+    const expected = lastCommittedRef.current;
+    const isEcho =
+      expected !== null &&
+      expected.videoWidth === videoWidth &&
+      expected.videoHeight === videoHeight &&
+      anchor.cx === expected.cx &&
+      anchor.cy === expected.cy &&
+      anchor.height === expected.height;
+    if (isEcho) {
+      // 本组件刚提交的回传：只保留当前正在输入的原始字符串，其余字段吃最新 props。
+      lastCommittedRef.current = null;
+      const editing = editingFieldRef.current;
+      setDraft((prev) => {
+        if (!editing || !anchorCanEditField(editing, videoWidth, videoHeight)) {
+          return next;
+        }
+        return { ...next, [editing]: prev[editing] };
+      });
+      return;
+    }
+    // 外部几何变化（如画布拖动）：所有字段（包括当前聚焦字段）同步刷新。
+    lastCommittedRef.current = null;
+    setDraft(next);
+  }, [anchor.cx, anchor.cy, anchor.height, videoWidth, videoHeight]);
+
+  const widthEditable = validDimension(videoWidth);
+  const heightEditable = validDimension(videoHeight);
+  const minHeightPx = heightEditable
+    ? Math.max(1, Math.round(videoHeight * MIN_ANCHOR_HEIGHT))
+    : 1;
+
+  const handleFocus = (field: AnchorPixelField) => {
+    editingFieldRef.current = field;
+  };
+
+  const handleBlur = (field: AnchorPixelField) => {
+    if (editingFieldRef.current === field) {
+      editingFieldRef.current = null;
+    }
+    lastCommittedRef.current = null;
+    const next = anchorToPixelDraft(anchor, videoWidth, videoHeight);
+    setDraft((prev) => ({ ...prev, [field]: next[field] }));
+  };
+
+  const commit = (field: AnchorPixelField, raw: string) => {
+    setDraft((prev) => ({ ...prev, [field]: raw }));
+    const px = parsePixelField(raw);
+    if (px === undefined) return;
+
+    let patch: Partial<Omit<RegionAnchorLineDto, "id">>;
+    if (field === "x") {
+      if (!widthEditable) return;
+      patch = { cx: clamp(px / videoWidth, 0, 1) };
+    } else {
+      if (!heightEditable) return;
+      if (field === "y") {
+        const { height: currentHeight } = effectiveAnchorGeometry(anchor);
+        const halfH = currentHeight / 2;
+        patch = { cy: clamp(px / videoHeight, halfH, 1 - halfH) };
+      } else {
+        const nextHeight = clamp(px / videoHeight, MIN_ANCHOR_HEIGHT, 1);
+        const nextHalfH = nextHeight / 2;
+        const currentCy = Number.isFinite(anchor.cy) ? anchor.cy : 0.5;
+        const nextCy = clamp(currentCy, nextHalfH, 1 - nextHalfH);
+        patch =
+          nextCy !== anchor.cy
+            ? { height: nextHeight, cy: nextCy }
+            : { height: nextHeight };
+      }
+    }
+
+    lastCommittedRef.current = {
+      cx: patch.cx ?? anchor.cx,
+      cy: patch.cy ?? anchor.cy,
+      height: patch.height ?? anchor.height,
+      videoWidth,
+      videoHeight,
+    };
+    onUpdateAnchor(patch);
+  };
+
+  return (
+    <div className={styles.pixels} role="group" aria-label={`${label} 像素位置`}>
+      <label className={styles.field}>
+        <span className={styles.fieldLabel}>中心 X</span>
+        <input
+          className={styles.pixelInput}
+          type="number"
+          inputMode="numeric"
+          min={0}
+          max={widthEditable ? videoWidth : undefined}
+          step={1}
+          aria-label={`${label} 中心 X (px)`}
+          value={draft.x}
+          disabled={disabled || !widthEditable}
+          onFocus={() => handleFocus("x")}
+          onChange={(event) => commit("x", event.target.value)}
+          onBlur={() => handleBlur("x")}
+        />
+      </label>
+      <label className={styles.field}>
+        <span className={styles.fieldLabel}>中心 Y</span>
+        <input
+          className={styles.pixelInput}
+          type="number"
+          inputMode="numeric"
+          min={0}
+          max={heightEditable ? videoHeight : undefined}
+          step={1}
+          aria-label={`${label} 中心 Y (px)`}
+          value={draft.y}
+          disabled={disabled || !heightEditable}
+          onFocus={() => handleFocus("y")}
+          onChange={(event) => commit("y", event.target.value)}
+          onBlur={() => handleBlur("y")}
+        />
+      </label>
+      <label className={styles.field}>
+        <span className={styles.fieldLabel}>字高</span>
+        <input
+          className={styles.pixelInput}
+          type="number"
+          inputMode="numeric"
+          min={minHeightPx}
+          max={heightEditable ? videoHeight : undefined}
+          step={1}
+          aria-label={`${label} 字高 (px)`}
+          value={draft.height}
+          disabled={disabled || !heightEditable}
+          onFocus={() => handleFocus("height")}
+          onChange={(event) => commit("height", event.target.value)}
+          onBlur={() => handleBlur("height")}
+        />
+      </label>
+      <span className={styles.unit}>px</span>
+    </div>
+  );
+}
+
+const ROI_FIELDS = [
+  { key: "x", label: "X" },
+  { key: "y", label: "Y" },
+  { key: "w", label: "宽" },
+  { key: "h", label: "高" },
+] as const;
+
+type RoiFieldKey = (typeof ROI_FIELDS)[number]["key"];
+type RoiPixelDraft = Record<RoiFieldKey, string>;
+const ROI_FIELD_KEYS: RoiFieldKey[] = ["x", "y", "w", "h"];
+
+function sameRoiGeometry(a: RoiDto, b: RoiDto): boolean {
+  const epsilon = 1e-9;
+  return (
+    Math.abs(a.x - b.x) < epsilon &&
+    Math.abs(a.y - b.y) < epsilon &&
+    Math.abs(a.w - b.w) < epsilon &&
+    Math.abs(a.h - b.h) < epsilon
+  );
+}
+
+function toRoiDraft(pixels: { x: number; y: number; w: number; h: number }): RoiPixelDraft {
+  return {
+    x: String(pixels.x),
+    y: String(pixels.y),
+    w: String(pixels.w),
+    h: String(pixels.h),
+  };
+}
+
+function roiPixelSnapshot(roi: RoiDto, width: number, height: number) {
+  if (!validDimension(width) || !validDimension(height)) {
+    return { x: 0, y: 0, w: 0, h: 0 };
+  }
+  return roiToPixels(roi, width, height);
+}
+
+interface RoiPixelInputsProps {
+  label: string;
+  roi: RoiDto;
+  width: number;
+  height: number;
+  disabled: boolean;
+  onChange: (roi: RoiDto) => void;
+}
+
+interface PendingRoiCommit {
+  roi: RoiDto;
+  width: number;
+  height: number;
+}
+
+/** 选中区域框的 X / Y / 宽 / 高像素微调。 */
+function RoiPixelInputs({
+  label,
+  roi,
+  width,
+  height,
+  disabled,
+  onChange,
+}: RoiPixelInputsProps) {
+  const editable = validDimension(width) && validDimension(height);
+  const pixels = roiPixelSnapshot(roi, width, height);
+  const [draft, setDraftState] = useState<RoiPixelDraft>(() => toRoiDraft(pixels));
+  const draftRef = useRef(draft);
+  const focusedFieldRef = useRef<RoiFieldKey | null>(null);
+  const skipNextBlurCommitRef = useRef(false);
+  const dirtyPixelsRef = useRef<Partial<Record<RoiFieldKey, number>>>({});
+  const lastCommittedRef = useRef<PendingRoiCommit | null>(null);
+
+  const setDraft = (next: RoiPixelDraft) => {
+    draftRef.current = next;
+    setDraftState(next);
+  };
+
+  useEffect(() => {
+    const next = toRoiDraft(roiPixelSnapshot(roi, width, height));
+    const expected = lastCommittedRef.current;
+    const isEcho =
+      expected !== null &&
+      expected.width === width &&
+      expected.height === height &&
+      sameRoiGeometry(expected.roi, roi);
+    if (isEcho) {
+      // 本组件刚提交的回传：只保留当前聚焦字段的原始输入，其余字段吃最新 props。
+      lastCommittedRef.current = null;
+      dirtyPixelsRef.current = {};
+      const focused = focusedFieldRef.current;
+      setDraft(
+        focused ? { ...next, [focused]: draftRef.current[focused] } : next,
+      );
+      return;
+    }
+    // 外部几何变化（如画布拖动）：清掉本地待回传标记并刷新所有字段草稿。
+    lastCommittedRef.current = null;
+    dirtyPixelsRef.current = {};
+    setDraft(next);
+  }, [roi.x, roi.y, roi.w, roi.h, width, height]);
+
+  const buildBasePixels = () => {
+    const base = roiPixelSnapshot(roi, width, height);
+    for (const key of ROI_FIELD_KEYS) {
+      const dirty = dirtyPixelsRef.current[key];
+      if (dirty !== undefined) base[key] = dirty;
+    }
+    return base;
+  };
+
+  const resetDraft = () => {
+    lastCommittedRef.current = null;
+    dirtyPixelsRef.current = {};
+    setDraft(toRoiDraft(roiPixelSnapshot(roi, width, height)));
+  };
+
+  const commitField = (
+    field: RoiFieldKey,
+    raw: string,
+    normalize: boolean,
+  ): boolean => {
+    if (!editable) {
+      if (normalize) resetDraft();
+      return false;
+    }
+    const px = parsePixelField(raw);
+    if (px === undefined) {
+      if (normalize) resetDraft();
+      return false;
+    }
+    // 以最新 props 为基底，只叠加本组件尚未回传的本地字段，避免旧 draft 覆盖外部最新几何。
+    const base = buildBasePixels();
+    base[field] = px;
+    const nextRoi = roiFromPixels(base, width, height);
+    const nextPixels = roiPixelSnapshot(nextRoi, width, height);
+    const nextDirty: Partial<Record<RoiFieldKey, number>> = {
+      ...dirtyPixelsRef.current,
+    };
+    nextDirty[field] = nextPixels[field];
+    for (const key of ROI_FIELD_KEYS) {
+      if (nextDirty[key] !== undefined) nextDirty[key] = nextPixels[key];
+    }
+    dirtyPixelsRef.current = nextDirty;
+    lastCommittedRef.current = { roi: nextRoi, width, height };
+    onChange(nextRoi);
+    if (normalize) setDraft(toRoiDraft(nextPixels));
+    return true;
+  };
+
+  return (
+    <div className={styles.pixels} role="group" aria-label={`${label} 像素范围`}>
+      {ROI_FIELDS.map((field) => (
+        <label key={field.key} className={styles.field}>
+          <span className={styles.fieldLabel}>{field.label}</span>
+          <input
+            className={styles.pixelInput}
+            type="number"
+            inputMode="numeric"
+            min={0}
+            step={1}
+            aria-label={`${label} ${field.label} (px)`}
+            value={draft[field.key]}
+            disabled={disabled || !editable}
+            onFocus={() => {
+              focusedFieldRef.current = field.key;
+              skipNextBlurCommitRef.current = false;
+            }}
+            onChange={(event) => {
+              skipNextBlurCommitRef.current = false;
+              const raw = event.target.value;
+              setDraft({ ...draftRef.current, [field.key]: raw });
+              commitField(field.key, raw, false);
+            }}
+            onBlur={() => {
+              if (focusedFieldRef.current === field.key) {
+                focusedFieldRef.current = null;
+              }
+              lastCommittedRef.current = null;
+              if (skipNextBlurCommitRef.current) {
+                skipNextBlurCommitRef.current = false;
+                return;
+              }
+              commitField(field.key, draftRef.current[field.key], true);
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter") return;
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              event.preventDefault();
+              focusedFieldRef.current = null;
+              skipNextBlurCommitRef.current = true;
+              commitField(field.key, draftRef.current[field.key], true);
+              event.currentTarget.blur();
+            }}
+          />
+        </label>
+      ))}
+      <span className={styles.unit}>px</span>
+    </div>
+  );
+}
+
+export interface UnifiedRegionBarProps {
+  /** 混合字幕区域（锚点行与自由框），组件内部过滤有效区域并按槽位升序展示。 */
+  regions: SubtitleRegion[];
+  selectedRegionId?: string;
+  videoWidth: number;
+  videoHeight: number;
+  /** 辅助框叠加层是否显示。 */
+  showAuxiliaryBoxes: boolean;
+  analyzing?: boolean;
+  disabled?: boolean;
+  /** 可选：拖拽中的临时 ROI 覆盖，用于重叠提示实时计算。 */
+  probeRoisById?: Record<string, RoiDto | undefined>;
+  /** 可选：隐藏检测框开关当前值；仅在传入 `onToggleHideDetections` 时渲染。 */
+  hideDetections?: boolean;
+  /** 可选：项目内视频数量，用于决定是否显示「应用到全部」。 */
+  videoCount?: number;
+  onAnalyzeSubtitles: () => void;
+  onAddAnchorRegion: () => void;
+  onAddBoxRegion: () => void;
+  onToggleAuxiliaryBoxes: (show: boolean) => void;
+  onSelectRegion: (id: string) => void;
+  onRemoveRegion: (id: string) => void;
+  onChangeLanguage: (id: string, language: RegionLanguage) => void;
+  onChangeAlignment: (id: string, alignment: SubtitleAlignment) => void;
+  onChangeWrap: (id: string, wrap: SubtitleWrap) => void;
+  onUpdateAnchorRegion: (
+    id: string,
+    patch: Partial<Omit<RegionAnchorLineDto, "id">>,
+  ) => void;
+  onUpdateRegionRoi: (id: string, roi: RoiDto) => void;
+  /** 可选：把当前区域应用到其他视频。 */
+  onCopyToAll?: () => void;
+  /** 可选：清空全部区域。 */
+  onClearRegions?: () => void;
+  /** 可选：切换隐藏检测框。 */
+  onToggleHideDetections?: (hide: boolean) => void;
+}
+
+/**
+ * 统一混合区域顶栏：分析字幕 / 添加字幕行 / 添加区域框 / 辅助框显隐、
+ * 混合对象列表（最多 6 个）、编辑期 IoU > 0.5 非阻塞重叠提示与选中项独立属性编辑。
+ */
+export function UnifiedRegionBar({
+  regions,
+  selectedRegionId,
+  videoWidth,
+  videoHeight,
+  showAuxiliaryBoxes,
+  analyzing = false,
+  disabled = false,
+  probeRoisById,
+  hideDetections = false,
+  videoCount = 1,
+  onAnalyzeSubtitles,
+  onAddAnchorRegion,
+  onAddBoxRegion,
+  onToggleAuxiliaryBoxes,
+  onSelectRegion,
+  onRemoveRegion,
+  onChangeLanguage,
+  onChangeAlignment,
+  onChangeWrap,
+  onUpdateAnchorRegion,
+  onUpdateRegionRoi,
+  onCopyToAll,
+  onClearRegions,
+  onToggleHideDetections,
+}: UnifiedRegionBarProps) {
+  const effectiveRegions = sortRegions(regions.filter(isEffectiveRegion));
+  const overlaps = findOverlappingRegions(
+    effectiveRegions,
+    REGION_OVERLAP_IOU_THRESHOLD,
+    probeRoisById,
+  );
+  const overlapIds = new Set<string>();
+  for (const warning of overlaps) {
+    overlapIds.add(warning.regionAId);
+    overlapIds.add(warning.regionBId);
+  }
+
+  const selected = selectedRegionId
+    ? effectiveRegions.find((region) => region.id === selectedRegionId)
+    : undefined;
+  const selectedLabel = selected ? regionDisplayName(selected) : "";
+  const canAdd = !disabled && canAddRegion(effectiveRegions);
+  const showCopyToAll =
+    onCopyToAll !== undefined &&
+    effectiveRegions.length > 0 &&
+    videoCount > 1;
+
+  return (
+    <section className={styles.wrap} aria-label="字幕区域">
+      <div className={styles.toolbar}>
+        <Button
+          size="sm"
+          variant="secondary"
+          loading={analyzing}
+          disabled={disabled || analyzing}
+          onClick={onAnalyzeSubtitles}
+          title="自动识别双语独立字幕行"
+        >
+          分析字幕
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={!canAdd}
+          onClick={onAddAnchorRegion}
+          title="手动添加一条字幕行工字锚点"
+        >
+          + 字幕行
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={!canAdd}
+          onClick={onAddBoxRegion}
+          title="手动添加一个矩形区域框"
+        >
+          + 区域框
+        </Button>
+        <Button
+          size="sm"
+          variant={showAuxiliaryBoxes ? "secondary" : "ghost"}
+          aria-pressed={showAuxiliaryBoxes}
+          disabled={disabled}
+          onClick={() => onToggleAuxiliaryBoxes(!showAuxiliaryBoxes)}
+          title={showAuxiliaryBoxes ? "隐藏辅助框叠加层" : "显示辅助框叠加层"}
+        >
+          {showAuxiliaryBoxes ? "隐藏辅助框" : "显示辅助框"}
+        </Button>
+
+        {showCopyToAll && (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={disabled}
+            onClick={onCopyToAll}
+            title="将当前区域配置应用到项目内其他视频"
+          >
+            应用到全部
+          </Button>
+        )}
+        {onClearRegions && (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={disabled}
+            onClick={onClearRegions}
+            title="清空全部字幕区域"
+          >
+            清空区域
+          </Button>
+        )}
+        {onToggleHideDetections && (
+          <label className={styles.checkbox}>
+            <input
+              type="checkbox"
+              checked={hideDetections}
+              disabled={disabled}
+              onChange={(event) => onToggleHideDetections(event.target.checked)}
+            />
+            <span>隐藏检测框</span>
+          </label>
+        )}
+
+        <span
+          className={styles.capacity}
+          title={`有效区域数量 / 上限 ${MAX_REGIONS}`}
+        >
+          {`${effectiveRegions.length} / ${MAX_REGIONS}`}
+        </span>
+      </div>
+
+      {overlaps.length > 0 && (
+        <div className={styles.overlapBanner} role="status" aria-live="polite">
+          {overlaps.map((warning) => {
+            const regionA = effectiveRegions.find(
+              (region) => region.id === warning.regionAId,
+            );
+            const regionB = effectiveRegions.find(
+              (region) => region.id === warning.regionBId,
+            );
+            const nameA = regionA
+              ? regionDisplayName(regionA)
+              : `区域 ${warning.slotA}`;
+            const nameB = regionB
+              ? regionDisplayName(regionB)
+              : `区域 ${warning.slotB}`;
+            const percent = Math.round(warning.iou * 100);
+            return (
+              <p
+                key={`${warning.regionAId}-${warning.regionBId}`}
+                className={styles.overlapMessage}
+              >
+                {`${nameA} 与 ${nameB} 重叠度较高（${percent}%），可能产生重复识别成本`}
+              </p>
+            );
+          })}
+        </div>
+      )}
+
+      {effectiveRegions.length === 0 ? (
+        <p className={styles.empty}>{EMPTY_REGIONS_HINT}</p>
+      ) : (
+        <div className={styles.list} role="list" aria-label="混合区域列表">
+          {effectiveRegions.map((region) => {
+            const kind = getRegionKind(region);
+            const label = regionDisplayName(region);
+            const active = selectedRegionId === region.id;
+            const hasOverlap = overlapIds.has(region.id);
+            const languageLabel =
+              LANGUAGE_SHORT_LABELS[region.language] ?? region.language;
+            return (
+              <div
+                key={region.id}
+                className={styles.row}
+                role="listitem"
+                aria-label={label}
+                data-active={active || undefined}
+                data-kind={kind}
+                onClick={() => {
+                  if (!disabled) onSelectRegion(region.id);
+                }}
+              >
+                <button
+                  type="button"
+                  className={styles.rowSelect}
+                  aria-pressed={active}
+                  disabled={disabled}
+                  title={`选择${label}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onSelectRegion(region.id);
+                  }}
+                >
+                  <span
+                    className={styles.swatch}
+                    style={{ background: regionColor(region.slot) }}
+                    aria-hidden="true"
+                  />
+                  <span className={styles.kind}>
+                    {`${kind === "anchor" ? "●" : "■"} ${label}`}
+                  </span>
+                  <span className={styles.lang}>{languageLabel}</span>
+                  {hasOverlap && (
+                    <span className={styles.overlapBadge}>重叠</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className={styles.remove}
+                  disabled={disabled}
+                  aria-label={`删除${label}`}
+                  title={`删除${label}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onRemoveRegion(region.id);
+                  }}
+                >
+                  删除
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {selected && (
+        <section className={styles.editor} aria-label="选中区域属性">
+          <div className={styles.editorHeader}>
+            <span className={styles.editorTitle}>{`${selectedLabel} 属性`}</span>
+            <select
+              className={styles.select}
+              aria-label={`${selectedLabel} 语言`}
+              value={selected.language}
+              disabled={disabled}
+              onChange={(event) =>
+                onChangeLanguage(selected.id, event.target.value as RegionLanguage)
+              }
+            >
+              {LANGUAGE_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+              {!LANGUAGE_OPTIONS.some(
+                (option) => option.value === selected.language,
+              ) && (
+                <option value={selected.language} disabled>
+                  {selected.language}
+                </option>
+              )}
+            </select>
+            <AlignmentPicker
+              label={selectedLabel}
+              value={selected.alignment}
+              disabled={disabled}
+              onChange={(alignment) =>
+                onChangeAlignment(selected.id, alignment)
+              }
+            />
+            <SubtitleWrapPicker
+              label={selectedLabel}
+              value={selected.wrap}
+              disabled={disabled}
+              onChange={(wrap) => onChangeWrap(selected.id, wrap)}
+            />
+          </div>
+
+          {isAnchorRegion(selected) && selected.anchor ? (
+            <AnchorPixelInputs
+              key={selected.id}
+              label={selectedLabel}
+              anchor={selected.anchor}
+              videoWidth={videoWidth}
+              videoHeight={videoHeight}
+              disabled={disabled}
+              onUpdateAnchor={(patch) =>
+                onUpdateAnchorRegion(selected.id, patch)
+              }
+            />
+          ) : isBoxRegion(selected) ? (
+            <>
+              <RoiPresets
+                roi={selected.roi}
+                disabled={disabled}
+                onChange={(roi) => onUpdateRegionRoi(selected.id, roi)}
+              />
+              <RoiPixelInputs
+                key={selected.id}
+                label={selectedLabel}
+                roi={selected.roi}
+                width={videoWidth}
+                height={videoHeight}
+                disabled={disabled}
+                onChange={(roi) => onUpdateRegionRoi(selected.id, roi)}
+              />
+            </>
+          ) : null}
+        </section>
+      )}
+    </section>
+  );
+}

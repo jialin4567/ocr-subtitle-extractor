@@ -273,6 +273,7 @@ describe("AnchorLayer 配色与探测框", () => {
         anchors={anchors}
         activeAnchorId={2}
         probes={probes}
+        showAuxiliaryBoxes
         onSelectAnchor={vi.fn()}
         onChangeAnchor={vi.fn()}
       />,
@@ -388,6 +389,165 @@ describe("AnchorLayer 配色与探测框", () => {
     expect(screen.queryByTestId("anchor-dedup-box-2")).not.toBeInTheDocument();
     expect(screen.getByTestId("anchor-top-handle-1")).toBeInTheDocument();
     expect(screen.getByTestId("anchor-center-handle-2")).toBeInTheDocument();
+  });
+});
+
+describe("AnchorLayer 外层辅助虚框按需淡显与穿透", () => {
+  function renderAuxLayer(overrides: Partial<Parameters<typeof AnchorLayer>[0]> = {}) {
+    render(
+      <AnchorLayer
+        anchors={anchors}
+        activeAnchorId={null}
+        probes={probes}
+        onSelectAnchor={vi.fn()}
+        onChangeAnchor={vi.fn()}
+        {...overrides}
+      />,
+    );
+  }
+
+  it("默认隐藏外层辅助虚框，仅保留紧贴字幕的实线框", () => {
+    renderAuxLayer();
+
+    expect(screen.getByTestId("anchor-dedup-box-1")).toBeInTheDocument();
+    expect(screen.getByTestId("anchor-dedup-box-2")).toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-ocr-box-1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-ocr-box-2")).not.toBeInTheDocument();
+  });
+
+  it("选中字幕行时淡显该行外层辅助虚框并带 data-auxiliary-box 标记", () => {
+    renderAuxLayer({ activeAnchorId: 1 });
+
+    const ocr1 = screen.getByTestId("anchor-ocr-box-1");
+    expect(ocr1).toHaveAttribute("data-auxiliary-box", "true");
+    expect(ocr1).toHaveStyle({
+      border: "1px dashed #ef4444",
+      opacity: "0.72",
+    });
+    expect(screen.queryByTestId("anchor-ocr-box-2")).not.toBeInTheDocument();
+  });
+
+  it("鼠标悬停字幕行时淡显对应外层辅助虚框，移出后隐藏", () => {
+    renderAuxLayer();
+    const anchor2 = screen.getByTestId("anchor-2");
+
+    fireEvent.pointerOver(anchor2, { relatedTarget: document.body });
+    expect(screen.getByTestId("anchor-ocr-box-2")).toHaveAttribute(
+      "data-auxiliary-box",
+      "true",
+    );
+    expect(screen.queryByTestId("anchor-ocr-box-1")).not.toBeInTheDocument();
+
+    fireEvent.pointerOut(anchor2, { relatedTarget: document.body });
+    expect(screen.queryByTestId("anchor-ocr-box-2")).not.toBeInTheDocument();
+  });
+
+  it("删除悬停行且不派发 leave 后，新增同 id 不同位置的行不继承悬停", () => {
+    const onSelectAnchor = vi.fn();
+    const onChangeAnchor = vi.fn();
+    const initialAnchors = [anchors[0]];
+    const initialProbes = [probes[0]];
+    const replacementAnchors: SubtitleAnchorLineDto[] = [
+      {
+        id: 1,
+        cx: 0.25,
+        cy: 0.3,
+        height: 0.08,
+        dedup_expand_x: 0.1,
+        dedup_expand_y: 0.1,
+      },
+    ];
+    const replacementProbes: FrameAnchorProbeItemDto[] = [
+      {
+        anchor_id: 1,
+        matched: true,
+        dedup_roi: { x: 0.1, y: 0.26, w: 0.3, h: 0.08 },
+        ocr_roi: { x: 0.08, y: 0.24, w: 0.34, h: 0.12 },
+        matched_boxes: [],
+      },
+    ];
+    const { rerender } = render(
+      <AnchorLayer
+        anchors={initialAnchors}
+        activeAnchorId={null}
+        probes={initialProbes}
+        onSelectAnchor={onSelectAnchor}
+        onChangeAnchor={onChangeAnchor}
+      />,
+    );
+
+    fireEvent.pointerOver(screen.getByTestId("anchor-1"), {
+      relatedTarget: document.body,
+    });
+    expect(screen.getByTestId("anchor-ocr-box-1")).toHaveAttribute(
+      "data-auxiliary-box",
+      "true",
+    );
+
+    // 旧行被替换为同 id 的另一实例/坐标，期间不派发 pointerleave。
+    rerender(
+      <AnchorLayer
+        anchors={replacementAnchors}
+        activeAnchorId={null}
+        probes={replacementProbes}
+        onSelectAnchor={onSelectAnchor}
+        onChangeAnchor={onChangeAnchor}
+      />,
+    );
+    expect(screen.getByTestId("anchor-dedup-box-1")).toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-ocr-box-1")).not.toBeInTheDocument();
+
+    // 只有新行真正收到悬停事件后才显示外层辅助虚框。
+    fireEvent.pointerOver(screen.getByTestId("anchor-1"), {
+      relatedTarget: document.body,
+    });
+    expect(screen.getByTestId("anchor-ocr-box-1")).toHaveAttribute(
+      "data-auxiliary-box",
+      "true",
+    );
+  });
+
+  it("showAuxiliaryBoxes 为 true 时全局淡显全部外层辅助虚框", () => {
+    renderAuxLayer({ showAuxiliaryBoxes: true });
+
+    expect(screen.getByTestId("anchor-ocr-box-1")).toHaveAttribute(
+      "data-auxiliary-box",
+      "true",
+    );
+    expect(screen.getByTestId("anchor-ocr-box-2")).toHaveAttribute(
+      "data-auxiliary-box",
+      "true",
+    );
+  });
+
+  it("hideDetections 为 true 时选中、悬停与全局开关都不显示任何探测框", () => {
+    renderAuxLayer({
+      activeAnchorId: 1,
+      showAuxiliaryBoxes: true,
+      hideDetections: true,
+    });
+
+    expect(screen.queryByTestId("anchor-dedup-box-1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-dedup-box-2")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-ocr-box-1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-ocr-box-2")).not.toBeInTheDocument();
+  });
+
+  it("passthroughOverlay 时容器穿透且仅手柄保留可交互", () => {
+    renderAuxLayer({ passthroughOverlay: true });
+
+    const layer = screen.getByTestId("anchor-layer");
+    expect(layer).toHaveAttribute("data-passthrough-overlay", "true");
+    expect(layer).toHaveStyle({ pointerEvents: "none" });
+    expect(screen.getByTestId("anchor-center-handle-1")).toHaveStyle({
+      pointerEvents: "auto",
+    });
+    expect(screen.getByTestId("anchor-top-handle-1")).toHaveStyle({
+      pointerEvents: "auto",
+    });
+    expect(screen.getByTestId("anchor-bottom-handle-1")).toHaveStyle({
+      pointerEvents: "auto",
+    });
   });
 });
 

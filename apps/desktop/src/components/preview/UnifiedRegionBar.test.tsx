@@ -1,0 +1,745 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { RoiDto, SubtitleAnchorLineDto } from "../../ipc/types";
+import {
+  createAnchorRegion,
+  createRegion,
+  type RegionSlot,
+  type SubtitleRegion,
+} from "../../lib/regions";
+import { roiFromPixels } from "../../lib/roi";
+import {
+  EMPTY_REGIONS_HINT,
+  UnifiedRegionBar,
+  type UnifiedRegionBarProps,
+} from "./UnifiedRegionBar";
+
+function makeAnchorRegion(
+  slot: RegionSlot,
+  patch: Partial<Omit<SubtitleAnchorLineDto, "id">> = {},
+  options: Partial<
+    Pick<SubtitleRegion, "id" | "language" | "alignment" | "wrap">
+  > = {},
+): SubtitleRegion {
+  const anchor: SubtitleAnchorLineDto = {
+    id: slot,
+    cx: 0.5,
+    cy: 0.9,
+    height: 0.06,
+    dedup_expand_x: 0.1,
+    dedup_expand_y: 0,
+    ...patch,
+  };
+  return createAnchorRegion(anchor, slot, options);
+}
+
+function makeBoxRegion(
+  slot: RegionSlot,
+  roi: RoiDto = { x: 0.1, y: 0.5, w: 0.5, h: 0.1 },
+  options: Partial<Pick<SubtitleRegion, "language" | "alignment" | "wrap">> = {},
+): SubtitleRegion {
+  return createRegion({ slot, roi, ...options });
+}
+
+function makeProps(
+  overrides: Partial<UnifiedRegionBarProps> = {},
+): UnifiedRegionBarProps {
+  return {
+    regions: [],
+    selectedRegionId: undefined,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    showAuxiliaryBoxes: false,
+    onAnalyzeSubtitles: vi.fn(),
+    onAddAnchorRegion: vi.fn(),
+    onAddBoxRegion: vi.fn(),
+    onToggleAuxiliaryBoxes: vi.fn(),
+    onSelectRegion: vi.fn(),
+    onRemoveRegion: vi.fn(),
+    onChangeLanguage: vi.fn(),
+    onChangeAlignment: vi.fn(),
+    onChangeWrap: vi.fn(),
+    onUpdateAnchorRegion: vi.fn(),
+    onUpdateRegionRoi: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderBar(overrides: Partial<UnifiedRegionBarProps> = {}) {
+  const props = makeProps(overrides);
+  const view = render(<UnifiedRegionBar {...props} />);
+  return { props, ...view };
+}
+
+afterEach(cleanup);
+
+describe("UnifiedRegionBar 顶栏动作", () => {
+  it("渲染分析字幕 / + 字幕行 / + 区域框 / 辅助框开关与容量计数，且没有旧模式切换", () => {
+    const { props, rerender } = renderBar();
+
+    expect(screen.getByRole("button", { name: "分析字幕" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "+ 字幕行" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "+ 区域框" })).toBeEnabled();
+    const auxButton = screen.getByRole("button", { name: "显示辅助框" });
+    expect(auxButton).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("0 / 6")).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("button", { name: /高级：自由框|返回字幕行/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("radio", { name: /自由框|工字锚点/ }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "分析字幕" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ 字幕行" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ 区域框" }));
+    expect(props.onAnalyzeSubtitles).toHaveBeenCalledTimes(1);
+    expect(props.onAddAnchorRegion).toHaveBeenCalledTimes(1);
+    expect(props.onAddBoxRegion).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(auxButton);
+    expect(props.onToggleAuxiliaryBoxes).toHaveBeenLastCalledWith(true);
+
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          showAuxiliaryBoxes: true,
+          onToggleAuxiliaryBoxes: props.onToggleAuxiliaryBoxes,
+        })}
+      />,
+    );
+    const hideAuxButton = screen.getByRole("button", { name: "隐藏辅助框" });
+    expect(hideAuxButton).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(hideAuxButton);
+    expect(props.onToggleAuxiliaryBoxes).toHaveBeenLastCalledWith(false);
+  });
+
+  it("分析中显示 loading 并禁用，disabled 时禁用全部顶栏动作与列表操作", () => {
+    const first = makeBoxRegion(1);
+    const { rerender } = renderBar({
+      regions: [first],
+      selectedRegionId: first.id,
+      analyzing: true,
+    });
+    const analyzeButton = screen.getByRole("button", { name: "分析字幕" });
+    expect(analyzeButton).toBeDisabled();
+    expect(analyzeButton).toHaveAttribute("aria-busy", "true");
+
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          regions: [first],
+          selectedRegionId: first.id,
+          disabled: true,
+          onCopyToAll: vi.fn(),
+          onClearRegions: vi.fn(),
+          onToggleHideDetections: vi.fn(),
+          videoCount: 2,
+        })}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "分析字幕" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "+ 字幕行" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "+ 区域框" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "显示辅助框" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "应用到全部" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "清空区域" })).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: "隐藏检测框" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /■ 区域框 1/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "删除区域框 1" })).toBeDisabled();
+    expect(screen.getByLabelText("区域框 1 语言")).toBeDisabled();
+    expect(screen.getByLabelText("区域框 1 X (px)")).toBeDisabled();
+  });
+
+  it("可选次级动作仅在传入回调且满足条件时显示并触发", () => {
+    const region = makeAnchorRegion(1);
+    const onCopyToAll = vi.fn();
+    const onClearRegions = vi.fn();
+    const onToggleHideDetections = vi.fn();
+    const { rerender } = renderBar({
+      regions: [region],
+      onCopyToAll,
+      onClearRegions,
+      onToggleHideDetections,
+      hideDetections: false,
+      videoCount: 3,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "应用到全部" }));
+    expect(onCopyToAll).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "清空区域" }));
+    expect(onClearRegions).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("checkbox", { name: "隐藏检测框" }));
+    expect(onToggleHideDetections).toHaveBeenLastCalledWith(true);
+
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          regions: [region],
+          onCopyToAll,
+          videoCount: 1,
+        })}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: "应用到全部" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "清空区域" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", { name: "隐藏检测框" }),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("UnifiedRegionBar 混合区域列表", () => {
+  it("同时展示 ● 字幕行 与 ■ 区域框，按槽位升序，支持选中与独立删除", () => {
+    const box = makeBoxRegion(1, { x: 0.1, y: 0.5, w: 0.4, h: 0.1 }, { language: "en" });
+    const anchor = makeAnchorRegion(2, { language: "zh" });
+    const onSelectRegion = vi.fn();
+    const onRemoveRegion = vi.fn();
+    renderBar({
+      regions: [anchor, box],
+      selectedRegionId: box.id,
+      onSelectRegion,
+      onRemoveRegion,
+    });
+
+    const items = screen.getAllByRole("listitem");
+    expect(items.map((item) => item.getAttribute("aria-label"))).toEqual([
+      "区域框 1",
+      "字幕行 2",
+    ]);
+    expect(screen.getByText("■ 区域框 1")).toBeInTheDocument();
+    expect(screen.getByText("英文")).toBeInTheDocument();
+    expect(screen.getByText("● 字幕行 2")).toBeInTheDocument();
+    expect(screen.getByText("中文")).toBeInTheDocument();
+    expect(screen.getByText("2 / 6")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /■ 区域框 1/ }),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(screen.getByText("● 字幕行 2"));
+    expect(onSelectRegion).toHaveBeenLastCalledWith(anchor.id);
+    fireEvent.click(screen.getByRole("listitem", { name: "区域框 1" }));
+    expect(onSelectRegion).toHaveBeenLastCalledWith(box.id);
+
+    onSelectRegion.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "删除字幕行 2" }));
+    expect(onRemoveRegion).toHaveBeenCalledWith(anchor.id);
+    expect(onSelectRegion).not.toHaveBeenCalled();
+  });
+
+  it("有效区域达到 6 个时禁用 + 字幕行 与 + 区域框", () => {
+    const regions = Array.from({ length: 6 }, (_, index) =>
+      index % 2 === 0
+        ? makeBoxRegion((index + 1) as RegionSlot, {
+            x: 0.1,
+            y: 0.08 + index * 0.12,
+            w: 0.5,
+            h: 0.08,
+          })
+        : makeAnchorRegion(
+            (index + 1) as RegionSlot,
+            { cy: 0.15 + index * 0.12 },
+          ),
+    );
+    const { rerender } = renderBar({ regions: regions.slice(0, 5) });
+    expect(screen.getByText("5 / 6")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "+ 字幕行" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "+ 区域框" })).toBeEnabled();
+
+    rerender(<UnifiedRegionBar {...makeProps({ regions })} />);
+    expect(screen.getByText("6 / 6")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "+ 字幕行" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "+ 区域框" })).toBeDisabled();
+  });
+
+  it("过滤 0×0 占位区域并展示空态引导，选中不存在或无效的 id 不回退", () => {
+    const placeholder = makeBoxRegion(1, { x: 0, y: 0, w: 0, h: 0 });
+    const { rerender } = renderBar({
+      regions: [placeholder],
+      selectedRegionId: placeholder.id,
+    });
+    expect(screen.getByText(EMPTY_REGIONS_HINT)).toBeInTheDocument();
+    expect(screen.getByText("0 / 6")).toBeInTheDocument();
+    expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "选中区域属性" }),
+    ).not.toBeInTheDocument();
+
+    const anchor = makeAnchorRegion(2, { language: "en" });
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          regions: [placeholder, anchor],
+          selectedRegionId: placeholder.id,
+        })}
+      />,
+    );
+    expect(screen.getByText("1 / 6")).toBeInTheDocument();
+    expect(screen.getByText("● 字幕行 2")).toBeInTheDocument();
+    expect(screen.queryByText("■ 区域框 1")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "选中区域属性" }),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          regions: [anchor],
+          selectedRegionId: "not-exist",
+        })}
+      />,
+    );
+    expect(
+      screen.queryByRole("region", { name: "选中区域属性" }),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("UnifiedRegionBar 编辑期重叠提示", () => {
+  it("IoU > 0.5 时显示非阻塞状态提示与列表重叠徽章，不禁用任何操作", () => {
+    const first = makeBoxRegion(1, { x: 0.2, y: 0.5, w: 0.4, h: 0.2 });
+    const overlapBox = createRegion({
+      slot: 2,
+      roi: { x: 0.2, y: 0.5, w: 0.4, h: 0.2 },
+    });
+    const { props } = renderBar({
+      regions: [first, overlapBox],
+      selectedRegionId: first.id,
+      videoCount: 2,
+      onCopyToAll: vi.fn(),
+    });
+
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent(
+      "区域框 1 与 区域框 2 重叠度较高（100%），可能产生重复识别成本",
+    );
+    expect(screen.getAllByText("重叠")).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "分析字幕" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "+ 字幕行" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "+ 区域框" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "应用到全部" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /■ 区域框 1/ })).toBeEnabled();
+    expect(props.onSelectRegion).not.toHaveBeenCalled();
+  });
+
+  it("IoU <= 0.5（含等于 0.5 边界）不显示重叠提示", () => {
+    const first = makeBoxRegion(1, { x: 0, y: 0.2, w: 0.6, h: 0.2 });
+    const second = makeBoxRegion(2, { x: 0.2, y: 0.2, w: 0.6, h: 0.2 });
+    renderBar({ regions: [first, second] });
+
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByText("重叠")).not.toBeInTheDocument();
+  });
+
+  it("支持 probeRoisById 覆盖当前 ROI 计算重叠", () => {
+    const first = makeBoxRegion(1, { x: 0, y: 0, w: 0.4, h: 0.2 });
+    const second = makeBoxRegion(2, { x: 0.6, y: 0, w: 0.4, h: 0.2 });
+    const { rerender } = renderBar({ regions: [first, second] });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    const sameRoi = { x: 0.1, y: 0.4, w: 0.4, h: 0.2 };
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          regions: [first, second],
+          probeRoisById: { [first.id]: sameRoi, [second.id]: sameRoi },
+        })}
+      />,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "区域框 1 与 区域框 2 重叠度较高（100%）",
+    );
+
+    const overlappingA = makeBoxRegion(1, sameRoi);
+    const overlappingB = makeBoxRegion(2, sameRoi);
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          regions: [overlappingA, overlappingB],
+          probeRoisById: {
+            [overlappingB.id]: { x: 0.7, y: 0.7, w: 0.2, h: 0.2 },
+          },
+        })}
+      />,
+    );
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+});
+
+describe("UnifiedRegionBar 选中项独立属性编辑", () => {
+  it("选中字幕行展示中心 X / 中心 Y / 字高像素值并回调 onUpdateAnchorRegion", () => {
+    const anchorRegion = makeAnchorRegion(
+      1,
+      { cx: 0.5, cy: 0.9, height: 0.06, language: "zh" },
+      { id: "anchor-region-1", alignment: "an2" },
+    );
+    const onUpdateAnchorRegion = vi.fn();
+    renderBar({
+      regions: [anchorRegion],
+      selectedRegionId: anchorRegion.id,
+      videoWidth: 1920,
+      videoHeight: 1000,
+      onUpdateAnchorRegion,
+    });
+
+    const xInput = screen.getByLabelText("字幕行 1 中心 X (px)");
+    const yInput = screen.getByLabelText("字幕行 1 中心 Y (px)");
+    const heightInput = screen.getByLabelText("字幕行 1 字高 (px)");
+    expect(xInput).toHaveValue(960);
+    expect(yInput).toHaveValue(900);
+    expect(heightInput).toHaveValue(60);
+    expect(
+      screen.queryByLabelText("字幕行 1 X (px)"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(xInput, { target: { value: "480" } });
+    expect(onUpdateAnchorRegion).toHaveBeenLastCalledWith(
+      anchorRegion.id,
+      { cx: 480 / 1920 },
+    );
+    fireEvent.change(yInput, { target: { value: "500" } });
+    expect(onUpdateAnchorRegion).toHaveBeenLastCalledWith(
+      anchorRegion.id,
+      { cy: 0.5 },
+    );
+    fireEvent.change(heightInput, { target: { value: "100" } });
+    expect(onUpdateAnchorRegion).toHaveBeenLastCalledWith(
+      anchorRegion.id,
+      { height: 0.1 },
+    );
+  });
+
+  it("选中区域框展示 X / Y / 宽 / 高像素值与预设，并回调 onUpdateRegionRoi", () => {
+    const roi = { x: 0.1, y: 0.5, w: 0.5, h: 0.1 };
+    const box = makeBoxRegion(2, roi);
+    const onUpdateRegionRoi = vi.fn();
+    renderBar({
+      regions: [box],
+      selectedRegionId: box.id,
+      videoWidth: 1920,
+      videoHeight: 1080,
+      onUpdateRegionRoi,
+    });
+
+    const xInput = screen.getByLabelText("区域框 2 X (px)");
+    const yInput = screen.getByLabelText("区域框 2 Y (px)");
+    const wInput = screen.getByLabelText("区域框 2 宽 (px)");
+    const hInput = screen.getByLabelText("区域框 2 高 (px)");
+    expect(xInput).toHaveValue(192);
+    expect(yInput).toHaveValue(540);
+    expect(wInput).toHaveValue(960);
+    expect(hInput).toHaveValue(108);
+    expect(
+      screen.queryByLabelText(/中心 X/),
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(xInput, { target: { value: "200" } });
+    expect(onUpdateRegionRoi).toHaveBeenLastCalledWith(
+      box.id,
+      roiFromPixels({ x: 200, y: 540, w: 960, h: 108 }, 1920, 1080),
+    );
+    fireEvent.change(yInput, { target: { value: "400" } });
+    expect(onUpdateRegionRoi).toHaveBeenLastCalledWith(
+      box.id,
+      roiFromPixels({ x: 200, y: 400, w: 960, h: 108 }, 1920, 1080),
+    );
+    fireEvent.change(wInput, { target: { value: "800" } });
+    expect(onUpdateRegionRoi).toHaveBeenLastCalledWith(
+      box.id,
+      roiFromPixels({ x: 200, y: 400, w: 800, h: 108 }, 1920, 1080),
+    );
+    fireEvent.change(hInput, { target: { value: "200" } });
+    expect(onUpdateRegionRoi).toHaveBeenLastCalledWith(
+      box.id,
+      roiFromPixels({ x: 200, y: 400, w: 800, h: 200 }, 1920, 1080),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "底部单行" }));
+    expect(onUpdateRegionRoi).toHaveBeenLastCalledWith(box.id, {
+      x: 0.1,
+      y: 0.86,
+      w: 0.8,
+      h: 0.1,
+    });
+  });
+
+  it("字幕行与区域框均支持独立调整语言、对齐与首尾包装", () => {
+    const anchorRegion = makeAnchorRegion(
+      1,
+      { language: "zh" },
+      { alignment: "an2", wrap: { prefix: "", suffix: "" } },
+    );
+    const box = makeBoxRegion(
+      2,
+      { x: 0.1, y: 0.5, w: 0.5, h: 0.1 },
+      { language: "en", alignment: "an2", wrap: { prefix: "", suffix: "" } },
+    );
+    const onChangeLanguage = vi.fn();
+    const onChangeAlignment = vi.fn();
+    const onChangeWrap = vi.fn();
+    const { rerender } = renderBar({
+      regions: [anchorRegion, box],
+      selectedRegionId: anchorRegion.id,
+      onChangeLanguage,
+      onChangeAlignment,
+      onChangeWrap,
+    });
+
+    fireEvent.change(screen.getByLabelText("字幕行 1 语言"), {
+      target: { value: "ja" },
+    });
+    expect(onChangeLanguage).toHaveBeenLastCalledWith(anchorRegion.id, "ja");
+
+    fireEvent.click(screen.getByRole("button", { name: "字幕行 1：下中" }));
+    fireEvent.click(screen.getByRole("radio", { name: "字幕行 1 左上" }));
+    expect(onChangeAlignment).toHaveBeenLastCalledWith(anchorRegion.id, "an7");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "字幕行 1首尾包装：无" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "字幕行 1预设：()" }));
+    expect(onChangeWrap).toHaveBeenLastCalledWith(anchorRegion.id, {
+      prefix: "(",
+      suffix: ")",
+    });
+
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          regions: [anchorRegion, box],
+          selectedRegionId: box.id,
+          onChangeLanguage,
+          onChangeAlignment,
+          onChangeWrap,
+        })}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("区域框 2 语言"), {
+      target: { value: "ko" },
+    });
+    expect(onChangeLanguage).toHaveBeenLastCalledWith(box.id, "ko");
+
+    fireEvent.click(screen.getByRole("button", { name: "区域框 2：下中" }));
+    fireEvent.click(screen.getByRole("radio", { name: "区域框 2 左上" }));
+    expect(onChangeAlignment).toHaveBeenLastCalledWith(box.id, "an7");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "区域框 2首尾包装：无" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "区域框 2预设：()" }));
+    expect(onChangeWrap).toHaveBeenLastCalledWith(box.id, {
+      prefix: "(",
+      suffix: ")",
+    });
+  });
+});
+
+describe("UnifiedRegionBar 外部拖动同步与 disabled 透传", () => {
+  it("ROI 外部拖动后编辑宽时以最新 props 为基底，不回退旧草稿坐标", () => {
+    const box = makeBoxRegion(2, { x: 0.1, y: 0.5, w: 0.5, h: 0.1 });
+    const onUpdateRegionRoi = vi.fn();
+    const { rerender } = renderBar({
+      regions: [box],
+      selectedRegionId: box.id,
+      videoWidth: 1920,
+      videoHeight: 1080,
+      onUpdateRegionRoi,
+    });
+
+    const xInput = screen.getByLabelText("区域框 2 X (px)");
+    fireEvent.focus(xInput);
+    expect(xInput).toHaveValue(192);
+
+    const dragged = {
+      ...box,
+      roi: { x: 0.4, y: 0.2, w: 0.3, h: 0.2 },
+    };
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          regions: [dragged],
+          selectedRegionId: box.id,
+          videoWidth: 1920,
+          videoHeight: 1080,
+          onUpdateRegionRoi,
+        })}
+      />,
+    );
+
+    expect(screen.getByLabelText("区域框 2 X (px)")).toHaveValue(768);
+    expect(screen.getByLabelText("区域框 2 Y (px)")).toHaveValue(216);
+    expect(screen.getByLabelText("区域框 2 宽 (px)")).toHaveValue(576);
+    expect(screen.getByLabelText("区域框 2 高 (px)")).toHaveValue(216);
+
+    fireEvent.change(screen.getByLabelText("区域框 2 宽 (px)"), {
+      target: { value: "800" },
+    });
+    expect(onUpdateRegionRoi).toHaveBeenLastCalledWith(
+      box.id,
+      roiFromPixels({ x: 768, y: 216, w: 800, h: 216 }, 1920, 1080),
+    );
+    const lastRoi =
+      onUpdateRegionRoi.mock.calls[onUpdateRegionRoi.mock.calls.length - 1]?.[1];
+    expect(lastRoi).toMatchObject({ x: 0.4, y: 0.2, h: 0.2 });
+  });
+
+  it("锚点当前聚焦字段随外部拖动立即刷新，随后编辑其它字段不带回旧 cy", () => {
+    const anchorRegion = makeAnchorRegion(1, {
+      cx: 0.5,
+      cy: 0.9,
+      height: 0.06,
+    });
+    const onUpdateAnchorRegion = vi.fn();
+    const { rerender } = renderBar({
+      regions: [anchorRegion],
+      selectedRegionId: anchorRegion.id,
+      videoWidth: 1920,
+      videoHeight: 1080,
+      onUpdateAnchorRegion,
+    });
+
+    const yInput = screen.getByLabelText("字幕行 1 中心 Y (px)");
+    fireEvent.focus(yInput);
+    expect(yInput).toHaveValue(972);
+
+    const dragged = {
+      ...anchorRegion,
+      anchor: { ...anchorRegion.anchor!, cy: 0.7 },
+    };
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          regions: [dragged],
+          selectedRegionId: anchorRegion.id,
+          videoWidth: 1920,
+          videoHeight: 1080,
+          onUpdateAnchorRegion,
+        })}
+      />,
+    );
+
+    expect(screen.getByLabelText("字幕行 1 中心 Y (px)")).toHaveValue(756);
+
+    fireEvent.change(screen.getByLabelText("字幕行 1 中心 X (px)"), {
+      target: { value: "480" },
+    });
+    const lastPatch =
+      onUpdateAnchorRegion.mock.calls[
+        onUpdateAnchorRegion.mock.calls.length - 1
+      ]?.[1];
+    expect(onUpdateAnchorRegion).toHaveBeenLastCalledWith(anchorRegion.id, {
+      cx: 480 / 1920,
+    });
+    expect(lastPatch).not.toHaveProperty("cy");
+  });
+
+  it("disabled 时选中 anchor 的对齐与首尾包装按钮不打开弹层且不回调", () => {
+    const anchorRegion = makeAnchorRegion(
+      1,
+      { language: "zh" },
+      { alignment: "an2", wrap: { prefix: "", suffix: "" } },
+    );
+    const onChangeAlignment = vi.fn();
+    const onChangeWrap = vi.fn();
+    renderBar({
+      regions: [anchorRegion],
+      selectedRegionId: anchorRegion.id,
+      disabled: true,
+      onChangeAlignment,
+      onChangeWrap,
+    });
+
+    const alignmentButton = screen.getByRole("button", {
+      name: "字幕行 1：下中",
+    });
+    expect(alignmentButton).toBeDisabled();
+    fireEvent.click(alignmentButton);
+    expect(
+      screen.queryByRole("radiogroup", { name: "字幕行 1" }),
+    ).not.toBeInTheDocument();
+    expect(onChangeAlignment).not.toHaveBeenCalled();
+
+    const wrapButton = screen.getByRole("button", {
+      name: "字幕行 1首尾包装：无",
+    });
+    expect(wrapButton).toBeDisabled();
+    fireEvent.click(wrapButton);
+    expect(
+      screen.queryByRole("group", { name: "字幕行 1首尾包装预设" }),
+    ).not.toBeInTheDocument();
+    expect(onChangeWrap).not.toHaveBeenCalled();
+  });
+
+  it("disabled 时选中 box 的预设与重置按钮不回调 onUpdateRegionRoi", () => {
+    const box = makeBoxRegion(2);
+    const onUpdateRegionRoi = vi.fn();
+    renderBar({
+      regions: [box],
+      selectedRegionId: box.id,
+      disabled: true,
+      onUpdateRegionRoi,
+    });
+
+    const singleLine = screen.getByRole("button", { name: "底部单行" });
+    const reset = screen.getByRole("button", { name: "重置" });
+    expect(singleLine).toBeDisabled();
+    expect(reset).toBeDisabled();
+    fireEvent.click(singleLine);
+    fireEvent.click(reset);
+    expect(onUpdateRegionRoi).not.toHaveBeenCalled();
+  });
+
+  it("已打开的对齐/包装弹层在切为 disabled 时自动关闭且不回调", () => {
+    const anchorRegion = makeAnchorRegion(
+      1,
+      { language: "zh" },
+      { alignment: "an2", wrap: { prefix: "", suffix: "" } },
+    );
+    const onChangeAlignment = vi.fn();
+    const onChangeWrap = vi.fn();
+    const { rerender } = renderBar({
+      regions: [anchorRegion],
+      selectedRegionId: anchorRegion.id,
+      onChangeAlignment,
+      onChangeWrap,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "字幕行 1：下中" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "字幕行 1首尾包装：无" }),
+    );
+    expect(
+      screen.getByRole("radiogroup", { name: "字幕行 1" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("group", { name: "字幕行 1首尾包装预设" }),
+    ).toBeInTheDocument();
+
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          regions: [anchorRegion],
+          selectedRegionId: anchorRegion.id,
+          disabled: true,
+          onChangeAlignment,
+          onChangeWrap,
+        })}
+      />,
+    );
+    expect(
+      screen.queryByRole("radiogroup", { name: "字幕行 1" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("group", { name: "字幕行 1首尾包装预设" }),
+    ).not.toBeInTheDocument();
+    expect(onChangeAlignment).not.toHaveBeenCalled();
+    expect(onChangeWrap).not.toHaveBeenCalled();
+  });
+});

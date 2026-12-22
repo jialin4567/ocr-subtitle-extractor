@@ -16,6 +16,8 @@ export interface SubtitleWrapPickerProps {
   label: string;
   value: SubtitleWrap;
   onChange: (value: SubtitleWrap) => void;
+  /** 可选：禁用时按钮原生 disabled、不打开弹层，已打开弹层自动关闭。 */
+  disabled?: boolean;
 }
 
 /**
@@ -23,13 +25,22 @@ export interface SubtitleWrapPickerProps {
  * 弹层提供「无 / () / （） / [] / 【】 / 「」」预设与自定义前缀/后缀输入。
  * 选择预设后收起；编辑自定义前后缀时保持展开，点击外部或 Esc 收起。
  */
-export function SubtitleWrapPicker({ label, value, onChange }: SubtitleWrapPickerProps) {
+export function SubtitleWrapPicker({
+  label,
+  value,
+  onChange,
+  disabled = false,
+}: SubtitleWrapPickerProps) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const current = normalizeSubtitleWrap(value);
   const display = subtitleWrapLabel(current);
   const activePreset = subtitleWrapPresetId(current);
+
+  useEffect(() => {
+    if (disabled && open) setOpen(false);
+  }, [disabled, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -51,6 +62,7 @@ export function SubtitleWrapPicker({ label, value, onChange }: SubtitleWrapPicke
   }, [open]);
 
   const selectPreset = (prefix: string, suffix: string) => {
+    if (disabled) return;
     onChange({ prefix, suffix });
     setOpen(false);
     triggerRef.current?.focus();
@@ -66,7 +78,11 @@ export function SubtitleWrapPicker({ label, value, onChange }: SubtitleWrapPicke
         aria-expanded={open}
         aria-label={`${label}首尾包装：${display}`}
         title={`${label}首尾包装：${display}`}
-        onClick={() => setOpen((currentOpen) => !currentOpen)}
+        disabled={disabled}
+        onClick={() => {
+          if (disabled) return;
+          setOpen((currentOpen) => !currentOpen);
+        }}
       >
         <span className={styles.triggerLabel}>{label}</span>
         <span className={styles.triggerValue}>{display}</span>
@@ -96,6 +112,7 @@ export function SubtitleWrapPicker({ label, value, onChange }: SubtitleWrapPicke
                   title={preset.label}
                   className={styles.preset}
                   data-active={active || undefined}
+                  disabled={disabled}
                   onClick={() => selectPreset(preset.prefix, preset.suffix)}
                 >
                   {preset.label}
@@ -114,9 +131,11 @@ export function SubtitleWrapPicker({ label, value, onChange }: SubtitleWrapPicke
                 aria-label={`${label}自定义前缀`}
                 placeholder="（无）"
                 value={current.prefix}
-                onChange={(event) =>
-                  onChange({ ...current, prefix: event.target.value })
-                }
+                disabled={disabled}
+                onChange={(event) => {
+                  if (disabled) return;
+                  onChange({ ...current, prefix: event.target.value });
+                }}
               />
             </label>
             <label className={styles.field}>
@@ -127,9 +146,11 @@ export function SubtitleWrapPicker({ label, value, onChange }: SubtitleWrapPicke
                 aria-label={`${label}自定义后缀`}
                 placeholder="（无）"
                 value={current.suffix}
-                onChange={(event) =>
-                  onChange({ ...current, suffix: event.target.value })
-                }
+                disabled={disabled}
+                onChange={(event) => {
+                  if (disabled) return;
+                  onChange({ ...current, suffix: event.target.value });
+                }}
               />
             </label>
           </div>
