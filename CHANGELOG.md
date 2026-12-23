@@ -2,6 +2,22 @@
 
 本文件记录 OCR 字幕提取工具各版本的面向用户的更新与修复内容，按发布时间倒序排列。
 
+## [v1.0.16] - 2026-12-23
+
+### 新增与优化
+
+- **OCR 前静音帧 + 视觉/弱人声双向反校验过滤策略（提交 `0a9b7db`）**：
+  - 在抽帧完成后、云端 VLM OCR 批次切分之前插入独立纯函数过滤层 `pre_ocr_filter`，提供 **`Off` / `Observe`（默认）/ `Enforce`** 三态模式：默认 `Observe` 零拦截、零额外云端调用，同步落盘逐帧诊断 `pre_ocr_decisions.jsonl` 便于本地实测对照；切换 `Enforce` 后可自动跳过静音且视觉可信无字的空帧以节省 API token；
+  - 严格召回率优先（Fail-Open）：音频与视觉均显式区分 `Unknown` / `Ambiguous`，仅在 `Audio::Silent ∧ Visual::ConfidentNegative` 双负确证时允许拦截；弱人声/气音（如轻声叹词）与 `RegionKind::Box`（自由区域框，含无声短信/屏幕注释/标题卡）全量豁免静音拦截，同步采集视觉诊断；无音轨、VAD 失败、纯默片或旧缓存缺字段自动降级放行；
+  - VAD 同趟采集紧凑逐 32ms 块音频时间线（量化 `probs_u8` 与有效样本 `rms_db_i8`，零额外解码/推理），落盘独立版本化旁路缓存 `vad_timeline.json`（绑定源视频 size/高精度 mtime 与外部可信时长，`speech_coverage_ratio` 排除 `pad_ms` 留白），100% 保持原 `vad_segments.json` 兼容；
+  - 在 `ExtractEngine` 中低侵入聚合去重区间最强视觉证据（`process_anchor` 还原至实际检测 `source_roi` 坐标分母），原子落盘带 `content_digest` 完整性校验的 `frame_features.json`；
+  - 升级阶段三为帧级断点续跑（`C/S/Q` 集合运算，策略跳过帧绝不污染 `results.jsonl`，兼容经典整批与乱序记录，支持 `Enforce ↔ Off/Observe` 切换无损补跑与空队列零请求导出）；
+  - 桌面端全链路透传：高级设置新增「OCR 前静音双向过滤」三态切换控件与 VAD 关闭降级提示，任务日志按区域输出模拟/实际拦截数、视觉豁免数与弱人声豁免数。
+
+### 质量门禁基线
+
+- 全仓 Rust **739 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 193）+ 前端 **47 文件 718 passed / 0 failed**，合计 **1,457 passed / 0 failed**（较 `v1.0.15` 净增 **+75** 项单测）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo check --workspace --locked`、`npx tsc --noEmit`、`npm run build` 全绿。
+
 ## [v1.0.15] - 2026-12-22
 
 ### 新增与重构

@@ -1,6 +1,26 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-22 15:12（**已正式发版 `v1.0.15`**——`v1.0.14` 实机验收已通过；`v1.0.15` P2 同画布混合区域选区重构（Step 1 ~ Step 7，核心提交 `2ceecb1`）已全部编码、交叉审查闭环、通过全仓门禁并完成版本同步与发版。最新全仓自动化测试基线：Rust **675 passed / 0 failed**（`ocr-core` 469 + `ocr-cli` 15 + `ocr-desktop` 191）/ 前端 **47 test files / 707 passed / 0 failed**，全仓合计 **1,382 passed / 0 failed**（较 `v1.0.14` 净增 **+113** 项单测）；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo check --workspace --locked`、`npx tsc --noEmit --incremental false`、`npx vitest run`、`npm run build` 全绿。下次接手入口（优先级顺序）：**1.** 实机验收 `v1.0.15` Windows 安装包混合选区（`01.mp4` 底部双语字幕行 + 左上角 3 行短信区域框同画布一次提取、确认召回不降与诊断日志完整）；**2.** 推进 P1「OCR 前 VAD 静音帧 + 视觉/弱人声双向反校验过滤策略」；**3.** 远期规划：Phase 2 数据驱动 VAD 增强、软件内自动更新、MCP Server、真实视频字幕量化回归基准等。详见 `docs/worklog/2026-12-22.md`）
+> 更新时间：2026-12-23 12:50（**已正式发版 `v1.0.16`**——P1「OCR 前静音帧 + 视觉/弱人声双向反校验过滤策略」（核心提交 `0a9b7db`，设计文档 `docs/plans/pre-ocr-bidirectional-filter-design.md`）已完成全部 7 步编码、逐轮交叉审查闭环、通过全仓 7 项 CI 门禁并完成版本同步与发版。最新全仓自动化测试基线：Rust **739 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 193）/ 前端 **47 test files / 718 passed / 0 failed**，全仓合计 **1,457 passed / 0 failed**（较 `v1.0.15` 净增 **+75** 项单测）；7 项 CI 门禁全部通过。下次接手入口（优先级顺序）：**1.** 待 GitHub Release `v1.0.16` 构建完成后，在 Windows 实机用 `第002集.mp4` 验证默认 `Observe` 对照 `pre_ocr_decisions.jsonl`（53/53 零漏字含 `#4「哎」`/`#23「飞升」` 与 11 个空帧分布）并切 `Enforce` 复测实际拦截与续跑切换，及 `01.mp4` 混合选区 `box` 豁免；**2.** 视实测数据评估阈值微调或推进 Phase 2 纯视觉质量过滤 / VAD 增强；**3.** 远期规划：软件内自动更新、MCP Server、真实视频字幕量化回归基准等。详见 `docs/worklog/2026-12-23.md`）
+
+## 2026-12-23 v1.0.16 P1 OCR 前静音帧 + 视觉/弱人声双向反校验过滤策略（已正式发布）
+
+- **版本同步（`1.0.15` → `1.0.16`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-cli`/`ocr-core`/`ocr-desktop`）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json` 已同步至 `1.0.16`；更新 `CHANGELOG.md`；提交发版 `chore(release): v1.0.16`、打附注标签 `v1.0.16` 并推送至 `origin/main` 与 `origin/v1.0.16`。
+- **核心提交**：`0a9b7db` `feat(pre-ocr): 实现 OCR 前静音帧与视觉/弱人声双向反校验过滤策略`。
+- **设计文档**：`docs/plans/pre-ocr-bidirectional-filter-design.md`（经 `方案参谋` 盲审修订）。
+- **核心架构裁决**：
+  - 召回率绝对优先（Fail-Open）：音频与视觉均显式区分 `Unknown` / `Ambiguous`，仅在 `Audio::Silent ∧ Visual::ConfidentNegative` 双负确证时允许拦截（严禁把 `!Strong` 当作负证据）；
+  - `Off / Observe / Enforce` 三态切换（默认 `Observe`，照常发送全部 OCR 并落盘逐帧 `pre_ocr_decisions.jsonl` 建立零额外成本实测对照）；
+  - `RegionKind::Box`（自由区域框）P1 全量豁免静音拦截（保护无声短信/标题卡），同步采集视觉诊断；
+  - 帧级续跑状态真源：`manifest.json`（完整抽帧）与 `results.jsonl`（真实 OCR 结果）原语义不变，过滤裁决每次运行重算，支持 `Enforce ↔ Off/Observe` 切换无损补跑与 100% 旧缓存兼容。
+- **全 7 步完成明细**：
+  - **Step 1（核心配置 + 纯函数双向过滤引擎）**：`crates/ocr-core/src/config.rs`、`pre_ocr_filter.rs`（新建）、`lib.rs`；一审 3 项 Medium 打回修复后二审通过。
+  - **Step 2（VAD 同趟 Timeline 采集 + 独立旁路缓存 `vad_timeline.json`）**：`crates/ocr-core/src/vad.rs`、`pipeline.rs`；零额外解码/推理，统一结构校验与源视频元信息/时长绑定，排除 `pad_ms` 留白计算覆盖率；终审通过。
+  - **Step 3（视觉特征聚合 + 区域级旁路缓存 `frame_features.json`）**：`crates/ocr-core/src/frame_features.rs`（新建）、`lib.rs`、`pipeline.rs`；`ExtractEngine` 低侵入 max 聚合（`process_anchor` 还原 `source_roi` 坐标分母）、正文完整性摘要 `content_digest`、非法峰值粘性 `poisoned` 降级 `Unknown`；二审通过。
+  - **Step 4（流水线 `Observe`/`Enforce` 接入 + 帧级续跑 + 诊断落盘与统计）**：`crates/ocr-core/src/pipeline.rs`；`C/S/Q` 帧级续跑兼容经典整批与乱序记录、子集批号溢出预检、`pre_ocr_decisions.jsonl` 原子写、空队列零请求导出、`cloud_keyframes` 扣除实际拦截数；新增 17 项离线 mock VLM 与边界回归单测；终审通过。
+  - **Step 5a（CLI 与 Tauri 后端 DTO / Runner 透传）**：`crates/ocr-cli/src/main.rs`、`apps/desktop/src-tauri/src/dto.rs`、`runner.rs`；配置透传、区域报告 5 项前置过滤字段与中文诊断文案；一审直接通过。
+  - **Step 5b（前端类型 / 校验 / Store）**：`apps/desktop/src/ipc/types.ts`、`lib/settings.ts`、`store/useSettings.ts` 及单测；补齐 `u32::MAX` 上界校验与旧配置深度合并；二审通过。
+  - **Step 5c（前端高级设置 UI）**：`apps/desktop/src/components/settings/AdvancedSection.tsx` 及单测；接入三态模式切换、说明文案、VAD 关闭降级提示与校验错误展示；一审无 Blocker/High（共享 `Segmented` 方向键 Medium 由主控裁决放行）。
+  - **全仓 7 项 CI 门禁验收**：Rust **739 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 193）+ 前端 **47 test files / 718 passed / 0 failed** = **1,457 passed / 0 failed**；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo check --workspace --locked`、`npx tsc --noEmit --incremental false`、`npx vitest run`、`npm run build` 全部通过。详见 `docs/worklog/2026-12-23.md`。
 
 ## 2026-12-22 v1.0.15 P2 统一混合区域选区重构（已正式发布）
 
