@@ -4,7 +4,7 @@
 
 ## 2026-12-23 v1.0.16 P1 OCR 前静音帧 + 视觉/弱人声双向反校验过滤策略（已正式发布）
 
-- **版本同步（`1.0.15` → `1.0.16`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-cli`/`ocr-core`/`ocr-desktop`）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json` 已同步至 `1.0.16`；更新 `CHANGELOG.md`；提交发版 `chore(release): v1.0.16`、打附注标签 `v1.0.16` 并推送至 `origin/main` 与 `origin/v1.0.16`。
+- **版本同步（`1.0.15` → `1.0.16`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-cli`/`ocr-core`/`ocr-desktop`）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json` 已同步至 `1.0.16`；更新 `CHANGELOG.md`；已提交发版 `chore(release): v1.0.16`（commit `febc86e`）、打附注标签 `v1.0.16` 并推送至 `origin/main` 与 `origin/v1.0.16`。
 - **核心提交**：`0a9b7db` `feat(pre-ocr): 实现 OCR 前静音帧与视觉/弱人声双向反校验过滤策略`。
 - **设计文档**：`docs/plans/pre-ocr-bidirectional-filter-design.md`（经 `方案参谋` 盲审修订）。
 - **核心架构裁决**：
