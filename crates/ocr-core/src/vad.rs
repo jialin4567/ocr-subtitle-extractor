@@ -153,6 +153,278 @@ pub struct SpeechSegment {
     pub end_ms: u64,
 }
 
+/// 将 Silero VAD 概率量化到 `u8`（`[0, 1]` 裁剪后四舍五入）。
+///
+/// 非有限值统一返回 `0`，避免 NaN/Inf 污染量化时间线。
+pub fn quantize_prob(prob: f32) -> u8 {
+    if !prob.is_finite() {
+        return 0;
+    }
+    (prob.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// 将量化概率还原为 `f32` 概率（`q / 255.0`）。
+pub fn dequantize_prob(q: u8) -> f32 {
+    f32::from(q) / 255.0
+}
+
+/// 计算单个 VAD 分块有效样本的短时 RMS 能量（dBFS，取整并裁剪到 `[-120, 0]`）。
+///
+/// 传入切片仅应包含有效采样（不含尾块零填充）；空切片、零能量或含非有限值时返回 `-120`。
+pub fn chunk_rms_db_i8(valid_samples: &[f32]) -> i8 {
+    if valid_samples.is_empty() {
+        return -120;
+    }
+    let mut sum_sq = 0.0f64;
+    for &sample in valid_samples {
+        if !sample.is_finite() {
+            return -120;
+        }
+        let value = f64::from(sample);
+        sum_sq += value * value;
+    }
+    let rms = (sum_sq / valid_samples.len() as f64).sqrt();
+    if !rms.is_finite() || rms <= 0.0 {
+        return -120;
+    }
+    let db = 20.0 * rms.log10();
+    if !db.is_finite() {
+        return -120;
+    }
+    db.round().clamp(-120.0, 0.0) as i8
+}
+
+mod probs_u8_base64 {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(values: &[u8], serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD.encode(values))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+mod rms_db_i8_base64 {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(values: &[i8], serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let bytes: Vec<u8> = values.iter().map(|&value| value as u8).collect();
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> std::result::Result<Vec<i8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        let bytes = STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(serde::de::Error::custom)?;
+        Ok(bytes.into_iter().map(|byte| byte as i8).collect())
+    }
+}
+
+/// 与既有 `vad_segments.json` 并行的 VAD 逐块时间线缓存数据。
+///
+/// 逐块概率与 RMS 能量以紧凑 base64 存储，既能追溯音频静音证据，也避免 JSON 数组膨胀。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VadTimeline {
+    pub sample_rate: u32,
+    pub chunk_ms: u32,
+    pub video_duration_ms: u64,
+    /// 实际有效采样覆盖到的末尾毫秒数（不含尾块零填充，截断到 `video_duration_ms`）。
+    pub audio_covered_end_ms: u64,
+    pub valid_samples: u64,
+    pub complete: bool,
+    /// `segments` 总时长 / `video_duration_ms`，裁剪到 `[0, 1]`；片长为 0 时为 `0.0`。
+    pub speech_coverage_ratio: f32,
+    #[serde(with = "probs_u8_base64")]
+    pub probs_u8: Vec<u8>,
+    #[serde(with = "rms_db_i8_base64")]
+    pub rms_db_i8: Vec<i8>,
+}
+
+impl VadTimeline {
+    /// 校验时间线完整性、采样规格、覆盖终点、块数与值域是否自洽。
+    ///
+    /// 供窗口评估与缓存加载共用：任一元数据缺失、不一致或超出合法值域均返回 `false`。
+    pub fn is_structurally_valid(&self) -> bool {
+        if !self.complete
+            || self.sample_rate != SAMPLE_RATE
+            || self.chunk_ms != CHUNK_MS as u32
+            || self.video_duration_ms == 0
+            || self.valid_samples == 0
+        {
+            return false;
+        }
+        let max_samples = ((self.video_duration_ms as u128 * SAMPLE_RATE as u128) / 1000)
+            .min(u64::MAX as u128) as u64;
+        if self.valid_samples > max_samples {
+            return false;
+        }
+        let expected_covered_end = ((self.valid_samples as u128 * 1000) / SAMPLE_RATE as u128)
+            .min(self.video_duration_ms as u128) as u64;
+        if self.audio_covered_end_ms != expected_covered_end || self.audio_covered_end_ms == 0 {
+            return false;
+        }
+        let Ok(expected_chunks) =
+            usize::try_from(self.valid_samples.div_ceil(CHUNK_SAMPLES as u64))
+        else {
+            return false;
+        };
+        if self.probs_u8.len() != expected_chunks || self.rms_db_i8.len() != expected_chunks {
+            return false;
+        }
+        if !self.speech_coverage_ratio.is_finite()
+            || !(0.0..=1.0).contains(&self.speech_coverage_ratio)
+        {
+            return false;
+        }
+        if self
+            .rms_db_i8
+            .iter()
+            .any(|&value| !(-120..=0).contains(&value))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// 评估帧区间 `[start_ms, end_ms]` 对应的音频证据（设计 §2.2）。
+    ///
+    /// 任何元数据缺失/不一致、窗口超出有效音频覆盖或索引越界均返回 `Unknown`（fail-open）。
+    /// 音频边距 `margin_ms` 仅扩展原始块概率审计窗；`hits_speech_segment` 使用未扩边的
+    /// `[clamped_start, clamped_end]` 与 `segments` 闭区间相交判断，避免与 `SpeechSegment`
+    /// 自带的 `pad_ms` 重复扩窗。
+    pub fn evaluate_window(
+        &self,
+        start_ms: u64,
+        end_ms: u64,
+        segments: &[SpeechSegment],
+        vad_threshold: f32,
+        weak_prob_thresh: f32,
+        margin_ms: u64,
+    ) -> crate::pre_ocr_filter::PreOcrAudioObservation {
+        use crate::pre_ocr_filter::{AudioEvidence, PreOcrAudioObservation};
+
+        let unknown = |window_start_ms: u64, window_end_ms: u64| PreOcrAudioObservation {
+            evidence: AudioEvidence::Unknown,
+            max_prob: None,
+            max_rms_db: None,
+            hits_speech_segment: false,
+            window_start_ms,
+            window_end_ms,
+        };
+
+        if !self.is_structurally_valid() {
+            let (window_start_ms, window_end_ms) = if self.video_duration_ms > 0
+                && start_ms <= end_ms
+                && start_ms <= self.video_duration_ms
+            {
+                let clamped_start = start_ms.min(self.video_duration_ms);
+                let clamped_end = end_ms.min(self.video_duration_ms);
+                (
+                    clamped_start.saturating_sub(margin_ms),
+                    clamped_end
+                        .saturating_add(margin_ms)
+                        .min(self.video_duration_ms),
+                )
+            } else {
+                (0, 0)
+            };
+            return unknown(window_start_ms, window_end_ms);
+        }
+        if !vad_threshold.is_finite() || !weak_prob_thresh.is_finite() {
+            return unknown(0, 0);
+        }
+        if start_ms > end_ms || start_ms > self.video_duration_ms {
+            return unknown(0, 0);
+        }
+
+        let clamped_start = start_ms.min(self.video_duration_ms);
+        let clamped_end = end_ms.min(self.video_duration_ms);
+        let win_start = clamped_start.saturating_sub(margin_ms);
+        let win_end = clamped_end
+            .saturating_add(margin_ms)
+            .min(self.video_duration_ms);
+
+        let hits_speech_segment = segments
+            .iter()
+            .any(|seg| seg.start_ms <= clamped_end && clamped_start <= seg.end_ms);
+
+        if win_end > self.audio_covered_end_ms {
+            return unknown(win_start, win_end);
+        }
+
+        let chunk_ms = u64::from(self.chunk_ms);
+        // 已通过结构校验的合法时间线至少含 1 块；两端统一按最后一个有效块收口，
+        // 避免毫秒覆盖终点向下取整后把块边界误判为无样本或丢失下一块。
+        let max_idx = self.probs_u8.len() - 1;
+        let first_idx = ((win_start / chunk_ms) as usize).min(max_idx);
+        let last_idx = ((win_end / chunk_ms) as usize).min(max_idx);
+
+        let max_q = self.probs_u8[first_idx..=last_idx]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let max_prob = dequantize_prob(max_q);
+        let max_rms_db = self.rms_db_i8[first_idx..=last_idx]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(-120);
+
+        let weak_cfg = crate::config::PreOcrFilterConfig {
+            weak_speech_prob_thresh: weak_prob_thresh,
+            ..Default::default()
+        };
+        let effective_weak =
+            crate::pre_ocr_filter::effective_weak_speech_prob_thresh(&weak_cfg, vad_threshold);
+        let evidence = if hits_speech_segment || max_prob >= vad_threshold {
+            AudioEvidence::Speech
+        } else if max_prob >= effective_weak {
+            AudioEvidence::WeakSpeech
+        } else {
+            AudioEvidence::Silent
+        };
+
+        PreOcrAudioObservation {
+            evidence,
+            max_prob: Some(max_prob),
+            max_rms_db: Some(max_rms_db),
+            hits_speech_segment,
+            window_start_ms: win_start,
+            window_end_ms: win_end,
+        }
+    }
+}
+
+/// 一次 VAD 音频分析的完整结果（原始人声段 + 可选逐块时间线）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VadAnalysis {
+    pub segments: Vec<SpeechSegment>,
+    pub timeline: Option<VadTimeline>,
+}
+
 /// 进程级共享的 Silero VAD 运行计划。
 pub struct SileroVadModel {
     plan: Arc<VadPlan>,
@@ -234,6 +506,10 @@ struct StreamingVadChunks {
     valid_samples: u64,
     /// 逐分块人声概率（界外块不推理）。
     probs: Vec<f32>,
+    /// 逐分块人声概率量化值。
+    probs_u8: Vec<u8>,
+    /// 逐分块有效样本短时 RMS 能量（dBFS）。
+    rms_db_i8: Vec<i8>,
 }
 
 impl StreamingVadChunks {
@@ -245,6 +521,8 @@ impl StreamingVadChunks {
             chunk_start_sample: 0,
             valid_samples: 0,
             probs: Vec::new(),
+            probs_u8: Vec::new(),
+            rms_db_i8: Vec::new(),
         }
     }
 
@@ -266,7 +544,12 @@ impl StreamingVadChunks {
         self.valid_samples = self.valid_samples.saturating_add(keep as u64);
         // 界外样本与尾部零填充统一清零，避免污染本块推理。
         buf[keep..].fill(0.0);
-        self.probs.push(session.infer_chunk(buf)?);
+        // 短尾块 RMS 仅取有效样本切片，不把零填充稀释进能量。
+        let rms_db = chunk_rms_db_i8(&buf[..keep]);
+        let prob = session.infer_chunk(buf)?;
+        self.probs.push(prob);
+        self.probs_u8.push(quantize_prob(prob));
+        self.rms_db_i8.push(rms_db);
         Ok(())
     }
 
@@ -281,17 +564,43 @@ impl StreamingVadChunks {
         Ok(())
     }
 
-    /// 依据真实有效样本数换算有效音频终点并执行统一后处理。
-    fn finish(self, clip_duration_ms: u64, cfg: &VadConfig) -> Vec<SpeechSegment> {
+    /// 与 [`Self::finish_analysis`] 同步产出兼容既有行为的人声段与新的时间线。
+    fn finish_analysis(
+        self,
+        clip_duration_ms: u64,
+        cfg: &VadConfig,
+    ) -> (Vec<SpeechSegment>, Option<VadTimeline>) {
         let audio_duration_ms = ((self.valid_samples as u128 * 1000) / SAMPLE_RATE as u128)
             .min(clip_duration_ms as u128) as u64;
-        postprocess_vad_probs_with_audio_end(
+        let (segments, unpadded_speech_ms) = postprocess_vad_probs_with_audio_end_and_speech_ms(
             &self.probs,
             CHUNK_MS,
             audio_duration_ms,
             clip_duration_ms,
             cfg,
-        )
+        );
+        let speech_coverage_ratio = if clip_duration_ms == 0 {
+            0.0
+        } else {
+            (unpadded_speech_ms / clip_duration_ms as f64).clamp(0.0, 1.0) as f32
+        };
+        let timeline =
+            if self.valid_samples == 0 || self.probs_u8.is_empty() || audio_duration_ms == 0 {
+                None
+            } else {
+                Some(VadTimeline {
+                    sample_rate: SAMPLE_RATE,
+                    chunk_ms: CHUNK_MS.round() as u32,
+                    video_duration_ms: clip_duration_ms,
+                    audio_covered_end_ms: audio_duration_ms,
+                    valid_samples: self.valid_samples,
+                    complete: true,
+                    speech_coverage_ratio,
+                    probs_u8: self.probs_u8,
+                    rms_db_i8: self.rms_db_i8,
+                })
+            };
+        (segments, timeline)
     }
 }
 
@@ -413,6 +722,18 @@ impl SileroVadSession {
         duration_ms: Option<u64>,
         cfg: &VadConfig,
     ) -> Result<Vec<SpeechSegment>> {
+        Ok(self
+            .detect_pcm_f32_with_timeline(samples, duration_ms, cfg)?
+            .segments)
+    }
+
+    /// 与 [`Self::detect_pcm_f32`] 相同推理路径，同时返回逐块概率/RMS 时间线。
+    pub fn detect_pcm_f32_with_timeline(
+        &mut self,
+        samples: &[f32],
+        duration_ms: Option<u64>,
+        cfg: &VadConfig,
+    ) -> Result<VadAnalysis> {
         cfg.validate()?;
         if samples.iter().any(|s| !s.is_finite()) {
             return Err(OcrError::Config(
@@ -423,13 +744,17 @@ impl SileroVadSession {
 
         let clip_duration_ms = duration_ms
             .unwrap_or_else(|| (samples.len() as f64 * 1000.0 / SAMPLE_RATE as f64).round() as u64);
-        if samples.is_empty() {
-            return Ok(Vec::new());
+        if samples.is_empty() || clip_duration_ms == 0 {
+            return Ok(VadAnalysis {
+                segments: Vec::new(),
+                timeline: None,
+            });
         }
 
         let mut chunks = StreamingVadChunks::new(clip_duration_ms);
         chunks.push_pcm_slice(self, samples)?;
-        Ok(chunks.finish(clip_duration_ms, cfg))
+        let (segments, timeline) = chunks.finish_analysis(clip_duration_ms, cfg);
+        Ok(VadAnalysis { segments, timeline })
     }
 }
 
@@ -460,15 +785,44 @@ pub fn detect_speech_in_video_with_cancel<F>(
 where
     F: Fn() -> bool + Send + Sync,
 {
+    Ok(detect_speech_analysis_in_video_with_cancel(
+        tools,
+        video_path,
+        duration_ms,
+        cfg,
+        is_cancelled,
+    )?
+    .segments)
+}
+
+/// 同 [`detect_speech_in_video_with_cancel`]，但在同一趟流式推理中同步采集逐块概率与 RMS 时间线。
+///
+/// 无音轨或片长 0 时返回空段且 `timeline = None`；取消信号继续向上返回 [`OcrError::Cancelled`]。
+pub fn detect_speech_analysis_in_video_with_cancel<F>(
+    tools: &FfmpegTools,
+    video_path: &Path,
+    duration_ms: u64,
+    cfg: &VadConfig,
+    is_cancelled: F,
+) -> Result<VadAnalysis>
+where
+    F: Fn() -> bool + Send + Sync,
+{
     cfg.validate()?;
     if is_cancelled() {
         return Err(OcrError::Cancelled);
     }
     if duration_ms == 0 {
-        return Ok(Vec::new());
+        return Ok(VadAnalysis {
+            segments: Vec::new(),
+            timeline: None,
+        });
     }
     if !tools.probe_has_audio(video_path)? {
-        return Ok(Vec::new());
+        return Ok(VadAnalysis {
+            segments: Vec::new(),
+            timeline: None,
+        });
     }
     if is_cancelled() {
         return Err(OcrError::Cancelled);
@@ -554,7 +908,8 @@ where
         );
     }
 
-    Ok(chunks.finish(duration_ms, cfg))
+    let (segments, timeline) = chunks.finish_analysis(duration_ms, cfg);
+    Ok(VadAnalysis { segments, timeline })
 }
 
 /// 将逐分块概率序列经迟滞双阈值、最短语音过滤、前后留白与区间合并后转为毫秒区间。
@@ -580,6 +935,25 @@ pub fn postprocess_vad_probs_with_audio_end(
     clip_duration_ms: u64,
     cfg: &VadConfig,
 ) -> Vec<SpeechSegment> {
+    postprocess_vad_probs_with_audio_end_and_speech_ms(
+        probs,
+        chunk_ms,
+        audio_duration_ms,
+        clip_duration_ms,
+        cfg,
+    )
+    .0
+}
+
+/// 与 [`postprocess_vad_probs_with_audio_end`] 同一趟后处理，额外返回未加 `pad_ms`
+/// 且截断到有效音频终点、合并去重后的实际语音总时长（毫秒）。
+fn postprocess_vad_probs_with_audio_end_and_speech_ms(
+    probs: &[f32],
+    chunk_ms: f64,
+    audio_duration_ms: u64,
+    clip_duration_ms: u64,
+    cfg: &VadConfig,
+) -> (Vec<SpeechSegment>, f64) {
     if probs.is_empty()
         || audio_duration_ms == 0
         || clip_duration_ms == 0
@@ -587,7 +961,7 @@ pub fn postprocess_vad_probs_with_audio_end(
         || chunk_ms <= 0.0
         || cfg.validate().is_err()
     {
-        return Vec::new();
+        return (Vec::new(), 0.0);
     }
 
     let neg_threshold = (cfg.threshold - cfg.hysteresis).clamp(0.01, cfg.threshold);
@@ -643,11 +1017,17 @@ pub fn postprocess_vad_probs_with_audio_end(
     let pad_ms = cfg.pad_ms as f64;
 
     let mut padded: Vec<(u64, u64)> = Vec::new();
+    let mut unpadded: Vec<(f64, f64)> = Vec::new();
     for (start, end, speech_end) in raw_segments {
         let clamped_end = end.min(audio_ms_f);
-        let speech_duration = (speech_end.min(audio_ms_f) - start).max(0.0);
+        let speech_end_clamped = speech_end.min(audio_ms_f);
+        let speech_duration = (speech_end_clamped - start).max(0.0);
         if speech_duration < min_speech_ms || clamped_end <= start {
             continue;
+        }
+        let actual_start = start.clamp(0.0, audio_ms_f);
+        if speech_end_clamped > actual_start {
+            unpadded.push((actual_start, speech_end_clamped));
         }
         let start_ms =
             ((start - pad_ms).clamp(0.0, clip_ms_f).round() as u64).min(clip_duration_ms);
@@ -657,6 +1037,24 @@ pub fn postprocess_vad_probs_with_audio_end(
             padded.push((start_ms, end_ms));
         }
     }
+
+    unpadded.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut merged_unpadded: Vec<(f64, f64)> = Vec::with_capacity(unpadded.len());
+    for (start, end) in unpadded {
+        if let Some(last) = merged_unpadded.last_mut() {
+            if start <= last.1 {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        merged_unpadded.push((start, end));
+    }
+    let unpadded_speech_ms: f64 = merged_unpadded
+        .iter()
+        .map(|&(start, end)| (end - start).max(0.0))
+        .sum();
 
     padded.sort_unstable_by_key(|&(start, end)| (start, end));
     let mut merged: Vec<SpeechSegment> = Vec::with_capacity(padded.len());
@@ -674,7 +1072,7 @@ pub fn postprocess_vad_probs_with_audio_end(
             end_ms: end,
         });
     }
-    merged
+    (merged, unpadded_speech_ms)
 }
 
 /// 单次时间戳采样的最大点数上限，避免极端入参导致容量溢出。
@@ -1826,5 +2224,484 @@ mod tests {
             "有效终点应为真实音频 240ms 而非末块零填充 256ms：{segments:?}"
         );
         assert!(segments.iter().all(|s| s.end_ms <= 240), "{segments:?}");
+    }
+
+    #[test]
+    fn quantize_dequantize_and_chunk_rms_helpers() {
+        assert_eq!(quantize_prob(f32::NAN), 0);
+        assert_eq!(quantize_prob(f32::INFINITY), 0);
+        assert_eq!(quantize_prob(f32::NEG_INFINITY), 0);
+        assert_eq!(quantize_prob(-0.5), 0);
+        assert_eq!(quantize_prob(0.0), 0);
+        assert_eq!(quantize_prob(0.5), 128);
+        assert_eq!(quantize_prob(1.0), 255);
+        assert_eq!(quantize_prob(1.5), 255);
+        for q in 0..=u8::MAX {
+            let restored = quantize_prob(dequantize_prob(q));
+            assert_eq!(restored, q, "量化/反量化往返应一致：q={q}");
+        }
+        assert_eq!(dequantize_prob(0), 0.0);
+        assert_eq!(dequantize_prob(255), 1.0);
+
+        assert_eq!(chunk_rms_db_i8(&[]), -120);
+        assert_eq!(chunk_rms_db_i8(&[0.0; CHUNK_SAMPLES]), -120);
+        assert_eq!(chunk_rms_db_i8(&[f32::NAN, 0.5]), -120);
+        assert_eq!(chunk_rms_db_i8(&[f32::INFINITY, 0.5]), -120);
+        assert_eq!(chunk_rms_db_i8(&[1.0; CHUNK_SAMPLES]), 0);
+        assert_eq!(chunk_rms_db_i8(&[0.5; CHUNK_SAMPLES]), -6);
+
+        // 短尾块只按有效样本计算 RMS：混入零填充会显著拉低能量。
+        let tail_db = chunk_rms_db_i8(&[0.5; 100]);
+        assert_eq!(tail_db, -6);
+        let mut padded = [0.0f32; CHUNK_SAMPLES];
+        padded[..100].fill(0.5);
+        assert_eq!(chunk_rms_db_i8(&padded[..100]), tail_db);
+        assert!(
+            chunk_rms_db_i8(&padded) < -10,
+            "零填充稀释后的能量应明显低于仅有效样本"
+        );
+    }
+
+    fn test_timeline(probs_u8: Vec<u8>, rms_db_i8: Vec<i8>) -> VadTimeline {
+        let duration_ms = probs_u8.len() as u64 * 32;
+        VadTimeline {
+            sample_rate: SAMPLE_RATE,
+            chunk_ms: 32,
+            video_duration_ms: duration_ms.max(320),
+            audio_covered_end_ms: duration_ms,
+            valid_samples: duration_ms * 16,
+            complete: true,
+            speech_coverage_ratio: 0.0,
+            probs_u8,
+            rms_db_i8,
+        }
+    }
+
+    #[test]
+    fn timeline_evaluate_window_returns_speech_weak_silent_and_rms() {
+        let mut probs = vec![0u8; 16];
+        let mut rms = vec![-90i8; 16];
+        probs[4] = 200;
+        rms[4] = -18;
+        let timeline = VadTimeline {
+            audio_covered_end_ms: 512,
+            video_duration_ms: 512,
+            ..test_timeline(probs, rms)
+        };
+        let cfg = crate::config::PreOcrFilterConfig::default();
+
+        // 最大概率达到 VAD 阈值 → Speech，同时返回窗口内最高 RMS。
+        let obs = timeline.evaluate_window(128, 160, &[], 0.35, cfg.weak_speech_prob_thresh, 0);
+        assert_eq!(obs.evidence, crate::pre_ocr_filter::AudioEvidence::Speech);
+        assert!((obs.max_prob.unwrap() - dequantize_prob(200)).abs() < 1e-6);
+        assert_eq!(obs.max_rms_db, Some(-18));
+        assert!(!obs.hits_speech_segment);
+        assert_eq!((obs.window_start_ms, obs.window_end_ms), (128, 160));
+
+        // 仅达到弱人声阈值 → WeakSpeech。
+        let mut weak_timeline = timeline.clone();
+        weak_timeline.probs_u8[4] = 40; // ~0.157 >= 0.10 且 < 0.35
+        let obs =
+            weak_timeline.evaluate_window(128, 160, &[], 0.35, cfg.weak_speech_prob_thresh, 0);
+        assert_eq!(
+            obs.evidence,
+            crate::pre_ocr_filter::AudioEvidence::WeakSpeech
+        );
+
+        // 全部低于弱阈值 → Silent。
+        let mut silent_timeline = timeline.clone();
+        silent_timeline.probs_u8[4] = 10; // ~0.039 < 0.10
+        let obs =
+            silent_timeline.evaluate_window(128, 160, &[], 0.35, cfg.weak_speech_prob_thresh, 0);
+        assert_eq!(obs.evidence, crate::pre_ocr_filter::AudioEvidence::Silent);
+        assert_eq!(obs.max_rms_db, Some(-18));
+
+        // 弱阈值按 effective_weak = min(weak, vad) 生效。
+        let weak_timeline = {
+            let mut t = timeline.clone();
+            t.probs_u8[4] = 40;
+            t
+        };
+        let obs = weak_timeline.evaluate_window(128, 160, &[], 0.20, 0.10, 0);
+        assert_eq!(
+            obs.evidence,
+            crate::pre_ocr_filter::AudioEvidence::WeakSpeech
+        );
+        let obs = weak_timeline.evaluate_window(128, 160, &[], 0.20, 0.60, 0);
+        assert_eq!(obs.evidence, crate::pre_ocr_filter::AudioEvidence::Silent);
+    }
+
+    #[test]
+    fn timeline_evaluate_window_fail_open_guards() {
+        use crate::pre_ocr_filter::AudioEvidence;
+
+        let base = test_timeline(vec![0u8; 10], vec![-90i8; 10]);
+        let silent = base.evaluate_window(32, 64, &[], 0.35, 0.10, 0);
+        assert_eq!(silent.evidence, AudioEvidence::Silent);
+
+        // !complete / 元数据非法 / 阈值非有限 / 区间非法 → Unknown。
+        let mut incomplete = base.clone();
+        incomplete.complete = false;
+        assert_eq!(
+            incomplete
+                .evaluate_window(32, 64, &[], 0.35, 0.10, 0)
+                .evidence,
+            AudioEvidence::Unknown
+        );
+        let mut mismatch = base.clone();
+        mismatch.rms_db_i8.pop();
+        assert_eq!(
+            mismatch
+                .evaluate_window(32, 64, &[], 0.35, 0.10, 0)
+                .evidence,
+            AudioEvidence::Unknown
+        );
+        assert_eq!(
+            base.evaluate_window(64, 32, &[], 0.35, 0.10, 0).evidence,
+            AudioEvidence::Unknown
+        );
+        assert_eq!(
+            base.evaluate_window(1000, 1010, &[], 0.35, 0.10, 0)
+                .evidence,
+            AudioEvidence::Unknown
+        );
+        for (vad, weak) in [(f32::NAN, 0.1), (0.35, f32::INFINITY)] {
+            assert_eq!(
+                base.evaluate_window(32, 64, &[], vad, weak, 0).evidence,
+                AudioEvidence::Unknown
+            );
+        }
+        let mut zero_chunk = base.clone();
+        zero_chunk.chunk_ms = 0;
+        assert_eq!(
+            zero_chunk
+                .evaluate_window(32, 64, &[], 0.35, 0.10, 0)
+                .evidence,
+            AudioEvidence::Unknown
+        );
+        let mut zero_duration = base.clone();
+        zero_duration.video_duration_ms = 0;
+        assert_eq!(
+            zero_duration
+                .evaluate_window(32, 64, &[], 0.35, 0.10, 0)
+                .evidence,
+            AudioEvidence::Unknown
+        );
+        let empty = test_timeline(Vec::new(), Vec::new());
+        assert_eq!(
+            empty.evaluate_window(0, 10, &[], 0.35, 0.10, 0).evidence,
+            AudioEvidence::Unknown
+        );
+
+        // 审计窗超出有效音频覆盖 → Unknown（含 margin 扩展导致的越界）。
+        let mut truncated = base.clone();
+        truncated.audio_covered_end_ms = 250;
+        let obs = truncated.evaluate_window(220, 240, &[], 0.35, 0.10, 20);
+        assert_eq!(obs.evidence, AudioEvidence::Unknown);
+        assert_eq!((obs.window_start_ms, obs.window_end_ms), (200, 260));
+        assert_eq!(obs.max_prob, None);
+
+        // 块索引越界 → Unknown。
+        let short_probs = test_timeline(vec![0u8; 2], vec![-90i8; 2]);
+        let mut out_of_bounds = short_probs;
+        out_of_bounds.video_duration_ms = 320;
+        out_of_bounds.audio_covered_end_ms = 320;
+        assert_eq!(
+            out_of_bounds
+                .evaluate_window(64, 96, &[], 0.35, 0.10, 0)
+                .evidence,
+            AudioEvidence::Unknown
+        );
+    }
+
+    #[test]
+    fn timeline_evaluate_window_speech_segment_ignores_margin() {
+        use crate::pre_ocr_filter::AudioEvidence;
+
+        let timeline = VadTimeline {
+            audio_covered_end_ms: 320,
+            video_duration_ms: 320,
+            ..test_timeline(vec![0u8; 10], vec![-90i8; 10])
+        };
+        // 段落在 clamped 帧区间外，但落在 margin 扩展后的审计窗内 → 不应命中。
+        let segments = vec![SpeechSegment {
+            start_ms: 150,
+            end_ms: 200,
+        }];
+        let obs = timeline.evaluate_window(100, 100, &segments, 0.35, 0.10, 150);
+        assert_eq!((obs.window_start_ms, obs.window_end_ms), (0, 250));
+        assert!(!obs.hits_speech_segment);
+        assert_eq!(obs.evidence, AudioEvidence::Silent);
+
+        // 闭区间边界命中（点帧落在段的端点/区间内）→ Speech。
+        let boundary = vec![SpeechSegment {
+            start_ms: 0,
+            end_ms: 100,
+        }];
+        let obs = timeline.evaluate_window(100, 100, &boundary, 0.35, 0.10, 0);
+        assert!(obs.hits_speech_segment);
+        assert_eq!(obs.evidence, AudioEvidence::Speech);
+
+        // 零宽帧取 win_start / chunk_ms 对应块，不因区间为空而越界。
+        let mut voiced = timeline.clone();
+        voiced.probs_u8[3] = 200;
+        let obs = voiced.evaluate_window(100, 100, &[], 0.35, 0.10, 0);
+        assert_eq!(obs.evidence, AudioEvidence::Speech);
+        assert_eq!((obs.window_start_ms, obs.window_end_ms), (100, 100));
+    }
+
+    #[test]
+    fn detect_pcm_f32_with_timeline_matches_legacy_segments_and_serializes() {
+        let cfg = VadConfig {
+            enabled: true,
+            threshold: 0.35,
+            hysteresis: 0.15,
+            min_speech_ms: 100,
+            min_silence_ms: 100,
+            pad_ms: 0,
+        };
+        let pcm = synthetic_continuous_speech_240ms();
+        let mut session = SileroVadSession::new().expect("创建会话");
+        let segments = session
+            .detect_pcm_f32(&pcm, Some(1000), &cfg)
+            .expect("旧接口推理");
+        assert!(!segments.is_empty(), "持续人声 240ms 应产生语音段");
+        let analysis = session
+            .detect_pcm_f32_with_timeline(&pcm, Some(1000), &cfg)
+            .expect("时间线接口推理");
+        assert_eq!(analysis.segments, segments, "同趟推理的人声段必须保持一致");
+        let timeline = analysis.timeline.as_ref().expect("非空 PCM 应生成时间线");
+        assert_eq!(timeline.sample_rate, SAMPLE_RATE);
+        assert_eq!(timeline.chunk_ms, 32);
+        assert_eq!(timeline.video_duration_ms, 1000);
+        assert_eq!(timeline.valid_samples, pcm.len() as u64);
+        assert_eq!(timeline.audio_covered_end_ms, 240);
+        assert!(timeline.complete);
+        assert_eq!(timeline.probs_u8.len(), 8);
+        assert_eq!(timeline.rms_db_i8.len(), 8);
+        assert!(timeline.rms_db_i8.iter().all(|&v| (-120..=0).contains(&v)));
+        let expected_ratio = (segments.iter().map(|s| s.end_ms - s.start_ms).sum::<u64>() as f32
+            / 1000.0)
+            .clamp(0.0, 1.0);
+        assert!((timeline.speech_coverage_ratio - expected_ratio).abs() < 1e-6);
+
+        let obs = timeline.evaluate_window(0, 240, &segments, 0.35, 0.10, 0);
+        assert_eq!(obs.evidence, crate::pre_ocr_filter::AudioEvidence::Speech);
+        assert!(obs.hits_speech_segment);
+        assert!(obs.max_prob.is_some());
+        assert!(obs.max_rms_db.is_some());
+
+        let json = serde_json::to_string(timeline).expect("时间线应可序列化");
+        let restored: VadTimeline = serde_json::from_str(&json).expect("时间线应可反序列化");
+        assert_eq!(&restored, timeline);
+
+        let empty = session
+            .detect_pcm_f32_with_timeline(&[], Some(0), &cfg)
+            .expect("空 PCM 应返回空分析");
+        assert!(empty.segments.is_empty());
+        assert!(empty.timeline.is_none());
+    }
+
+    #[test]
+    fn timeline_structure_validation_rejects_inconsistent_coverage_and_short_tail_is_valid() {
+        use crate::pre_ocr_filter::AudioEvidence;
+
+        // 反例 ①：valid_samples=512（覆盖 32ms）却声称 audio_covered_end_ms=96 → 结构无效。
+        let inconsistent = VadTimeline {
+            sample_rate: SAMPLE_RATE,
+            chunk_ms: 32,
+            video_duration_ms: 96,
+            audio_covered_end_ms: 96,
+            valid_samples: 512,
+            complete: true,
+            speech_coverage_ratio: 0.0,
+            probs_u8: vec![0, 0, 0],
+            rms_db_i8: vec![-90, -90, -90],
+        };
+        assert!(!inconsistent.is_structurally_valid());
+        assert_eq!(
+            inconsistent
+                .evaluate_window(64, 80, &[], 0.35, 0.10, 0)
+                .evidence,
+            AudioEvidence::Unknown
+        );
+
+        // 反例 ②：96ms 视频解出 513 样本（覆盖 32ms、2 块）结构有效，但 [31,33] 越过音频终点。
+        let partial_tail = VadTimeline {
+            sample_rate: SAMPLE_RATE,
+            chunk_ms: 32,
+            video_duration_ms: 96,
+            audio_covered_end_ms: 32,
+            valid_samples: 513,
+            complete: true,
+            speech_coverage_ratio: 0.0,
+            probs_u8: vec![0, 200],
+            rms_db_i8: vec![-90, -20],
+        };
+        assert!(partial_tail.is_structurally_valid());
+        assert_eq!(
+            partial_tail
+                .evaluate_window(31, 33, &[], 0.35, 0.10, 0)
+                .evidence,
+            AudioEvidence::Unknown
+        );
+
+        // 超出片长上限的 valid_samples 亦应视为结构无效。
+        let mut excessive = partial_tail.clone();
+        excessive.valid_samples = 513 + 16 * 96;
+        assert!(!excessive.is_structurally_valid());
+    }
+
+    #[test]
+    fn timeline_closed_right_boundary_includes_next_block_and_audio_eof_block() {
+        use crate::pre_ocr_filter::AudioEvidence;
+
+        // 64ms 音频、块概率 [0, 200]：窗口 [0,32] 右端落在块边界时应纳入第 2 块。
+        let timeline = VadTimeline {
+            sample_rate: SAMPLE_RATE,
+            chunk_ms: 32,
+            video_duration_ms: 64,
+            audio_covered_end_ms: 64,
+            valid_samples: 1024,
+            complete: true,
+            speech_coverage_ratio: 0.0,
+            probs_u8: vec![0, 200],
+            rms_db_i8: vec![-90, -20],
+        };
+        assert!(timeline.is_structurally_valid());
+        assert_eq!(
+            timeline.evaluate_window(0, 32, &[], 0.35, 0.10, 0).evidence,
+            AudioEvidence::Speech
+        );
+        assert_eq!(
+            timeline.evaluate_window(0, 31, &[], 0.35, 0.10, 0).evidence,
+            AudioEvidence::Silent
+        );
+
+        // 32ms 音频恰为单个尾块：[0,32] 不得误降级为 Unknown。
+        let single = VadTimeline {
+            sample_rate: SAMPLE_RATE,
+            chunk_ms: 32,
+            video_duration_ms: 32,
+            audio_covered_end_ms: 32,
+            valid_samples: 512,
+            complete: true,
+            speech_coverage_ratio: 0.0,
+            probs_u8: vec![200],
+            rms_db_i8: vec![-20],
+        };
+        assert!(single.is_structurally_valid());
+        let single_eof = single.evaluate_window(0, 32, &[], 0.35, 0.10, 0);
+        assert_eq!(single_eof.evidence, AudioEvidence::Speech);
+        assert_eq!(single_eof.max_rms_db, Some(-20));
+        let single_point = single.evaluate_window(32, 32, &[], 0.35, 0.10, 0);
+        assert_eq!(single_point.evidence, AudioEvidence::Speech);
+        assert_eq!(single_point.max_rms_db, Some(-20));
+
+        // 机械反例①：513 样本（2 块，max_idx=1）向下取整覆盖终点仍为 32ms；
+        // 闭右端 [0,32] 必须纳入第 2 块，[31,33] 越过音频终点仍为 Unknown。
+        let partial = VadTimeline {
+            sample_rate: SAMPLE_RATE,
+            chunk_ms: 32,
+            video_duration_ms: 96,
+            audio_covered_end_ms: 32,
+            valid_samples: 513,
+            complete: true,
+            speech_coverage_ratio: 0.0,
+            probs_u8: vec![0, 200],
+            rms_db_i8: vec![-90, -20],
+        };
+        assert!(partial.is_structurally_valid());
+        let closed = partial.evaluate_window(0, 32, &[], 0.35, 0.10, 0);
+        assert_eq!(closed.evidence, AudioEvidence::Speech);
+        assert_eq!(closed.max_rms_db, Some(-20));
+        assert_eq!(
+            partial.evaluate_window(0, 31, &[], 0.35, 0.10, 0).evidence,
+            AudioEvidence::Silent
+        );
+        assert_eq!(
+            partial.evaluate_window(31, 33, &[], 0.35, 0.10, 0).evidence,
+            AudioEvidence::Unknown
+        );
+    }
+
+    #[test]
+    fn finish_analysis_coverage_excludes_padding_eof_tail_and_zero_samples() {
+        let cfg = VadConfig {
+            enabled: true,
+            threshold: 0.35,
+            hysteresis: 0.12,
+            min_speech_ms: 100,
+            min_silence_ms: 100,
+            pad_ms: 150,
+        };
+
+        // ① 10s 视频，中部 128ms（4 块）语音：旧段 128+150*2=428ms，但覆盖率只算 128ms。
+        let mut probs = vec![0.0f32; 313];
+        probs[100..104].fill(0.9);
+        let chunks = StreamingVadChunks {
+            max_samples: 160_000,
+            chunk_start_sample: 160_000,
+            valid_samples: 160_000,
+            probs,
+            probs_u8: vec![0u8; 313],
+            rms_db_i8: vec![-90i8; 313],
+        };
+        let (segments, timeline) = chunks.finish_analysis(10_000, &cfg);
+        assert_eq!(
+            segments,
+            vec![SpeechSegment {
+                start_ms: 3050,
+                end_ms: 3478,
+            }]
+        );
+        let timeline = timeline.expect("非零有效音频应产出时间线");
+        assert!(timeline.is_structurally_valid());
+        assert!(
+            (timeline.speech_coverage_ratio - 0.0128).abs() < 1e-6,
+            "留白不应计入覆盖率：{}",
+            timeline.speech_coverage_ratio
+        );
+
+        // ② 128ms 语音紧贴音频 EOF（512ms 音频），视频尾部仍有留白空间：
+        // 旧段保留尾部 pad_ms，覆盖率仍只算 128ms。
+        let mut eof_probs = vec![0.0f32; 16];
+        eof_probs[12..16].fill(0.9);
+        let eof_chunks = StreamingVadChunks {
+            max_samples: 160_000,
+            chunk_start_sample: 8_192,
+            valid_samples: 8_192,
+            probs: eof_probs,
+            probs_u8: vec![0u8; 16],
+            rms_db_i8: vec![-90i8; 16],
+        };
+        let (eof_segments, eof_timeline) = eof_chunks.finish_analysis(10_000, &cfg);
+        assert_eq!(
+            eof_segments,
+            vec![SpeechSegment {
+                start_ms: 234,
+                end_ms: 662,
+            }]
+        );
+        let eof_timeline = eof_timeline.expect("EOF 语音应产出时间线");
+        assert!(eof_timeline.is_structurally_valid());
+        assert!(
+            (eof_timeline.speech_coverage_ratio - 0.0128).abs() < 1e-6,
+            "贴 EOF 留白不应计入覆盖率：{}",
+            eof_timeline.speech_coverage_ratio
+        );
+
+        // ③ 零样本（无输出音频）不得产出 complete=true 的空时间线。
+        let zero_chunks = StreamingVadChunks {
+            max_samples: 160_000,
+            chunk_start_sample: 0,
+            valid_samples: 0,
+            probs: Vec::new(),
+            probs_u8: Vec::new(),
+            rms_db_i8: Vec::new(),
+        };
+        let (zero_segments, zero_timeline) = zero_chunks.finish_analysis(10_000, &cfg);
+        assert!(zero_segments.is_empty());
+        assert!(zero_timeline.is_none(), "零样本不应产出可用时间线");
     }
 }

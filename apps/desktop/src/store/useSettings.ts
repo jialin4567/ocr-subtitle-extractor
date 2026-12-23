@@ -11,11 +11,25 @@ import type {
   ApiSettings,
   Currency,
   ExportSettings,
+  PreOcrFilterSettings,
   ProviderProfileDto,
   RunSettings,
   Settings,
   VadSettings,
 } from "../ipc/types";
+
+/** OCR 前静音帧双向过滤默认配置（与 Rust `PreOcrFilterConfig::default()` 对齐）。 */
+export const DEFAULT_PRE_OCR_FILTER: PreOcrFilterSettings = {
+  mode: "observe",
+  weak_speech_prob_thresh: 0.1,
+  audio_window_margin_ms: 150,
+  min_speech_coverage: 0.02,
+  strong_det_conf: 0.6,
+  neg_det_conf_max: 0.42,
+  neg_max_prob_max: 0.5,
+  max_neg_valid_det_frames: 1,
+  neg_horizontal_coverage_max: 0.15,
+};
 
 export const DEFAULT_SETTINGS: Settings = {
   api: {
@@ -53,6 +67,7 @@ export const DEFAULT_SETTINGS: Settings = {
       min_silence_ms: 100,
       pad_ms: 100,
     },
+    pre_ocr_filter: { ...DEFAULT_PRE_OCR_FILTER },
   },
   export: {
     mode: "bilingual",
@@ -84,6 +99,8 @@ interface SettingsState {
   setRun: (patch: RunSettingsPatch) => void;
   /** 仅更新 VAD 嵌套配置，缺省字段沿用当前值。 */
   setVad: (patch: Partial<VadSettings>) => void;
+  /** 仅更新 OCR 前置过滤嵌套配置，缺省字段沿用当前值。 */
+  setPreOcrFilter: (patch: Partial<PreOcrFilterSettings>) => void;
   setExport: (patch: Partial<ExportSettings>) => void;
   setAppearance: (appearance: Settings["appearance"]) => void;
   setOutputPolicy: (policy: Settings["output_policy"]) => void;
@@ -115,8 +132,9 @@ interface SettingsState {
   resetRun: () => void;
 }
 
-type RunSettingsPatch = Partial<Omit<RunSettings, "vad">> & {
+type RunSettingsPatch = Partial<Omit<RunSettings, "vad" | "pre_ocr_filter">> & {
   vad?: Partial<VadSettings>;
+  pre_ocr_filter?: Partial<PreOcrFilterSettings>;
 };
 
 const SAVE_DEBOUNCE_MS = 300;
@@ -271,6 +289,11 @@ export const useSettings = create<SettingsState>((set, get) => {
               ...DEFAULT_SETTINGS.run.vad,
               ...definedFields(loaded.run?.vad),
             },
+            // OCR 前置过滤旧配置缺省/局部字段同样深度合并。
+            pre_ocr_filter: {
+              ...DEFAULT_SETTINGS.run.pre_ocr_filter,
+              ...definedFields(loaded.run?.pre_ocr_filter),
+            },
           },
           export: { ...DEFAULT_SETTINGS.export, ...definedFields(loaded.export) },
         };
@@ -379,23 +402,28 @@ export const useSettings = create<SettingsState>((set, get) => {
     },
     setRun: (patch) => {
       const source = patch ?? {};
-      const { vad: vadPatch, ...rest } = source;
+      const { vad: vadPatch, pre_ocr_filter: preOcrPatch, ...rest } = source;
       const definedVad = definedFields(vadPatch);
+      const definedPreOcr = definedFields(preOcrPatch);
       // 顶层必填字段跳过 undefined；仅保留 target_language: undefined 的清空语义。
       const definedRest = Object.fromEntries(
         Object.entries(rest).filter(
           ([key, value]) => value !== undefined || key === "target_language",
         ),
-      ) as Partial<Omit<RunSettings, "vad">>;
+      ) as Partial<Omit<RunSettings, "vad" | "pre_ocr_filter">>;
       const hasVadPatch = Object.keys(definedVad).length > 0;
+      const hasPreOcrPatch = Object.keys(definedPreOcr).length > 0;
       const hasRestPatch = Object.keys(definedRest).length > 0;
-      if (!hasVadPatch && !hasRestPatch) return;
+      if (!hasVadPatch && !hasPreOcrPatch && !hasRestPatch) return;
       set((s) => {
         const vad = hasVadPatch ? { ...s.settings.run.vad, ...definedVad } : s.settings.run.vad;
+        const pre_ocr_filter = hasPreOcrPatch
+          ? { ...s.settings.run.pre_ocr_filter, ...definedPreOcr }
+          : s.settings.run.pre_ocr_filter;
         return {
           settings: {
             ...s.settings,
-            run: { ...s.settings.run, ...definedRest, vad },
+            run: { ...s.settings.run, ...definedRest, vad, pre_ocr_filter },
           },
         };
       });
@@ -410,6 +438,20 @@ export const useSettings = create<SettingsState>((set, get) => {
           run: {
             ...s.settings.run,
             vad: { ...s.settings.run.vad, ...definedPatch },
+          },
+        },
+      }));
+      scheduleSave();
+    },
+    setPreOcrFilter: (patch) => {
+      const definedPatch = definedFields(patch);
+      if (Object.keys(definedPatch).length === 0) return;
+      set((s) => ({
+        settings: {
+          ...s.settings,
+          run: {
+            ...s.settings.run,
+            pre_ocr_filter: { ...s.settings.run.pre_ocr_filter, ...definedPatch },
           },
         },
       }));
@@ -592,7 +634,11 @@ export const useSettings = create<SettingsState>((set, get) => {
       set((s) => ({
         settings: {
           ...s.settings,
-          run: { ...DEFAULT_SETTINGS.run, vad: { ...DEFAULT_SETTINGS.run.vad } },
+          run: {
+            ...DEFAULT_SETTINGS.run,
+            vad: { ...DEFAULT_SETTINGS.run.vad },
+            pre_ocr_filter: { ...DEFAULT_SETTINGS.run.pre_ocr_filter },
+          },
         },
       }));
       scheduleSave();

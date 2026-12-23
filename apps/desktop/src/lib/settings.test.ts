@@ -41,6 +41,17 @@ const run: RunSettings = {
     min_silence_ms: 100,
     pad_ms: 100,
   },
+  pre_ocr_filter: {
+    mode: "observe",
+    weak_speech_prob_thresh: 0.1,
+    audio_window_margin_ms: 150,
+    min_speech_coverage: 0.02,
+    strong_det_conf: 0.6,
+    neg_det_conf_max: 0.42,
+    neg_max_prob_max: 0.5,
+    max_neg_valid_det_frames: 1,
+    neg_horizontal_coverage_max: 0.15,
+  },
 };
 
 const api: ApiSettings = {
@@ -153,6 +164,86 @@ describe("设置即时校验", () => {
     expect(withVad({ pad_ms: Number.NaN })).toBeTruthy();
   });
 
+  it("OCR 前置过滤参数合法边界值通过校验", () => {
+    const withFilter = (pre_ocr_filter: Partial<RunSettings["pre_ocr_filter"]>) =>
+      validateRun({ ...run, pre_ocr_filter: { ...run.pre_ocr_filter, ...pre_ocr_filter } });
+
+    for (const mode of ["off", "observe", "enforce"] as const) {
+      expect(withFilter({ mode })).toEqual({});
+    }
+    expect(
+      withFilter({
+        weak_speech_prob_thresh: 0,
+        min_speech_coverage: 1,
+        strong_det_conf: 0,
+        neg_det_conf_max: 0,
+        neg_max_prob_max: 1,
+        neg_horizontal_coverage_max: 0,
+        audio_window_margin_ms: 0,
+        max_neg_valid_det_frames: 0,
+      }),
+    ).toEqual({});
+    expect(
+      withFilter({
+        weak_speech_prob_thresh: 1,
+        min_speech_coverage: 0,
+        strong_det_conf: 1,
+        neg_det_conf_max: 1,
+        neg_max_prob_max: 0,
+        neg_horizontal_coverage_max: 1,
+        audio_window_margin_ms: 5000,
+        max_neg_valid_det_frames: 100,
+      }),
+    ).toEqual({});
+    expect(withFilter({ max_neg_valid_det_frames: 4294967295 })).toEqual({});
+    // 相等等值合法（f32 精度下负证据上限不得大于强证据阈值）。
+    expect(withFilter({ strong_det_conf: 0.5, neg_det_conf_max: 0.5 })).toEqual({});
+  });
+
+  it("OCR 前置过滤参数非法值均被拦截", () => {
+    const filterError = (pre_ocr_filter: Partial<RunSettings["pre_ocr_filter"]>) =>
+      validateRun({ ...run, pre_ocr_filter: { ...run.pre_ocr_filter, ...pre_ocr_filter } })
+        .pre_ocr_filter;
+
+    expect(
+      validateRun({
+        ...run,
+        pre_ocr_filter: undefined as unknown as RunSettings["pre_ocr_filter"],
+      }).pre_ocr_filter,
+    ).toBeTruthy();
+    expect(filterError({ mode: "invalid" as RunSettings["pre_ocr_filter"]["mode"] })).toMatch(
+      /off \/ observe \/ enforce/,
+    );
+
+    const unitFields = [
+      "weak_speech_prob_thresh",
+      "min_speech_coverage",
+      "strong_det_conf",
+      "neg_det_conf_max",
+      "neg_max_prob_max",
+      "neg_horizontal_coverage_max",
+    ] as const;
+    for (const field of unitFields) {
+      const safeBase = field === "neg_det_conf_max" ? { strong_det_conf: 1 } : {};
+      expect(filterError({ ...safeBase, [field]: -0.01 })).toBeTruthy();
+      expect(filterError({ ...safeBase, [field]: 1.01 })).toBeTruthy();
+      expect(filterError({ ...safeBase, [field]: Number.NaN })).toBeTruthy();
+      expect(filterError({ ...safeBase, [field]: Number.POSITIVE_INFINITY })).toBeTruthy();
+    }
+
+    expect(filterError({ strong_det_conf: 0.42, neg_det_conf_max: 0.43 })).toMatch(
+      /不得大于/,
+    );
+    expect(filterError({ audio_window_margin_ms: -1 })).toBeTruthy();
+    expect(filterError({ audio_window_margin_ms: 5001 })).toBeTruthy();
+    expect(filterError({ audio_window_margin_ms: 1.5 })).toBeTruthy();
+    expect(filterError({ audio_window_margin_ms: Number.NaN })).toBeTruthy();
+    expect(filterError({ max_neg_valid_det_frames: -1 })).toBeTruthy();
+    expect(filterError({ max_neg_valid_det_frames: 1.5 })).toBeTruthy();
+    expect(filterError({ max_neg_valid_det_frames: Number.POSITIVE_INFINITY })).toBeTruthy();
+    expect(filterError({ max_neg_valid_det_frames: 4294967296 })).toMatch(/4294967295/);
+  });
+
   it("浮点边界按 Rust f32 精度比较", () => {
     expect(validateRun({ ...run, fps: 10.0000001 })).toEqual({});
     expect(validateRun({ ...run, fps: 10.00001 }).fps).toBeTruthy();
@@ -257,6 +348,10 @@ describe("IPC 请求输入类型契约", () => {
       ...legacyRun,
       vad: { enabled: true },
     };
+    const runPartialPreOcr: EnqueueTasksRequest["run"] = {
+      ...legacyRun,
+      pre_ocr_filter: { mode: "enforce" },
+    };
     // @ts-expect-error 请求锚点显式 null 拓展系数应编译失败
     const badAnchor: SubtitleRegionInput = { roi, anchor: { dedup_expand_x: null } };
     // @ts-expect-error Store 中 run.vad 仍要求完整 6 项
@@ -265,6 +360,7 @@ describe("IPC 请求输入类型契约", () => {
     expect(regions).toHaveLength(3);
     expect(runOmitted.fps).toBe(2);
     expect(runPartialVad.vad?.enabled).toBe(true);
+    expect(runPartialPreOcr.pre_ocr_filter?.mode).toBe("enforce");
     expect(badAnchor).toBeTruthy();
     expect(incompleteVad).toBeTruthy();
   });

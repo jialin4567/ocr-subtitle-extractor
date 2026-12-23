@@ -197,6 +197,110 @@ fn env_nonempty(keys: &[&str]) -> Option<String> {
         .find(|v| !v.trim().is_empty())
 }
 
+/// OCR 前静音帧双向过滤模式（显式三态，默认 `Observe`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PreOcrFilterMode {
+    /// 完全不执行前置过滤。
+    Off,
+    /// 默认：照常发送全部帧，仅记录 `would_filter` 诊断，绝不跳过 OCR。
+    #[default]
+    Observe,
+    /// 对满足音频静音 ∧ 视觉可信负证据双负确证的帧实际跳过 VLM OCR。
+    Enforce,
+}
+
+impl PreOcrFilterMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PreOcrFilterMode::Off => "off",
+            PreOcrFilterMode::Observe => "observe",
+            PreOcrFilterMode::Enforce => "enforce",
+        }
+    }
+}
+
+/// OCR 前静音帧双向过滤配置（挂载在 `RunConfig.pre_ocr_filter`，不修改 `VadConfig`）。
+///
+/// 旧配置缺失该字段时由 `#[serde(default)]` 回退默认值；既有 `VadConfig` 5 参数
+/// 迁移指纹与 `vad_segments.json` 缓存指纹保持零变化。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreOcrFilterConfig {
+    /// 运行模式（默认 `Observe`）。
+    pub mode: PreOcrFilterMode,
+    /// 弱人声放行概率阈值（默认 `0.10`）。
+    pub weak_speech_prob_thresh: f32,
+    /// 音频审计窗口前后扩展边距（ms，默认 `150`，最大 `5000`）。
+    pub audio_window_margin_ms: u64,
+    /// 全片有效语音覆盖率下限（默认 `0.02`），低于该值整区域放行。
+    pub min_speech_coverage: f32,
+    /// 强文字视觉证据置信度阈值（默认 `0.60`）。
+    pub strong_det_conf: f32,
+    /// 可信视觉负证据的最高检测置信度上限（默认 `0.42`，必须 ≤ `strong_det_conf`）。
+    pub neg_det_conf_max: f32,
+    /// 可信视觉负证据的概率图峰值上限（默认 `0.50`）。
+    pub neg_max_prob_max: f32,
+    /// 可信视觉负证据允许的最大有效检出帧数（默认 `1`）。
+    pub max_neg_valid_det_frames: u32,
+    /// 可信视觉负证据的横向覆盖占比上限（默认 `0.15`）。
+    pub neg_horizontal_coverage_max: f32,
+}
+
+impl Default for PreOcrFilterConfig {
+    fn default() -> Self {
+        Self {
+            mode: PreOcrFilterMode::Observe,
+            weak_speech_prob_thresh: 0.10,
+            audio_window_margin_ms: 150,
+            min_speech_coverage: 0.02,
+            strong_det_conf: 0.60,
+            neg_det_conf_max: 0.42,
+            neg_max_prob_max: 0.50,
+            max_neg_valid_det_frames: 1,
+            neg_horizontal_coverage_max: 0.15,
+        }
+    }
+}
+
+fn validate_unit_interval(name: &str, value: f32) -> Result<()> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(OcrError::Config(format!(
+            "pre_ocr_filter.{name} 必须是 [0.0, 1.0] 内的有限值，当前为 {value}"
+        )));
+    }
+    Ok(())
+}
+
+impl PreOcrFilterConfig {
+    /// 校验所有浮点参数为 `[0, 1]` 内有限值、`neg_det_conf_max <= strong_det_conf`
+    /// 且 `audio_window_margin_ms <= 5000`。
+    pub fn validate(&self) -> Result<()> {
+        validate_unit_interval("weak_speech_prob_thresh", self.weak_speech_prob_thresh)?;
+        validate_unit_interval("min_speech_coverage", self.min_speech_coverage)?;
+        validate_unit_interval("strong_det_conf", self.strong_det_conf)?;
+        validate_unit_interval("neg_det_conf_max", self.neg_det_conf_max)?;
+        validate_unit_interval("neg_max_prob_max", self.neg_max_prob_max)?;
+        validate_unit_interval(
+            "neg_horizontal_coverage_max",
+            self.neg_horizontal_coverage_max,
+        )?;
+        if self.neg_det_conf_max > self.strong_det_conf {
+            return Err(OcrError::Config(format!(
+                "pre_ocr_filter.neg_det_conf_max ({}) 不得大于 strong_det_conf ({})",
+                self.neg_det_conf_max, self.strong_det_conf
+            )));
+        }
+        if self.audio_window_margin_ms > 5000 {
+            return Err(OcrError::Config(format!(
+                "pre_ocr_filter.audio_window_margin_ms 不能超过 5000，当前为 {}",
+                self.audio_window_margin_ms
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// 一次任务的全部解析后配置（CLI 最终产物；阶段 2 由 Tauri command 构造同结构）。
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RunConfig {
@@ -273,6 +377,9 @@ pub struct RunConfig {
     /// 人声检测（VAD）配置；旧配置缺失该字段时回退默认值（默认开启）。
     #[serde(default)]
     pub vad: VadConfig,
+    /// OCR 前静音帧双向过滤配置；旧配置缺失该字段时回退默认值（`Observe`）。
+    #[serde(default)]
+    pub pre_ocr_filter: PreOcrFilterConfig,
 }
 
 impl std::fmt::Debug for RunConfig {
@@ -316,6 +423,7 @@ impl std::fmt::Debug for RunConfig {
             .field("pgs_subtitle_index", &self.pgs_subtitle_index)
             .field("dry_run", &self.dry_run)
             .field("vad", &self.vad)
+            .field("pre_ocr_filter", &self.pre_ocr_filter)
             .finish()
     }
 }
@@ -386,6 +494,7 @@ impl Default for RunConfig {
             pgs_subtitle_index: None,
             dry_run: false,
             vad: VadConfig::default(),
+            pre_ocr_filter: PreOcrFilterConfig::default(),
         }
     }
 }
@@ -523,6 +632,11 @@ impl RunConfig {
             self.api.validate()?;
         }
         self.vad.validate()?;
+        // 注意：`pre_ocr_filter.weak_speech_prob_thresh` 允许独立于 `vad.threshold` 保持合法，
+        // 不在此强制 `weak_speech_prob_thresh <= vad.threshold`。若用户把 `vad.threshold`
+        // 调低到 0.05 而未改默认 0.10，直接报错会破坏旧配置；运行期取
+        // `effective_weak = weak_speech_prob_thresh.min(vad.threshold)` 兜底。
+        self.pre_ocr_filter.validate()?;
         Ok(())
     }
 
@@ -1149,5 +1263,130 @@ mod tests {
         };
         cfg.regions[0].anchor = Some(bad_anchor);
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn pre_ocr_filter_defaults_serde_and_legacy_json_compat() {
+        let cfg = RunConfig::default();
+        let filter = &cfg.pre_ocr_filter;
+        assert_eq!(filter.mode, PreOcrFilterMode::Observe);
+        assert_eq!(filter.weak_speech_prob_thresh, 0.10);
+        assert_eq!(filter.audio_window_margin_ms, 150);
+        assert_eq!(filter.min_speech_coverage, 0.02);
+        assert_eq!(filter.strong_det_conf, 0.60);
+        assert_eq!(filter.neg_det_conf_max, 0.42);
+        assert_eq!(filter.neg_max_prob_max, 0.50);
+        assert_eq!(filter.max_neg_valid_det_frames, 1);
+        assert_eq!(filter.neg_horizontal_coverage_max, 0.15);
+
+        assert_eq!(PreOcrFilterMode::Off.as_str(), "off");
+        assert_eq!(PreOcrFilterMode::Observe.as_str(), "observe");
+        assert_eq!(PreOcrFilterMode::Enforce.as_str(), "enforce");
+        assert_eq!(PreOcrFilterMode::default(), PreOcrFilterMode::Observe);
+        for (mode, json) in [
+            (PreOcrFilterMode::Off, "\"off\""),
+            (PreOcrFilterMode::Observe, "\"observe\""),
+            (PreOcrFilterMode::Enforce, "\"enforce\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<PreOcrFilterMode>(json).unwrap(),
+                mode
+            );
+        }
+
+        // 模拟升级前写下的 RunConfig：没有 pre_ocr_filter 字段。
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        value.as_object_mut().unwrap().remove("pre_ocr_filter");
+        let restored: RunConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.pre_ocr_filter, PreOcrFilterConfig::default());
+
+        // 部分字段缺失时其余字段仍回退默认值。
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        value.as_object_mut().unwrap().insert(
+            "pre_ocr_filter".into(),
+            serde_json::json!({ "mode": "enforce" }),
+        );
+        let restored: RunConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.pre_ocr_filter.mode, PreOcrFilterMode::Enforce);
+        assert_eq!(restored.pre_ocr_filter.strong_det_conf, 0.60);
+
+        let debug = format!("{:?}", cfg);
+        assert!(debug.contains("pre_ocr_filter"), "{debug}");
+    }
+
+    #[test]
+    fn validate_pre_ocr_filter_bounds_and_legacy_vad_compat() {
+        let mut cfg = valid_resume_cfg();
+        assert!(cfg.validate().is_ok());
+
+        // 边界值合法：0、1、margin=5000、neg_det_conf_max == strong_det_conf。
+        cfg.pre_ocr_filter = PreOcrFilterConfig {
+            weak_speech_prob_thresh: 0.0,
+            audio_window_margin_ms: 5000,
+            min_speech_coverage: 0.0,
+            strong_det_conf: 0.0,
+            neg_det_conf_max: 0.0,
+            neg_max_prob_max: 1.0,
+            max_neg_valid_det_frames: 0,
+            neg_horizontal_coverage_max: 1.0,
+            ..PreOcrFilterConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+
+        cfg.pre_ocr_filter = PreOcrFilterConfig {
+            weak_speech_prob_thresh: 1.0,
+            min_speech_coverage: 1.0,
+            strong_det_conf: 1.0,
+            neg_det_conf_max: 1.0,
+            ..PreOcrFilterConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+
+        // 每个浮点字段越界或非有限都必须被拦截。
+        type FieldSetter = (&'static str, fn(&mut PreOcrFilterConfig, f32));
+        let float_fields: [FieldSetter; 6] = [
+            ("weak", |c, v| c.weak_speech_prob_thresh = v),
+            ("coverage", |c, v| c.min_speech_coverage = v),
+            ("strong", |c, v| c.strong_det_conf = v),
+            ("neg_det", |c, v| c.neg_det_conf_max = v),
+            ("neg_prob", |c, v| c.neg_max_prob_max = v),
+            ("horiz", |c, v| c.neg_horizontal_coverage_max = v),
+        ];
+        for (name, set) in float_fields {
+            for bad in [-0.01_f32, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut filter = PreOcrFilterConfig::default();
+                set(&mut filter, bad);
+                cfg.pre_ocr_filter = filter;
+                assert!(cfg.validate().is_err(), "{name}={bad} 应非法");
+            }
+        }
+
+        // neg_det_conf_max > strong_det_conf 非法。
+        cfg.pre_ocr_filter = PreOcrFilterConfig {
+            strong_det_conf: 0.40,
+            neg_det_conf_max: 0.41,
+            ..PreOcrFilterConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+        cfg.pre_ocr_filter = PreOcrFilterConfig {
+            strong_det_conf: 0.40,
+            neg_det_conf_max: 0.40,
+            ..PreOcrFilterConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+
+        // audio_window_margin_ms > 5000 非法。
+        cfg.pre_ocr_filter = PreOcrFilterConfig {
+            audio_window_margin_ms: 5001,
+            ..PreOcrFilterConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        // 旧配置兼容：vad.threshold=0.05 而 weak_speech_prob_thresh 保持默认 0.10 必须合法，
+        // 运行期通过 effective_weak = min(0.10, 0.05) 兜底。
+        cfg.pre_ocr_filter = PreOcrFilterConfig::default();
+        cfg.vad.threshold = 0.05;
+        assert!(cfg.validate().is_ok());
     }
 }

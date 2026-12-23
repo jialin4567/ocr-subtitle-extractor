@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ocr_core::config::{ApiConfig, EndTimeMode};
+use ocr_core::config::{ApiConfig, EndTimeMode, PreOcrFilterConfig};
 use ocr_core::error::OcrError;
 use ocr_core::ffmpeg::SubtitleStreamInfo;
 use ocr_core::types::{
@@ -707,6 +707,9 @@ pub struct RunSettings {
     /// 人声检测（VAD）配置；旧 settings.json 缺省采用 core 默认（开启 + 调优参数）。
     #[serde(default = "default_run_vad")]
     pub vad: VadConfig,
+    /// OCR 前静音帧双向过滤配置；旧 settings.json 缺省默认 `Observe`。
+    #[serde(default = "default_run_pre_ocr_filter")]
+    pub pre_ocr_filter: PreOcrFilterConfig,
 }
 
 fn default_pixel_diff_thresh() -> u8 {
@@ -737,6 +740,10 @@ fn default_run_vad() -> VadConfig {
     VadConfig::default()
 }
 
+fn default_run_pre_ocr_filter() -> PreOcrFilterConfig {
+    PreOcrFilterConfig::default()
+}
+
 impl Default for RunSettings {
     fn default() -> Self {
         Self {
@@ -756,6 +763,7 @@ impl Default for RunSettings {
             anchor_expand_x: DEFAULT_ANCHOR_EXPAND_X as f32,
             anchor_expand_y: DEFAULT_ANCHOR_EXPAND_Y as f32,
             vad: VadConfig::default(),
+            pre_ocr_filter: PreOcrFilterConfig::default(),
         }
     }
 }
@@ -798,6 +806,7 @@ impl RunSettings {
             ));
         }
         self.vad.validate().map_err(IpcError::from)?;
+        self.pre_ocr_filter.validate().map_err(IpcError::from)?;
         Ok(())
     }
 }
@@ -1148,6 +1157,21 @@ pub struct RegionPipelineReportDto {
     pub cloud_batches: usize,
     #[serde(default)]
     pub segments_exported: usize,
+    /// OCR 前过滤模式：`off` / `observe` / `enforce`；旧 JSON 缺省为空串。
+    #[serde(default)]
+    pub pre_ocr_mode: String,
+    /// `Enforce` 下实际跳过 VLM OCR 的帧数。
+    #[serde(default)]
+    pub pre_ocr_filtered: usize,
+    /// `Observe` 模拟可拦截帧数；`Enforce` 下等于 `pre_ocr_filtered`。
+    #[serde(default)]
+    pub pre_ocr_would_filter: usize,
+    /// 音频静音但被视觉正证据/不确定态豁免放行的帧数。
+    #[serde(default)]
+    pub pre_ocr_visual_rescued: usize,
+    /// 常规 VAD 未命中但被弱人声豁免放行的帧数。
+    #[serde(default)]
+    pub pre_ocr_weak_speech_rescued: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2407,6 +2431,79 @@ mod tests {
     }
 
     #[test]
+    fn run_settings_pre_ocr_filter_legacy_default_roundtrip_and_validation() {
+        use ocr_core::config::{PreOcrFilterConfig, PreOcrFilterMode};
+
+        // 旧 settings.json 不含 pre_ocr_filter：反序列化回退默认 Observe。
+        let legacy = serde_json::json!({
+            "fps": 2.0,
+            "dedup_mode": "iou",
+            "iou_threshold": 0.8,
+            "mad_threshold": 0.02,
+            "stitch_width": 1280,
+            "batch_size": 18,
+            "mode": "auto"
+        });
+        let run: RunSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(run.pre_ocr_filter, PreOcrFilterConfig::default());
+        assert_eq!(run.pre_ocr_filter.mode, PreOcrFilterMode::Observe);
+        run.validate().expect("旧配置补齐默认过滤参数后应通过校验");
+
+        // 序列化包含完整 pre_ocr_filter 配置。
+        let value = serde_json::to_value(&run).unwrap();
+        let filter = value["pre_ocr_filter"]
+            .as_object()
+            .expect("pre_ocr_filter 应序列化为对象");
+        for key in [
+            "mode",
+            "weak_speech_prob_thresh",
+            "audio_window_margin_ms",
+            "min_speech_coverage",
+            "strong_det_conf",
+            "neg_det_conf_max",
+            "neg_max_prob_max",
+            "max_neg_valid_det_frames",
+            "neg_horizontal_coverage_max",
+        ] {
+            assert!(filter.contains_key(key), "缺少字段 {key}: {value}");
+        }
+        assert_eq!(filter["mode"], "observe");
+
+        // Enforce / Off 往返保持。
+        for (mode, raw) in [
+            (PreOcrFilterMode::Enforce, "enforce"),
+            (PreOcrFilterMode::Off, "off"),
+        ] {
+            let run = RunSettings {
+                pre_ocr_filter: PreOcrFilterConfig {
+                    mode,
+                    ..PreOcrFilterConfig::default()
+                },
+                ..RunSettings::default()
+            };
+            let json = serde_json::to_value(&run).unwrap();
+            assert_eq!(json["pre_ocr_filter"]["mode"], raw);
+            let back: RunSettings = serde_json::from_value(json).unwrap();
+            assert_eq!(back.pre_ocr_filter.mode, mode);
+            assert!(back.validate().is_ok());
+        }
+
+        // 非法配置必须由 RunSettings.validate 拒绝。
+        let mut run = RunSettings::default();
+        run.pre_ocr_filter.weak_speech_prob_thresh = 1.5;
+        assert!(run.validate().is_err());
+
+        let mut run = RunSettings::default();
+        run.pre_ocr_filter.neg_det_conf_max = 0.70;
+        run.pre_ocr_filter.strong_det_conf = 0.60;
+        assert!(run.validate().is_err());
+
+        let mut run = RunSettings::default();
+        run.pre_ocr_filter.audio_window_margin_ms = 5_001;
+        assert!(run.validate().is_err());
+    }
+
+    #[test]
     fn api_settings_concurrency_accepts_widened_bounds() {
         let mut api = ApiSettings {
             base_url: "https://example.com/v1".into(),
@@ -2455,6 +2552,11 @@ mod tests {
                     cloud_keyframes: 90,
                     cloud_batches: 5,
                     segments_exported: 17,
+                    pre_ocr_mode: "observe".into(),
+                    pre_ocr_filtered: 0,
+                    pre_ocr_would_filter: 3,
+                    pre_ocr_visual_rescued: 2,
+                    pre_ocr_weak_speech_rescued: 1,
                 },
                 RegionPipelineReportDto {
                     slot: 2,
@@ -2464,6 +2566,11 @@ mod tests {
                     cloud_keyframes: 60,
                     cloud_batches: 4,
                     segments_exported: 9,
+                    pre_ocr_mode: "enforce".into(),
+                    pre_ocr_filtered: 4,
+                    pre_ocr_would_filter: 4,
+                    pre_ocr_visual_rescued: 1,
+                    pre_ocr_weak_speech_rescued: 2,
                 },
             ],
             ..Default::default()
@@ -2472,7 +2579,17 @@ mod tests {
         assert_eq!(value["regions"][0]["slot"], 1);
         assert_eq!(value["regions"][0]["kind"], "anchor");
         assert_eq!(value["regions"][0]["det_frames"], 120);
+        assert_eq!(value["regions"][0]["pre_ocr_mode"], "observe");
+        assert_eq!(value["regions"][0]["pre_ocr_filtered"], 0);
+        assert_eq!(value["regions"][0]["pre_ocr_would_filter"], 3);
+        assert_eq!(value["regions"][0]["pre_ocr_visual_rescued"], 2);
+        assert_eq!(value["regions"][0]["pre_ocr_weak_speech_rescued"], 1);
         assert_eq!(value["regions"][1]["kind"], "box");
+        assert_eq!(value["regions"][1]["pre_ocr_mode"], "enforce");
+        assert_eq!(value["regions"][1]["pre_ocr_filtered"], 4);
+        assert_eq!(value["regions"][1]["pre_ocr_would_filter"], 4);
+        assert_eq!(value["regions"][1]["pre_ocr_visual_rescued"], 1);
+        assert_eq!(value["regions"][1]["pre_ocr_weak_speech_rescued"], 2);
         let back: PipelineReportDto = serde_json::from_value(value).unwrap();
         assert_eq!(back.regions, dto.regions);
 
@@ -2481,6 +2598,23 @@ mod tests {
         assert!(legacy.get("regions").is_none());
         let back: PipelineReportDto = serde_json::from_value(legacy).unwrap();
         assert!(back.regions.is_empty());
+
+        // 旧版区域诊断 JSON 不含 pre_ocr_* 字段：逐项回退空串/0。
+        let legacy_region: RegionPipelineReportDto = serde_json::from_value(serde_json::json!({
+            "slot": 1,
+            "kind": "anchor",
+            "det_frames": 10,
+            "blank_frames_filtered": 2,
+            "cloud_keyframes": 8,
+            "cloud_batches": 1,
+            "segments_exported": 3
+        }))
+        .unwrap();
+        assert_eq!(legacy_region.pre_ocr_mode, "");
+        assert_eq!(legacy_region.pre_ocr_filtered, 0);
+        assert_eq!(legacy_region.pre_ocr_would_filter, 0);
+        assert_eq!(legacy_region.pre_ocr_visual_rescued, 0);
+        assert_eq!(legacy_region.pre_ocr_weak_speech_rescued, 0);
     }
 
     #[test]

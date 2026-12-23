@@ -208,6 +208,17 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
       min_silence_ms: 100,
       pad_ms: 100,
     });
+    expect(DEFAULT_SETTINGS.run.pre_ocr_filter).toEqual({
+      mode: "observe",
+      weak_speech_prob_thresh: 0.1,
+      audio_window_margin_ms: 150,
+      min_speech_coverage: 0.02,
+      strong_det_conf: 0.6,
+      neg_det_conf_max: 0.42,
+      neg_max_prob_max: 0.5,
+      max_neg_valid_det_frames: 1,
+      neg_horizontal_coverage_max: 0.15,
+    });
     expect(DEFAULT_SETTINGS.review_concurrency).toBe(6);
     expect(DEFAULT_SETTINGS.review_batch_size).toBe(20);
     expect(DEFAULT_SETTINGS.preview_comparison_font_size).toBe(20);
@@ -236,6 +247,56 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
       ...legacyRun,
       target_language: undefined,
       vad: { ...DEFAULT_SETTINGS.run.vad },
+    });
+    expect(loaded.run.pre_ocr_filter).toEqual(DEFAULT_SETTINGS.run.pre_ocr_filter);
+  });
+
+  it("旧 settings.json 缺少 pre_ocr_filter 时回退 observe 与完整默认阈值", async () => {
+    const legacyRun = {
+      ...DEFAULT_SETTINGS.run,
+      pre_ocr_filter: undefined,
+    };
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      run: legacyRun,
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    expect(useSettings.getState().settings.run.pre_ocr_filter).toEqual({
+      mode: "observe",
+      weak_speech_prob_thresh: 0.1,
+      audio_window_margin_ms: 150,
+      min_speech_coverage: 0.02,
+      strong_det_conf: 0.6,
+      neg_det_conf_max: 0.42,
+      neg_max_prob_max: 0.5,
+      max_neg_valid_det_frames: 1,
+      neg_horizontal_coverage_max: 0.15,
+    });
+  });
+
+  it("旧 settings.json 仅含局部 pre_ocr_filter 字段时深度合并剩余默认值", async () => {
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      run: {
+        ...DEFAULT_SETTINGS.run,
+        pre_ocr_filter: {
+          mode: "enforce",
+          strong_det_conf: 0.75,
+          weak_speech_prob_thresh: undefined,
+          audio_window_margin_ms: 0,
+        },
+      },
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    expect(useSettings.getState().settings.run.pre_ocr_filter).toEqual({
+      ...DEFAULT_SETTINGS.run.pre_ocr_filter,
+      mode: "enforce",
+      strong_det_conf: 0.75,
+      audio_window_margin_ms: 0,
     });
   });
 
@@ -385,12 +446,98 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     expect(ipc.saveSettings).not.toHaveBeenCalled();
   });
 
+  it("setPreOcrFilter 与 setRun 局部更新 pre_ocr_filter 时不丢失其他字段", async () => {
+    vi.mocked(ipc.loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    await useSettings.getState().load();
+
+    useSettings.getState().setPreOcrFilter({
+      mode: "enforce",
+      weak_speech_prob_thresh: 0.2,
+    });
+    expect(useSettings.getState().settings.run.pre_ocr_filter).toEqual({
+      ...DEFAULT_SETTINGS.run.pre_ocr_filter,
+      mode: "enforce",
+      weak_speech_prob_thresh: 0.2,
+    });
+
+    useSettings.getState().setRun({ pre_ocr_filter: { audio_window_margin_ms: 300 } });
+    expect(useSettings.getState().settings.run.pre_ocr_filter).toEqual({
+      ...DEFAULT_SETTINGS.run.pre_ocr_filter,
+      mode: "enforce",
+      weak_speech_prob_thresh: 0.2,
+      audio_window_margin_ms: 300,
+    });
+  });
+
+  it("setPreOcrFilter 对空对象与 undefined 成员安全，非法显式成员被校验拦截", async () => {
+    vi.useFakeTimers();
+    vi.mocked(ipc.loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    vi.mocked(ipc.saveSettings).mockImplementation(async (s) => s);
+    await useSettings.getState().load();
+    const before = useSettings.getState().settings;
+
+    useSettings.getState().setPreOcrFilter(
+      null as unknown as Partial<typeof DEFAULT_SETTINGS.run.pre_ocr_filter>,
+    );
+    useSettings.getState().setPreOcrFilter({ mode: undefined });
+    expect(useSettings.getState().settings).toEqual(before);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+
+    useSettings.getState().setPreOcrFilter({ mode: "invalid" as "observe" });
+    expect(validateRun(useSettings.getState().settings.run).pre_ocr_filter).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(500);
+    await useSettings.getState().flushSave();
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+
+    useSettings.getState().setPreOcrFilter({ mode: "enforce", audio_window_margin_ms: 200 });
+    await useSettings.getState().flushSave();
+    expect(ipc.saveSettings).toHaveBeenCalledTimes(1);
+    const saved = vi.mocked(ipc.saveSettings).mock.calls[0][0];
+    expect(saved.run.pre_ocr_filter.mode).toBe("enforce");
+    expect(saved.run.pre_ocr_filter.audio_window_margin_ms).toBe(200);
+  });
+
+  it("max_neg_valid_det_frames 按 u32 上界校验并在合法时原值落盘", async () => {
+    vi.useFakeTimers();
+    vi.mocked(ipc.loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    vi.mocked(ipc.saveSettings).mockImplementation(async (s) => s);
+    await useSettings.getState().load();
+
+    expect(
+      validateRun({
+        ...useSettings.getState().settings.run,
+        pre_ocr_filter: {
+          ...useSettings.getState().settings.run.pre_ocr_filter,
+          max_neg_valid_det_frames: 4294967295,
+        },
+      }),
+    ).toEqual({});
+
+    useSettings.getState().setPreOcrFilter({ max_neg_valid_det_frames: 4294967296 });
+    expect(validateRun(useSettings.getState().settings.run).pre_ocr_filter).toBeTruthy();
+    await useSettings.getState().flushSave();
+    expect(ipc.saveSettings).not.toHaveBeenCalled();
+
+    useSettings.getState().setPreOcrFilter({ max_neg_valid_det_frames: 4294967295 });
+    await useSettings.getState().flushSave();
+    expect(ipc.saveSettings).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(ipc.saveSettings).mock.calls[0][0].run.pre_ocr_filter.max_neg_valid_det_frames,
+    ).toBe(4294967295);
+  });
+
   it("resetRun 恢复默认 VAD 且创建独立对象", async () => {
     const loaded: Settings = {
       ...DEFAULT_SETTINGS,
       run: {
         ...DEFAULT_SETTINGS.run,
         vad: { ...DEFAULT_SETTINGS.run.vad, enabled: false, threshold: 0.8 },
+        pre_ocr_filter: {
+          ...DEFAULT_SETTINGS.run.pre_ocr_filter,
+          mode: "enforce",
+          strong_det_conf: 0.8,
+        },
       },
     };
     vi.mocked(ipc.loadSettings).mockResolvedValue(loaded);
@@ -406,6 +553,12 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
       pad_ms: 100,
     });
     expect(useSettings.getState().settings.run.vad).not.toBe(DEFAULT_SETTINGS.run.vad);
+    expect(useSettings.getState().settings.run.pre_ocr_filter).toEqual(
+      DEFAULT_SETTINGS.run.pre_ocr_filter,
+    );
+    expect(useSettings.getState().settings.run.pre_ocr_filter).not.toBe(
+      DEFAULT_SETTINGS.run.pre_ocr_filter,
+    );
   });
 
   it("防抖、flushSave 与 save 对非法 run 拒绝落盘，修正后恢复保存", async () => {

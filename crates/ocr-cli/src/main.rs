@@ -182,6 +182,8 @@ fn build_run_config(
                 min_silence_ms: vad_min_silence_ms,
                 pad_ms: vad_pad_ms,
             },
+            // CLI 暂未暴露前置过滤开关，沿用 core 默认 `Observe`（仅观察落盘、不跳过 OCR）。
+            pre_ocr_filter: defaults.pre_ocr_filter,
         },
         vad_override,
     ))
@@ -584,6 +586,14 @@ mod tests {
         assert_eq!(cfg.vad, default.vad);
         assert_eq!(cfg.vad, VadConfig::default());
         assert!(cfg.vad.enabled, "缺省应默认开启 Silero VAD");
+        assert_eq!(
+            cfg.pre_ocr_filter,
+            ocr_core::config::PreOcrFilterConfig::default()
+        );
+        assert_eq!(
+            cfg.pre_ocr_filter.mode,
+            ocr_core::config::PreOcrFilterMode::Observe
+        );
     }
 
     #[test]

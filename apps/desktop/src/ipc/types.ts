@@ -226,6 +226,31 @@ export interface VadSettings {
   pad_ms: number;
 }
 
+/** OCR 前静音帧双向过滤运行模式；与 Rust `PreOcrFilterMode` 一致。 */
+export type PreOcrFilterMode = "off" | "observe" | "enforce";
+
+/** OCR 前静音帧双向过滤配置（与 Rust `PreOcrFilterConfig` 对齐，默认 `observe`）。 */
+export interface PreOcrFilterSettings {
+  /** 运行模式：`off` 关闭 / `observe` 仅诊断 / `enforce` 实际跳过 VLM OCR。 */
+  mode: PreOcrFilterMode;
+  /** 弱人声放行概率阈值，范围 `[0, 1]`，默认 `0.10`。 */
+  weak_speech_prob_thresh: number;
+  /** 音频审计窗口前后扩展边距（ms），范围 `0..=5000`，默认 `150`。 */
+  audio_window_margin_ms: number;
+  /** 全片有效语音覆盖率下限，范围 `[0, 1]`，默认 `0.02`。 */
+  min_speech_coverage: number;
+  /** 强文字视觉证据置信度阈值，范围 `[0, 1]`，默认 `0.60`。 */
+  strong_det_conf: number;
+  /** 可信视觉负证据最高检测置信度上限，范围 `[0, 1]`，默认 `0.42` 且须 `<= strong_det_conf`。 */
+  neg_det_conf_max: number;
+  /** 可信视觉负证据概率图峰值上限，范围 `[0, 1]`，默认 `0.50`。 */
+  neg_max_prob_max: number;
+  /** 可信视觉负证据允许的最大有效检出帧数（`0..=4294967295` 的 u32 整数），默认 `1`。 */
+  max_neg_valid_det_frames: number;
+  /** 可信视觉负证据横向覆盖占比上限，范围 `[0, 1]`，默认 `0.15`。 */
+  neg_horizontal_coverage_max: number;
+}
+
 export interface RunSettings {
   fps: number;
   dedup_mode: DedupMode;
@@ -252,6 +277,8 @@ export interface RunSettings {
   anchor_expand_y: number;
   /** 人声检测（VAD）配置；默认开启并采用短叹词调优参数。 */
   vad: VadSettings;
+  /** OCR 前静音帧双向过滤配置；旧配置缺省默认 `observe`。 */
+  pre_ocr_filter: PreOcrFilterSettings;
 }
 
 /**
@@ -275,6 +302,7 @@ export interface RunSettingsInput {
   anchor_expand_x?: number;
   anchor_expand_y?: number;
   vad?: Partial<VadSettings>;
+  pre_ocr_filter?: Partial<PreOcrFilterSettings>;
 }
 
 export interface ExportSettings {
@@ -388,6 +416,16 @@ export interface RegionPipelineReportDto {
   cloud_keyframes: number;
   cloud_batches: number;
   segments_exported: number;
+  /** OCR 前过滤模式：`off` / `observe` / `enforce`；旧 JSON 缺省为空串。 */
+  pre_ocr_mode?: string;
+  /** `Enforce` 下实际跳过 VLM OCR 的帧数。 */
+  pre_ocr_filtered?: number;
+  /** `Observe` 模拟可拦截帧数；`Enforce` 下等于 `pre_ocr_filtered`。 */
+  pre_ocr_would_filter?: number;
+  /** 音频静音但被视觉正证据/不确定态豁免放行的帧数。 */
+  pre_ocr_visual_rescued?: number;
+  /** 常规 VAD 未命中但被弱人声豁免放行的帧数。 */
+  pre_ocr_weak_speech_rescued?: number;
 }
 
 export interface PipelineReportDto {

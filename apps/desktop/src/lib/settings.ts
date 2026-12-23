@@ -171,6 +171,49 @@ export function validateRun(run: RunSettings): FieldErrors {
       errors.vad = "VAD pad_ms 应在 0~10000";
     }
   }
+  const filter = run.pre_ocr_filter;
+  if (!filter || typeof filter !== "object") {
+    errors.pre_ocr_filter = "缺少 OCR 前置过滤配置";
+  } else if (
+    filter.mode !== "off" &&
+    filter.mode !== "observe" &&
+    filter.mode !== "enforce"
+  ) {
+    errors.pre_ocr_filter = "pre_ocr_filter.mode 必须为 off / observe / enforce";
+  } else {
+    const unitFields = [
+      ["weak_speech_prob_thresh", filter.weak_speech_prob_thresh],
+      ["min_speech_coverage", filter.min_speech_coverage],
+      ["strong_det_conf", filter.strong_det_conf],
+      ["neg_det_conf_max", filter.neg_det_conf_max],
+      ["neg_max_prob_max", filter.neg_max_prob_max],
+      ["neg_horizontal_coverage_max", filter.neg_horizontal_coverage_max],
+    ] as const;
+    for (const [name, value] of unitFields) {
+      if (!finiteF32InRange(value, 0, 1)) {
+        errors.pre_ocr_filter = `pre_ocr_filter.${name} 必须是 [0.0, 1.0] 内的有限值，当前为 ${value}`;
+        break;
+      }
+    }
+    if (!errors.pre_ocr_filter) {
+      if (Math.fround(filter.neg_det_conf_max) > Math.fround(filter.strong_det_conf)) {
+        errors.pre_ocr_filter = `pre_ocr_filter.neg_det_conf_max (${filter.neg_det_conf_max}) 不得大于 strong_det_conf (${filter.strong_det_conf})`;
+      } else if (
+        !Number.isInteger(filter.audio_window_margin_ms) ||
+        filter.audio_window_margin_ms < 0 ||
+        filter.audio_window_margin_ms > 5000
+      ) {
+        errors.pre_ocr_filter = "pre_ocr_filter.audio_window_margin_ms 应在 0~5000 的整数";
+      } else if (
+        !Number.isInteger(filter.max_neg_valid_det_frames) ||
+        filter.max_neg_valid_det_frames < 0 ||
+        filter.max_neg_valid_det_frames > 4294967295
+      ) {
+        errors.pre_ocr_filter =
+          "pre_ocr_filter.max_neg_valid_det_frames 应为 0~4294967295 的整数";
+      }
+    }
+  }
   return errors;
 }
 

@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import type { DedupMode, EndTimeMode } from "../../ipc/types";
+import type { DedupMode, EndTimeMode, PreOcrFilterMode } from "../../ipc/types";
 import { validateApi, validateRun } from "../../lib/settings";
 import { useSettings } from "../../store/useSettings";
 import { toast } from "../../store/useToast";
@@ -14,10 +14,12 @@ export function AdvancedSection() {
   const settings = useSettings((s) => s.settings);
   const setRun = useSettings((s) => s.setRun);
   const setVad = useSettings((s) => s.setVad);
+  const setPreOcrFilter = useSettings((s) => s.setPreOcrFilter);
   const setApi = useSettings((s) => s.setApi);
   const resetRun = useSettings((s) => s.resetRun);
   const run = settings.run;
   const vad = run.vad;
+  const preOcrFilter = run.pre_ocr_filter;
   const errors = { ...validateRun(run), ...validateApi(settings.api) };
   const [drafts, setDrafts] = useState<Record<string, string>>({});
 
@@ -500,6 +502,37 @@ export function AdvancedSection() {
             onBlur={() => clearDraft("vad_pad_ms")}
           />
         </Field>
+      </section>
+
+      <section className={styles.subgroup}>
+        <h3 className={styles.groupTitle}>OCR 前静音双向过滤</h3>
+        <div className={styles.stack}>
+          <span className={styles.rowLabel}>过滤模式</span>
+          <Segmented<PreOcrFilterMode>
+            label="OCR 前静音双向过滤模式"
+            value={preOcrFilter.mode}
+            options={[
+              { value: "observe", label: "观察记录（默认 · 仅诊断不拦截）" },
+              { value: "enforce", label: "启用拦截（仅静音且视觉可信无字字幕行）" },
+              { value: "off", label: "关闭" },
+            ]}
+            onChange={(mode) => setPreOcrFilter({ mode })}
+          />
+        </div>
+        <p className={styles.note}>
+          观察记录会照常完成全部 OCR 并在区域目录写入 pre_ocr_decisions.jsonl
+          供实测核对零漏字；启用拦截仅对字幕行（Anchor）生效，区域框（Box）无声文字与弱人声始终豁免。
+        </p>
+        {!vad.enabled && (
+          <p className={styles.note}>
+            当前已关闭 VAD 语音检测，静音双向过滤会自动降级放行（不生效）。
+          </p>
+        )}
+        {errors.pre_ocr_filter && (
+          <p className={styles.errorText} role="alert">
+            {errors.pre_ocr_filter}
+          </p>
+        )}
       </section>
 
       <div className={styles.inline}>

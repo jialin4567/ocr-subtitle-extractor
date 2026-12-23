@@ -209,6 +209,7 @@ pub fn build_run_config(
         pgs_subtitle_index,
         dry_run: false,
         vad: run.vad.clone(),
+        pre_ocr_filter: run.pre_ocr_filter.clone(),
     })
 }
 
@@ -249,6 +250,11 @@ fn region_report_to_dto(row: &RegionPipelineReport) -> RegionPipelineReportDto {
         cloud_keyframes: row.cloud_keyframes,
         cloud_batches: row.cloud_batches,
         segments_exported: row.segments_exported,
+        pre_ocr_mode: row.pre_ocr_mode.clone(),
+        pre_ocr_filtered: row.pre_ocr_filtered,
+        pre_ocr_would_filter: row.pre_ocr_would_filter,
+        pre_ocr_visual_rescued: row.pre_ocr_visual_rescued,
+        pre_ocr_weak_speech_rescued: row.pre_ocr_weak_speech_rescued,
     }
 }
 
@@ -446,14 +452,44 @@ fn format_region_metrics(region: &RegionPipelineReport) -> String {
     )
 }
 
-/// 单个区域 5 项诊断摘要：编号/类型、本地检测帧、空框拦截、云端关键帧总量/计划批次、产出条数。
+/// 单个区域诊断摘要：编号/类型、本地检测帧、空框拦截、云端关键帧总量/计划批次、产出条数；
+/// 非 `Off` 前置过滤模式且有统计时追加过滤诊断。
 pub fn format_region_report_line(region: &RegionPipelineReport) -> String {
-    format!(
+    let mut line = format!(
         "按区域诊断 #{} {}：{}",
         region.slot,
         region_kind_label(region.kind),
         format_region_metrics(region)
-    )
+    );
+    match region.pre_ocr_mode.as_str() {
+        "observe"
+            if region.pre_ocr_would_filter > 0
+                || region.pre_ocr_visual_rescued > 0
+                || region.pre_ocr_weak_speech_rescued > 0 =>
+        {
+            line.push_str(&format!(
+                "，前置观察可拦截 {} 帧（视觉豁免 {} / 弱人声豁免 {}）",
+                region.pre_ocr_would_filter,
+                region.pre_ocr_visual_rescued,
+                region.pre_ocr_weak_speech_rescued
+            ));
+        }
+        "enforce"
+            if region.pre_ocr_filtered > 0
+                || region.pre_ocr_visual_rescued > 0
+                || region.pre_ocr_weak_speech_rescued > 0 =>
+        {
+            line.push_str(&format!(
+                "，静音拦截 {} 帧（视觉豁免 {} / 弱人声豁免 {}）",
+                region.pre_ocr_filtered,
+                region.pre_ocr_visual_rescued,
+                region.pre_ocr_weak_speech_rescued
+            ));
+        }
+        // `off` / 空串（旧 JSON）及零统计保持既有文案完全不变。
+        _ => {}
+    }
+    line
 }
 
 /// 逐区域诊断摘要行；PGS 直出模式使用 PGS 专用标签且不显示框区类型。
@@ -1520,7 +1556,7 @@ mod tests {
         let manifest = manifest_with(18, 40).with_target_language(Some("韩语".into()));
         store.save_manifest(&manifest).unwrap();
         store.append_result(&valid_record(&manifest, 0)).unwrap();
-        // 空 items / 模式不符 / 越界记录均不得计入进度。
+        // 空 items / 模式不符 / 帧 id 越界记录均不得计入进度。
         let mut empty = valid_record(&manifest, 1);
         empty.items.clear();
         store.append_result(&empty).unwrap();
@@ -1529,6 +1565,11 @@ mod tests {
         store.append_result(&wrong_mode).unwrap();
         let mut out_of_range = valid_record(&manifest, 1);
         out_of_range.batch_index = 99;
+        for item in &mut out_of_range.items {
+            item.id += 10_000;
+        }
+        out_of_range.first_id = out_of_range.items[0].id;
+        out_of_range.last_id = out_of_range.items.last().map(|item| item.id).unwrap_or(0);
         store.append_result(&out_of_range).unwrap();
 
         let list = read_resumable(&root);
@@ -1676,6 +1717,12 @@ mod tests {
             anchor_expand_x: 0.35,
             anchor_expand_y: 0.2,
             vad: vad.clone(),
+            pre_ocr_filter: ocr_core::config::PreOcrFilterConfig {
+                mode: ocr_core::config::PreOcrFilterMode::Enforce,
+                weak_speech_prob_thresh: 0.2,
+                audio_window_margin_ms: 250,
+                ..Default::default()
+            },
             ..RunSettings::default()
         };
         let omitted: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
@@ -1723,6 +1770,12 @@ mod tests {
         assert_eq!(cfg.anchor_expand_x, 0.35);
         assert_eq!(cfg.anchor_expand_y, 0.2);
         assert_eq!(cfg.vad, vad);
+        assert_eq!(
+            cfg.pre_ocr_filter.mode,
+            ocr_core::config::PreOcrFilterMode::Enforce
+        );
+        assert_eq!(cfg.pre_ocr_filter.weak_speech_prob_thresh, 0.2);
+        assert_eq!(cfg.pre_ocr_filter.audio_window_margin_ms, 250);
         cfg.validate().expect("Phase 3 配置应通过 core 校验");
 
         assert_eq!(cfg.regions.len(), 2);
@@ -2470,6 +2523,7 @@ mod tests {
                 cloud_keyframes: 90,
                 cloud_batches: 5,
                 segments_exported: 17,
+                ..Default::default()
             },
             RegionPipelineReport {
                 slot: 2,
@@ -2479,6 +2533,7 @@ mod tests {
                 cloud_keyframes: 60,
                 cloud_batches: 4,
                 segments_exported: 9,
+                ..Default::default()
             },
         ];
         let lines = format_region_report_lines(&regions);
@@ -2516,6 +2571,7 @@ mod tests {
             cloud_keyframes: 12,
             cloud_batches: 3,
             segments_exported: 12,
+            ..Default::default()
         };
         let canceled = RegionPipelineReport {
             slot: 2,
@@ -2525,6 +2581,7 @@ mod tests {
             cloud_keyframes: 0,
             cloud_batches: 4,
             segments_exported: 0,
+            ..Default::default()
         };
         let lines = format_region_report_lines(&[resumed, canceled]);
         assert_eq!(lines.len(), 2);
@@ -2554,6 +2611,11 @@ mod tests {
                     cloud_keyframes: 12,
                     cloud_batches: 2,
                     segments_exported: 4,
+                    pre_ocr_mode: "observe".into(),
+                    pre_ocr_filtered: 0,
+                    pre_ocr_would_filter: 3,
+                    pre_ocr_visual_rescued: 2,
+                    pre_ocr_weak_speech_rescued: 1,
                 },
                 RegionPipelineReport {
                     slot: 1,
@@ -2563,6 +2625,11 @@ mod tests {
                     cloud_keyframes: 10,
                     cloud_batches: 1,
                     segments_exported: 7,
+                    pre_ocr_mode: "enforce".into(),
+                    pre_ocr_filtered: 4,
+                    pre_ocr_would_filter: 4,
+                    pre_ocr_visual_rescued: 1,
+                    pre_ocr_weak_speech_rescued: 2,
                 },
             ],
             ..Default::default()
@@ -2576,9 +2643,106 @@ mod tests {
         assert_eq!(dto.regions[0].cloud_keyframes, 12);
         assert_eq!(dto.regions[0].cloud_batches, 2);
         assert_eq!(dto.regions[0].segments_exported, 4);
+        assert_eq!(dto.regions[0].pre_ocr_mode, "observe");
+        assert_eq!(dto.regions[0].pre_ocr_filtered, 0);
+        assert_eq!(dto.regions[0].pre_ocr_would_filter, 3);
+        assert_eq!(dto.regions[0].pre_ocr_visual_rescued, 2);
+        assert_eq!(dto.regions[0].pre_ocr_weak_speech_rescued, 1);
         assert_eq!(dto.regions[1].slot, 1);
         assert_eq!(dto.regions[1].kind, "anchor");
         assert_eq!(dto.regions[1].segments_exported, 7);
+        assert_eq!(dto.regions[1].pre_ocr_mode, "enforce");
+        assert_eq!(dto.regions[1].pre_ocr_filtered, 4);
+        assert_eq!(dto.regions[1].pre_ocr_would_filter, 4);
+        assert_eq!(dto.regions[1].pre_ocr_visual_rescued, 1);
+        assert_eq!(dto.regions[1].pre_ocr_weak_speech_rescued, 2);
+    }
+
+    #[test]
+    fn region_report_line_pre_ocr_suffix_for_off_observe_and_enforce() {
+        let base = RegionPipelineReport {
+            slot: 1,
+            kind: RegionKind::Anchor,
+            det_frames: 100,
+            blank_frames_filtered: 20,
+            cloud_keyframes: 80,
+            cloud_batches: 4,
+            segments_exported: 12,
+            ..Default::default()
+        };
+        let base_line = format_region_report_line(&base);
+        assert!(
+            !base_line.contains("前置观察") && !base_line.contains("静音拦截"),
+            "旧/空模式文案不得追加过滤诊断：{base_line}"
+        );
+
+        // Off 模式即使有统计也保持原有文案完全不变。
+        let off = RegionPipelineReport {
+            pre_ocr_mode: "off".into(),
+            pre_ocr_filtered: 5,
+            pre_ocr_would_filter: 5,
+            pre_ocr_visual_rescued: 2,
+            pre_ocr_weak_speech_rescued: 1,
+            ..base.clone()
+        };
+        assert_eq!(format_region_report_line(&off), base_line);
+
+        // Observe：仅显示可拦截与豁免/弱人声救回，不显示实际静音拦截。
+        let observe = RegionPipelineReport {
+            pre_ocr_mode: "observe".into(),
+            pre_ocr_filtered: 0,
+            pre_ocr_would_filter: 6,
+            pre_ocr_visual_rescued: 3,
+            pre_ocr_weak_speech_rescued: 2,
+            ..base.clone()
+        };
+        let observe_line = format_region_report_line(&observe);
+        assert!(
+            observe_line.contains("前置观察可拦截 6 帧（视觉豁免 3 / 弱人声豁免 2）"),
+            "{observe_line}"
+        );
+        assert!(!observe_line.contains("静音拦截"), "{observe_line}");
+
+        // Enforce：显示实际静音拦截与豁免/弱人声救回。
+        let enforce = RegionPipelineReport {
+            pre_ocr_mode: "enforce".into(),
+            pre_ocr_filtered: 4,
+            pre_ocr_would_filter: 4,
+            pre_ocr_visual_rescued: 1,
+            pre_ocr_weak_speech_rescued: 2,
+            ..base.clone()
+        };
+        let enforce_line = format_region_report_line(&enforce);
+        assert!(
+            enforce_line.contains("静音拦截 4 帧（视觉豁免 1 / 弱人声豁免 2）"),
+            "{enforce_line}"
+        );
+        assert!(!enforce_line.contains("前置观察"), "{enforce_line}");
+
+        // 非 Off 但全零统计保持简洁，不追加后缀。
+        for mode in ["observe", "enforce"] {
+            let zero = RegionPipelineReport {
+                pre_ocr_mode: mode.into(),
+                ..base.clone()
+            };
+            assert_eq!(format_region_report_line(&zero), base_line, "mode={mode}");
+        }
+
+        // 仅存在视觉/弱人声豁免统计时 Observe/Enforce 仍展示诊断。
+        let observe_rescued_only = RegionPipelineReport {
+            pre_ocr_mode: "observe".into(),
+            pre_ocr_visual_rescued: 2,
+            ..base.clone()
+        };
+        assert!(format_region_report_line(&observe_rescued_only)
+            .contains("前置观察可拦截 0 帧（视觉豁免 2 / 弱人声豁免 0）"));
+        let enforce_rescued_only = RegionPipelineReport {
+            pre_ocr_mode: "enforce".into(),
+            pre_ocr_weak_speech_rescued: 1,
+            ..base
+        };
+        assert!(format_region_report_line(&enforce_rescued_only)
+            .contains("静音拦截 0 帧（视觉豁免 0 / 弱人声豁免 1）"));
     }
 
     fn test_state() -> AppState {
@@ -2599,6 +2763,7 @@ mod tests {
             cloud_keyframes: 60,
             cloud_batches: 4,
             segments_exported: 9,
+            ..Default::default()
         }
     }
 
@@ -2719,6 +2884,7 @@ mod tests {
             cloud_keyframes: 90,
             cloud_batches: 5,
             segments_exported: 17,
+            ..Default::default()
         }];
         let report = ocr_core::pipeline::PipelineReport {
             regions: rows.clone(),
