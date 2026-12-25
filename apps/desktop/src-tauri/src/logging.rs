@@ -27,7 +27,7 @@ pub const MAX_QUERY_LIMIT: usize = 500;
 
 const REDACTED: &str = "[REDACTED]";
 const IMAGE_DATA_OMITTED: &str = "[IMAGE_DATA_OMITTED]";
-const DEFAULT_LOG_FILTER: &str = "ocr_core=info,ocr_desktop=info,warn";
+const DEFAULT_LOG_FILTER: &str = "ocr_core=info,ocr_desktop=info,ocr_desktop_lib=info,warn";
 const APP_LOG_FILE: &str = "app.jsonl";
 const PANIC_LOG_FILE: &str = "panic.log";
 const LOG_ID_META_FILE: &str = "log_id.meta";
@@ -55,6 +55,17 @@ fn now_ms() -> u64 {
 pub struct SecretSnapshot {
     pub secrets: Vec<String>,
     patterns: Vec<SecretPattern>,
+}
+
+impl SecretSnapshot {
+    fn max_secret_len(&self) -> usize {
+        self.patterns
+            .iter()
+            .map(|pattern| pattern.text.len())
+            .chain(self.secrets.iter().map(String::len))
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +207,55 @@ impl SecretRegistry {
             out.push_str(&text[cursor..]);
         }
         out
+    }
+
+    /// 有界前缀脱敏：只接触 `&input[..scan_end]`，返回（脱敏后的前缀文本，原始输入是否在
+    /// `max_prefix_bytes` 处被截断）。任何起点 `< prefix_end` 的敏感匹配（含跨边界匹配）
+    /// 都会被完整替换；任何起点 `>= prefix_end` 的原始字节都不会进入输出。
+    pub fn redact_bounded_prefix(&self, input: &str, max_prefix_bytes: usize) -> (String, bool) {
+        if input.is_empty() {
+            return (String::new(), false);
+        }
+        let snapshot = self.snapshot();
+        let prefix_end = floor_char_boundary(input, max_prefix_bytes.min(input.len()));
+        let truncated = prefix_end < input.len();
+        if prefix_end == 0 {
+            return (String::new(), truncated);
+        }
+        let lookahead = snapshot.max_secret_len().max(64);
+        let scan_end = ceil_char_boundary(input, prefix_end.saturating_add(lookahead));
+        let scan_slice = &input[..scan_end];
+        let mut intervals = Vec::new();
+        for pattern in &snapshot.patterns {
+            collect_pattern_intervals(scan_slice, pattern, RedactionKind::Redacted, &mut intervals);
+        }
+        collect_header_intervals(scan_slice, &mut intervals);
+        if intervals.is_empty() {
+            return (input[..prefix_end].to_string(), truncated);
+        }
+        let merged = merge_intervals(intervals);
+        let mut out = String::with_capacity(prefix_end);
+        let mut cursor = 0usize;
+        for interval in merged {
+            if interval.start >= prefix_end {
+                break;
+            }
+            if cursor < interval.start {
+                out.push_str(&input[cursor..interval.start]);
+            }
+            match interval.kind {
+                RedactionKind::Redacted => out.push_str(REDACTED),
+                RedactionKind::ImageData => out.push_str(IMAGE_DATA_OMITTED),
+            }
+            cursor = cursor.max(interval.end);
+            if cursor >= prefix_end {
+                break;
+            }
+        }
+        if cursor < prefix_end {
+            out.push_str(&input[cursor..prefix_end]);
+        }
+        (out, truncated)
     }
 }
 
@@ -385,6 +445,26 @@ fn merge_intervals(mut intervals: Vec<RedactionInterval>) -> Vec<RedactionInterv
         merged.push(interval);
     }
     merged
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }
 
 fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
@@ -1686,12 +1766,12 @@ pub fn install_panic_hook(log_dir: PathBuf, secrets: Arc<SecretRegistry>) {
     install_panic_hook_with(log_dir, secrets, ensure_panic_permissions);
 }
 
-/// 安装全局 tracing subscriber；容忍重复初始化失败而不 panic，默认过滤规则可由
+/// 安装全局 tracing subscriber；初始化失败返回诊断信息而不 panic，默认过滤规则可由
 /// `RUST_LOG` 覆盖。
 pub fn init_global_tracing(
     pipeline: Arc<LogPipeline>,
     on_important: Option<ImportantLogCallback>,
-) -> bool {
+) -> Result<(), String> {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     let layer = TracingLogLayer::new((*pipeline).clone(), on_important);
@@ -1699,7 +1779,7 @@ pub fn init_global_tracing(
         .with(filter)
         .with(layer)
         .try_init()
-        .is_ok()
+        .map_err(|err| format!("初始化全局 tracing 日志失败：{err}"))
 }
 
 #[cfg(test)]
@@ -2288,6 +2368,39 @@ mod tests {
             encoded.redact("key=SK%2Ba%2fb%3Dc%20d"),
             "key=SK%2Ba%2fb%3Dc%20d"
         );
+    }
+
+    #[test]
+    fn redact_bounded_prefix_never_scans_full_input_and_redacts_boundary_matches() {
+        let registry = SecretRegistry::new();
+        let huge = "x".repeat(5_000_000);
+        let (bounded, truncated) = registry.redact_bounded_prefix(&huge, 4096);
+        assert!(truncated);
+        assert_eq!(bounded.len(), 4096);
+        assert!(
+            bounded.capacity() <= 4096 + 64,
+            "有界前缀脱敏不得按完整 5MB 输入分配：capacity={}",
+            bounded.capacity()
+        );
+
+        let secret = "ZZ-SECRET-TOKEN-9876543210-END";
+        registry.update_settings_secrets(vec![secret.to_string()]);
+        let input = format!("{}{}{}", "a".repeat(4090), secret, "b".repeat(5_000_000));
+        let (redacted, truncated) = registry.redact_bounded_prefix(&input, 4096);
+        assert!(truncated);
+        assert!(
+            redacted.len() <= 4096 + secret.len() + 64,
+            "跨界敏感串脱敏输出应有界：len={}",
+            redacted.len()
+        );
+        assert!(redacted.contains("[REDACTED]"));
+        for start in 0..=secret.len() - 4 {
+            let fragment = &secret[start..start + 4];
+            assert!(
+                !redacted.contains(fragment),
+                "跨界敏感串片段泄露：{fragment}"
+            );
+        }
     }
 
     #[test]

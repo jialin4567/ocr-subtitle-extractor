@@ -241,6 +241,11 @@ impl McpServerManager {
                 "config",
                 "上次 MCP Token 轮换未能持久化，旧 Token 已撤权；请重新轮换 Token 并确认落盘后再启用 MCP。",
             );
+            tracing::warn!(
+                code = %err.code,
+                error = %err.message,
+                "MCP Token 轮换未持久化，已禁用 MCP 并要求重新轮换"
+            );
             (None, Some(err.clone()), Some(err.message))
         } else {
             match token_store::load_or_create_token(&state.config_path) {
@@ -250,6 +255,11 @@ impl McpServerManager {
                 }
                 Err(err) => {
                     let err = redact_error_with_state(&state, err);
+                    tracing::warn!(
+                        code = %err.code,
+                        error = %err.message,
+                        "加载或创建 MCP Token 失败，已禁用 MCP"
+                    );
                     let message = err.message.clone();
                     (None, Some(err), Some(message))
                 }
@@ -454,22 +464,33 @@ impl McpServerManager {
     /// 应用配置变更并返回最新状态；任何变更均串行执行。
     pub async fn apply_config(&self, next: McpSettings) -> IpcResult<McpStatusDto> {
         let _op_guard = self.op_lock.lock().await;
-        next.validate()?;
+        if let Err(err) = next.validate() {
+            tracing::warn!(
+                code = %err.code,
+                error = %self.redacted_message(err.message.clone()),
+                "应用 MCP 配置校验失败"
+            );
+            return Err(err);
+        }
 
         if !next.enabled {
             return self.apply_disabled(next).await;
         }
 
         if self.shutting_down.load(Ordering::SeqCst) {
-            return Err(IpcError::new(
-                "shutting_down",
-                "应用正在退出，已中止 MCP 配置变更",
-            ));
+            let err = IpcError::new("shutting_down", "应用正在退出，已中止 MCP 配置变更");
+            tracing::warn!(code = %err.code, "应用退出中，拒绝应用 MCP 配置");
+            return Err(err);
         }
 
         let Some(token) = self.current_token() else {
             let err = self.redact_error(self.current_token_diagnostic());
             let message = err.message.clone();
+            tracing::warn!(
+                code = %err.code,
+                error = %err.message,
+                "MCP Token 不可用，拒绝启用 MCP 配置"
+            );
             let has_old = self.has_running();
             self.mutate_status(|status| {
                 status.desired_config = next.clone();
@@ -544,6 +565,12 @@ impl McpServerManager {
                     "mcp_bind",
                     self.redacted_message(format!("绑定 MCP 监听地址 {bind_addr} 失败：{err}")),
                 );
+                tracing::warn!(
+                    code = %bind_err.code,
+                    bind_addr = %bind_addr,
+                    error = %bind_err.message,
+                    "绑定 MCP 监听地址失败"
+                );
                 if let Some(safe_old) = pre_downgraded_old {
                     // 改址同时降权且预绑定失败：同步将旧地址 + ReadOnly 落盘/进内存，
                     // 避免普通保存或重启把旧 ReadWrite 恢复回来。
@@ -577,6 +604,11 @@ impl McpServerManager {
                                 )),
                                 hint: None,
                             };
+                            tracing::warn!(
+                                code = %combined.code,
+                                error = %combined.message,
+                                "绑定 MCP 监听地址失败且降权保护持久化失败"
+                            );
                             let message = combined.message.clone();
                             let old_addr = safe_old
                                 .bind_socket_addr()
@@ -612,6 +644,7 @@ impl McpServerManager {
         if self.shutting_down.load(Ordering::SeqCst) {
             drop(listener);
             let base = IpcError::new("shutting_down", "应用正在退出，已中止 MCP 配置变更");
+            tracing::warn!(code = %base.code, "应用退出中，丢弃刚绑定的 MCP 监听");
             if pre_downgraded_old.is_some() {
                 return Err(self
                     .fail_with_revocation_guard(base, |guard| guard.force_read_only = true)
@@ -625,6 +658,11 @@ impl McpServerManager {
             Err(err) => {
                 drop(listener);
                 let err = IpcError::new("io", format!("读取 MCP 监听地址失败：{err}"));
+                tracing::warn!(
+                    code = %err.code,
+                    error = %self.redacted_message(err.message.clone()),
+                    "读取 MCP 监听地址失败"
+                );
                 let message = err.message.clone();
                 let has_old = self.has_running();
                 self.mutate_status(|status| {
@@ -654,6 +692,11 @@ impl McpServerManager {
             } else {
                 self.redact_error(err)
             };
+            tracing::warn!(
+                code = %err.code,
+                error = %err.message,
+                "持久化 MCP 配置失败，已丢弃新监听"
+            );
             let message = err.message.clone();
             let has_old = self.has_running();
             self.mutate_status(|status| {
@@ -678,10 +721,9 @@ impl McpServerManager {
 
         if self.shutting_down.load(Ordering::SeqCst) {
             drop(listener);
-            return Err(IpcError::new(
-                "shutting_down",
-                "应用正在退出，已中止 MCP 配置变更",
-            ));
+            let err = IpcError::new("shutting_down", "应用正在退出，已中止 MCP 配置变更");
+            tracing::warn!(code = %err.code, "应用退出中，取消启动新的 MCP 实例");
+            return Err(err);
         }
 
         let new_instance = self.start_instance(listener, prepared);
@@ -701,6 +743,7 @@ impl McpServerManager {
             Err(new_instance) => {
                 drop(new_instance);
                 let err = IpcError::new("shutting_down", "应用正在退出，已中止 MCP 配置变更");
+                tracing::warn!(code = %err.code, "应用退出中，拒绝发布新的 MCP 实例");
                 let message = err.message.clone();
                 self.mutate_status(|status| {
                     status.desired_config = next.clone();
@@ -720,11 +763,18 @@ impl McpServerManager {
             status.token_configured = true;
         });
 
+        let replaced = old.is_some();
         if let Some(old) = old {
             old.ctx.stop_accepting();
             let _ = old.server.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await;
         }
         self.clear_config_guard_flags().await;
+        tracing::info!(
+            listen_addr = %local_addr,
+            access_mode = ?status.access_mode,
+            replaced_old_instance = replaced,
+            "MCP 配置已生效"
+        );
         Ok(status)
     }
 
@@ -751,6 +801,11 @@ impl McpServerManager {
                     status.token_configured = token_ok;
                 });
                 self.clear_config_guard_flags().await;
+                tracing::info!(
+                    bind_mode = ?next.bind_mode,
+                    port = next.port,
+                    "MCP 服务已停用并持久化配置"
+                );
                 Ok(status)
             }
             Err(err) => {
@@ -759,6 +814,11 @@ impl McpServerManager {
                         guard.disable_on_startup = true;
                     })
                     .await;
+                tracing::warn!(
+                    code = %err.code,
+                    error = %err.message,
+                    "停用 MCP 时持久化配置失败"
+                );
                 let message = err.message.clone();
                 self.mutate_status(|status| {
                     status.state = McpServerState::Disabled;
@@ -823,6 +883,11 @@ impl McpServerManager {
                         guard.force_read_only = true;
                     })
                     .await;
+                tracing::warn!(
+                    code = %err.code,
+                    error = %err.message,
+                    "热降权 MCP 配置持久化失败，已进入撤权保护"
+                );
                 let message = err.message.clone();
                 let token_ok = self.current_token().is_some();
                 self.mutate_status(|status| {
@@ -846,12 +911,21 @@ impl McpServerManager {
                 status.token_configured = token_ok;
             });
             self.clear_config_guard_flags().await;
+            tracing::info!(
+                access_mode = ?status.access_mode,
+                "MCP 访问权限已热更新"
+            );
             return Ok(status);
         }
 
         // 升权/同级：先成功持久化，之后才替换快照开放新权限。
         if let Err(err) = self.persist_mcp_settings(&next).await {
             let err = self.redact_error(err);
+            tracing::warn!(
+                code = %err.code,
+                error = %err.message,
+                "热更新 MCP 访问权限持久化失败"
+            );
             let message = err.message.clone();
             let token_ok = self.current_token().is_some();
             self.mutate_status(|status| {
@@ -895,6 +969,10 @@ impl McpServerManager {
             status.token_configured = token_ok;
         });
         self.clear_config_guard_flags().await;
+        tracing::info!(
+            access_mode = ?status.access_mode,
+            "MCP 访问权限已热更新"
+        );
         Ok(status)
     }
 
@@ -902,14 +980,26 @@ impl McpServerManager {
     pub async fn start_initial_if_enabled(&self) {
         let _op_guard = self.op_lock.lock().await;
         if self.shutting_down.load(Ordering::SeqCst) {
+            tracing::warn!("应用退出中，跳过 MCP 初始启动");
             return;
         }
         let desired = self.get_status().desired_config;
         if !desired.enabled || self.has_running() {
+            tracing::warn!(
+                enabled = desired.enabled,
+                already_running = self.has_running(),
+                "跳过 MCP 初始启动"
+            );
             return;
         }
         let guard = self.guard_snapshot();
         if guard.token_revoked_unpersisted || guard.disable_on_startup {
+            tracing::warn!(
+                token_revoked_unpersisted = guard.token_revoked_unpersisted,
+                disable_on_startup = guard.disable_on_startup,
+                force_read_only = guard.force_read_only,
+                "MCP 撤权守护记录阻止自动启动"
+            );
             let token_ok = self.current_token().is_some();
             self.mutate_status(|status| {
                 status.state = McpServerState::Disabled;
@@ -925,6 +1015,10 @@ impl McpServerManager {
         }
         let Some(token) = self.current_token() else {
             let message = self.redact_error(self.current_token_diagnostic()).message;
+            tracing::warn!(
+                error = %message,
+                "MCP Token 不可用，跳过初始启动"
+            );
             self.mutate_status(|status| {
                 status.state = McpServerState::Disabled;
                 status.desired_config = desired.clone();
@@ -948,6 +1042,11 @@ impl McpServerManager {
             Ok(addr) => addr,
             Err(err) => {
                 let err = self.redact_error(err);
+                tracing::warn!(
+                    code = %err.code,
+                    error = %err.message,
+                    "MCP 初始启动监听地址解析失败"
+                );
                 let message = err.message;
                 self.mutate_status(|status| {
                     status.state = McpServerState::Failed;
@@ -965,6 +1064,11 @@ impl McpServerManager {
             Err(err) => {
                 let message =
                     self.redacted_message(format!("绑定 MCP 监听地址 {bind_addr} 失败：{err}"));
+                tracing::warn!(
+                    bind_addr = %bind_addr,
+                    error = %message,
+                    "MCP 初始启动绑定监听地址失败"
+                );
                 self.mutate_status(|status| {
                     status.state = McpServerState::Failed;
                     status.desired_config = desired.clone();
@@ -978,12 +1082,17 @@ impl McpServerManager {
         };
         if self.shutting_down.load(Ordering::SeqCst) {
             drop(listener);
+            tracing::warn!("应用退出中，丢弃已绑定的 MCP 初始监听");
             return;
         }
         let local_addr = match listener.local_addr() {
             Ok(addr) => addr,
-            Err(_) => {
+            Err(err) => {
                 drop(listener);
+                tracing::warn!(
+                    error = %self.redacted_message(err.to_string()),
+                    "读取 MCP 初始监听地址失败"
+                );
                 return;
             }
         };
@@ -1001,6 +1110,7 @@ impl McpServerManager {
             }
         };
         if published.is_err() {
+            tracing::warn!("应用退出中，拒绝发布 MCP 初始实例");
             return;
         }
         self.mutate_status(|status| {
@@ -1012,6 +1122,11 @@ impl McpServerManager {
             status.last_error = None;
             status.token_configured = true;
         });
+        tracing::info!(
+            listen_addr = %local_addr,
+            access_mode = ?start_config.access_mode,
+            "MCP 服务初始启动成功"
+        );
     }
 
     /// 轮换 Token：先登记新 Token 脱敏，再替换快照使旧 Token 立即失效，最后原子落盘。
@@ -1021,6 +1136,11 @@ impl McpServerManager {
             Ok(token) => token,
             Err(err) => {
                 let err = self.redact_error(err);
+                tracing::warn!(
+                    code = %err.code,
+                    error = %err.message,
+                    "生成新 MCP Token 失败"
+                );
                 let message = err.message.clone();
                 self.mutate_status(|status| status.last_error = Some(message));
                 return Err(err);
@@ -1071,6 +1191,11 @@ impl McpServerManager {
                     guard.token_revoked_unpersisted = true;
                 })
                 .await;
+            tracing::warn!(
+                code = %err.code,
+                error = %err.message,
+                "轮换 MCP Token 持久化失败，已触发撤权保护"
+            );
             let message = err.message.clone();
             self.mutate_status(|status| {
                 status.last_error = Some(message);
@@ -1084,6 +1209,7 @@ impl McpServerManager {
             status.last_error = None;
             status.token_configured = true;
         });
+        tracing::info!("MCP Token 轮换成功");
         Ok(McpTokenDto { token: new_token })
     }
 

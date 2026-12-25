@@ -183,6 +183,8 @@ pub fn save_to(config_dir: &Path, settings: &Settings) -> IpcResult<()> {
     }
     fs::rename(&tmp, &path).map_err(|e| IpcError::new("io", format!("替换设置文件失败：{e}")))?;
     // 目录项也落盘，避免掉电后 rename 丢失。
+    // Windows/NTFS 不允许对目录句柄 sync_all（ERROR_ACCESS_DENIED），仅 Unix 执行。
+    #[cfg(unix)]
     if let Ok(dir) = fs::File::open(config_dir) {
         let _ = dir.sync_all();
     }

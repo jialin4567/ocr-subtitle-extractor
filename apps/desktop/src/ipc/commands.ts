@@ -238,3 +238,28 @@ export const rotateMcpToken = () => call<McpTokenDto>("rotate_mcp_token");
 
 export const listNetworkInterfaces = () =>
   call<NetworkInterfaceDto[]>("list_network_interfaces");
+
+// ---------------------------------------------------------------------------
+// 前端日志上报
+// ---------------------------------------------------------------------------
+
+export type ClientLogLevel = "info" | "warn" | "error";
+
+/**
+ * 向前端日志通道上报一条诊断记录。
+ * 非 Tauri 运行时静默忽略；上报自身失败也不得影响调用方业务流程。
+ */
+export async function reportClientLog(
+  level: ClientLogLevel,
+  source: string,
+  message: string,
+): Promise<void> {
+  try {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    await invoke("report_client_log", { level, source, message });
+  } catch {
+    // 日志上报失败（含运行时检测异常）必须静默吞掉，避免引发二次报错。
+  }
+}

@@ -246,16 +246,10 @@ pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
         let handle = File::open(dir)?;
         handle.sync_all()
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        let mut options = OpenOptions::new();
-        options.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-        let handle = options.open(dir)?;
-        handle.sync_all()
-    }
-    #[cfg(not(any(unix, windows)))]
+    // Windows/NTFS 不允许对目录句柄调用 FlushFileBuffers（Rust `File::sync_all()`），
+    // 即使使用 `FILE_FLAG_BACKUP_SEMANTICS` 打开目录也会返回 `ERROR_ACCESS_DENIED (os error 5)`。
+    // 与 `proof.rs`、`logging.rs` 保持一致，非 Unix 平台目录同步为 no-op。
+    #[cfg(not(unix))]
     {
         let _ = dir;
         Ok(())
@@ -423,7 +417,14 @@ where
 
 /// 读取已有 Token；不存在时生成随机 Token 并原子发布。
 pub fn load_or_create_token(config_dir: &Path) -> IpcResult<String> {
-    load_or_create_token_with(config_dir, || {}, sync_directory)
+    load_or_create_token_with(config_dir, || {}, sync_directory).inspect_err(|err| {
+        tracing::warn!(
+            operation = "load_or_create_mcp_token",
+            code = %err.code,
+            reason = %err.message,
+            "MCP Token 加载/创建失败"
+        );
+    })
 }
 
 fn load_or_create_token_with<F, S>(
@@ -455,7 +456,14 @@ where
 
 /// 显式轮换替换 Token：同目录随机临时文件（`create_new` + `0o600`）→ `sync_all` → `rename` → 目录 fsync。
 pub fn write_token_atomic(config_dir: &Path, token: &str) -> IpcResult<()> {
-    write_token_atomic_with(config_dir, token, sync_directory)
+    write_token_atomic_with(config_dir, token, sync_directory).inspect_err(|err| {
+        tracing::warn!(
+            operation = "write_mcp_token_atomic",
+            code = %err.code,
+            reason = %err.message,
+            "MCP Token 轮换写入失败"
+        );
+    })
 }
 
 fn write_token_atomic_with<S>(config_dir: &Path, token: &str, sync_dir: S) -> IpcResult<()>
@@ -740,6 +748,13 @@ mod tests {
                 .map(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
                 .unwrap_or(false)
         }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_directory_succeeds_on_temp_dir() {
+        let dir = temp_config_dir("sync-dir");
+        sync_directory(&dir).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

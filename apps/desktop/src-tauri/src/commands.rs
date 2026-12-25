@@ -477,13 +477,25 @@ pub async fn check_aspect_ratios(req: AspectRequest) -> IpcResult<Vec<AspectWarn
 
 #[tauri::command]
 pub async fn load_settings(state: State<'_, Arc<AppState>>) -> IpcResult<Settings> {
-    let _guard = state.settings_save_lock.lock().await;
-    let dir = state.config_path.clone();
-    let settings = tauri::async_runtime::spawn_blocking(move || config_store::load_from(&dir))
-        .await
-        .map_err(|e| IpcError::new("io", format!("读取设置任务异常：{e}")))??;
-    state.apply_settings(settings.clone());
-    Ok(settings)
+    let result: IpcResult<Settings> = async {
+        let _guard = state.settings_save_lock.lock().await;
+        let dir = state.config_path.clone();
+        let settings = tauri::async_runtime::spawn_blocking(move || config_store::load_from(&dir))
+            .await
+            .map_err(|e| IpcError::new("io", format!("读取设置任务异常：{e}")))??;
+        state.apply_settings(settings.clone());
+        Ok(settings)
+    }
+    .await;
+    if let Err(err) = &result {
+        tracing::warn!(
+            command = "load_settings",
+            code = %err.code,
+            error = %state.secret_registry.redact(&err.message),
+            "命令执行失败"
+        );
+    }
+    result
 }
 
 #[tauri::command]
@@ -500,29 +512,41 @@ pub(crate) async fn save_settings_for_state(
     state: &Arc<AppState>,
     mut settings: Settings,
 ) -> IpcResult<Settings> {
-    // 写盘与内存更新必须在同一把锁内完成，避免并发保存乱序/半截状态。
-    let _guard = state.settings_save_lock.lock().await;
-    settings.mcp = state.settings_snapshot().mcp;
-    // 按内存镜像与磁盘撤权守护记录合并结果钳制 MCP 配置：普通保存绝不
-    // 清除撤权保护，也不得把已降权/停用的服务写回更高权限或重新启用。
-    let mut revocation_guard = state
-        .mcp_revocation_guard
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    revocation_guard.merge(&load_revocation_guard(&state.config_path));
-    clamp_mcp_settings_for_save(&mut settings.mcp, &revocation_guard);
-    // 活跃 OCR 档命中时先同步旧 `api` 与顶层单价，避免前端保存后读回不一致。
-    settings.sync_active_ocr_profile();
-    settings.clamp_preview_comparison_font_size();
-    settings.validate()?;
-    let dir = state.config_path.clone();
-    let to_save = settings.clone();
-    tauri::async_runtime::spawn_blocking(move || config_store::save_to(&dir, &to_save))
-        .await
-        .map_err(|e| IpcError::new("io", format!("保存设置任务异常：{e}")))??;
-    state.apply_settings(settings.clone());
-    Ok(settings)
+    let result: IpcResult<Settings> = async {
+        // 写盘与内存更新必须在同一把锁内完成，避免并发保存乱序/半截状态。
+        let _guard = state.settings_save_lock.lock().await;
+        settings.mcp = state.settings_snapshot().mcp;
+        // 按内存镜像与磁盘撤权守护记录合并结果钳制 MCP 配置：普通保存绝不
+        // 清除撤权保护，也不得把已降权/停用的服务写回更高权限或重新启用。
+        let mut revocation_guard = state
+            .mcp_revocation_guard
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        revocation_guard.merge(&load_revocation_guard(&state.config_path));
+        clamp_mcp_settings_for_save(&mut settings.mcp, &revocation_guard);
+        // 活跃 OCR 档命中时先同步旧 `api` 与顶层单价，避免前端保存后读回不一致。
+        settings.sync_active_ocr_profile();
+        settings.clamp_preview_comparison_font_size();
+        settings.validate()?;
+        let dir = state.config_path.clone();
+        let to_save = settings.clone();
+        tauri::async_runtime::spawn_blocking(move || config_store::save_to(&dir, &to_save))
+            .await
+            .map_err(|e| IpcError::new("io", format!("保存设置任务异常：{e}")))??;
+        state.apply_settings(settings.clone());
+        Ok(settings)
+    }
+    .await;
+    if let Err(err) = &result {
+        tracing::warn!(
+            command = "save_settings",
+            code = %err.code,
+            error = %state.secret_registry.redact(&err.message),
+            "命令执行失败"
+        );
+    }
+    result
 }
 
 #[tauri::command]
@@ -535,17 +559,44 @@ pub async fn apply_mcp_config(
     manager: State<'_, Arc<McpServerManager>>,
     config: McpSettings,
 ) -> IpcResult<McpStatusDto> {
-    manager.apply_config(config).await
+    let result = manager.apply_config(config).await;
+    if let Err(err) = &result {
+        tracing::warn!(
+            command = "apply_mcp_config",
+            code = %err.code,
+            error = %err.message,
+            "命令执行失败"
+        );
+    }
+    result
 }
 
 #[tauri::command]
 pub async fn get_mcp_token(manager: State<'_, Arc<McpServerManager>>) -> IpcResult<McpTokenDto> {
-    manager.get_token()
+    let result = manager.get_token();
+    if let Err(err) = &result {
+        tracing::warn!(
+            command = "get_mcp_token",
+            code = %err.code,
+            error = %err.message,
+            "命令执行失败"
+        );
+    }
+    result
 }
 
 #[tauri::command]
 pub async fn rotate_mcp_token(manager: State<'_, Arc<McpServerManager>>) -> IpcResult<McpTokenDto> {
-    manager.rotate_token().await
+    let result = manager.rotate_token().await;
+    if let Err(err) = &result {
+        tracing::warn!(
+            command = "rotate_mcp_token",
+            code = %err.code,
+            error = %err.message,
+            "命令执行失败"
+        );
+    }
+    result
 }
 
 #[tauri::command]
@@ -725,6 +776,157 @@ pub async fn get_logs(
 #[tauri::command]
 pub async fn clear_logs(state: State<'_, Arc<AppState>>) -> IpcResult<()> {
     state.clear_logs();
+    Ok(())
+}
+
+const MAX_CLIENT_LOG_SOURCE_CHARS: usize = 64;
+const MAX_CLIENT_LOG_MESSAGE_CHARS: usize = 512;
+const CLIENT_LOG_SOURCE_PREFIX_BYTES: usize = 512;
+const CLIENT_LOG_MESSAGE_PREFIX_BYTES: usize = 4096;
+const CLIENT_LOG_SOURCE_FIELD: &str = " source=";
+
+fn normalize_client_log_level(level: &str) -> &'static str {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "info" => "info",
+        "error" => "error",
+        _ => "warn",
+    }
+}
+
+fn sanitize_client_log_source(source: &str) -> String {
+    let cleaned: String = source
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '/' | '-'))
+        .take(MAX_CLIENT_LOG_SOURCE_CHARS)
+        .collect();
+    if cleaned.is_empty() {
+        "frontend".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 有界跳过前导空白/控制字符：最多检查 `max_scan_bytes` 字节，避免超长空白输入触发全量扫描。
+fn skip_leading_filler_bounded(input: &str, max_scan_bytes: usize) -> Option<&str> {
+    for (index, ch) in input.char_indices() {
+        if index >= max_scan_bytes {
+            break;
+        }
+        if !ch.is_control() && !ch.is_whitespace() {
+            return Some(&input[index..]);
+        }
+    }
+    None
+}
+
+fn collapse_client_log_message(message: &str) -> Option<String> {
+    let mut normalized = String::with_capacity(message.len().min(1024));
+    let mut pending_space = false;
+    for ch in message.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            pending_space = !normalized.is_empty();
+            continue;
+        }
+        if pending_space {
+            normalized.push(' ');
+            pending_space = false;
+        }
+        normalized.push(ch);
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn truncate_client_log_chars(text: &str, max_chars: usize, force_ellipsis: bool) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if !force_ellipsis && text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut truncated: String = text.chars().take(max_chars - 3).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+#[cfg(test)]
+fn sanitize_client_log_message(message: &str) -> Option<String> {
+    let collapsed = collapse_client_log_message(message)?;
+    Some(truncate_client_log_chars(
+        &collapsed,
+        MAX_CLIENT_LOG_MESSAGE_CHARS,
+        false,
+    ))
+}
+
+/// 前端轻量日志上报核心：只发一条 tracing 事件，统一经 `TracingLogLayer` 脱敏后
+/// 写入持久化 `LogPipeline`（WARN/ERROR 再通过 `on_important` 写入内存日志）。
+pub(crate) fn report_client_log_for_state(
+    state: &AppState,
+    level: &str,
+    source: &str,
+    message: &str,
+) {
+    let level = normalize_client_log_level(level);
+    let source = match skip_leading_filler_bounded(source, CLIENT_LOG_SOURCE_PREFIX_BYTES) {
+        Some(source) => {
+            let (redacted, _) = state
+                .secret_registry
+                .redact_bounded_prefix(source, CLIENT_LOG_SOURCE_PREFIX_BYTES);
+            sanitize_client_log_source(&redacted)
+        }
+        None => "frontend".to_string(),
+    };
+    let Some(message_start) = skip_leading_filler_bounded(message, CLIENT_LOG_MESSAGE_PREFIX_BYTES)
+    else {
+        return;
+    };
+    let (redacted, input_truncated) = state
+        .secret_registry
+        .redact_bounded_prefix(message_start, CLIENT_LOG_MESSAGE_PREFIX_BYTES);
+    let Some(collapsed) = collapse_client_log_message(&redacted) else {
+        return;
+    };
+    // `TracingLogLayer` 会在消息末尾追加 `source=<source>` 字段，为最终落盘消息
+    // 预留该后缀长度后仍严格保证不超过 512 字符。
+    let suffix_chars = CLIENT_LOG_SOURCE_FIELD.chars().count() + source.chars().count();
+    let max_body_chars = MAX_CLIENT_LOG_MESSAGE_CHARS
+        .saturating_sub(suffix_chars)
+        .max(1);
+    let collapsed_chars = collapsed.chars().count();
+    let message = truncate_client_log_chars(
+        &collapsed,
+        max_body_chars,
+        input_truncated || collapsed_chars > max_body_chars,
+    );
+    match level {
+        "info" => {
+            tracing::info!(target: "ocr_desktop_lib::frontend", source = %source, "{}", message);
+        }
+        "error" => {
+            tracing::error!(target: "ocr_desktop_lib::frontend", source = %source, "{}", message);
+        }
+        _ => {
+            tracing::warn!(target: "ocr_desktop_lib::frontend", source = %source, "{}", message);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn report_client_log(
+    state: State<'_, Arc<AppState>>,
+    level: String,
+    source: String,
+    message: String,
+) -> IpcResult<()> {
+    report_client_log_for_state(state.inner().as_ref(), &level, &source, &message);
     Ok(())
 }
 
@@ -4545,6 +4747,217 @@ mod tests {
                 .shutdown_and_wait(crate::mcp::manager::MCP_SHUTDOWN_TIMEOUT)
                 .await
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn report_client_log_sanitizes_bounds_and_ignores_empty_message() {
+        assert_eq!(normalize_client_log_level(" INFO "), "info");
+        assert_eq!(normalize_client_log_level("error"), "error");
+        assert_eq!(normalize_client_log_level("warn"), "warn");
+        assert_eq!(normalize_client_log_level("fatal"), "warn");
+
+        assert_eq!(
+            sanitize_client_log_source("clip board:copy/\r\n"),
+            "clipboard:copy/"
+        );
+        assert_eq!(sanitize_client_log_source(" \r\n\t!@# "), "frontend");
+        assert_eq!(
+            sanitize_client_log_source(&"a".repeat(80)).chars().count(),
+            MAX_CLIENT_LOG_SOURCE_CHARS
+        );
+
+        assert_eq!(
+            sanitize_client_log_message("  a\r\n\t b  "),
+            Some("a b".to_string())
+        );
+        assert_eq!(sanitize_client_log_message("\r\n\t \u{7f}"), None);
+        let long = "字".repeat(600);
+        let truncated = sanitize_client_log_message(&long).expect("超长消息应截断保留");
+        assert_eq!(truncated.chars().count(), MAX_CLIENT_LOG_MESSAGE_CHARS);
+        assert_eq!(truncated.chars().count(), 512);
+        assert!(truncated.ends_with("..."));
+    }
+
+    #[test]
+    fn report_client_log_bounds_five_megabyte_input_and_output_length() {
+        use crate::logging::{FileLogQuery, ImportantLogCallback, TracingLogLayer};
+        use tracing_subscriber::prelude::*;
+
+        let root = temp_dir("client-log-bounded-huge");
+        let state = Arc::new(AppState::new_with_log_dir(
+            Settings::default(),
+            root.join("config"),
+            root.join("tasks"),
+            root.join("exe"),
+            root.join("logs"),
+        ));
+        let callback_state = Arc::clone(&state);
+        let callback: ImportantLogCallback = Arc::new(move |record| {
+            callback_state.push_persisted_log(record);
+        });
+        let layer = TracingLogLayer::new((*state.log_pipeline).clone(), Some(callback));
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        let huge = "x".repeat(5_000_000);
+        let huge_whitespace = " \t\r\n".repeat(1_250_000);
+        tracing::subscriber::with_default(subscriber, || {
+            report_client_log_for_state(&state, "warn", "frontend", &huge);
+            report_client_log_for_state(&state, "error", "frontend", &huge_whitespace);
+        });
+
+        let memory = state.logs_snapshot(None, None, None);
+        assert_eq!(memory.len(), 1, "全空白 5MB 消息必须被有界丢弃");
+        assert!(memory[0].text.chars().count() <= 512);
+
+        assert!(state
+            .log_pipeline
+            .flush_and_shutdown(Duration::from_secs(2)));
+        let records = state.log_pipeline.query_file_logs(&FileLogQuery::default());
+        assert_eq!(records.len(), 1);
+        assert!(
+            records[0].message.chars().count() <= 512,
+            "最终日志长度不得超过 512 字符：{}",
+            records[0].message.chars().count()
+        );
+        assert!(records[0].message.ends_with("... source=frontend"));
+        assert!(records[0].message.matches('x').count() < 512);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn report_client_log_redacts_secret_across_output_and_prefix_boundaries() {
+        use crate::logging::{FileLogQuery, TracingLogLayer};
+        use tracing_subscriber::prelude::*;
+
+        let root = temp_dir("client-log-boundary-secret");
+        let state = Arc::new(AppState::new_with_log_dir(
+            Settings::default(),
+            root.join("config"),
+            root.join("tasks"),
+            root.join("exe"),
+            root.join("logs"),
+        ));
+        let secret = "ZZ-SECRET-TOKEN-9876543210-END";
+        state
+            .secret_registry
+            .update_settings_secrets(vec![secret.to_string()]);
+        let layer = TracingLogLayer::new((*state.log_pipeline).clone(), None);
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        let crosses_output_boundary = format!("{}{}{}", "a".repeat(500), secret, "b".repeat(100));
+        let crosses_prefix_window = format!("{}{}{}", "c".repeat(4090), secret, "d".repeat(5_000));
+        tracing::subscriber::with_default(subscriber, || {
+            report_client_log_for_state(
+                &state,
+                "info",
+                "boundary-output",
+                &crosses_output_boundary,
+            );
+            report_client_log_for_state(
+                &state,
+                "warn",
+                &format!("source-{secret}"),
+                &crosses_prefix_window,
+            );
+        });
+
+        assert!(state
+            .log_pipeline
+            .flush_and_shutdown(Duration::from_secs(2)));
+        let records = state.log_pipeline.query_file_logs(&FileLogQuery::default());
+        assert_eq!(records.len(), 2);
+        for record in &records {
+            assert!(record.message.chars().count() <= 512, "{}", record.message);
+            for start in 0..=secret.len() - 4 {
+                let fragment = &secret[start..start + 4];
+                assert!(
+                    !record.message.contains(fragment),
+                    "日志泄露敏感串片段 {fragment}: {}",
+                    record.message
+                );
+            }
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn report_client_log_persists_redacted_file_and_memory_records() {
+        use crate::logging::{FileLogQuery, ImportantLogCallback, TracingLogLayer};
+        use tracing_subscriber::prelude::*;
+
+        let root = temp_dir("client-log-report");
+        let state = Arc::new(AppState::new_with_log_dir(
+            Settings::default(),
+            root.join("config"),
+            root.join("tasks"),
+            root.join("exe"),
+            root.join("logs"),
+        ));
+        let secret = "client-log-secret-9876";
+        state
+            .secret_registry
+            .update_settings_secrets(vec![secret.to_string()]);
+        let callback_state = Arc::clone(&state);
+        let callback: ImportantLogCallback = Arc::new(move |record| {
+            callback_state.push_persisted_log(record);
+        });
+        let layer = TracingLogLayer::new((*state.log_pipeline).clone(), Some(callback));
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            report_client_log_for_state(&state, "INFO", "clipboard:copy", "info message");
+            report_client_log_for_state(
+                &state,
+                "WaRn",
+                "clip board\n!@#",
+                &format!("copy failed {secret}\r\nsecond\tline"),
+            );
+            report_client_log_for_state(&state, "error", "   ", &format!("boom {secret}"));
+            report_client_log_for_state(&state, "fatal", "source::report", "invalid level -> warn");
+            report_client_log_for_state(&state, "error", "src", "\r\n\t ");
+        });
+
+        let memory = state.logs_snapshot(None, None, None);
+        assert_eq!(memory.len(), 3, "仅 WARN/ERROR 进入内存日志");
+        assert!(memory.iter().all(|entry| entry.level != "info"));
+        assert!(memory.iter().all(|entry| !entry.text.contains(secret)));
+
+        assert!(state
+            .log_pipeline
+            .flush_and_shutdown(Duration::from_secs(2)));
+        let records = state.log_pipeline.query_file_logs(&FileLogQuery::default());
+        assert_eq!(records.len(), 4, "空消息不得写入日志");
+        let joined = records
+            .iter()
+            .map(|record| record.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("info message"));
+        assert!(joined.contains("source=clipboard:copy"));
+        assert!(joined.contains("copy failed [REDACTED]"));
+        assert!(joined.contains("second line"));
+        assert!(joined.contains("source=frontend"));
+        assert!(joined.contains("invalid level -> warn"));
+        assert!(!joined.contains(secret));
+        assert!(records
+            .iter()
+            .all(|record| record.target == "ocr_desktop_lib::frontend"));
+        assert!(records.iter().any(|record| record.level == "INFO"));
+        assert!(records.iter().any(|record| record.level == "ERROR"));
+        assert!(
+            records
+                .iter()
+                .filter(|record| record.level == "WARN")
+                .count()
+                >= 2
+        );
+
+        drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

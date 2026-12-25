@@ -74,8 +74,21 @@ pub fn run() {
                 // 回调内只拿内存日志锁，严禁反向获取 settings 锁。
                 callback_state.push_persisted_log(record);
             });
-            let _ =
-                logging::init_global_tracing(Arc::clone(&state.log_pipeline), Some(on_important));
+            if let Err(err) =
+                logging::init_global_tracing(Arc::clone(&state.log_pipeline), Some(on_important))
+            {
+                eprintln!("警告：{err}");
+            }
+            let startup_mcp = state.settings_snapshot().mcp;
+            tracing::info!(
+                version = %app.package_info().version,
+                log_dir = %state.log_dir().display(),
+                mcp_enabled = startup_mcp.enabled,
+                mcp_bind_mode = ?startup_mcp.bind_mode,
+                mcp_port = startup_mcp.port,
+                mcp_access_mode = ?startup_mcp.access_mode,
+                "应用启动日志管线已就绪"
+            );
             if let Some(err) = startup_load_err {
                 let message = format!(
                     "启动读取 settings.json 失败，已使用默认设置并保留原文件（{}）：{err}",
@@ -141,6 +154,7 @@ pub fn run() {
             commands::remove_task,
             commands::get_logs,
             commands::clear_logs,
+            commands::report_client_log,
             commands::export_logs,
             commands::open_output,
             commands::read_output,
@@ -219,5 +233,27 @@ mod tests {
     fn test_format_main_window_title_empty_fallback() {
         assert_eq!(format_main_window_title(""), "OCR 字幕提取");
         assert_eq!(format_main_window_title("  v "), "OCR 字幕提取");
+    }
+
+    #[test]
+    fn capabilities_allow_clipboard_write_text() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("capabilities")
+            .join("default.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("读取 {} 失败：{err}", path.display()));
+        let json: serde_json::Value =
+            serde_json::from_str(&raw).expect("capabilities/default.json 必须是合法 JSON");
+        let permissions = json
+            .get("permissions")
+            .and_then(serde_json::Value::as_array)
+            .expect("capabilities/default.json 缺少 permissions 数组");
+        assert!(
+            permissions
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|permission| permission == "clipboard-manager:allow-write-text"),
+            "capabilities/default.json 缺少 clipboard-manager:allow-write-text"
+        );
     }
 }
