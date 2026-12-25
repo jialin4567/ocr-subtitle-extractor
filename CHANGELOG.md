@@ -2,6 +2,24 @@
 
 本文件记录 OCR 字幕提取工具各版本的面向用户的更新与修复内容，按发布时间倒序排列。
 
+## [v1.0.17] - 2026-12-25
+
+### 新增与优化
+
+- **桌面端内嵌 Streamable HTTP MCP Server（Slice 1–5，提交 `912d07c`）**：
+  - 新增本地内嵌 Streamable HTTP（`2025-06-18`）MCP Server，提供 **16 个完整 MCP 工具**：只读诊断查询（应用状态、任务列表/详情、OCR 前诊断、识别结果、日志、帧预览、视频探测、字幕读取与拼写检查等）、任务控制与写入（`start_task`、`control_task`、`save_subtitle_file`），以及视觉工具 `auto_detect_roi` / `preview_ocr_frame`；`export_text_subtitle` 采用 FFmpeg `pipe:1` 有界内存采集（10 MiB 上限、防死锁与超限子进程回收）与原子落盘，并以内置 `IdempotencyStore` 保证幂等（FIFO 淘汰跳过 `InFlight`，满载返回 `idempotency_busy`）。
+  - 安全与运维机制：仅显式单地址监听（支持本机回环、Tailscale `100.64.0.0/10` 推荐与 LAN 网卡枚举，拒绝 `0.0.0.0` / `::` / `::ffff:0.0.0.0` 通配绑定）；独立 `mcp_token` 持久化（OS 密码学随机源 32 位 hex、`0o600` 权限、防符号链接覆盖、首次无覆盖发布与显式轮换、日志密钥脱敏）；`McpServerManager` 串行生命周期管理（提交前不开放新监听/升权、热切换鉴权快照、退出统一 3s 优雅停服且不取消 OCR 任务）。
+  - 桌面端集成：设置抽屉新增 MCP 面板（独立草稿 + 显式「应用」、明文 HTTP 安全提示、监听地址/端口校验、Token 掩码/显隐/复制/行内二次确认轮换、严格 IPv6 URL 校验），顶栏实时状态药丸仅在实际运行/异常时显示（`MCP · 本机` / `远程` / `异常`）。
+
+### 修复与工程改进
+
+- **Rust `1.101.0` Clippy 适配**：修复 `ocr-core` 与 `ocr-desktop` 中 `parse_ratio` 的 `unnecessary_lazy_evaluations` 告警（提交 `768657d`），并将 `ocr-cli` 中 `cli.rs` 测试模块移至文件末尾以消除 `items_after_test_module` 告警（提交 `350103f`）。
+- **CI Actions 升级**：将 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 中的 `actions/checkout@v4`、`actions/setup-node@v4` 升级至 `@v6`（原生 Node 24 运行时，消除 Node 20 弃用告警）。
+
+### 质量门禁基线
+
+- 全仓 Rust **908 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 362，其中 `mcp::` 99）+ 前端 **48 文件 766 passed / 0 failed**，合计 **1,674 passed / 0 failed**（较 `v1.0.16` 净增 **+217** 项单测）；在 `rustc 1.101.0` 下 `cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo check --workspace --locked`、`npx tsc --noEmit`、`npm run build` 全绿。
+
 ## [v1.0.16] - 2026-12-23
 
 ### 新增与优化

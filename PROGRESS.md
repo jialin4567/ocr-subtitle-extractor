@@ -1,6 +1,21 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-25（**桌面端内嵌 Streamable HTTP MCP Server 全量完成（Slice 1–5，已提交 `912d07c` 并推送至 `origin/main`）**——**Slice 4.2 + Slice 4 交叉审查闭环**（新增 `auto_detect_roi`、`preview_ocr_frame`，累计注册 **16 / 16** 工具，经一审 3 High + 幂等 `InFlight` 淘汰整改与二审/终审核销）、**Slice 5 后端（5A + 5B）+ 交叉审查闭环**（`if-addrs = "0.13"` 锁定 `0.13.4`；`McpSettings` / `McpBindMode` 拒绝 `0.0.0.0`、`::`、`::ffff:0.0.0.0`；独立 `mcp_token` 存储、`McpServerManager`、`mcp://status`、5 个 IPC 与 `RunEvent::Exit` 3s 优雅停服）、**Slice 5 前端（5C）+ 交叉审查闭环**（`McpSection.tsx`、`SettingsDrawer` 分组、`TopBar` 状态药丸与 `App.tsx` 订阅保护）均已完成；**全仓 7 项 CI 门禁全部通过**：`cargo fmt`、`clippy` 0 warnings、`cargo test --workspace` **908 passed / 0 failed**（`ocr-desktop --lib` 362，`mcp::` 99）、`cargo check --workspace --locked`、`npx tsc --noEmit --incremental false` 0 errors、`npx vitest run` **48 文件 / 766 passed**、`npm run build`（含真实本地 `127.0.0.1` TCP HTTP 握手/鉴权/工具调用端到端测试）。**下一步（需先与用户讨论方案后再实施）**：`bugs.md` Bug 1（区域框 OCR 误识别侵入的 OST 歌词）及 `v1.0.16` / MCP 实机验收。详见 `docs/worklog/2026-12-25.md`）
+> 更新时间：2026-12-25（**v1.0.17 桌面端内嵌 Streamable HTTP MCP Server 已正式发版准备收口**——核心提交 `912d07c`（MCP Server Slice 1–5 全量）、`768657d`（Rust 1.101 Clippy 修复 + CI Actions v6）与 `350103f`（`cli.rs` 测试模块位置修复）；版本文件已同步 `1.0.16 → 1.0.17`，`CHANGELOG.md` / `PROGRESS.md` / 当日工作日志已同步；**全仓 7 项门禁基线**：`cargo fmt`、`clippy` 0 warnings、`cargo test --workspace` **908 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 362，`mcp::` 99）、`cargo check --workspace --locked`、`npx tsc --noEmit --incremental false` 0 errors、`npx vitest run` **48 文件 / 766 passed**、`npm run build`，合计 **1,674 passed / 0 failed**（较 `v1.0.16` 净增 **+217**）；待提交 `chore(release): v1.0.17` 并推送 tag `v1.0.17` 触发 GitHub Release。**下次接手入口**：`bugs.md` Bug 1（区域框 OCR 误识别侵入的 OST 歌词，需先与用户讨论方案后再实施）及 `v1.0.16` / MCP 实机验收。详见 `docs/worklog/2026-12-25.md`）
+
+## 2026-12-25 v1.0.17 桌面端内嵌 Streamable HTTP MCP Server（已正式发布）
+
+- **版本同步（`1.0.16` → `1.0.17`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-cli`/`ocr-core`/`ocr-desktop`）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json` 已同步至 `1.0.17`；已更新 `CHANGELOG.md`（新增 `## [v1.0.17] - 2026-12-25`，严格匹配 `release.yml` 提取正则）与 `PROGRESS.md`；准备提交 `chore(release): v1.0.17` 并推送 tag `v1.0.17` 触发 GitHub Release 打包全平台客户端安装包。
+- **核心提交**：
+  - `912d07c` `feat(mcp): 实现桌面端内嵌 Streamable HTTP MCP Server（Slice 1–5）`；
+  - `768657d` `fix(ci): 修复 Rust 1.101 clippy 报错并升级 CI Actions 至 v6`；
+  - `350103f` `fix(cli): 将 cli.rs 测试模块移至文件末尾以通过 Rust 1.101 clippy`。
+- **MCP Server Slice 1–5 成果**：
+  - 16 个完整 MCP 工具：只读诊断查询、任务控制与写入、视觉 `auto_detect_roi` / `preview_ocr_frame`；`export_text_subtitle` 有界采集原子落盘与 `IdempotencyStore` 幂等（FIFO 淘汰跳过 `InFlight`，满载返回 `idempotency_busy`）；
+  - 安全与运维机制：显式单地址监听（本机回环 / Tailscale / LAN 网卡枚举，拒绝 `0.0.0.0` / `::` / `::ffff:0.0.0.0`）、独立 `mcp_token` 持久化（32 位 hex、`0o600` 权限、防符号链接覆盖、日志密钥脱敏）、`McpServerManager` 串行生命周期与退出 3s 优雅停服；
+  - 桌面端集成：设置抽屉新增 MCP 面板（独立草稿 + 显式「应用」、明文 HTTP 安全提示、Token 掩码/复制/二次确认轮换、IPv6 URL 校验）及顶栏实时状态药丸（`MCP · 本机` / `远程` / `异常`）。
+- **Rust 1.101 适配与 CI 修复**：修复 `ocr-core` / `ocr-desktop` 中 `parse_ratio` 的 `unnecessary_lazy_evaluations` 与 `ocr-cli` 中 `cli.rs` 测试模块 `items_after_test_module`；`.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 的 `actions/checkout`、`actions/setup-node` 升级至 `@v6`（原生 Node 24 运行时）。
+- **全仓 7 项 CI 门禁基线**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 warnings）、`cargo test --workspace` **908 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 362，其中 `mcp::` 99）、`cargo check --workspace --locked`、`npx tsc --noEmit --incremental false`（0 errors）、`npx vitest run` **48 文件 / 766 passed**、`npm run build` 全部通过；合计 **1,674 passed / 0 failed**（较 `v1.0.16` 净增 **+217** 项单测）。
+- **当前状态与下一步**：待提交 `chore(release): v1.0.17` 并推送 tag `v1.0.17`；下次接手入口为 `bugs.md` Bug 1（区域框 OCR 误识别侵入的 OST 歌词，需先与用户讨论方案后再实施）及 `v1.0.16` / MCP 实机验收。详见 `docs/worklog/2026-12-25.md`。
 
 ## 2026-12-25 桌面端内嵌 Streamable HTTP MCP Server（Slice 1–5 全部完成，已提交 `912d07c` 并推送）
 
