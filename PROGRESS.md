@@ -1,6 +1,42 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-23 12:50（**已正式发版 `v1.0.16`**——P1「OCR 前静音帧 + 视觉/弱人声双向反校验过滤策略」（核心提交 `0a9b7db`，设计文档 `docs/plans/pre-ocr-bidirectional-filter-design.md`）已完成全部 7 步编码、逐轮交叉审查闭环、通过全仓 7 项 CI 门禁并完成版本同步与发版。最新全仓自动化测试基线：Rust **739 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 193）/ 前端 **47 test files / 718 passed / 0 failed**，全仓合计 **1,457 passed / 0 failed**（较 `v1.0.15` 净增 **+75** 项单测）；7 项 CI 门禁全部通过。下次接手入口（优先级顺序）：**1.** 待 GitHub Release `v1.0.16` 构建完成后，在 Windows 实机用 `第002集.mp4` 验证默认 `Observe` 对照 `pre_ocr_decisions.jsonl`（53/53 零漏字含 `#4「哎」`/`#23「飞升」` 与 11 个空帧分布）并切 `Enforce` 复测实际拦截与续跑切换，及 `01.mp4` 混合选区 `box` 豁免；**2.** 视实测数据评估阈值微调或推进 Phase 2 纯视觉质量过滤 / VAD 增强；**3.** 远期规划：软件内自动更新、MCP Server、真实视频字幕量化回归基准等。详见 `docs/worklog/2026-12-23.md`）
+> 更新时间：2026-12-25（**桌面端内嵌 Streamable HTTP MCP Server 全量完成（Slice 1–5，已提交 `912d07c` 并推送至 `origin/main`）**——**Slice 4.2 + Slice 4 交叉审查闭环**（新增 `auto_detect_roi`、`preview_ocr_frame`，累计注册 **16 / 16** 工具，经一审 3 High + 幂等 `InFlight` 淘汰整改与二审/终审核销）、**Slice 5 后端（5A + 5B）+ 交叉审查闭环**（`if-addrs = "0.13"` 锁定 `0.13.4`；`McpSettings` / `McpBindMode` 拒绝 `0.0.0.0`、`::`、`::ffff:0.0.0.0`；独立 `mcp_token` 存储、`McpServerManager`、`mcp://status`、5 个 IPC 与 `RunEvent::Exit` 3s 优雅停服）、**Slice 5 前端（5C）+ 交叉审查闭环**（`McpSection.tsx`、`SettingsDrawer` 分组、`TopBar` 状态药丸与 `App.tsx` 订阅保护）均已完成；**全仓 7 项 CI 门禁全部通过**：`cargo fmt`、`clippy` 0 warnings、`cargo test --workspace` **908 passed / 0 failed**（`ocr-desktop --lib` 362，`mcp::` 99）、`cargo check --workspace --locked`、`npx tsc --noEmit --incremental false` 0 errors、`npx vitest run` **48 文件 / 766 passed**、`npm run build`（含真实本地 `127.0.0.1` TCP HTTP 握手/鉴权/工具调用端到端测试）。**下一步（需先与用户讨论方案后再实施）**：`bugs.md` Bug 1（区域框 OCR 误识别侵入的 OST 歌词）及 `v1.0.16` / MCP 实机验收。详见 `docs/worklog/2026-12-25.md`）
+
+## 2026-12-25 桌面端内嵌 Streamable HTTP MCP Server（Slice 1–5 全部完成，已提交 `912d07c` 并推送）
+
+- **Slice 4.2 + Slice 4 交叉审查闭环**：新建 `apps/desktop/src-tauri/src/mcp/tools_vision.rs`，实现最后 2 个 `ReadWrite` 工具 `auto_detect_roi` 与 `preview_ocr_frame`，抽离 `commands.rs` 共享核心逻辑，累计注册 **16 / 16** 个 MCP 工具；一审 3 High + 幂等 `InFlight` 淘汰整改并经二审/终审核销闭环：
+  - High 1/2：`heavy_op_semaphore` 许可绑定后台 `tokio::spawn` 完整生命周期，`commands.rs` 接入可取消异步 VLM `select!` 中断；
+  - High 3：`攻坚验收` 将 `export_text_subtitle` 改造为 FFmpeg `-f <muxer> pipe:1` 内存有界采集（10 MiB 上限 + 并发读写防死锁 + 超限回收子进程）+ `McpPathPolicy::atomic_write_subtitle_with_revision` 原子落盘，彻底消除导出父目录临时目录/路径替换风险；
+  - `IdempotencyStore` FIFO 淘汰跳过 `InFlight`，满载返回 `idempotency_busy`。
+- **Slice 5 后端（5A + 5B）+ 交叉审查闭环**：
+  - 引入 `if-addrs = "0.13"`（锁定 `0.13.4`）；
+  - `dto.rs` 新增 `McpSettings`、`McpBindMode`（拒绝 `0.0.0.0` / `::` / `::ffff:0.0.0.0`）、`McpServerState`、`McpStatusDto`、`McpTokenDto`（`Debug` 脱敏）、`NetworkInterfaceDto`，`Settings` 新增 `#[serde(default)] pub mcp: McpSettings`（绝不含 Token）；
+  - 新建 `mcp/token_store.rs`（OS 密码学随机源 32 位 hex、`0o600`、拆分首次无覆盖发布与显式轮换、目录 `sync_all` 显式上报、Linux 按架构精确 `O_NOFOLLOW`）、`mcp/network.rs`（Tailscale `100.64.0.0/10` 推荐 + LAN 分类 + 异常降级保底 `127.0.0.1`）、`mcp/manager.rs`（`McpServerManager` 串行生命周期、跨重启撤权守护记录 `mcp_revocation_guard` 及目录同步错误语义区分、提交前不开放新监听/升权、HTTP drain 边界 `generation` / `accepting` 拦截、轮换先登记 `SecretRegistry`、Token 异常不阻断启动、退出 3s 统一期限且不取消 OCR 任务）；
+  - `event_sink.rs` 新增 `mcp://status`；`commands.rs` 新增 5 个 IPC（`get_mcp_status`、`apply_mcp_config`、`get_mcp_token`、`rotate_mcp_token`、`list_network_interfaces`）并保护常规 `save_settings` 不覆写已生效 `mcp` 配置；`lib.rs` 接入 `.setup` 恢复与 `RunEvent::Exit` 3s 优雅停服；
+  - 经一审（4 High + 4 Medium）、整改、二审、`攻坚验收` 根治 High 1 目录同步传播、终审核销全部通过。
+- **Slice 5 前端（5C）+ 交叉审查闭环**：
+  - `src/ipc/{types,commands,events}.ts`、`src/store/useSettings.ts` 补齐全部 MCP 类型/IPC/事件与旧配置默认合并；
+  - 新建 `src/components/settings/McpSection.tsx`（独立草稿 + 显式「应用」+ `draftVersionRef` 保护、IP/Tailscale 推荐/普通局域网明文 HTTP 警告、端口校验、Token 掩码/显隐/复制/行内二次确认轮换及版本与重置期间竞态保护、无有效监听地址时禁用连接配置复制 + 严格 IPv6 URL 校验），接入 `SettingsDrawer.tsx`（支持 `focusSection="mcp"`）；
+  - `TopBar.tsx/.module.css` 仅在 `running` / `failed` 渲染轻量药丸（`MCP · 本机` / `远程` / `异常`，支持裸 `::1` 回环识别），`App.tsx` 先订阅再拉快照防乱序覆盖并支持点击直达 MCP 分组；
+  - 经一审（4 Medium）、整改、二审、二次收敛、终审核销全部通过。
+- **全仓 7 项 CI 门禁全部通过（含真实本地 `127.0.0.1` TCP HTTP 握手/鉴权/工具调用端到端测试）**：
+  - `cargo fmt --all -- --check`：通过；
+  - `cargo clippy --workspace --all-targets -- -D warnings`：0 warnings；
+  - `cargo test --workspace`：**908 passed / 0 failed**（其中 `ocr-desktop --lib` 362 passed，`mcp::` 99 passed）；
+  - `cargo check --workspace --locked`：通过；
+  - `npx tsc --noEmit --incremental false`：0 errors；
+  - `npx vitest run`：**48 文件 / 766 passed**；
+  - `npm run build`：通过（`vite build` 2.95s）。
+- **当前状态与下一步**：MCP Server Slice 1–5 全部代码与文档已提交（主功能提交 `912d07c`）并推送至 `origin/main`；下一步（需先与用户讨论方案后再实施）：`bugs.md` Bug 1（区域框 OCR 误识别侵入的 OST 歌词）及 `v1.0.16` / MCP 实机验收。详见 `docs/worklog/2026-12-25.md`。
+
+## 2026-12-24 桌面端内嵌 Streamable HTTP MCP Server（进行中：Slice 1–3 已收口，Slice 4.1 已自检，未提交）
+
+- **设计文档**：`docs/plans/desktop-mcp-server-design.md`（经 `方案参谋` `opencode/acp/gpt-6.3-astra` 盲审修订，确立 `axum 0.8` 传输栈、精准 IP 绑定本地/Tailscale/局域网、V1 观测+控制共 16 工具、`McpPathPolicy`、独立 `Cancelled` 终态、`EventSink`+`TaskService`、无锁 `SecretSnapshot` 脱敏及独立 `McpServerManager` 显式应用）。
+- **Slice 1（持久化日志与动态脱敏底座，已收口）**：新建 `apps/desktop/src-tauri/src/logging.rs`（`SecretRegistry`、`LogPipeline` 5 MiB×5 JSONL 轮转、`log_id.meta` 块预留单调 ID、`TracingLogLayer`、`install_panic_hook`），接入 `AppState::apply_settings` 与预览安全诊断日志；经三审 + `攻坚验收` 收口（`ocr-desktop` 221 passed / `clippy` 0）。
+- **Slice 2（`TaskService`、`EventSink`、独立 `Cancelled` 终态与 `McpPathPolicy`，已收口）**：新建 `mcp_path_policy.rs` / `event_sink.rs` / `task_service.rs`，恢复单对象 `TaskStatePayload` 并加入 `cancelling` / `state_seq`、`.cancelled` 标记与 `RemoveDirGuard`，跨平台 `hard_link` 原子不覆盖发布与 SHA-256 `expected_revision` 乐观锁；前端 14 文件同步接入 `cancelled`/`cancelling` 与统一 `state_seq` 门控；经三审 + `攻坚验收` 收口（`ocr-desktop` 255 passed / 前端 47 files / 729 passed）。
+- **Slice 3（`axum 0.8` MCP 传输、鉴权与 10 个只读诊断工具，已收口）**：新建 `apps/desktop/src-tauri/src/mcp/{mod.rs, auth.rs, protocol.rs, server.rs, tools_read.rs, tools_media_sub.rs}`，实现 Streamable HTTP（`2025-06-18`）、SHA-256 常量时间 Bearer 校验、`Origin`/`Host` 防护、热切换 `McpAuthSnapshot` 及 10 个只读工具（`get_app_status`、`query_logs`、`list_tasks`、`get_task_detail`、`get_pre_ocr_diagnostics`、`read_task_results`、`extract_frame_preview`、`probe_video`、`load_subtitle_file`、`spellcheck_subtitles`），补齐 1 MiB/64 MiB JSONL 预算、有界 SRT 分页、受管子进程收割器与解码前图像炸弹防护；经三审 + `攻坚验收` 收口（`mcp::` 41 passed，`ocr-desktop` 296 passed / `clippy` 0）。
+- **Slice 4.1（4 个业务控制/写入工具 + `IdempotencyStore`，已自检待合并送审）**：新建 `apps/desktop/src-tauri/src/mcp/tools_control.rs`，实现 `IdempotencyStore` 与 `start_task`、`control_task`、`save_subtitle_file`、`export_text_subtitle`（累计注册 14 / 16 工具）；`cargo test -p ocr-desktop --lib mcp::` **48 passed / 0 failed**，`clippy --tests -- -D warnings` 0 warnings。
+- **待续（2026-12-25）**：Slice 4.2（`auto_detect_roi`、`preview_ocr_frame`）→ Slice 4 审查 → Slice 5（`McpServerManager` + Token 持久化 + 网卡枚举 + 前端 `McpSection`/`TopBar`）→ Slice 5 审查 → 全仓 7 项 CI 门禁与 HTTP 冒烟。详见 `docs/worklog/2026-12-24.md`。
 
 ## 2026-12-23 v1.0.16 P1 OCR 前静音帧 + 视觉/弱人声双向反校验过滤策略（已正式发布）
 
@@ -795,14 +831,14 @@
 - **选型结果**：`tract-onnx 0.23.11` + **`PP-OCRv6_tiny_det`**（1.70 MiB，SHA256 已校验；`with_ignore_value_info(true)` 与 ORT 对齐 IoU=1.0000；窄条 64×640 单线程 5.2ms，窄条 ROI 15/15 零漏检 + 0/8 零误放）；模型已入库 `crates/ocr-core/assets/models/ppocrv6_tiny_det.onnx`，Spike 报告归档于 `docs/spikes/2026-12-14-auto-roi-spike0/`。
 - **下一步**：macOS Apple Vision 对照留待真机补测；按语种补充真实纯视频样本扩样，验证低频歌词/注释与多行合并边界。
 
-### 2. MCP（Model Context Protocol）接口支持（下个版本）
+### 2. MCP（Model Context Protocol）接口支持（已完成并推送）
 
-- **状态**：已立项记录，待细化设计（下个版本第一项）
-- **方向要点**：
-  - 复用 `ocr-core` 核心能力，对外提供标准 **MCP Server** 接口，让外部 AI Agent 可直接调用本项目的 OCR / 字幕能力。
-  - 形态二选一或并行：`ocr mcp` 的 **stdio 模式**（CLI 集成，便于 Agent 直接拉起）与/或桌面端本地 **HTTP/SSE 服务**。
-  - 计划暴露的能力：视频探测、自动框选（Auto-ROI）、单帧试识别、批量字幕提取任务查询与导出、字幕校对等。
-- **下一步**：细化 MCP 工具清单与请求/响应 schema，确定 stdio / HTTP(SSE) 传输形态优先级后进入设计文档。
+- **状态**：**已完成编码、交叉审查与全仓 7 项 CI 门禁验收，已提交 `912d07c` 并推送至 `origin/main`**（2026-12-25）。
+- **落地成果**：
+  - 采用桌面端内嵌 **Streamable HTTP MCP Server（`2025-06-18`）**，支持本地 `127.0.0.1` 与局域网 / Tailscale 精准绑定（拒绝 `0.0.0.0` / `::` / `::ffff:0.0.0.0`），设计文档见 `docs/plans/desktop-mcp-server-design.md`；
+  - Slice 1（持久化 JSONL 日志与动态脱敏底座）、Slice 2（`TaskService` / `EventSink` / 独立 `Cancelled` 终态 / `McpPathPolicy` + 前端队列状态门控）、Slice 3（`axum 0.8` 传输层 / 鉴权 / 10 个只读工具）、Slice 4（`IdempotencyStore` + 6 个读写工具，累计 **16 / 16** 工具）、Slice 5（`McpServerManager`、独立 Token 持久化、网卡枚举、设置抽屉 `McpSection` 与 `TopBar` 状态药丸）全部完成并经交叉审查闭环；
+  - 全仓 7 项 CI 门禁全部通过：`cargo test --workspace` **908 passed / 0 failed**（`mcp::` 99 passed），`npx vitest run` **48 文件 / 766 passed**。
+- **下一步**：已提交推送；随后另开窗口讨论并推进 `bugs.md` Bug 1（区域框 OCR 误识别侵入的 OST 歌词）及 `v1.0.16` / MCP 实机验收。详见 `docs/worklog/2026-12-25.md`。
 
 ### 3. 真实视频字幕量化回归基准（下个版本）
 
