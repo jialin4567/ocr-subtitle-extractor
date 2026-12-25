@@ -68,6 +68,7 @@ export function QueuePanel({
   const resume = useQueue((s) => s.resume);
   const remove = useQueue((s) => s.remove);
   const openOutput = useQueue((s) => s.openOutput);
+  const openTaskDir = useQueue((s) => s.openTaskDir);
   const revealOutput = useQueue((s) => s.revealOutput);
   const clearFinished = useQueue((s) => s.clearFinished);
   const error = useQueue((s) => s.error);
@@ -311,6 +312,7 @@ export function QueuePanel({
                     onResume={(id) => void resume(id)}
                     onRemove={requestRemove}
                     onOpenOutput={(id) => void openOutput(id)}
+                    onOpenTaskDir={(id) => void openTaskDir(id)}
                     onReveal={(id) => void revealOutput(id)}
                     onProofread={onProofread}
                     onCompare={onCompare}

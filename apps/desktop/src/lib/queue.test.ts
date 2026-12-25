@@ -69,4 +69,10 @@ describe("队列自动推进", () => {
     expect(isEndedTask(task("5", "waiting"))).toBe(false);
     expect(isEndedTask(task("6", "recognizing"))).toBe(false);
   });
+
+  it("isEndedTask 将 cancelled 视为终态，不阻塞后续等待任务自动推进", () => {
+    expect(isEndedTask(task("1", "cancelled"))).toBe(true);
+    const tasks = [task("a-1", "cancelled"), task("b-2", "waiting")];
+    expect(nextWaitingTask(tasks)?.task_id).toBe("b-2");
+  });
 });

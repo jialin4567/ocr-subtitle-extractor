@@ -1,4 +1,5 @@
 import {
+  Ban,
   Check,
   Clipboard,
   Clock,
@@ -44,6 +45,7 @@ export interface TaskRowProps {
   onResume?: (taskId: string) => void;
   onRemove?: (task: TaskDto) => void;
   onOpenOutput?: (taskId: string) => void;
+  onOpenTaskDir?: (taskId: string) => void;
   onReveal?: (taskId: string) => void;
   /** 加载该任务的 SRT 并切到字幕校对视图。 */
   onProofread?: (task: TaskDto) => void;
@@ -71,6 +73,7 @@ export const STATUS_META: Record<TaskStatus, StatusMeta> = {
   partial: { label: "部分失败", tone: "warn", Icon: TriangleAlert },
   done: { label: "完成", tone: "ok", Icon: Check },
   error: { label: "失败", tone: "danger", Icon: XCircle },
+  cancelled: { label: "已取消", tone: "muted", Icon: Ban },
 };
 
 export function isRunning(status: TaskStatus): boolean {
@@ -90,15 +93,20 @@ export function TaskRow({
   onResume,
   onRemove,
   onOpenOutput,
+  onOpenTaskDir,
   onReveal,
   onProofread,
   onCompare,
   onShowAspect,
   onOpenLogs,
 }: TaskRowProps) {
-  const meta = STATUS_META[task.status];
-  const Icon = meta.Icon;
   const running = isRunning(task.status);
+  const cancelling = Boolean(task.cancelling);
+  const meta: StatusMeta =
+    running && cancelling
+      ? { label: "停止中…", tone: "warn", Icon: Loader2, spin: true }
+      : STATUS_META[task.status];
+  const Icon = meta.Icon;
   const {
     batches_done,
     batches_total,
@@ -265,9 +273,27 @@ export function TaskRow({
         </p>
       )}
 
+      {task.status === "cancelled" && (
+        <p className={styles.cancelLine}>
+          <span className={styles.cancelText}>任务已取消，已保留本地产物供诊断</span>
+          {onOpenLogs && (
+            <button type="button" className={styles.link} onClick={onOpenLogs}>
+              详情
+            </button>
+          )}
+        </p>
+      )}
+
       <div className={styles.actions} onClick={(event) => event.stopPropagation()}>
         {running && (
-          <button type="button" className={styles.action} onClick={() => onPause?.(task.task_id)}>
+          <button
+            type="button"
+            className={styles.action}
+            disabled={cancelling}
+            onClick={() => {
+              if (!cancelling) onPause?.(task.task_id);
+            }}
+          >
             <Pause size={12} aria-hidden="true" /> 暂停
           </button>
         )}
@@ -279,7 +305,10 @@ export function TaskRow({
                 ? `${styles.action} ${styles.resumePrimary}`
                 : styles.action
             }
-            onClick={() => onResume?.(task.task_id)}
+            disabled={cancelling}
+            onClick={() => {
+              if (!cancelling) onResume?.(task.task_id);
+            }}
           >
             {task.status === "error" ? (
               <RotateCcw size={12} aria-hidden="true" />
@@ -309,6 +338,15 @@ export function TaskRow({
               <FolderOpen size={12} aria-hidden="true" /> 文件夹
             </button>
           </>
+        )}
+        {task.status === "cancelled" && (
+          <button
+            type="button"
+            className={styles.action}
+            onClick={() => onOpenTaskDir?.(task.task_id)}
+          >
+            <FolderOpen size={12} aria-hidden="true" /> 打开目录
+          </button>
         )}
         {hasSubtitleOutput(task) && (
           <>

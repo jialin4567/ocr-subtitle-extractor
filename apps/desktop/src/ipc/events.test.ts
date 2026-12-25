@@ -1,10 +1,16 @@
 import { listen } from "@tauri-apps/api/event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../ipc/commands", () => ({ isTauriRuntime: () => true }));
+vi.mock("../ipc/commands", () => ({ isTauriRuntime: vi.fn(() => true) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 
-import { subscribeReviewProgress, subscribeTaskEvents } from "./events";
+import { isTauriRuntime } from "./commands";
+import {
+  EVENT_MCP_STATUS,
+  subscribeMcpStatus,
+  subscribeReviewProgress,
+  subscribeTaskEvents,
+} from "./events";
 
 describe("subscribeTaskEvents", () => {
   afterEach(() => {
@@ -67,5 +73,70 @@ describe("subscribeTaskEvents", () => {
 
     unsubscribe();
     expect(off).toHaveBeenCalledOnce();
+  });
+});
+
+describe("subscribeMcpStatus", () => {
+  beforeEach(() => {
+    vi.mocked(listen).mockReset();
+    vi.mocked(isTauriRuntime).mockReset();
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("订阅 mcp://status 并透传状态负载，cleanup 幂等", async () => {
+    const off = vi.fn();
+    let deliver: ((event: { payload: unknown }) => void) | undefined;
+    vi.mocked(listen).mockImplementation(async (_event, handler) => {
+      deliver = handler as (event: { payload: unknown }) => void;
+      return off;
+    });
+    const onStatus = vi.fn();
+
+    expect(EVENT_MCP_STATUS).toBe("mcp://status");
+    const unsubscribe = await subscribeMcpStatus(onStatus);
+    expect(listen).toHaveBeenCalledWith("mcp://status", expect.any(Function));
+
+    const payload = {
+      state: "running",
+      desired_config: {
+        enabled: true,
+        bind_mode: { kind: "local_only" },
+        port: 37421,
+        access_mode: "read_only",
+      },
+      effective_config: {
+        enabled: true,
+        bind_mode: { kind: "local_only" },
+        port: 37421,
+        access_mode: "read_only",
+      },
+      effective_listen_addr: "127.0.0.1:37421",
+      access_mode: "read_only",
+      last_error: null,
+      token_configured: true,
+    };
+    deliver?.({ payload });
+    expect(onStatus).toHaveBeenCalledWith(payload);
+
+    unsubscribe();
+    unsubscribe();
+    expect(off).toHaveBeenCalledTimes(1);
+  });
+
+  it("非 Tauri 环境返回 no-op 且不注册监听", async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(false);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const onStatus = vi.fn();
+
+    const unsubscribe = await subscribeMcpStatus(onStatus);
+    expect(listen).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
+    unsubscribe();
+    unsubscribe();
+    expect(onStatus).not.toHaveBeenCalled();
   });
 });

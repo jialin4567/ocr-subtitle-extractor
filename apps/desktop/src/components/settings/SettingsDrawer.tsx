@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { ChevronDown } from "lucide-react";
 
 import { getCacheDirInfo } from "../../ipc/commands";
-import type { CacheDirInfoDto } from "../../ipc/types";
+import type { CacheDirInfoDto, McpStatusDto } from "../../ipc/types";
 import { useSettings } from "../../store/useSettings";
 import { Drawer } from "../ui/Drawer";
 import { AdvancedSection } from "./AdvancedSection";
 import { ApiSection } from "./ApiSection";
 import { CacheSection } from "./CacheSection";
 import { ExportSection } from "./ExportSection";
+import { McpSection } from "./McpSection";
 import { RunSection } from "./RunSection";
 import styles from "./settings.module.css";
 
@@ -16,12 +17,29 @@ export interface SettingsDrawerProps {
   open: boolean;
   onClose: () => void;
   focusField?: "base_url" | "model" | "api_key";
+  focusSection?: "mcp";
+  mcpStatus?: McpStatusDto | null;
 }
 
-function Group({ title, defaultOpen, children }: { title: string; defaultOpen?: boolean; children: ReactNode }) {
+function Group({
+  title,
+  defaultOpen,
+  forceOpen,
+  sectionRef,
+  children,
+}: {
+  title: string;
+  defaultOpen?: boolean;
+  forceOpen?: boolean;
+  sectionRef?: Ref<HTMLElement>;
+  children: ReactNode;
+}) {
   const [open, setOpen] = useState(Boolean(defaultOpen));
+  useEffect(() => {
+    if (forceOpen) setOpen(true);
+  }, [forceOpen]);
   return (
-    <section className={styles.group}>
+    <section ref={sectionRef} className={styles.group}>
       <button type="button" className={styles.summary} aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <ChevronDown size={14} className={open ? styles.chevOpen : styles.chev} aria-hidden="true" />
         <span>{title}</span>
@@ -32,10 +50,11 @@ function Group({ title, defaultOpen, children }: { title: string; defaultOpen?: 
 }
 
 /** 设置抽屉：接口 / 识别与导出 / 高级 / FFmpeg；防抖与 flush 统一由 store 负责。 */
-export function SettingsDrawer({ open, onClose, focusField }: SettingsDrawerProps) {
+export function SettingsDrawer({ open, onClose, focusField, focusSection, mcpStatus }: SettingsDrawerProps) {
   const saving = useSettings((s) => s.saving);
   const error = useSettings((s) => s.error);
   const flushSave = useSettings((s) => s.flushSave);
+  const mcpGroupRef = useRef<HTMLElement | null>(null);
 
   const [cacheInfo, setCacheInfo] = useState<CacheDirInfoDto | undefined>();
   const [cacheLoading, setCacheLoading] = useState(false);
@@ -68,6 +87,16 @@ export function SettingsDrawer({ open, onClose, focusField }: SettingsDrawerProp
     }, 30);
     return () => window.clearTimeout(timer);
   }, [focusField, open]);
+
+  useEffect(() => {
+    if (!open || focusSection !== "mcp") return;
+    const timer = window.setTimeout(() => {
+      mcpGroupRef.current?.scrollIntoView?.({ block: "nearest" });
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [focusSection, open]);
+
+  const focusMcp = open && focusSection === "mcp";
 
   const close = () => {
     // 关闭前等待最新设置落盘；即使校验失败也不能静默丢弃。
@@ -107,6 +136,9 @@ export function SettingsDrawer({ open, onClose, focusField }: SettingsDrawerProp
         </Group>
         <Group title="高级">
           <AdvancedSection />
+        </Group>
+        <Group title="MCP 服务" forceOpen={focusMcp} sectionRef={mcpGroupRef}>
+          <McpSection mcpStatus={mcpStatus} />
         </Group>
       </div>
     </Drawer>

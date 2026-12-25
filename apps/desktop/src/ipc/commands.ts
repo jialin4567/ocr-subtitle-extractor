@@ -21,6 +21,10 @@ import type {
   LoadSubtitleResult,
   LogPayload,
   LogsRequest,
+  McpSettings,
+  McpStatusDto,
+  McpTokenDto,
+  NetworkInterfaceDto,
   PrepareVideoPlaybackRequest,
   PrepareVideoPlaybackResponse,
   PreviewFrameDto,
@@ -127,6 +131,11 @@ export const pauseTask = (req: TaskIdRequest) =>
 export const resumeTask = (req: TaskIdRequest) =>
   call<TaskDto>("resume_task", { req });
 
+export const cancelTask = (req: TaskIdRequest | string) =>
+  call<TaskDto>("cancel_task", {
+    req: typeof req === "string" ? { task_id: req } : req,
+  });
+
 export const removeTask = (req: RemoveTaskRequest) =>
   call<void>("remove_task", { req });
 
@@ -213,3 +222,19 @@ export const startAiReview = (req: StartAiReviewRequest) =>
 /** 取消进行中的 AI 审阅；返回是否成功发出取消。 */
 export const cancelAiReview = (reviewId: string) =>
   call<boolean>("cancel_ai_review", { review_id: reviewId });
+
+// ---------------------------------------------------------------------------
+// MCP 服务（Slice 5C-1 IPC 封装）
+// ---------------------------------------------------------------------------
+
+export const getMcpStatus = () => call<McpStatusDto>("get_mcp_status");
+
+export const applyMcpConfig = (config: McpSettings) =>
+  call<McpStatusDto>("apply_mcp_config", { config });
+
+export const getMcpToken = () => call<McpTokenDto>("get_mcp_token");
+
+export const rotateMcpToken = () => call<McpTokenDto>("rotate_mcp_token");
+
+export const listNetworkInterfaces = () =>
+  call<NetworkInterfaceDto[]>("list_network_interfaces");

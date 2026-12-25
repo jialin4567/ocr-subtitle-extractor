@@ -127,6 +127,32 @@
   flex: none;
 }
 
+/* MCP 状态药丸：复用成本药丸视觉体系，可点击直达设置抽屉「MCP 服务」分组。 */
+.mcpWrap {
+  min-width: 0;
+  flex-shrink: 1;
+  max-width: 180px;
+}
+
+.mcpPill {
+  cursor: pointer;
+  font-family: inherit;
+  transition: background var(--motion-fast) var(--ease),
+    border-color var(--motion-fast) var(--ease), color var(--motion-fast) var(--ease);
+}
+
+.mcpPill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mcpPillFailed,
+.mcpPillFailed:hover {
+  border-color: var(--danger);
+  background: var(--danger-weak);
+  color: var(--danger);
+}
+
 .startWrap,
 .startBtn {
   flex: none;
@@ -139,7 +165,9 @@
   }
 
   .costWrap,
-  .costPill {
+  .costPill,
+  .mcpWrap,
+  .mcpPill {
     max-width: 180px;
   }
 }
@@ -159,11 +187,14 @@
   }
 
   .costWrap,
-  .costPill {
+  .costPill,
+  .mcpWrap,
+  .mcpPill {
     max-width: 150px;
   }
 
-  .costPill {
+  .costPill,
+  .mcpPill {
     padding: 0 var(--sp-2);
   }
 }
@@ -179,7 +210,9 @@
   }
 
   .costWrap,
-  .costPill {
+  .costPill,
+  .mcpWrap,
+  .mcpPill {
     max-width: 140px;
   }
 }

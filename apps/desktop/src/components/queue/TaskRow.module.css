@@ -167,6 +167,24 @@
   white-space: nowrap;
 }
 
+.cancelLine {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin: 0;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.cancelText {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .link {
   flex: none;
   height: auto;
@@ -204,6 +222,15 @@
 
 .action:hover {
   background: var(--bg-hover);
+}
+
+.action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.action:disabled:hover {
+  background: var(--bg-surface);
 }
 
 /* 部分失败：把「继续补齐」提升为橙色主操作，和顶部「开始提取」明显区分。 */

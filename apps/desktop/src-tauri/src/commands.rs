@@ -1,8 +1,9 @@
 //! 全部 Tauri Command。返回值统一 `IpcResult<T>`，错误 DTO 不含 api_key 明文。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 use base64::Engine;
@@ -17,11 +18,18 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::config_store;
 use crate::dto::*;
+use crate::event_sink::TauriEventSink;
+use crate::mcp::manager::{clamp_mcp_settings_for_save, load_revocation_guard, McpServerManager};
 use crate::media_server::{
     choose_playback_mode, content_type_for_direct, MediaServer, PlaybackMode,
 };
 use crate::runner;
-use crate::state::{AppState, PlaybackSessionState, WAIT_INACTIVE_TIMEOUT};
+use crate::state::{AppState, PlaybackSessionState};
+use crate::task_service::TaskService;
+#[cfg(test)]
+use crate::task_service::{
+    begin_resume_task, enqueue_tasks, remove_task_with_timeout, validate_enqueue_request,
+};
 
 fn detect_tools(
     ffmpeg_path: Option<PathBuf>,
@@ -474,7 +482,7 @@ pub async fn load_settings(state: State<'_, Arc<AppState>>) -> IpcResult<Setting
     let settings = tauri::async_runtime::spawn_blocking(move || config_store::load_from(&dir))
         .await
         .map_err(|e| IpcError::new("io", format!("读取设置任务异常：{e}")))??;
-    *state.settings.write().unwrap() = settings.clone();
+    state.apply_settings(settings.clone());
     Ok(settings)
 }
 
@@ -483,20 +491,66 @@ pub async fn save_settings(
     state: State<'_, Arc<AppState>>,
     settings: Settings,
 ) -> IpcResult<Settings> {
+    save_settings_for_state(state.inner(), settings).await
+}
+
+/// 保存设置核心逻辑：在持锁后强制保留当前已应用的 MCP 配置，避免普通设置
+/// 保存（例如旧草稿或自动保存）覆盖通过 `apply_mcp_config` 应用的 MCP 配置。
+pub(crate) async fn save_settings_for_state(
+    state: &Arc<AppState>,
+    mut settings: Settings,
+) -> IpcResult<Settings> {
+    // 写盘与内存更新必须在同一把锁内完成，避免并发保存乱序/半截状态。
+    let _guard = state.settings_save_lock.lock().await;
+    settings.mcp = state.settings_snapshot().mcp;
+    // 按内存镜像与磁盘撤权守护记录合并结果钳制 MCP 配置：普通保存绝不
+    // 清除撤权保护，也不得把已降权/停用的服务写回更高权限或重新启用。
+    let mut revocation_guard = state
+        .mcp_revocation_guard
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    revocation_guard.merge(&load_revocation_guard(&state.config_path));
+    clamp_mcp_settings_for_save(&mut settings.mcp, &revocation_guard);
     // 活跃 OCR 档命中时先同步旧 `api` 与顶层单价，避免前端保存后读回不一致。
-    let mut settings = settings;
     settings.sync_active_ocr_profile();
     settings.clamp_preview_comparison_font_size();
     settings.validate()?;
-    // 写盘与内存更新必须在同一把锁内完成，避免并发保存乱序/半截状态。
-    let _guard = state.settings_save_lock.lock().await;
     let dir = state.config_path.clone();
     let to_save = settings.clone();
     tauri::async_runtime::spawn_blocking(move || config_store::save_to(&dir, &to_save))
         .await
         .map_err(|e| IpcError::new("io", format!("保存设置任务异常：{e}")))??;
-    *state.settings.write().unwrap() = settings.clone();
+    state.apply_settings(settings.clone());
     Ok(settings)
+}
+
+#[tauri::command]
+pub async fn get_mcp_status(manager: State<'_, Arc<McpServerManager>>) -> IpcResult<McpStatusDto> {
+    Ok(manager.get_status())
+}
+
+#[tauri::command]
+pub async fn apply_mcp_config(
+    manager: State<'_, Arc<McpServerManager>>,
+    config: McpSettings,
+) -> IpcResult<McpStatusDto> {
+    manager.apply_config(config).await
+}
+
+#[tauri::command]
+pub async fn get_mcp_token(manager: State<'_, Arc<McpServerManager>>) -> IpcResult<McpTokenDto> {
+    manager.get_token()
+}
+
+#[tauri::command]
+pub async fn rotate_mcp_token(manager: State<'_, Arc<McpServerManager>>) -> IpcResult<McpTokenDto> {
+    manager.rotate_token().await
+}
+
+#[tauri::command]
+pub async fn list_network_interfaces() -> IpcResult<Vec<NetworkInterfaceDto>> {
+    crate::mcp::network::list_network_interfaces()
 }
 
 /// 解析测试连接实际使用的代理：代理开关关闭时强制直连；
@@ -578,21 +632,30 @@ fn truncate_chars(text: &str, max: usize) -> String {
 pub async fn list_resumable_tasks(
     state: State<'_, Arc<AppState>>,
 ) -> IpcResult<Vec<ResumableTaskDto>> {
+    list_resumable_tasks_for_state(state.inner()).await
+}
+
+/// 可续跑列表核心（供 IPC 与重启恢复单测共用）：扫描磁盘并把未完成任务恢复进内存队列。
+pub(crate) async fn list_resumable_tasks_for_state(
+    state: &Arc<AppState>,
+) -> IpcResult<Vec<ResumableTaskDto>> {
     let root = state.tasks_root();
     let list = tauri::async_runtime::spawn_blocking(move || runner::read_resumable(&root))
         .await
         .map_err(|e| IpcError::new("io", format!("扫描任务异常：{e}")))?;
 
-    // 把重启前未完成的任务恢复进内存队列：直接携带 x/y 批进度，前端不归零。
-    let state_arc = state.inner().clone();
-    for item in &list {
-        if state_arc.task(&item.task_id).is_some() {
-            continue;
+    #[cfg(test)]
+    state.run_list_resumable_after_scan_hook().await;
+
+    // 把重启前未完成的任务恢复进内存队列：在锁内复核未在移除/清理中且磁盘标记仍有效后再提交。
+    let mut valid = Vec::with_capacity(list.len());
+    for item in list {
+        let info = runner::task_from_resumable(&item);
+        if state.reconcile_resumable_task(info) {
+            valid.push(item);
         }
-        let info = runner::task_from_resumable(item);
-        let _ = state_arc.try_insert_task(info, Arc::new(AtomicBool::new(false)));
     }
-    Ok(list)
+    Ok(valid)
 }
 
 #[tauri::command]
@@ -600,69 +663,9 @@ pub async fn list_tasks(state: State<'_, Arc<AppState>>) -> IpcResult<Vec<TaskDt
     Ok(state.tasks_snapshot())
 }
 
-/// 入队前整体校验（运行参数、区域/ROI 与路径），失败时不插入任何任务。
-fn validate_enqueue_request(req: &EnqueueTasksRequest) -> IpcResult<()> {
-    if req.paths.is_empty() {
-        return Err(IpcError::new("config", "没有选择视频文件"));
-    }
-    req.run.validate()?;
-    req.validate_regions()?;
-    // 先整体校验，避免部分路径无效时留下已插入但未调度的孤儿任务。
-    for path in &req.paths {
-        if !path.is_file() {
-            return Err(IpcError::new(
-                "config",
-                format!("视频不存在或不是文件：{}", path.display()),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// `start_task` 的同步入队核心（校验 + 插入 Waiting 队列），失败时不留孤儿任务。
-fn enqueue_tasks(state: &AppState, req: &EnqueueTasksRequest) -> IpcResult<Vec<TaskDto>> {
-    validate_enqueue_request(req)?;
-    let mut created: Vec<TaskDto> = Vec::new();
-    for path in &req.paths {
-        let task_dir = runner::task_dir_for(&state.tasks_root(), path);
-        let task_id = task_dir
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| runner::now_ms().to_string());
-        let info = TaskDto {
-            task_id: task_id.clone(),
-            path: path.display().to_string(),
-            name: runner::task_name(path),
-            status: TaskStatus::Waiting,
-            task_dir: task_dir.display().to_string(),
-            roi: req.roi.clone(),
-            primary_alignment: req.primary_alignment,
-            secondary_roi: req.secondary_roi.clone(),
-            secondary_alignment: req.secondary_alignment,
-            primary_wrap: req.primary_wrap.clone(),
-            secondary_wrap: req.secondary_wrap.clone(),
-            regions: req.regions.clone(),
-            pgs_subtitle_index: req.pgs_subtitle_index,
-            run: req.run.clone(),
-            export: req.export.clone(),
-            progress: TaskProgress::default(),
-            aspect_deviation_percent: None,
-            srt_path: None,
-            subtitle_count: None,
-            failed_rows: None,
-            batch_errors: None,
-            error: None,
-            resumable: false,
-        };
-        if let Err(err) = state.try_insert_task(info.clone(), Arc::new(AtomicBool::new(false))) {
-            for prev in &created {
-                let _ = state.remove_task(&prev.task_id);
-            }
-            return Err(err);
-        }
-        created.push(info);
-    }
-    Ok(created)
+/// 统一封装任务生命周期服务（Tauri 事件出口）。
+fn task_service(app: AppHandle, state: &Arc<AppState>) -> TaskService {
+    TaskService::new(state.clone(), Arc::new(TauriEventSink::new(app)))
 }
 
 #[tauri::command]
@@ -671,17 +674,7 @@ pub async fn start_task(
     state: State<'_, Arc<AppState>>,
     req: EnqueueTasksRequest,
 ) -> IpcResult<Vec<TaskDto>> {
-    let state_arc = state.inner().clone();
-    let created = enqueue_tasks(&state_arc, &req)?;
-    // 用户主动开始提取时恢复自动推进，任务按队列串行执行。
-    state_arc.set_auto_advance(true);
-    runner::pump(&app, &state_arc);
-    // pump 已认领首个任务并切到 probing；返回最新快照，避免前端 upsert 用
-    // 旧 `waiting` 覆盖已经收到的状态事件。
-    Ok(created
-        .iter()
-        .map(|t| state_arc.task(&t.task_id).unwrap_or_else(|| t.clone()))
-        .collect())
+    task_service(app, state.inner()).start_task(req)
 }
 
 #[tauri::command]
@@ -690,39 +683,7 @@ pub async fn pause_task(
     state: State<'_, Arc<AppState>>,
     req: TaskIdRequest,
 ) -> IpcResult<TaskDto> {
-    let task = state
-        .task(&req.task_id)
-        .ok_or_else(|| IpcError::new("config", "任务不存在"))?;
-    // 仅运行中的任务可暂停，避免把已完成任务误改回 Paused。
-    if !task.status.is_running() {
-        return Err(IpcError::new("config", "任务未在运行，无法暂停"));
-    }
-    if !state.request_cancel(&req.task_id) {
-        return Err(IpcError::new("config", "任务不存在"));
-    }
-    state.set_status(&req.task_id, TaskStatus::Paused);
-    // 手动暂停当前任务：不再自动启动后续等待任务。
-    state.set_auto_advance(false);
-    runner::log(
-        &app,
-        &state,
-        "info",
-        Some(&req.task_id),
-        Some("task"),
-        "已请求暂停，当前批次完成后保留进度",
-    );
-    runner::emit_state(&app, &state, &req.task_id);
-    state
-        .task(&req.task_id)
-        .ok_or_else(|| IpcError::new("config", "任务不存在"))
-}
-
-/// 恢复任务入队状态：在 `try_resume_task` 内先校验区域/锚点，失败保持原状态。
-fn begin_resume_task(state: &AppState, task_id: &str) -> IpcResult<TaskDto> {
-    let task = state.try_resume_task(task_id)?;
-    // 继续任务即恢复自动推进。
-    state.set_auto_advance(true);
-    Ok(task)
+    task_service(app, state.inner()).pause_task(&req.task_id)
 }
 
 #[tauri::command]
@@ -731,81 +692,16 @@ pub async fn resume_task(
     state: State<'_, Arc<AppState>>,
     req: TaskIdRequest,
 ) -> IpcResult<TaskDto> {
-    let task = begin_resume_task(&state, &req.task_id)?;
-    let state_arc = state.inner().clone();
-    runner::log(
-        &app,
-        &state,
-        "info",
-        Some(&req.task_id),
-        Some("task"),
-        "继续任务（读取任务目录断点）",
-    );
-    runner::emit_state(&app, &state, &req.task_id);
-    runner::pump(&app, &state_arc);
-    // pump 可能已把任务认领为 probing；返回最新快照避免前端回写成 waiting。
-    Ok(state.task(&req.task_id).unwrap_or(task))
+    task_service(app, state.inner()).resume_task(&req.task_id)
 }
 
-fn within_root(root: &Path, dir: &Path) -> bool {
-    let Ok(root) = root.canonicalize() else {
-        return false;
-    };
-    let Ok(dir) = dir.canonicalize() else {
-        return false;
-    };
-    dir.starts_with(&root) && dir != root
-}
-
-async fn remove_task_with_timeout(
-    state: &AppState,
-    req: &RemoveTaskRequest,
-    wait_timeout: Duration,
-) -> IpcResult<&'static str> {
-    let task = state
-        .task(&req.task_id)
-        .ok_or_else(|| IpcError::new("config", "任务不存在"))?;
-    // 只要任务仍在运行或仍是当前 active 执行者（含刚点暂停尚未完全退出的情况），
-    // 一律先请求取消并等待退出，避免后台落盘与删除目录并发冲突。
-    if task.status.is_running() || state.active_task().as_deref() == Some(req.task_id.as_str()) {
-        state.request_cancel(&req.task_id);
-        let exited = if wait_timeout == WAIT_INACTIVE_TIMEOUT {
-            state.wait_inactive(&req.task_id).await.is_ok()
-        } else {
-            state
-                .wait_inactive_timeout(&req.task_id, wait_timeout)
-                .await
-        };
-        if !exited {
-            return Err(IpcError::new(
-                "timeout",
-                "等待后台任务退出超时，为避免并发冲突已中止删除，请稍后重试",
-            ));
-        }
-    }
-    let dir = PathBuf::from(&task.task_dir);
-    if req.delete_dir && dir.exists() && !within_root(&state.tasks_root(), &dir) {
-        return Err(IpcError::new(
-            "config",
-            format!("拒绝删除任务目录之外的路径：{}", dir.display()),
-        ));
-    }
-    state
-        .remove_task(&req.task_id)
-        .ok_or_else(|| IpcError::new("config", "任务不存在"))?;
-    if req.delete_dir {
-        // 目录尚未创建（等待任务）视为无需删除，而不是报错导致前后端失步。
-        if !dir.exists() {
-            return Ok("任务目录尚未创建，已从队列移除");
-        }
-        tauri::async_runtime::spawn_blocking(move || std::fs::remove_dir_all(&dir))
-            .await
-            .map_err(|e| IpcError::new("io", format!("删除任务目录异常：{e}")))?
-            .map_err(|e| IpcError::new("io", format!("删除任务目录失败：{e}")))?;
-        Ok("已删除任务及进度目录")
-    } else {
-        Ok("已从队列移除（保留任务目录）")
-    }
+#[tauri::command]
+pub async fn cancel_task(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: TaskIdRequest,
+) -> IpcResult<TaskDto> {
+    task_service(app, state.inner()).cancel_task(&req.task_id)
 }
 
 #[tauri::command]
@@ -814,9 +710,7 @@ pub async fn remove_task(
     state: State<'_, Arc<AppState>>,
     req: RemoveTaskRequest,
 ) -> IpcResult<()> {
-    let msg = remove_task_with_timeout(&state, &req, WAIT_INACTIVE_TIMEOUT).await?;
-    runner::log(&app, &state, "info", None, Some("task"), msg);
-    Ok(())
+    task_service(app, state.inner()).remove_task(req).await
 }
 
 #[tauri::command]
@@ -1563,23 +1457,31 @@ pub(crate) fn map_frame_anchor_probes(
         .collect()
 }
 
-/// 自动框选：两阶段抽样整帧文本检测并聚类出字幕带/预填多框。
-#[tauri::command]
-pub async fn auto_detect_roi(
-    state: State<'_, Arc<AppState>>,
-    req: AutoDetectRoiRequest,
+/// 自动框选阻塞核心：不依赖 Tauri 运行时，供 IPC 命令与 MCP 工具共享。
+///
+/// - `cancel` 由调用方共享，超时/取消时由 MCP 工具置位，core 在抽样检查点协作退出；
+/// - 参数校验与结果映射保持与原 IPC 命令一致。
+pub(crate) fn auto_detect_roi_blocking(
+    settings: &Settings,
+    req: &AutoDetectRoiRequest,
+    cancel: &AtomicBool,
 ) -> IpcResult<AutoDetectRoiResult> {
     let started = std::time::Instant::now();
-    if !req.path.is_file() {
+    if req.path.as_os_str().is_empty() || !req.path.is_file() {
         return Err(IpcError::new(
             "config",
             format!("视频不存在或不是文件：{}", req.path.display()),
         ));
     }
-    let settings = state.settings_snapshot();
     let effective_mode = req.mode.unwrap_or(settings.run.mode);
-    let ffmpeg_path = req.ffmpeg_path.or_else(|| settings.ffmpeg_pathbuf());
-    let ffprobe_path = req.ffprobe_path.or_else(|| settings.ffprobe_pathbuf());
+    let ffmpeg_path = req
+        .ffmpeg_path
+        .clone()
+        .or_else(|| settings.ffmpeg_pathbuf());
+    let ffprobe_path = req
+        .ffprobe_path
+        .clone()
+        .or_else(|| settings.ffprobe_pathbuf());
     let mut opts = ocr_core::auto_roi::AutoRoiOptions {
         mode: effective_mode,
         ..Default::default()
@@ -1599,29 +1501,81 @@ pub async fn auto_detect_roi(
         }
         opts.trim_edge_ratio = trim_edge_ratio.clamp(0.0, 0.45);
     }
-    let path = req.path;
+    let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+    let detector = ocr_core::text_detector::TractTextDetector::global();
+    let result = ocr_core::auto_roi::auto_detect_video_rois(
+        &tools,
+        &req.path,
+        &opts,
+        detector,
+        |_done, _total| {},
+        cancel,
+    )
+    .map_err(IpcError::from)?;
+    Ok(map_auto_roi_result(
+        result,
+        started.elapsed().as_millis() as u64,
+    ))
+}
 
-    tauri::async_runtime::spawn_blocking(move || -> IpcResult<AutoDetectRoiResult> {
-        let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
-        let detector = ocr_core::text_detector::TractTextDetector::global();
-        // 自动框选为一次性交互操作，当前不暴露单独取消命令。
+/// 自动框选：两阶段抽样整帧文本检测并聚类出字幕带/预填多框。
+#[tauri::command]
+pub async fn auto_detect_roi(
+    state: State<'_, Arc<AppState>>,
+    req: AutoDetectRoiRequest,
+) -> IpcResult<AutoDetectRoiResult> {
+    let started = std::time::Instant::now();
+    let video_name = req
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let requested_mode = req.mode;
+    let requested_max_regions = req.max_regions;
+    let settings = state.settings_snapshot();
+    let result: IpcResult<AutoDetectRoiResult> = tauri::async_runtime::spawn_blocking(move || {
         let cancel = AtomicBool::new(false);
-        let result = ocr_core::auto_roi::auto_detect_video_rois(
-            &tools,
-            &path,
-            &opts,
-            detector,
-            |_done, _total| {},
-            &cancel,
-        )
-        .map_err(IpcError::from)?;
-        Ok(map_auto_roi_result(
-            result,
-            started.elapsed().as_millis() as u64,
-        ))
+        auto_detect_roi_blocking(&settings, &req, &cancel)
     })
     .await
-    .map_err(|e| IpcError::new("io", format!("自动框选任务异常：{e}")))?
+    .map_err(|e| IpcError::new("io", format!("自动框选任务异常：{e}")))?;
+    log_auto_detect_roi_result(
+        &video_name,
+        requested_mode,
+        requested_max_regions,
+        started.elapsed().as_millis() as u64,
+        &result,
+    );
+    result
+}
+
+fn log_auto_detect_roi_result(
+    video_name: &str,
+    requested_mode: Option<OcrMode>,
+    requested_max_regions: Option<usize>,
+    elapsed_ms: u64,
+    result: &IpcResult<AutoDetectRoiResult>,
+) {
+    match result {
+        Ok(out) => tracing::info!(
+            video = %video_name,
+            mode = ?requested_mode,
+            regions = out.regions.len(),
+            bands = out.bands.len(),
+            backend = %out.backend,
+            low_confidence = out.low_confidence,
+            elapsed_ms = out.elapsed_ms,
+            "自动框选完成"
+        ),
+        Err(err) => tracing::warn!(
+            video = %video_name,
+            mode = ?requested_mode,
+            requested_max_regions = ?requested_max_regions,
+            elapsed_ms = elapsed_ms,
+            error_code = %err.code,
+            "自动框选失败"
+        ),
+    }
 }
 
 /// 单帧快速框选：抽取指定时间点整帧并检测字幕带，供「框选当前帧」使用。
@@ -1821,29 +1775,40 @@ pub async fn probe_frame_anchors(
     .map_err(|e| IpcError::new("io", format!("当前帧锚点探测任务异常：{e}")))?
 }
 
-type PreviewOcrTarget = (
+pub(crate) type PreviewOcrTarget = (
     String,
     u8,
     ocr_core::types::SubtitleWrap,
     ocr_core::types::Roi,
 );
-type PreviewOcrSprite = (String, u8, ocr_core::types::SubtitleWrap, Vec<u8>);
+pub(crate) type PreviewOcrSprite = (String, u8, ocr_core::types::SubtitleWrap, Vec<u8>);
 
-/// 单帧试识别：抽帧 + ROI 裁剪 + 1 行拼图请求，不写任务目录。
-///
-/// 传入 `regions` 时对每个字幕框分别裁剪并识别，顶层字段取首框结果、
-/// `total_tokens` 为各框之和；`regions` 为空时保持旧单 `roi` 行为。
-#[tauri::command]
-pub async fn preview_ocr_frame(
-    state: State<'_, Arc<AppState>>,
-    req: PreviewOcrFrameRequest,
-) -> IpcResult<PreviewOcrResultDto> {
-    let started = std::time::Instant::now();
+/// 单帧试识别执行计划：由请求与本地设置解析得到，供命令与 MCP 工具共享。
+#[derive(Debug, Clone)]
+pub(crate) struct PreviewOcrPlan {
+    pub(crate) api_key: String,
+    pub(crate) api: ocr_core::config::ApiConfig,
+    pub(crate) model: String,
+    pub(crate) mode: OcrMode,
+    pub(crate) target_language: Option<String>,
+    pub(crate) stitch_cfg: StitchConfig,
+    pub(crate) ffmpeg_path: Option<PathBuf>,
+    pub(crate) ffprobe_path: Option<PathBuf>,
+    pub(crate) path: PathBuf,
+    pub(crate) time_ms: u64,
+    pub(crate) targets: Vec<PreviewOcrTarget>,
+    pub(crate) is_multi: bool,
+}
+
+/// 第一阶段：校验时间点/API 设置并展开单框或多框裁剪目标。
+pub(crate) fn build_preview_ocr_plan(
+    settings: &Settings,
+    req: &PreviewOcrFrameRequest,
+) -> IpcResult<PreviewOcrPlan> {
     if !req.timestamp_sec.is_finite() || req.timestamp_sec < 0.0 {
         return Err(IpcError::new("config", "时间点非法"));
     }
-    let settings = state.settings_snapshot();
-    let api_settings = req.api.unwrap_or_else(|| settings.effective_api());
+    let api_settings = req.api.clone().unwrap_or_else(|| settings.effective_api());
     api_settings.validate()?;
     let api_key = api_settings.api_key.clone();
     let api = api_settings.to_api_config();
@@ -1855,16 +1820,19 @@ pub async fn preview_ocr_frame(
         .or_else(|| settings.run.target_language.clone());
     let stitch_width = req.stitch_width.unwrap_or(settings.run.stitch_width);
     let stitch_cfg = StitchConfig::for_width(stitch_width, 1);
-    let ffmpeg_path = req.ffmpeg_path.or_else(|| settings.ffmpeg_pathbuf());
-    let ffprobe_path = req.ffprobe_path.or_else(|| settings.ffprobe_pathbuf());
-    let path = req.path;
+    let ffmpeg_path = req
+        .ffmpeg_path
+        .clone()
+        .or_else(|| settings.ffmpeg_pathbuf());
+    let ffprobe_path = req
+        .ffprobe_path
+        .clone()
+        .or_else(|| settings.ffprobe_pathbuf());
     let time_ms = (req.timestamp_sec * 1000.0).round() as u64;
 
-    let mut regions = req.regions;
+    let mut regions = req.regions.clone();
     regions.sort_by_key(|region| region.slot);
     let is_multi = !regions.is_empty();
-    let legacy_roi = req.roi.to_roi();
-    let primary_wrap = req.primary_wrap;
     let targets: Vec<PreviewOcrTarget> = if is_multi {
         regions
             .iter()
@@ -1878,44 +1846,118 @@ pub async fn preview_ocr_frame(
             })
             .collect()
     } else {
-        vec![(String::new(), 0, primary_wrap.clone(), legacy_roi)]
+        vec![(String::new(), 0, req.primary_wrap.clone(), req.roi.to_roi())]
     };
+    Ok(PreviewOcrPlan {
+        api_key,
+        api,
+        model,
+        mode,
+        target_language,
+        stitch_cfg,
+        ffmpeg_path,
+        ffprobe_path,
+        path: req.path.clone(),
+        time_ms,
+        targets,
+        is_multi,
+    })
+}
 
-    let sprites =
-        tauri::async_runtime::spawn_blocking(move || -> IpcResult<Vec<PreviewOcrSprite>> {
-            let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
-            let frame = ffmpeg::extract_preview_jpeg(&tools, &path, time_ms, None)
-                .map_err(IpcError::from)?;
-            let mut sprites = Vec::with_capacity(targets.len());
-            for (id, slot, wrap, roi) in targets {
-                let cropped = crop_preview_jpeg(&frame, &roi)?;
-                let sprite = ocr_core::stitch::render_single_jpeg(&cropped, &stitch_cfg)
-                    .map_err(IpcError::from)?;
-                sprites.push((id, slot, wrap, sprite.jpeg));
-            }
-            Ok(sprites)
-        })
-        .await
-        .map_err(|e| IpcError::new("io", format!("预览抽帧任务异常：{e}")))??;
+/// 第二阶段（阻塞）：抽帧、裁剪各目标 ROI 并渲染为单行 JPEG 拼图。
+pub(crate) fn prepare_preview_sprites(
+    plan: &PreviewOcrPlan,
+    cancel: &AtomicBool,
+) -> IpcResult<Vec<PreviewOcrSprite>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
+    }
+    let tools = detect_tools(plan.ffmpeg_path.clone(), plan.ffprobe_path.clone())?;
+    let frame = ffmpeg::extract_preview_jpeg(&tools, &plan.path, plan.time_ms, None)
+        .map_err(IpcError::from)?;
+    let mut sprites = Vec::with_capacity(plan.targets.len());
+    for (id, slot, wrap, roi) in &plan.targets {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
+        }
+        let cropped = crop_preview_jpeg(&frame, roi)?;
+        let sprite = ocr_core::stitch::render_single_jpeg(&cropped, &plan.stitch_cfg)
+            .map_err(IpcError::from)?;
+        sprites.push((id.clone(), *slot, wrap.clone(), sprite.jpeg));
+    }
+    Ok(sprites)
+}
 
-    let client = tauri::async_runtime::spawn_blocking(move || {
+/// 等待一次异步 VLM 调用：提供取消通知时，取消/超时立即 drop 飞行中的 future。
+async fn await_preview_call<T, F>(
+    future: F,
+    cancel: &AtomicBool,
+    notify: Option<&tokio::sync::Notify>,
+) -> Result<T, ocr_core::error::OcrError>
+where
+    F: std::future::Future<Output = Result<T, ocr_core::error::OcrError>>,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ocr_core::error::OcrError::Cancelled);
+    }
+    let Some(notify) = notify else {
+        return future.await;
+    };
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    // 先注册 waiter 再复查标志，避免取消发生在复查与注册之间导致丢唤醒。
+    notified.as_mut().enable();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ocr_core::error::OcrError::Cancelled);
+    }
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        _ = &mut notified => Err(ocr_core::error::OcrError::Cancelled),
+        result = &mut future => result,
+    }
+}
+
+/// 第三阶段：逐框 VLM 试识别并组装结果（单框/多框统一）。
+pub(crate) async fn recognize_preview_sprites(
+    plan: &PreviewOcrPlan,
+    sprites: Vec<PreviewOcrSprite>,
+    started: std::time::Instant,
+    cancel: &AtomicBool,
+    notify: Option<&tokio::sync::Notify>,
+) -> IpcResult<PreviewOcrResultDto> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
+    }
+    let api = plan.api.clone();
+    let stitch_cfg = plan.stitch_cfg;
+    let target_language = plan.target_language.clone();
+    let client = tokio::task::spawn_blocking(move || {
         VlmClient::new(api, RetryConfig::default(), stitch_cfg)
             .map(|client| client.with_target_language(target_language))
             .map_err(IpcError::from)
     })
     .await
     .map_err(|e| IpcError::new("io", format!("构造客户端异常：{e}")))??;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
+    }
 
+    let api_key = &plan.api_key;
+    let mode = plan.mode;
+    let is_multi = plan.is_multi;
     let mut region_results = Vec::new();
     let mut first_text: Option<(String, String)> = None;
     let mut parse_errors: Vec<Option<String>> = Vec::new();
     let mut total_tokens = 0u64;
 
     for (index, (id, slot, wrap, jpeg)) in sprites.into_iter().enumerate() {
-        let smoke = client
-            .smoke(&jpeg, 1, mode)
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
+        }
+        let smoke = await_preview_call(client.smoke(&jpeg, 1, mode), cancel, notify)
             .await
-            .map_err(|e| redact_ipc_error(IpcError::from(e), &api_key))?;
+            .map_err(|e| redact_ipc_error(IpcError::from(e), api_key))?;
         let tokens = smoke.usage.total_tokens;
         total_tokens = total_tokens.saturating_add(tokens);
         let (raw_text, raw_secondary) = smoke
@@ -1927,7 +1969,7 @@ pub async fn preview_ocr_frame(
         // 试识别只裁剪主框区（或单个 region），主语与副语都按该框包装统一套壳，
         // 与批量导出按框区包装的语义保持一致；`[OCR_FAILED]` 与空行由 `apply` 自动跳过。
         let (text, secondary_text) = apply_preview_wrap(&wrap, raw_text, raw_secondary);
-        let parse_error = redact_preview_parse_error(smoke.parse_error, &api_key);
+        let parse_error = redact_preview_parse_error(smoke.parse_error, api_key);
         parse_errors.push(parse_error.clone());
         if index == 0 {
             first_text = Some((text.clone(), secondary_text.clone()));
@@ -1950,10 +1992,103 @@ pub async fn preview_ocr_frame(
         secondary_text,
         elapsed_ms: started.elapsed().as_millis() as u64,
         total_tokens,
-        model,
+        model: plan.model.clone(),
         parse_error: aggregate_preview_parse_errors(&parse_errors),
         region_results,
     })
+}
+
+/// 单帧试识别共享入口：不依赖 Tauri 运行时，供 IPC 命令与 MCP 工具共享。
+///
+/// 内部使用 `tokio::task::spawn_blocking` 隔离抽帧/拼图/客户端构造等 CPU 与阻塞操作；
+/// `cancel` 在阶段间与逐框循环中协作检查，超时时由 MCP 工具置位并经 `notify`
+/// 中断飞行中的异步 VLM 请求；无法中断的阻塞阶段会一直持有许可直到其真正结束。
+pub(crate) async fn execute_preview_ocr_frame(
+    settings: &Settings,
+    req: PreviewOcrFrameRequest,
+    cancel: Arc<AtomicBool>,
+    notify: Option<Arc<tokio::sync::Notify>>,
+) -> IpcResult<PreviewOcrResultDto> {
+    let started = std::time::Instant::now();
+    let plan = build_preview_ocr_plan(settings, &req)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
+    }
+    let plan_for_sprites = plan.clone();
+    let cancel_for_sprites = Arc::clone(&cancel);
+    let sprites = tokio::task::spawn_blocking(move || {
+        prepare_preview_sprites(&plan_for_sprites, &cancel_for_sprites)
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("预览抽帧任务异常：{e}")))??;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
+    }
+    recognize_preview_sprites(&plan, sprites, started, &cancel, notify.as_deref()).await
+}
+
+/// 单帧试识别：抽帧 + ROI 裁剪 + 1 行拼图请求，不写任务目录。
+///
+/// 传入 `regions` 时对每个字幕框分别裁剪并识别，顶层字段取首框结果、
+/// `total_tokens` 为各框之和；`regions` 为空时保持旧单 `roi` 行为。
+#[tauri::command]
+pub async fn preview_ocr_frame(
+    state: State<'_, Arc<AppState>>,
+    req: PreviewOcrFrameRequest,
+) -> IpcResult<PreviewOcrResultDto> {
+    let started = std::time::Instant::now();
+    let video_name = req
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let timestamp_sec = req.timestamp_sec;
+    let requested_regions = req.regions.len().max(1);
+    let settings = state.settings_snapshot();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let result = execute_preview_ocr_frame(&settings, req, cancel, None).await;
+    log_preview_ocr_result(
+        &video_name,
+        timestamp_sec,
+        requested_regions,
+        started.elapsed().as_millis() as u64,
+        &result,
+    );
+    result
+}
+
+fn log_preview_ocr_result(
+    video_name: &str,
+    timestamp_sec: f64,
+    requested_regions: usize,
+    elapsed_ms: u64,
+    result: &IpcResult<PreviewOcrResultDto>,
+) {
+    match result {
+        Ok(out) => tracing::info!(
+            video = %video_name,
+            timestamp_sec = timestamp_sec,
+            model = %out.model,
+            regions = if out.region_results.is_empty() {
+                1
+            } else {
+                out.region_results.len()
+            },
+            tokens = out.total_tokens,
+            elapsed_ms = out.elapsed_ms,
+            text_chars = out.text.chars().count(),
+            parse_failed = out.parse_error.is_some(),
+            "单帧试识别完成"
+        ),
+        Err(err) => tracing::warn!(
+            video = %video_name,
+            timestamp_sec = timestamp_sec,
+            regions = requested_regions,
+            elapsed_ms = elapsed_ms,
+            error_code = %err.code,
+            "单帧试识别失败"
+        ),
+    }
 }
 
 /// 脱敏单框试识别的解析错误，供每框结果与顶层聚合共用。
@@ -2140,6 +2275,202 @@ mod tests {
         assert_eq!(aggregate_preview_parse_errors(&[None, None]), None);
     }
 
+    #[tokio::test]
+    async fn cancellable_preview_call_drops_in_flight_future_immediately() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let task_cancel = Arc::clone(&cancel);
+        let task_notify = Arc::clone(&notify);
+        let task_entered = Arc::clone(&entered);
+        let task_dropped = Arc::clone(&dropped);
+        let task = tokio::spawn(async move {
+            await_preview_call(
+                async move {
+                    let _guard = DropFlag(task_dropped);
+                    task_entered.store(true, Ordering::SeqCst);
+                    std::future::pending::<Result<(), ocr_core::error::OcrError>>().await
+                },
+                &task_cancel,
+                Some(&task_notify),
+            )
+            .await
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "挂起的异步调用未开始执行"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(!dropped.load(Ordering::SeqCst));
+        cancel.store(true, Ordering::SeqCst);
+        notify.notify_waiters();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("取消后应立即退出")
+            .expect("await_preview_call 任务异常");
+        assert!(matches!(result, Err(ocr_core::error::OcrError::Cancelled)));
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "飞行中的异步调用必须在取消后立即被 drop"
+        );
+    }
+
+    #[test]
+    fn preview_plan_preserves_api_timeout_secs() {
+        let settings = Settings {
+            api: ApiSettings {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                api_key: "sk-test-key".into(),
+                model: "test-model".into(),
+                timeout_secs: 37,
+                ..ApiSettings::default()
+            },
+            ..Settings::default()
+        };
+        let req = PreviewOcrFrameRequest {
+            path: PathBuf::from("/tmp/opencode/preview-timeout.mp4"),
+            timestamp_sec: 1.5,
+            roi: RoiDto {
+                x: 0.1,
+                y: 0.2,
+                w: 0.5,
+                h: 0.3,
+            },
+            mode: None,
+            target_language: None,
+            api: None,
+            stitch_width: None,
+            primary_wrap: Default::default(),
+            regions: Vec::new(),
+            ffmpeg_path: None,
+            ffprobe_path: None,
+        };
+        let plan = build_preview_ocr_plan(&settings, &req).expect("计划构造应成功");
+        assert_eq!(
+            plan.api.timeout_secs, 37,
+            "api.timeout_secs 必须传入 VLM ApiConfig"
+        );
+    }
+
+    #[test]
+    fn preview_and_auto_roi_diagnostics_never_log_untrusted_payload_or_unsaved_key() {
+        use crate::logging::{FileLogQuery, TracingLogLayer};
+        use tracing_subscriber::prelude::*;
+
+        struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = temp_dir("diagnostics-redaction");
+        let state = Arc::new(AppState::new_with_log_dir(
+            Settings::default(),
+            root.join("settings.json"),
+            root.join("tasks"),
+            root.join("exe"),
+            root.join("logs"),
+        ));
+        let raw_events = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let writer_sink = Arc::clone(&raw_events);
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(move || CaptureWriter(Arc::clone(&writer_sink)));
+        let pipeline_layer = TracingLogLayer::new((*state.log_pipeline).clone(), None);
+        let subscriber = tracing_subscriber::registry()
+            .with(fmt_layer)
+            .with(pipeline_layer);
+
+        let unsaved_key = "local-test+key/1234";
+        let encoded_upper = "local-test%2Bkey%2F1234";
+        let encoded_lower = "local-test%2bkey%2f1234";
+        let untrusted_marker = "UNTRUSTED_UPSTREAM_BODY";
+        let untrusted_body = format!(
+            "{untrusted_marker} auth failed for {unsaved_key} ({encoded_upper}/{encoded_lower})"
+        );
+
+        let preview_ok: IpcResult<PreviewOcrResultDto> = Ok(PreviewOcrResultDto {
+            text: "ok".into(),
+            secondary_text: String::new(),
+            elapsed_ms: 7,
+            total_tokens: 11,
+            model: "test-model".into(),
+            parse_error: Some(untrusted_body.clone()),
+            region_results: vec![PreviewOcrRegionResult {
+                id: "r1".into(),
+                slot: 1,
+                text: String::new(),
+                secondary_text: String::new(),
+                tokens: 11,
+                parse_error: Some(untrusted_body.clone()),
+            }],
+        });
+        let preview_err: IpcResult<PreviewOcrResultDto> =
+            Err(IpcError::new("api", untrusted_body.clone()).with_hint(untrusted_body.clone()));
+        let auto_err: IpcResult<AutoDetectRoiResult> =
+            Err(IpcError::new("media", untrusted_body.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            log_preview_ocr_result("ep1.mp4", 12.5, 1, 9, &preview_ok);
+            log_preview_ocr_result("ep1.mp4", 12.5, 2, 13, &preview_err);
+            log_auto_detect_roi_result("ep1.mp4", Some(OcrMode::Bilingual), Some(4), 15, &auto_err);
+        });
+
+        let raw_events = String::from_utf8(raw_events.lock().unwrap().clone()).unwrap();
+        assert!(raw_events.contains("parse_failed=true"), "{raw_events}");
+        assert!(raw_events.contains("error_code=api"), "{raw_events}");
+        assert!(raw_events.contains("error_code=media"), "{raw_events}");
+
+        assert!(state
+            .log_pipeline
+            .flush_and_shutdown(Duration::from_secs(2)));
+        let persisted = state.log_pipeline.query_file_logs(&FileLogQuery::default());
+        assert_eq!(persisted.len(), 3);
+        let joined = persisted
+            .iter()
+            .map(|record| record.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in [unsaved_key, encoded_upper, encoded_lower, untrusted_marker] {
+            assert!(
+                !raw_events.contains(forbidden),
+                "日志事件泄露 {forbidden}: {raw_events}"
+            );
+            assert!(
+                !joined.contains(forbidden),
+                "JSONL 泄露 {forbidden}: {joined}"
+            );
+        }
+        assert!(joined.contains("parse_failed=true"), "{joined}");
+        assert!(joined.contains("error_code=api"), "{joined}");
+        assert!(joined.contains("error_code=media"), "{joined}");
+        // 单次请求传入的未保存密钥绝不登记进全局 SecretRegistry。
+        assert_eq!(state.secret_registry.redact(unsaved_key), unsaved_key);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn log_export_rejects_bad_extension_and_config_dir() {
         let root = temp_dir("logs");
@@ -2190,6 +2521,8 @@ mod tests {
             batch_errors: None,
             error: None,
             resumable: false,
+            cancelling: false,
+            state_seq: 0,
         }
     }
 
@@ -4170,6 +4503,48 @@ mod tests {
             "探测阶段失败不应初始化媒体服务或发布会话"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn save_settings_preserves_applied_mcp_config() {
+        let root = temp_dir("mcp-save-preserve");
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let state = Arc::new(make_state(&root));
+        let manager = McpServerManager::new(
+            Arc::clone(&state),
+            Arc::new(crate::event_sink::NoopEventSink),
+        )
+        .unwrap();
+
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let applied = McpSettings {
+            enabled: true,
+            bind_mode: McpBindMode::LocalOnly,
+            port,
+            access_mode: crate::mcp::McpAccessMode::ReadWrite,
+        };
+        manager.apply_config(applied.clone()).await.unwrap();
+
+        // 普通设置保存携带旧 MCP 草稿（默认 Disabled），不得覆盖已应用配置。
+        let draft = Settings {
+            mcp: McpSettings::default(),
+            ..Settings::default()
+        };
+        let saved = save_settings_for_state(&state, draft).await.unwrap();
+        assert_eq!(saved.mcp, applied);
+        assert_eq!(state.settings_snapshot().mcp, applied);
+        let persisted = config_store::load_from(&config_dir).unwrap();
+        assert_eq!(persisted.mcp, applied);
+
+        assert!(
+            manager
+                .shutdown_and_wait(crate::mcp::manager::MCP_SHUTDOWN_TIMEOUT)
+                .await
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

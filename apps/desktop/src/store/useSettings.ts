@@ -11,6 +11,8 @@ import type {
   ApiSettings,
   Currency,
   ExportSettings,
+  McpBindMode,
+  McpSettings,
   PreOcrFilterSettings,
   ProviderProfileDto,
   RunSettings,
@@ -29,6 +31,14 @@ export const DEFAULT_PRE_OCR_FILTER: PreOcrFilterSettings = {
   neg_max_prob_max: 0.5,
   max_neg_valid_det_frames: 1,
   neg_horizontal_coverage_max: 0.15,
+};
+
+/** MCP 服务默认配置（与 Rust `McpSettings::default()` 对齐，不含 Token）。 */
+export const DEFAULT_MCP_SETTINGS: McpSettings = {
+  enabled: false,
+  bind_mode: { kind: "local_only" },
+  port: 37421,
+  access_mode: "read_only",
 };
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -81,6 +91,7 @@ export const DEFAULT_SETTINGS: Settings = {
   review_concurrency: 6,
   review_batch_size: 20,
   preview_comparison_font_size: 20,
+  mcp: DEFAULT_MCP_SETTINGS,
 };
 
 interface SettingsState {
@@ -192,6 +203,29 @@ function normalizeProfiles(profiles: ProviderProfileDto[] | undefined): Provider
   }));
 }
 
+/** 旧配置缺失 `mcp` 或局部字段时安全深度合并默认值；仅保留白名单字段，不携带任何 Token。 */
+function normalizeMcpSettings(raw: Partial<McpSettings> | null | undefined): McpSettings {
+  const value = raw && typeof raw === "object" ? raw : undefined;
+  const bind = value?.bind_mode;
+  const bind_mode: McpBindMode =
+    bind && typeof bind === "object" && bind.kind === "interface_ip"
+      ? { kind: "interface_ip", ip: typeof bind.ip === "string" ? bind.ip : "" }
+      : { ...DEFAULT_MCP_SETTINGS.bind_mode };
+  return {
+    enabled:
+      typeof value?.enabled === "boolean" ? value.enabled : DEFAULT_MCP_SETTINGS.enabled,
+    bind_mode,
+    port:
+      typeof value?.port === "number" && Number.isFinite(value.port)
+        ? value.port
+        : DEFAULT_MCP_SETTINGS.port,
+    access_mode:
+      value?.access_mode === "read_write" || value?.access_mode === "read_only"
+        ? value.access_mode
+        : DEFAULT_MCP_SETTINGS.access_mode,
+  };
+}
+
 function newProfileId(): string {
   const cryptoApi = globalThis.crypto as Crypto | undefined;
   if (cryptoApi?.randomUUID) return cryptoApi.randomUUID();
@@ -296,6 +330,8 @@ export const useSettings = create<SettingsState>((set, get) => {
             },
           },
           export: { ...DEFAULT_SETTINGS.export, ...definedFields(loaded.export) },
+          // 旧配置缺失 mcp 或局部字段时深度合并默认值（禁止携带 Token）。
+          mcp: normalizeMcpSettings(loaded.mcp),
         };
         base.run = {
           ...base.run,

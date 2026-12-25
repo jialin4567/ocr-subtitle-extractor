@@ -7,10 +7,17 @@ import {
   Plus,
   ScrollText,
   Settings,
+  Server,
   Sun,
+  TriangleAlert,
 } from "lucide-react";
 
-import type { Appearance, VideoMetaDto } from "../ipc/types";
+import type {
+  Appearance,
+  McpAccessMode,
+  McpStatusDto,
+  VideoMetaDto,
+} from "../ipc/types";
 import { Button } from "./ui/Button";
 import { Segmented } from "./ui/Segmented";
 import { Tooltip } from "./ui/Tooltip";
@@ -41,8 +48,69 @@ export interface TopBarProps {
   costLabel?: string;
   /** 预估依据说明，悬停药丸时展示。 */
   costDetail?: string;
+  /** MCP 服务状态：仅 running / failed 时在顶栏展示轻量状态药丸。 */
+  mcpStatus?: McpStatusDto | null;
+  onOpenMcpSettings?: () => void;
   view: WorkbenchView;
   onViewChange: (view: WorkbenchView) => void;
+}
+
+const MCP_ACCESS_LABEL: Record<McpAccessMode, string> = {
+  read_only: "仅只读",
+  read_write: "可控制",
+};
+
+function isLoopbackAddress(address: string): boolean {
+  const cleaned = address
+    .trim()
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+    .split("/")[0];
+  if (!cleaned) return false;
+  let host: string;
+  if (cleaned.startsWith("[")) {
+    const close = cleaned.indexOf("]");
+    if (close <= 0) return false;
+    host = cleaned.slice(1, close);
+  } else if ((cleaned.match(/:/g) ?? []).length >= 2) {
+    // 裸 IPv6：`::1` 可带端口（`::1:37421`），其余多冒号地址保留整段判定。
+    const lastColon = cleaned.lastIndexOf(":");
+    const suffix = cleaned.slice(lastColon + 1);
+    const prefix = cleaned.slice(0, lastColon);
+    host = cleaned === "::1" || (/^\d{1,5}$/.test(suffix) && prefix === "::1")
+      ? "::1"
+      : cleaned;
+  } else {
+    host = cleaned.split(":")[0];
+  }
+  return (
+    host === "127.0.0.1" ||
+    host === "localhost" ||
+    host === "::1" ||
+    host.startsWith("127.")
+  );
+}
+
+function isMcpLocalOnly(status: McpStatusDto): boolean {
+  const bindMode = status.effective_config?.bind_mode;
+  if (bindMode) {
+    if (bindMode.kind === "local_only") return true;
+    return isLoopbackAddress(bindMode.ip);
+  }
+  if (status.effective_listen_addr) return isLoopbackAddress(status.effective_listen_addr);
+  return true;
+}
+
+/** 顶栏 Tooltip 只展示脱敏后的错误摘要，避免误泄露 Token 等凭据。 */
+function sanitizeMcpError(message: string | null | undefined): string {
+  const raw = (message ?? "").trim();
+  if (!raw) return "点击查看详情";
+  const sanitized = raw
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1***")
+    .replace(
+      /(\b(?:token|secret|password|api[_-]?key)\b\s*(?:[=:]\s*)?)[A-Za-z0-9._~+/=-]{6,}/gi,
+      "$1***",
+    );
+  return sanitized.length > 160 ? `${sanitized.slice(0, 157)}…` : sanitized;
 }
 
 function baseName(path: string): string {
@@ -75,10 +143,30 @@ export function TopBar({
   onCheckEnvironment,
   costLabel,
   costDetail,
+  mcpStatus,
+  onOpenMcpSettings,
   view,
   onViewChange,
 }: TopBarProps) {
   const AppearanceIcon = appearance === "system" ? Monitor : appearance === "light" ? Sun : Moon;
+
+  let mcpPill: { label: string; tooltip: string; failed: boolean } | null = null;
+  if (mcpStatus?.state === "running") {
+    const local = isMcpLocalOnly(mcpStatus);
+    const accessMode = mcpStatus.effective_config?.access_mode ?? mcpStatus.access_mode;
+    const listenAddr = mcpStatus.effective_listen_addr?.trim() || "未提供监听地址";
+    mcpPill = {
+      label: local ? "MCP · 本机" : "MCP · 远程",
+      tooltip: `MCP 服务运行中 · 监听 ${listenAddr} · 权限：${MCP_ACCESS_LABEL[accessMode] ?? accessMode}`,
+      failed: false,
+    };
+  } else if (mcpStatus?.state === "failed") {
+    mcpPill = {
+      label: "MCP · 异常",
+      tooltip: `MCP 服务异常：${sanitizeMcpError(mcpStatus.last_error)}`,
+      failed: true,
+    };
+  }
 
   return (
     <header className={styles.bar}>
@@ -173,6 +261,26 @@ export function TopBar({
           icon={<Settings size={15} aria-hidden="true" />}
         />
       </Tooltip>
+
+      {mcpPill && (
+        <Tooltip label={mcpPill.tooltip} align="end" className={styles.mcpWrap}>
+          <button
+            type="button"
+            className={`${styles.costPill} ${styles.mcpPill}${
+              mcpPill.failed ? ` ${styles.mcpPillFailed}` : ""
+            }`}
+            aria-label={`${mcpPill.label}，打开 MCP 服务设置`}
+            onClick={() => onOpenMcpSettings?.()}
+          >
+            {mcpPill.failed ? (
+              <TriangleAlert size={12} aria-hidden="true" />
+            ) : (
+              <Server size={12} aria-hidden="true" />
+            )}
+            <span className={styles.costText}>{mcpPill.label}</span>
+          </button>
+        </Tooltip>
+      )}
 
       {costLabel && (
         <Tooltip label={costDetail ?? costLabel} align="end" className={styles.costWrap}>

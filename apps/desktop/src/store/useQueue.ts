@@ -45,6 +45,8 @@ interface QueueState {
   resumables: ResumableTaskDto[];
   /** 本地已清理的已完成任务，避免后续刷新重新出现。 */
   dismissedIds: string[];
+  /** 每个任务已应用的最新 `state_seq`，用于拦截晚于新一轮的过期状态事件。 */
+  lastStateSeq: Record<string, number>;
   selectedId?: string;
   busy: boolean;
   error?: string;
@@ -61,21 +63,91 @@ interface QueueState {
   pause: (taskId: string) => Promise<void>;
   resume: (taskId: string) => Promise<void>;
   remove: (taskId: string, deleteDir: boolean) => Promise<void>;
-  /** 清空已结束任务（done / partial / error），保留可续跑的 paused 任务，返回成功移除的数量。 */
+  /** 清空已结束任务（done / partial / error / cancelled），保留可续跑的 paused 任务，返回成功移除的数量。 */
   clearFinished: () => Promise<number>;
   patchProgress: (taskId: string, progress: TaskProgress) => void;
   setStatus: (taskId: string, status: TaskStatus) => void;
+  /** 应用 `task://state` 单对象事件：同步状态与 `cancelling`，并按 `state_seq` 忽略过期事件；返回是否实际应用。 */
+  applyState: (
+    taskId: string,
+    status: TaskStatus,
+    cancelling: boolean,
+    stateSeq?: number,
+  ) => boolean;
   openOutput: (taskId: string) => Promise<void>;
   openTaskDir: (taskId: string) => Promise<void>;
   revealOutput: (taskId: string) => Promise<void>;
   clearError: () => void;
 }
 
-function upsert(tasks: TaskDto[], task: TaskDto): TaskDto[] {
-  const idx = tasks.findIndex((t) => t.task_id === task.task_id);
-  if (idx < 0) return [...tasks, task];
-  const next = tasks.slice();
-  next[idx] = { ...next[idx], ...task };
+function shouldAcceptSeq(lastSeq: number | undefined, incomingSeq: number | undefined): boolean {
+  if (incomingSeq === undefined || incomingSeq <= 0) return true;
+  return incomingSeq >= (lastSeq ?? 0);
+}
+
+function mergeIncomingTask(
+  prevTasks: TaskDto[],
+  prevSeqs: Record<string, number>,
+  incoming: TaskDto,
+  reset = false,
+): { tasks: TaskDto[]; lastStateSeq: Record<string, number> } {
+  const existingIdx = prevTasks.findIndex((t) => t.task_id === incoming.task_id);
+  if (!reset && !shouldAcceptSeq(prevSeqs[incoming.task_id], incoming.state_seq)) {
+    return { tasks: prevTasks, lastStateSeq: prevSeqs };
+  }
+  const nextTasks = prevTasks.slice();
+  if (existingIdx < 0) {
+    nextTasks.push(incoming);
+  } else {
+    nextTasks[existingIdx] = { ...nextTasks[existingIdx], ...incoming };
+  }
+  const nextSeqs = { ...prevSeqs };
+  if (reset) {
+    if (incoming.state_seq !== undefined && incoming.state_seq > 0) {
+      nextSeqs[incoming.task_id] = incoming.state_seq;
+    } else {
+      delete nextSeqs[incoming.task_id];
+    }
+  } else if (incoming.state_seq !== undefined && incoming.state_seq > 0) {
+    nextSeqs[incoming.task_id] = Math.max(
+      nextSeqs[incoming.task_id] ?? 0,
+      incoming.state_seq,
+    );
+  }
+  return { tasks: nextTasks, lastStateSeq: nextSeqs };
+}
+
+function mergeIncomingTaskList(
+  prevTasks: TaskDto[],
+  prevSeqs: Record<string, number>,
+  visible: TaskDto[],
+): { tasks: TaskDto[]; lastStateSeq: Record<string, number> } {
+  const prevById = new Map(prevTasks.map((t) => [t.task_id, t]));
+  const nextSeqs = { ...prevSeqs };
+  const nextTasks = visible.map((incoming) => {
+    const prevTask = prevById.get(incoming.task_id);
+    if (!shouldAcceptSeq(nextSeqs[incoming.task_id], incoming.state_seq)) {
+      return prevTask ?? incoming;
+    }
+    if (incoming.state_seq !== undefined && incoming.state_seq > 0) {
+      nextSeqs[incoming.task_id] = Math.max(
+        nextSeqs[incoming.task_id] ?? 0,
+        incoming.state_seq,
+      );
+    }
+    return prevTask ? { ...prevTask, ...incoming } : incoming;
+  });
+  return { tasks: nextTasks, lastStateSeq: nextSeqs };
+}
+
+function omitTaskSeqs(
+  prev: Record<string, number>,
+  taskIds: string[],
+): Record<string, number> {
+  const next = { ...prev };
+  for (const id of taskIds) {
+    delete next[id];
+  }
   return next;
 }
 
@@ -83,12 +155,14 @@ export const useQueue = create<QueueState>((set, get) => ({
   tasks: [],
   resumables: [],
   dismissedIds: [],
+  lastStateSeq: {},
   busy: false,
   loadTasks: async () => {
     try {
       const tasks = await ipc.listTasks();
       const dismissed = get().dismissedIds;
-      set({ tasks: tasks.filter((t) => !dismissed.includes(t.task_id)) });
+      const visible = tasks.filter((t) => !dismissed.includes(t.task_id));
+      set((s) => mergeIncomingTaskList(s.tasks, s.lastStateSeq, visible));
     } catch (err) {
       set({ error: errorText(err) });
     }
@@ -99,7 +173,11 @@ export const useQueue = create<QueueState>((set, get) => ({
       // 后端会把可续跑任务恢复进内存队列；随后拉取完整任务列表。
       const tasks = await ipc.listTasks();
       const dismissed = get().dismissedIds;
-      set({ resumables, tasks: tasks.filter((t) => !dismissed.includes(t.task_id)) });
+      const visible = tasks.filter((t) => !dismissed.includes(t.task_id));
+      set((s) => ({
+        resumables,
+        ...mergeIncomingTaskList(s.tasks, s.lastStateSeq, visible),
+      }));
     } catch (err) {
       set({ error: errorText(err) });
     }
@@ -129,7 +207,13 @@ export const useQueue = create<QueueState>((set, get) => ({
           : {}),
         ...(pgsIndex !== undefined ? { pgs_subtitle_index: pgsIndex } : {}),
       });
-      set((s) => ({ tasks: created.reduce(upsert, s.tasks), busy: false }));
+      set((s) => {
+        let state = { tasks: s.tasks, lastStateSeq: s.lastStateSeq };
+        for (const task of created) {
+          state = mergeIncomingTask(state.tasks, state.lastStateSeq, task, true);
+        }
+        return { ...state, busy: false };
+      });
     } catch (err) {
       set({ busy: false, error: errorText(err) });
     }
@@ -137,7 +221,7 @@ export const useQueue = create<QueueState>((set, get) => ({
   pause: async (taskId) => {
     try {
       const task = await ipc.pauseTask({ task_id: taskId });
-      set((s) => ({ tasks: upsert(s.tasks, task) }));
+      set((s) => mergeIncomingTask(s.tasks, s.lastStateSeq, task));
     } catch (err) {
       set({ error: errorText(err) });
     }
@@ -147,7 +231,7 @@ export const useQueue = create<QueueState>((set, get) => ({
       // 继续任务会立即读设置，先 flush 防抖中的修改。
       await useSettings.getState().flushSave();
       const task = await ipc.resumeTask({ task_id: taskId });
-      set((s) => ({ tasks: upsert(s.tasks, task) }));
+      set((s) => mergeIncomingTask(s.tasks, s.lastStateSeq, task));
     } catch (err) {
       set({ error: errorText(err) });
     }
@@ -158,6 +242,7 @@ export const useQueue = create<QueueState>((set, get) => ({
       set((s) => ({
         tasks: s.tasks.filter((t) => t.task_id !== taskId),
         dismissedIds: [...s.dismissedIds, taskId],
+        lastStateSeq: omitTaskSeqs(s.lastStateSeq, [taskId]),
         selectedId: s.selectedId === taskId ? undefined : s.selectedId,
       }));
     } catch (err) {
@@ -183,6 +268,7 @@ export const useQueue = create<QueueState>((set, get) => ({
       set((s) => ({
         tasks: s.tasks.filter((t) => !removedSet.has(t.task_id)),
         dismissedIds: [...s.dismissedIds, ...removed],
+        lastStateSeq: omitTaskSeqs(s.lastStateSeq, removed),
         selectedId: s.selectedId && removedSet.has(s.selectedId) ? undefined : s.selectedId,
         ...(firstError ? { error: firstError } : {}),
       }));
@@ -201,6 +287,31 @@ export const useQueue = create<QueueState>((set, get) => ({
     set((s) => ({
       tasks: s.tasks.map((t) => (t.task_id === taskId ? { ...t, status } : t)),
     })),
+  applyState: (taskId, status, cancelling, stateSeq) => {
+    if (!shouldAcceptSeq(get().lastStateSeq[taskId], stateSeq)) {
+      return false;
+    }
+    set((s) => ({
+      tasks: s.tasks.map((t) =>
+        t.task_id === taskId
+          ? {
+              ...t,
+              status,
+              cancelling,
+              ...(stateSeq !== undefined && stateSeq > 0 ? { state_seq: stateSeq } : {}),
+            }
+          : t,
+      ),
+      lastStateSeq:
+        stateSeq !== undefined && stateSeq > 0
+          ? {
+              ...s.lastStateSeq,
+              [taskId]: Math.max(s.lastStateSeq[taskId] ?? 0, stateSeq),
+            }
+          : s.lastStateSeq,
+    }));
+    return true;
+  },
   openOutput: async (taskId) => {
     try {
       await ipc.openOutput({ task_id: taskId });

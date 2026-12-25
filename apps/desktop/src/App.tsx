@@ -30,14 +30,16 @@ import { hasOpenModal, isEditableTarget, useHotkeys } from "./hooks/useHotkeys";
 import {
   analyzeSubtitleAnchors,
   detectFrameRois,
+  getMcpStatus,
   isTauriRuntime,
   prepareVideoPlayback,
   probeFrameAnchors,
   stopVideoPlayback,
 } from "./ipc/commands";
-import { subscribeTaskEvents } from "./ipc/events";
+import { subscribeMcpStatus, subscribeTaskEvents } from "./ipc/events";
 import type {
   Appearance,
+  McpStatusDto,
   RegionAnchorLineDto,
   RoiDto,
   RunSettings,
@@ -82,7 +84,7 @@ import { toast } from "./store/useToast";
 import styles from "./App.module.css";
 
 const VIDEO_EXTENSIONS = ["mkv", "mp4", "mov", "avi", "webm", "flv", "ts", "m4v"];
-const TERMINAL: TaskStatus[] = ["done", "partial", "error", "paused"];
+const TERMINAL: TaskStatus[] = ["done", "partial", "error", "paused", "cancelled"];
 /** 兼容旧后端：progress 事件缺少 status 时按 stage 推导运行态。 */
 const STAGE_STATUS: Partial<Record<string, TaskStatus>> = {
   probe: "probing",
@@ -105,6 +107,8 @@ function stateAnnouncement(status: TaskStatus): string {
       return "部分失败，可续跑";
     case "paused":
       return "已暂停，可继续";
+    case "cancelled":
+      return "已取消";
     case "error":
       return "执行失败";
     default:
@@ -498,6 +502,7 @@ export default function App() {
   const refreshResumables = useQueue((s) => s.refreshResumables);
   const patchProgress = useQueue((s) => s.patchProgress);
   const setStatus = useQueue((s) => s.setStatus);
+  const applyState = useQueue((s) => s.applyState);
   const appendLog = useLog((s) => s.append);
   const loadLogs = useLog((s) => s.load);
 
@@ -592,6 +597,8 @@ export default function App() {
   );
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<"mcp" | undefined>(undefined);
+  const [mcpStatus, setMcpStatus] = useState<McpStatusDto | null>(null);
   const [logsOpen, setLogsOpen] = useState(false);
   const [focusField, setFocusField] = useState<FocusField | undefined>();
   const [starting, setStarting] = useState(false);
@@ -610,6 +617,51 @@ export default function App() {
       await loadLogs();
     })();
   }, [loadSettings, detect, refreshResumables, loadLogs]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let pushSeq = 0;
+
+    const release = (off: (() => void) | undefined) => {
+      if (!off) return;
+      const fn = off;
+      unlisten = undefined;
+      fn();
+    };
+
+    void (async () => {
+      // 先建立实时监听，再请求快照，避免迟到的 disabled 覆盖已收到的 running 推送。
+      try {
+        const off = await subscribeMcpStatus((status) => {
+          if (disposed) return;
+          pushSeq += 1;
+          setMcpStatus(status);
+        });
+        if (disposed) {
+          // StrictMode 首挂载的 cleanup 会早于异步订阅完成：此时立即释放过期监听。
+          release(off);
+          return;
+        }
+        unlisten = off;
+      } catch {
+        // 订阅失败仍尝试一次快照读取。
+      }
+      if (disposed) return;
+      const snapshotSeq = pushSeq;
+      try {
+        const status = await getMcpStatus();
+        if (!disposed && status && pushSeq === snapshotSeq) setMcpStatus(status);
+      } catch {
+        // 非 Tauri / 读取失败静默忽略；已有实时推送时也不覆盖状态。
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      release(unlisten);
+    };
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -636,7 +688,9 @@ export default function App() {
         if (nextStatus) setStatus(p.task_id, nextStatus);
       },
       onState: (s) => {
-        setStatus(s.task_id, s.status);
+        // 同步运行态与 cancelling 置位/清除；旧后端缺省时按 false 处理。
+        // 若收到 state_seq > 0 && state_seq < last_seq 的过期事件，直接忽略，避免覆盖新一轮状态。
+        if (!applyState(s.task_id, s.status, Boolean(s.cancelling), s.state_seq)) return;
         // 状态切换时携带的进度快照一次性覆盖，避免只更新状态导致数字滞后。
         if (s.progress) patchProgress(s.task_id, s.progress);
         const task = useQueue.getState().tasks.find((t) => t.task_id === s.task_id);
@@ -688,6 +742,8 @@ export default function App() {
             toast.error(`任务失败：${label}`, s.error?.message);
           } else if (s.status === "paused") {
             toast.info(`任务已暂停：${label}`);
+          } else if (s.status === "cancelled") {
+            toast.info(`任务已取消：${label}`);
           }
         }
       },
@@ -701,7 +757,7 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [patchProgress, setStatus, appendLog, loadTasks, loadComparisonTask]);
+  }, [patchProgress, setStatus, applyState, appendLog, loadTasks, loadComparisonTask]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -2302,6 +2358,7 @@ export default function App() {
     onOpenFiles: () => void browseVideos(),
     onOpenSettings: () => {
       setFocusField(undefined);
+      setSettingsSection(undefined);
       setSettingsOpen(true);
     },
     onOpenLogs: () => setLogsOpen(true),
@@ -2313,7 +2370,10 @@ export default function App() {
       if (logsOpen) setLogsOpen(false);
       else if (settingsOpen) {
         // Esc 直接关抽屉时也要先 flush，不能静默丢弃 300ms 内的修改。
-        void flushSave().finally(() => setSettingsOpen(false));
+        void flushSave().finally(() => {
+          setSettingsOpen(false);
+          setSettingsSection(undefined);
+        });
       }
     },
   });
@@ -2329,6 +2389,7 @@ export default function App() {
         onOpenLogs={() => setLogsOpen(true)}
         onOpenSettings={() => {
           setFocusField(undefined);
+          setSettingsSection(undefined);
           setSettingsOpen(true);
         }}
         onStart={() => void start()}
@@ -2352,6 +2413,12 @@ export default function App() {
         onCheckEnvironment={() => void checkEnvironment()}
         costLabel={estimateLabel}
         costDetail={estimateDetail}
+        mcpStatus={mcpStatus}
+        onOpenMcpSettings={() => {
+          setFocusField(undefined);
+          setSettingsSection("mcp");
+          setSettingsOpen(true);
+        }}
         view={view}
         onViewChange={setView}
       />
@@ -2551,8 +2618,13 @@ export default function App() {
 
       <SettingsDrawer
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsSection(undefined);
+        }}
         focusField={focusField}
+        focusSection={settingsSection}
+        mcpStatus={mcpStatus}
       />
       <LogDrawer open={logsOpen} onClose={() => setLogsOpen(false)} />
       <UnsavedConfirmDialog

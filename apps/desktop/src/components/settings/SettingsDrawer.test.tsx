@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../ipc/commands", async (importOriginal) => {
@@ -13,8 +13,30 @@ vi.mock("../../ipc/commands", async (importOriginal) => {
       task_count: 3,
     }),
     saveSettings: vi.fn(async (settings) => settings),
+    getMcpStatus: vi.fn().mockResolvedValue({
+      state: "disabled",
+      desired_config: {
+        enabled: false,
+        bind_mode: { kind: "local_only" },
+        port: 37421,
+        access_mode: "read_only",
+      },
+      effective_config: null,
+      effective_listen_addr: null,
+      access_mode: "read_only",
+      last_error: null,
+      token_configured: true,
+    }),
+    applyMcpConfig: vi.fn(),
+    getMcpToken: vi.fn().mockResolvedValue({ token: "test-mcp-token" }),
+    rotateMcpToken: vi.fn().mockResolvedValue({ token: "rotated-token" }),
+    listNetworkInterfaces: vi.fn().mockResolvedValue([]),
   };
 });
+
+vi.mock("../../ipc/events", () => ({
+  subscribeMcpStatus: vi.fn().mockResolvedValue(() => {}),
+}));
 
 import { saveSettings } from "../../ipc/commands";
 import { DEFAULT_SETTINGS, useSettings } from "../../store/useSettings";
@@ -402,5 +424,42 @@ describe("SettingsDrawer", () => {
     expect(useSettings.getState().settings.api.extra_body).toEqual({
       enable_thinking: false,
     });
+  });
+
+  it("渲染 MCP 服务分组，点击后展开并加载 MCP 状态", async () => {
+    setSettings({});
+    render(<SettingsDrawer open onClose={() => {}} />);
+    await screen.findByText("便携模式");
+
+    const summary = screen.getByRole("button", { name: "MCP 服务" });
+    expect(summary).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("switch", { name: "启用 MCP 服务" })).not.toBeInTheDocument();
+
+    fireEvent.click(summary);
+    expect(summary).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByRole("switch", { name: "启用 MCP 服务" })).toBeInTheDocument();
+    expect(await screen.findByText("已停用（disabled）")).toBeInTheDocument();
+  });
+
+  it("focusSection=mcp 时自动展开 MCP 服务分组并滚动到该分组", async () => {
+    setSettings({});
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scrollIntoView,
+    });
+    try {
+      render(<SettingsDrawer open onClose={() => {}} focusSection="mcp" />);
+      await screen.findByText("便携模式");
+
+      const summary = screen.getByRole("button", { name: "MCP 服务" });
+      await waitFor(() => expect(summary).toHaveAttribute("aria-expanded", "true"));
+      expect(await screen.findByRole("switch", { name: "启用 MCP 服务" })).toBeInTheDocument();
+      await waitFor(() =>
+        expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" }),
+      );
+    } finally {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
   });
 });

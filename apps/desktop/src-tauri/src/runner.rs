@@ -5,6 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::dto::{
+    ExportSettings, IpcError, LogPayload, OutputPolicy, PipelineReportDto, ProgressPayload,
+    RegionPipelineReportDto, ResumableTaskDto, RunSettings, Settings, TaskDto, TaskProgress,
+    TaskStatePayload, TaskStatus,
+};
+use crate::event_sink::EventSink;
+use crate::state::{AppState, InterruptedFinish};
 use ocr_core::config::{EndTimeMode, RunConfig};
 use ocr_core::error::OcrError;
 use ocr_core::pipeline::{
@@ -15,20 +22,14 @@ use ocr_core::store::TaskStore;
 use ocr_core::types::{
     Manifest, Roi, SubtitleAlignment, SubtitleRegionConfig, MAX_SUBTITLE_REGIONS,
 };
-use tauri::{AppHandle, Emitter};
-
-use crate::dto::{
-    ExportSettings, IpcError, LogPayload, OutputPolicy, PipelineReportDto, ProgressPayload,
-    RegionPipelineReportDto, ResumableTaskDto, RunSettings, Settings, TaskDto, TaskProgress,
-    TaskStatePayload, TaskStatus,
-};
-use crate::state::AppState;
 
 pub const EVENT_PROGRESS: &str = "task://progress";
 pub const EVENT_LOG: &str = "task://log";
 pub const EVENT_STATE: &str = "task://state";
 /// 完整成功导出 SRT 后写入任务目录的白名单标记文件名。
 pub const COMPLETED_MARKER: &str = ".completed";
+/// 用户取消终态标记：存在此标记的任务重启后不再导入为可续跑任务。
+pub const CANCELLED_MARKER: &str = ".cancelled";
 /// 任务创建/启动时固化到任务目录的运行参数快照，重启续跑优先读取它。
 pub const TASK_RUN_SETTINGS_FILE: &str = "task_run_settings.json";
 
@@ -635,6 +636,95 @@ fn summarize_resumable_dir(
     }
 }
 
+#[cfg(test)]
+static FAIL_CANCELLED_MARKER_DIRS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+static FAIL_PROBE_CANCELLED_DIRS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn set_fail_cancelled_marker_dir(dir: &Path, fail: bool) {
+    let norm = crate::state::normalize_dir_path(dir);
+    let set = FAIL_CANCELLED_MARKER_DIRS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let mut guard = set.lock().unwrap();
+    if fail {
+        guard.insert(norm);
+    } else {
+        guard.remove(&norm);
+    }
+}
+
+#[cfg(test)]
+fn should_fail_cancelled_marker(dir: &Path) -> bool {
+    let norm = crate::state::normalize_dir_path(dir);
+    FAIL_CANCELLED_MARKER_DIRS
+        .get_or_init(|| std::sync::Mutex::new(Default::default()))
+        .lock()
+        .unwrap()
+        .contains(&norm)
+}
+
+#[cfg(test)]
+fn set_fail_probe_cancelled_dir(dir: &Path, fail: bool) {
+    let norm = crate::state::normalize_dir_path(dir);
+    let set = FAIL_PROBE_CANCELLED_DIRS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let mut guard = set.lock().unwrap();
+    if fail {
+        guard.insert(norm);
+    } else {
+        guard.remove(&norm);
+    }
+}
+
+#[cfg(test)]
+fn should_fail_probe_cancelled_dir(dir: &Path) -> bool {
+    let norm = crate::state::normalize_dir_path(dir);
+    FAIL_PROBE_CANCELLED_DIRS
+        .get_or_init(|| std::sync::Mutex::new(Default::default()))
+        .lock()
+        .unwrap()
+        .contains(&norm)
+}
+
+/// 探测任务目录是否存在且为目录：仅 `NotFound` 视为未创建（返回 `Ok(false)`），
+/// `PermissionDenied` 等探测错误直接向上返回 `Err`。
+pub(crate) fn probe_cancelled_dir(task_dir: &Path) -> std::io::Result<bool> {
+    if task_dir.as_os_str().is_empty() {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    if should_fail_probe_cancelled_dir(task_dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected task_dir metadata permission denied",
+        ));
+    }
+    match std::fs::metadata(task_dir) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// 仅在任务目录真实存在时写入 `.cancelled` 标记；绝不伪造不存在的等待目录，也保留全部产物。
+pub fn write_cancelled_marker(task_dir: &Path) -> std::io::Result<()> {
+    if !probe_cancelled_dir(task_dir)? {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if should_fail_cancelled_marker(task_dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected write_cancelled_marker permission denied",
+        ));
+    }
+    std::fs::write(task_dir.join(CANCELLED_MARKER), b"cancelled\n")
+}
+
 /// 扫描任务根目录，读取 manifest + results 还原已暂停/部分失败任务的批进度。
 pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
     let mut out = Vec::new();
@@ -643,7 +733,10 @@ pub fn read_resumable(tasks_root: &Path) -> Vec<ResumableTaskDto> {
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        if !dir.is_dir() || dir.join(COMPLETED_MARKER).is_file() {
+        if !dir.is_dir()
+            || dir.join(COMPLETED_MARKER).is_file()
+            || dir.join(CANCELLED_MARKER).is_file()
+        {
             continue;
         }
         let Ok(store) = TaskStore::open(&dir) else {
@@ -751,12 +844,14 @@ pub fn task_from_resumable(item: &ResumableTaskDto) -> TaskDto {
         batch_errors: None,
         error: None,
         resumable: true,
+        cancelling: false,
+        state_seq: 0,
     }
 }
 
 /// 队列调度：空闲且允许自动推进时，串行启动下一条等待任务。
 /// 任务结束（完成/失败/暂停）后由 `run_task` 再次调用，实现自动推进。
-pub fn pump(app: &AppHandle, state: &Arc<AppState>) {
+pub fn pump(events: &Arc<dyn EventSink>, state: &Arc<AppState>) {
     loop {
         let Some((task, run_id)) = state.claim_next_waiting() else {
             return;
@@ -770,31 +865,33 @@ pub fn pump(app: &AppHandle, state: &Arc<AppState>) {
             Ok(cfg) => cfg,
             Err(err) => {
                 let ipc = IpcError::from(err);
-                if state.finish_with_error_if(&task.task_id, run_id, ipc.clone()) {
+                let applied = state.finish_with_error_if(&task.task_id, run_id, ipc.clone());
+                // 配置失败不得留下卡死的 active：先按代次释放槽位，再对外发终态事件并继续调度。
+                let cleared = state.clear_active_if(&task.task_id, run_id);
+                if applied {
                     log(
-                        app,
+                        events,
                         state,
                         "error",
                         Some(&task.task_id),
                         Some("task"),
                         &format!("任务配置无效：{ipc}"),
                     );
-                    emit_state(app, state, &task.task_id);
+                    emit_state(events, state, &task.task_id);
                 }
-                // 配置失败不得留下卡死的 active：清空后继续调度下一条等待任务。
-                if !state.clear_active_if(&task.task_id, run_id) {
+                if !cleared {
                     return;
                 }
                 continue;
             }
         };
         // 认领即进入 probing：立即推送状态，避免前端在首个进度事件前一直显示「等待」。
-        emit_state(app, state, &task.task_id);
-        let app2 = app.clone();
+        emit_state(events, state, &task.task_id);
+        let events2 = events.clone();
         let state2 = state.clone();
         let id = task.task_id.clone();
         tauri::async_runtime::spawn(async move {
-            run_task(app2, state2, id, run_id, cfg).await;
+            run_task(events2, state2, id, run_id, cfg).await;
         });
         return;
     }
@@ -811,42 +908,127 @@ pub fn cfg_for_queued_task(task: &TaskDto, settings: &Settings) -> Result<RunCon
     cfg_from_task(task, settings, has_manifest)
 }
 
-/// 在后台任务中执行一次流水线，结束后清空 active 并推进队列。
+/// 单次执行收尾的发布计划：状态迁移已完成，等 `active` 按代次释放后再统一写日志与发事件。
+struct RunTerminalPlan {
+    logs: Vec<(&'static str, String)>,
+    state_payload: TaskStatePayload,
+    progress_payload: Option<ProgressPayload>,
+}
+
+/// 在后台任务中执行一次流水线：先按代次释放 `active` 槽位，再对外发终态/暂停事件。
 pub async fn run_task(
-    app: AppHandle,
+    events: Arc<dyn EventSink>,
     state: Arc<AppState>,
     task_id: String,
     run_id: u64,
     cfg: RunConfig,
 ) {
-    run_task_inner(&app, &state, &task_id, run_id, cfg).await;
+    let terminal = run_task_inner(&events, &state, &task_id, run_id, cfg).await;
     // 旧执行器（暂停后已继续）不得清空新执行器的 active，也不得重复推进队列。
-    if state.clear_active_if(&task_id, run_id) {
-        pump(&app, &state);
+    let cleared = state.clear_active_if(&task_id, run_id);
+    if cleared {
+        if let Some(plan) = terminal {
+            publish_terminal_plan(&events, &state, &task_id, &plan);
+        }
+        pump(&events, &state);
     }
 }
 
+fn publish_terminal_plan(
+    events: &Arc<dyn EventSink>,
+    state: &AppState,
+    task_id: &str,
+    plan: &RunTerminalPlan,
+) {
+    for (level, text) in &plan.logs {
+        log(events, state, level, Some(task_id), Some("task"), text);
+    }
+    events.emit_state(&plan.state_payload);
+    if let Some(progress) = &plan.progress_payload {
+        events.emit_progress(progress);
+    }
+}
+
+/// 中断收尾的发布计划：按状态机统一裁决落为 `Cancelled` 或 `Paused`。
+fn finish_interrupted_plan(
+    state: &AppState,
+    task_id: &str,
+    run_id: u64,
+) -> Option<RunTerminalPlan> {
+    let outcome = state.finish_interrupted_if(task_id, run_id)?;
+    let task = state.task(task_id)?;
+    let (level, message) = match outcome {
+        InterruptedFinish::Cancelled => (
+            "info",
+            "任务已取消：已保留任务记录与磁盘产物供诊断追溯（不写完成标记）",
+        ),
+        InterruptedFinish::Paused => ("info", "任务已暂停：已保留断点，可随时继续"),
+    };
+    let mut logs = vec![(level, message.to_string())];
+    if task.status == TaskStatus::Cancelled {
+        if let Some(err) = &task.error {
+            logs.push(("error", format!("写入取消标记失败：{err}")));
+        }
+    }
+    Some(RunTerminalPlan {
+        logs,
+        state_payload: state_payload_for_task(&task, None),
+        progress_payload: None,
+    })
+}
+
+/// 失败/配置错误收尾的发布计划：统一经状态机裁决，并遵循既有 `Cancel > Pause` 意图。
+fn finish_error_plan(
+    state: &AppState,
+    task_id: &str,
+    run_id: u64,
+    ipc: IpcError,
+) -> Option<RunTerminalPlan> {
+    if !state.finish_with_error_if(task_id, run_id, ipc.clone()) {
+        return None;
+    }
+    let _ = state.take_cancel_intent(task_id);
+    let task = state.task(task_id)?;
+    let (level, text) = match task.status {
+        TaskStatus::Cancelled => (
+            "info",
+            "任务已取消：已保留任务记录与磁盘产物供诊断追溯（不写完成标记）".to_string(),
+        ),
+        TaskStatus::Paused => ("info", "任务已暂停：已保留断点，可随时继续".to_string()),
+        _ => ("error", format!("执行失败：{ipc}")),
+    };
+    let mut logs = vec![(level, text)];
+    if task.status == TaskStatus::Cancelled {
+        if let Some(err) = &task.error {
+            logs.push(("error", format!("写入取消标记失败：{err}")));
+        }
+    }
+    Some(RunTerminalPlan {
+        logs,
+        state_payload: state_payload_for_task(&task, None),
+        progress_payload: None,
+    })
+}
+
 async fn run_task_inner(
-    app: &AppHandle,
+    events: &Arc<dyn EventSink>,
     state: &Arc<AppState>,
     task_id: &str,
     run_id: u64,
     cfg: RunConfig,
-) {
-    let Some(cancel) = state.cancel_flag(task_id) else {
-        return;
-    };
-    // 认领后、真正执行前被暂停：直接结束，保留断点。
+) -> Option<RunTerminalPlan> {
+    let cancel = state.cancel_flag(task_id)?;
+    // 认领后、真正执行前被暂停/取消：按控制意图落态，保留断点或取消记录。
     if cancel.load(Ordering::SeqCst) {
-        return;
+        return finish_interrupted_plan(state, task_id, run_id);
     }
-    let _permit = match state.queue.clone().acquire_owned().await {
-        Ok(permit) => permit,
-        Err(_) => return,
-    };
+    let _permit = state.queue.clone().acquire_owned().await.ok()?;
     // 等信号量期间可能已被暂停/继续（run_id 变化）：取消或过期都不再执行。
     if cancel.load(Ordering::SeqCst) || state.run_id(task_id) != Some(run_id) {
-        return;
+        if state.run_id(task_id) == Some(run_id) {
+            return finish_interrupted_plan(state, task_id, run_id);
+        }
+        return None;
     }
 
     let resume_from = cfg.resume_dir.as_ref().and_then(|dir| {
@@ -865,7 +1047,7 @@ async fn run_task_inner(
     let throttle = Arc::new(Mutex::new(Throttle::new()));
     let last_decoder = Arc::new(Mutex::new(None::<String>));
     let last_status = Arc::new(Mutex::new(None::<TaskStatus>));
-    let progress_app = app.clone();
+    let progress_events = events.clone();
     let progress_state = state.clone();
     let progress_task = task_id.to_string();
     let progress_cancel = cancel.clone();
@@ -917,14 +1099,14 @@ async fn run_task_inner(
                     }
                 };
                 if changed {
-                    emit_state(&progress_app, &progress_state, &progress_task);
+                    emit_state(&progress_events, &progress_state, &progress_task);
                 }
             }
             // 结构化实时日志：阶段摘要 + 每批完成/失败/重试。
             if let Some(message) = &ev.message {
                 let level = if ev.batch_failed { "error" } else { "info" };
                 log(
-                    &progress_app,
+                    &progress_events,
                     &progress_state,
                     level,
                     Some(&progress_task),
@@ -949,7 +1131,7 @@ async fn run_task_inner(
                             format!("{requests} 次请求（{}）", reasons.join("，"))
                         };
                         log(
-                            &progress_app,
+                            &progress_events,
                             &progress_state,
                             "warn",
                             Some(&progress_task),
@@ -991,14 +1173,14 @@ async fn run_task_inner(
                     model: Some(model_for_events.clone()),
                     decoder,
                 };
-                let _ = progress_app.emit(EVENT_PROGRESS, &payload);
+                progress_events.emit_progress(&payload);
             }
         })),
         cancel: Some(cancel),
     };
 
     if state.run_id(task_id) != Some(run_id) {
-        return;
+        return None;
     }
     let video_name = state
         .task(task_id)
@@ -1012,7 +1194,7 @@ async fn run_task_inner(
     let region_ctx = resolve_logged_region_context(&cfg);
     if let Some(index) = region_ctx.pgs_subtitle_index {
         log(
-            app,
+            events,
             state,
             "info",
             Some(task_id),
@@ -1023,7 +1205,7 @@ async fn run_task_inner(
         );
     } else {
         log(
-            app,
+            events,
             state,
             "info",
             Some(task_id),
@@ -1033,7 +1215,7 @@ async fn run_task_inner(
     }
     if resumed_from > 0 {
         log(
-            app,
+            events,
             state,
             "info",
             Some(task_id),
@@ -1043,7 +1225,7 @@ async fn run_task_inner(
     }
     let region_summary = format_region_start_summary_for_context(&region_ctx);
     log(
-        app,
+        events,
         state,
         "info",
         Some(task_id),
@@ -1059,13 +1241,14 @@ async fn run_task_inner(
     let result = ocr_core::pipeline::run_with(&cfg, hooks).await;
     // 旧执行器收尾（例如用户已暂停后继续）不得覆写新条目。
     if state.run_id(task_id) != Some(run_id) {
-        return;
+        return None;
     }
     match result {
         Ok(report) => {
             let dto = report_to_dto(&report);
-            if !state.finish_with_report_if(task_id, run_id, dto.clone()) {
-                return;
+            // 完成副作用前先原子建立不可撤销终结提交点：已存在 Cancel/Pause/Remove 时驳回完成。
+            if !state.try_begin_completion_if(task_id, run_id) {
+                return finish_interrupted_plan(state, task_id, run_id);
             }
             // 仅当完整导出 SRT 成功且无批/行级失败时，写入 `.completed` 标记并按开关清理 `frames/`。
             let report_for_finalize = report.clone();
@@ -1083,8 +1266,11 @@ async fn run_task_inner(
                     finalize_messages.push(("warn", msg));
                 }
             }
+            if !state.finish_with_report_if(task_id, run_id, dto.clone()) {
+                return None;
+            }
             // 异步收尾期间可能已续跑并切换 run_id：旧执行器静默退出，不写摘要/区域日志或发终态事件。
-            let Some(plan) = build_terminal_success_plan(
+            let plan = build_terminal_success_plan(
                 state,
                 task_id,
                 run_id,
@@ -1094,29 +1280,16 @@ async fn run_task_inner(
                 finalize_messages,
                 resumed_opt,
                 &model,
-            ) else {
-                return;
-            };
-            for (level, text) in &plan.logs {
-                log(app, state, level, Some(task_id), Some("task"), text);
-            }
-            let _ = app.emit(EVENT_STATE, &plan.state_payload);
-            let _ = app.emit(EVENT_PROGRESS, &plan.progress_payload);
+            )?;
+            Some(RunTerminalPlan {
+                logs: plan.logs,
+                state_payload: plan.state_payload,
+                progress_payload: Some(plan.progress_payload),
+            })
         }
         Err(err) => {
             let ipc = IpcError::from(err);
-            if !state.finish_with_error_if(task_id, run_id, ipc.clone()) {
-                return;
-            }
-            log(
-                app,
-                state,
-                "error",
-                Some(task_id),
-                Some("task"),
-                &format!("执行失败：{ipc}"),
-            );
-            emit_state(app, state, task_id);
+            finish_error_plan(state, task_id, run_id, ipc)
         }
     }
 }
@@ -1131,6 +1304,8 @@ pub fn state_payload_for_task(
         report,
         error: task.error.clone(),
         progress: Some(task.progress.clone()),
+        cancelling: task.cancelling,
+        state_seq: task.state_seq,
     }
 }
 
@@ -1189,6 +1364,11 @@ fn build_terminal_success_plan(
     };
     let mut logs = finalize_messages;
     logs.push(("info", text.clone()));
+    if task.status == TaskStatus::Cancelled {
+        if let Some(err) = &task.error {
+            logs.push(("error", format!("写入取消标记失败：{err}")));
+        }
+    }
     for line in format_region_report_lines_for(&report.regions, pgs_subtitle_index) {
         logs.push(("info", line));
     }
@@ -1218,31 +1398,49 @@ fn build_terminal_success_plan(
     })
 }
 
-pub fn emit_state(app: &AppHandle, state: &AppState, task_id: &str) {
+pub fn emit_state(events: &Arc<dyn EventSink>, state: &AppState, task_id: &str) {
     if let Some(task) = state.task(task_id) {
         let payload = state_payload_for_task(&task, None);
-        let _ = app.emit(EVENT_STATE, &payload);
+        events.emit_state(&payload);
     }
 }
 
 pub fn log(
-    app: &AppHandle,
+    events: &Arc<dyn EventSink>,
     state: &AppState,
     level: &str,
     task_id: Option<&str>,
     stage: Option<&str>,
     text: &str,
 ) {
+    if let Some(entry) = append_log_entry(state, level, task_id, stage, text) {
+        events.emit_log(&entry);
+    }
+}
+
+/// 构造并经持久化管线落盘 + 内存缓冲写入同一条日志，返回一致的 `LogPayload`。
+/// 若底层日志管线分配 ID 失败，返回 `None` 而不写入 `id = 0` 哨兵条目。
+pub(crate) fn append_log_entry(
+    state: &AppState,
+    level: &str,
+    task_id: Option<&str>,
+    stage: Option<&str>,
+    text: &str,
+) -> Option<LogPayload> {
+    let record = state
+        .log_pipeline
+        .record_app_log(level, task_id.map(str::to_string), text)?;
     let entry = LogPayload {
-        ts: now_ms(),
-        level: level.to_string(),
-        task_id: task_id.map(str::to_string),
+        id: record.id,
+        ts: record.ts_ms,
+        level: record.level.to_ascii_lowercase(),
+        task_id: record.task_id,
         stage: stage.map(str::to_string),
-        // 统一在日志出口脱敏，避免第三方错误体回显明文 api_key。
-        text: crate::dto::redact_secret(text, &state.settings_snapshot().api.api_key),
+        text: record.message,
+        source: record.source,
     };
     state.push_log(entry.clone());
-    let _ = app.emit(EVENT_LOG, &entry);
+    Some(entry)
 }
 
 /// 判断流水线是否完全成功：未取消、无整批失败、无单行失败且已生成 SRT 文件。
@@ -1461,6 +1659,8 @@ mod tests {
             batch_errors: None,
             error: None,
             resumable: false,
+            cancelling: false,
+            state_seq: 0,
         }
     }
 
@@ -3072,5 +3272,1022 @@ mod tests {
             .message
             .as_deref()
             .is_some_and(|m| m.starts_with("已暂停：")));
+    }
+
+    #[test]
+    fn append_log_entry_persists_once_and_matches_memory_id() {
+        let root = temp_dir("logging-wire");
+        let mut settings = Settings::default();
+        settings.api.api_key = "sk-runner-secret-1234".into();
+        let state = AppState::new_with_log_dir(
+            settings,
+            root.join("settings.json"),
+            root.join("tasks"),
+            root.join("exe"),
+            root.join("logs"),
+        );
+        let entry = append_log_entry(
+            &state,
+            "warn",
+            Some("task-1"),
+            Some("recognize"),
+            "failed key=sk-runner-secret-1234",
+        )
+        .expect("append_log_entry should succeed");
+        assert_eq!(entry.source, "app");
+        assert_eq!(entry.level, "warn");
+        assert_eq!(entry.task_id.as_deref(), Some("task-1"));
+        assert_eq!(entry.stage.as_deref(), Some("recognize"));
+        assert!(entry.id >= 1);
+        assert!(entry.text.contains("[REDACTED]"));
+        assert!(!entry.text.contains("sk-runner-secret-1234"));
+
+        let memory = state.logs_snapshot(None, None, None);
+        assert_eq!(memory.len(), 1);
+        assert_eq!(memory[0].id, entry.id);
+        assert_eq!(memory[0].text, entry.text);
+
+        assert!(state
+            .log_pipeline
+            .flush_and_shutdown(Duration::from_secs(2)));
+        let persisted = state
+            .log_pipeline
+            .query_file_logs(&crate::logging::FileLogQuery::default());
+        assert_eq!(persisted.len(), 1, "日志不得因 tracing 双写产生重复条目");
+        assert_eq!(persisted[0].id, entry.id);
+        assert_eq!(persisted[0].source, "app");
+        assert_eq!(persisted[0].message, entry.text);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_log_entry_skips_memory_log_on_reservation_failure() {
+        let root = temp_dir("logging-reserve-fail");
+        let secret_registry = Arc::new(crate::logging::SecretRegistry::new());
+        let pipeline = Arc::new(crate::logging::LogPipeline::start_with_reserve_block(
+            root.join("logs"),
+            crate::logging::DEFAULT_MAX_FILE_BYTES,
+            crate::logging::DEFAULT_MAX_BACKUPS,
+            Arc::clone(&secret_registry),
+            1,
+        ));
+        let state = AppState::from_parts(
+            Settings::default(),
+            root.join("settings.json"),
+            root.join("tasks"),
+            root.join("exe"),
+            secret_registry,
+            pipeline,
+        );
+
+        let initial = append_log_entry(&state, "info", None, None, "initial-ok")
+            .expect("initial entry should succeed");
+        assert!(initial.id >= 1);
+
+        crate::logging::fail_next_id_reservation_for_test();
+        assert!(
+            append_log_entry(&state, "warn", None, None, "fail-1").is_none(),
+            "预留失败不得返回伪事件"
+        );
+        crate::logging::fail_next_id_reservation_for_test();
+        assert!(
+            append_log_entry(&state, "error", None, None, "fail-2").is_none(),
+            "连续预留失败不得返回重复 id=0 伪事件"
+        );
+
+        let memory_after_fail = state.logs_snapshot(None, None, None);
+        assert_eq!(memory_after_fail.len(), 1);
+        assert_eq!(memory_after_fail[0].id, initial.id);
+        assert!(memory_after_fail.iter().all(|entry| entry.id != 0));
+
+        let recovered = append_log_entry(&state, "warn", None, None, "recovered-ok")
+            .expect("recovered entry should succeed");
+        assert!(recovered.id > initial.id);
+        assert_eq!(state.logs_snapshot(None, None, None).len(), 2);
+
+        assert!(state
+            .log_pipeline
+            .flush_and_shutdown(Duration::from_secs(2)));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tauri_task_state_payload() {
+        use crate::event_sink::MemoryEventSink;
+        let root = temp_dir("state-payload");
+        let state = AppState::new(
+            Settings::default(),
+            root.join("settings.json"),
+            root.join("tasks"),
+            root.join("exe"),
+        );
+        let task_dir = state.tasks_root().join("state-payload-task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join("output.srt"), b"1\n").unwrap();
+        let task = task_for(&task_dir, None);
+        let task_id = task.task_id.clone();
+        state.insert_task(task, Arc::new(AtomicBool::new(false)));
+
+        let sink = Arc::new(MemoryEventSink::new());
+        let events: Arc<dyn EventSink> = sink.clone();
+        emit_state(&events, &state, &task_id);
+        let value = serde_json::to_value(sink.states_snapshot().last().unwrap()).unwrap();
+        assert!(
+            value.is_object(),
+            "task://state 必须为单个 JSON 对象：{value}"
+        );
+        assert_eq!(value["task_id"].as_str(), Some(task_id.as_str()));
+        assert_eq!(value["status"].as_str(), Some("waiting"));
+        assert_eq!(value["cancelling"], false);
+        assert!(value.get("report").is_none());
+
+        // 成功终态事件同样必须是单对象，并携带完整 report。
+        let (_, run_id) = state.claim_next_waiting().expect("应认领任务");
+        assert!(state.try_begin_completion_if(&task_id, run_id));
+        let report = ocr_core::pipeline::PipelineReport {
+            frames_extracted: 4,
+            frames_kept: 4,
+            batches_total: 2,
+            batches_run: 2,
+            segments_exported: 3,
+            output: Some(task_dir.join("output.srt")),
+            task_dir: task_dir.clone(),
+            ..Default::default()
+        };
+        let dto = report_to_dto(&report);
+        assert!(state.finish_with_report_if(&task_id, run_id, dto.clone()));
+        let plan = build_terminal_success_plan(
+            &state,
+            &task_id,
+            run_id,
+            &report,
+            &dto,
+            None,
+            Vec::new(),
+            None,
+            "test-model",
+        )
+        .expect("成功终态计划应生成");
+        assert!(state.clear_active_if(&task_id, run_id));
+        let success_sink = Arc::new(MemoryEventSink::new());
+        let success_events: Arc<dyn EventSink> = success_sink.clone();
+        let terminal = RunTerminalPlan {
+            logs: plan.logs,
+            state_payload: plan.state_payload,
+            progress_payload: Some(plan.progress_payload),
+        };
+        publish_terminal_plan(&success_events, &state, &task_id, &terminal);
+        let success_value =
+            serde_json::to_value(success_sink.states_snapshot().last().unwrap()).unwrap();
+        assert!(
+            success_value.is_object(),
+            "成功 task://state 也必须为单个 JSON 对象：{success_value}"
+        );
+        assert_eq!(success_value["task_id"].as_str(), Some(task_id.as_str()));
+        assert_eq!(success_value["status"].as_str(), Some("done"));
+        assert_eq!(success_value["cancelling"], false);
+        assert!(
+            success_value["report"].is_object(),
+            "成功事件必须携带 report：{success_value}"
+        );
+        assert_eq!(success_value["report"]["batches_total"].as_u64(), Some(2));
+        assert_eq!(
+            success_value["report"]["segments_exported"].as_u64(),
+            Some(3)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_control_race() {
+        use crate::event_sink::MemoryEventSink;
+        use crate::task_service::TaskService;
+
+        // ① 完成提交前接受 Cancel：完成提交点被拒，最终 Cancelled、无 .completed、帧保留。
+        let root1 = temp_dir("terminal-race-cancel-before-commit");
+        let state1 = Arc::new(AppState::new(
+            Settings::default(),
+            root1.join("settings.json"),
+            root1.join("tasks"),
+            root1.join("exe"),
+        ));
+        let task_dir1 = state1.tasks_root().join("race-cancel-before-commit");
+        std::fs::create_dir_all(task_dir1.join("frames")).unwrap();
+        std::fs::write(task_dir1.join("frames").join("000001.jpg"), b"frame").unwrap();
+        std::fs::write(task_dir1.join("output.srt"), b"1\n").unwrap();
+        let task1 = task_for(&task_dir1, None);
+        let id1 = task1.task_id.clone();
+        state1.insert_task(task1, Arc::new(AtomicBool::new(false)));
+        let (_, run1) = state1.claim_next_waiting().expect("应认领任务");
+        let accepted = state1
+            .request_cancel_terminal(&id1)
+            .expect("运行中取消应被接受");
+        assert!(accepted.cancelling);
+        assert!(
+            !state1.try_begin_completion_if(&id1, run1),
+            "已接受取消后不得进入完成提交点"
+        );
+        let plan1 = finish_interrupted_plan(&state1, &id1, run1).expect("取消收尾计划");
+        assert_eq!(plan1.state_payload.status, TaskStatus::Cancelled);
+        assert!(state1.clear_active_if(&id1, run1));
+        let events1 = Arc::new(MemoryEventSink::new());
+        let sink1: Arc<dyn EventSink> = events1.clone();
+        publish_terminal_plan(&sink1, &state1, &id1, &plan1);
+        let final1 = state1.task(&id1).expect("取消必须保留任务记录");
+        assert_eq!(final1.status, TaskStatus::Cancelled);
+        assert!(!final1.cancelling, "释放槽位后 cancelling 必须为 false");
+        assert!(state1.active_task().is_none());
+        assert!(
+            !task_dir1.join(COMPLETED_MARKER).exists(),
+            "取消不得写 .completed"
+        );
+        assert!(task_dir1.join(CANCELLED_MARKER).is_file());
+        assert!(task_dir1.join("output.srt").is_file());
+        assert!(
+            task_dir1.join("frames").join("000001.jpg").is_file(),
+            "取消必须保留帧目录"
+        );
+        assert!(events1.states_snapshot().last().is_some_and(|s| {
+            s.task_id == id1 && s.status == TaskStatus::Cancelled && !s.cancelling
+        }));
+        let _ = std::fs::remove_dir_all(&root1);
+
+        // ② 进入不可撤销完成提交点后 Cancel 被拒，释放槽位后仍为 Done 且 cancelling=false。
+        let root2 = temp_dir("terminal-race-commit");
+        let state2 = Arc::new(AppState::new(
+            Settings::default(),
+            root2.join("settings.json"),
+            root2.join("tasks"),
+            root2.join("exe"),
+        ));
+        let task_dir2 = state2.tasks_root().join("race-commit");
+        std::fs::create_dir_all(&task_dir2).unwrap();
+        std::fs::write(task_dir2.join("output.srt"), b"1\n").unwrap();
+        let task2 = task_for(&task_dir2, None);
+        let id2 = task2.task_id.clone();
+        state2.insert_task(task2, Arc::new(AtomicBool::new(false)));
+        let (_, run2) = state2.claim_next_waiting().expect("应认领任务");
+        assert!(
+            state2.try_begin_completion_if(&id2, run2),
+            "无控制意图时应建立完成提交点"
+        );
+        let cancel_err = state2.request_cancel_terminal(&id2).unwrap_err();
+        assert_eq!(cancel_err.code, "config");
+        let pause_err = state2.request_pause(&id2).unwrap_err();
+        assert_eq!(pause_err.code, "config");
+        assert!(!state2.task(&id2).unwrap().cancelling);
+
+        let report2 = ocr_core::pipeline::PipelineReport {
+            frames_extracted: 4,
+            frames_kept: 4,
+            batches_total: 2,
+            batches_run: 2,
+            segments_exported: 3,
+            output: Some(task_dir2.join("output.srt")),
+            task_dir: task_dir2.clone(),
+            ..Default::default()
+        };
+        let dto2 = report_to_dto(&report2);
+        let (completed, _, _) = finalize_completed_dir(&report2, false);
+        assert!(completed, "完整成功应写入 .completed");
+        assert!(state2.finish_with_report_if(&id2, run2, dto2.clone()));
+        let plan2 = build_terminal_success_plan(
+            &state2,
+            &id2,
+            run2,
+            &report2,
+            &dto2,
+            None,
+            Vec::new(),
+            None,
+            "test-model",
+        )
+        .expect("成功终态计划应生成");
+        // ① 写入 Done 后、释放 active 槽位前：请求取消或暂停必须直接被拒，且不得把 Done 改写为 cancelling=true。
+        let post_done_cancel_err = state2.request_cancel_terminal(&id2).unwrap_err();
+        assert_eq!(post_done_cancel_err.code, "config");
+        let post_done_pause_err = state2.request_pause(&id2).unwrap_err();
+        assert_eq!(post_done_pause_err.code, "config");
+        let done_before_release = state2.task(&id2).unwrap();
+        assert_eq!(done_before_release.status, TaskStatus::Done);
+        assert!(
+            !done_before_release.cancelling,
+            "已落定 Done 后即使 active 未释放也绝不可置位 cancelling"
+        );
+        assert!(state2.clear_active_if(&id2, run2));
+        let events2 = Arc::new(MemoryEventSink::new());
+        let sink2: Arc<dyn EventSink> = events2.clone();
+        let terminal2 = RunTerminalPlan {
+            logs: plan2.logs,
+            state_payload: plan2.state_payload,
+            progress_payload: Some(plan2.progress_payload),
+        };
+        publish_terminal_plan(&sink2, &state2, &id2, &terminal2);
+        let final2 = state2.task(&id2).expect("完成需保留任务记录");
+        assert_eq!(final2.status, TaskStatus::Done);
+        assert!(!final2.cancelling);
+        assert!(state2.active_task().is_none());
+        assert!(task_dir2.join(COMPLETED_MARKER).is_file());
+        assert!(!task_dir2.join(CANCELLED_MARKER).exists());
+        assert!(events2.states_snapshot().last().is_some_and(|s| {
+            s.task_id == id2 && s.status == TaskStatus::Done && !s.cancelling
+        }));
+        let _ = std::fs::remove_dir_all(&root2);
+
+        // ③ Cancel 后 Pause 被拒；随后配置/流水线错误仍落 Cancelled，不发 Paused/Error 终态。
+        let root3 = temp_dir("terminal-race-cancel-then-error");
+        let state3 = Arc::new(AppState::new(
+            Settings::default(),
+            root3.join("settings.json"),
+            root3.join("tasks"),
+            root3.join("exe"),
+        ));
+        let task_dir3 = state3.tasks_root().join("race-cancel-then-error");
+        std::fs::create_dir_all(&task_dir3).unwrap();
+        let task3 = task_for(&task_dir3, None);
+        let id3 = task3.task_id.clone();
+        state3.insert_task(task3, Arc::new(AtomicBool::new(false)));
+        let (_, run3) = state3.claim_next_waiting().expect("应认领任务");
+        let events3 = Arc::new(MemoryEventSink::new());
+        let sink3: Arc<dyn EventSink> = events3.clone();
+        let service3 = TaskService::new(state3.clone(), sink3.clone());
+        let accepted3 = service3.cancel_task(&id3).expect("运行中取消应被接受");
+        assert!(accepted3.cancelling);
+        let pause_err3 = service3.pause_task(&id3).unwrap_err();
+        assert_eq!(pause_err3.code, "config");
+        assert!(
+            pause_err3.message.contains("取消") || pause_err3.message.contains("无法暂停"),
+            "{pause_err3}"
+        );
+        let still_running = state3.task(&id3).unwrap();
+        assert!(still_running.status.is_running());
+        assert!(still_running.cancelling, "Pause 被拒后不得清掉取消中的标记");
+
+        let plan3 = finish_error_plan(
+            &state3,
+            &id3,
+            run3,
+            IpcError::new("config", "invalid config"),
+        )
+        .expect("错误收尾计划");
+        assert_eq!(plan3.state_payload.status, TaskStatus::Cancelled);
+        assert!(!plan3.state_payload.cancelling);
+        assert!(state3.clear_active_if(&id3, run3));
+        publish_terminal_plan(&sink3, &state3, &id3, &plan3);
+        let final3 = state3.task(&id3).expect("取消必须保留任务记录");
+        assert_eq!(final3.status, TaskStatus::Cancelled);
+        assert!(!final3.cancelling);
+        assert!(final3.error.is_none(), "取消终态不得携带错误");
+        assert!(state3.active_task().is_none());
+        assert!(task_dir3.join(CANCELLED_MARKER).is_file());
+        assert!(!task_dir3.join(COMPLETED_MARKER).exists());
+        let states3 = events3.states_snapshot();
+        assert!(
+            states3
+                .iter()
+                .all(|s| s.status != TaskStatus::Paused && s.status != TaskStatus::Error),
+            "取消后不得再发 Paused/Error 终态事件：{states3:?}"
+        );
+        assert!(states3.last().is_some_and(|s| {
+            s.task_id == id3 && s.status == TaskStatus::Cancelled && !s.cancelling
+        }));
+        assert!(events3
+            .logs_snapshot()
+            .iter()
+            .all(|entry| entry.level != "error"));
+        let _ = std::fs::remove_dir_all(&root3);
+
+        // ④ 释放 active 后延迟旧 Paused 事件晚于新 Resume 到达：依据 state_seq，最终状态必须属于新一轮。
+        let root4 = temp_dir("terminal-race-stale-paused-seq");
+        let state4 = Arc::new(AppState::new(
+            Settings::default(),
+            root4.join("settings.json"),
+            root4.join("tasks"),
+            root4.join("exe"),
+        ));
+        let task_dir4 = state4.tasks_root().join("race-stale-paused");
+        std::fs::create_dir_all(&task_dir4).unwrap();
+        let mut task4 = task_for(&task_dir4, None);
+        task4.roi = Some(RoiDto {
+            x: 0.05,
+            y: 0.8,
+            w: 0.9,
+            h: 0.12,
+        });
+        let id4 = task4.task_id.clone();
+        state4.insert_task(task4, Arc::new(AtomicBool::new(false)));
+        let (_, old_run) = state4.claim_next_waiting().expect("应认领旧轮任务");
+        let events4 = Arc::new(MemoryEventSink::new());
+        let sink4: Arc<dyn EventSink> = events4.clone();
+        let service4 = TaskService::new(state4.clone(), sink4.clone());
+        let pausing = service4.pause_task(&id4).expect("暂停运行任务应成功");
+        assert!(pausing.cancelling);
+
+        // 旧执行者生成 Paused 收尾计划并释放 active，但事件投递被延迟。
+        let delayed_paused_plan =
+            finish_interrupted_plan(&state4, &id4, old_run).expect("应生成旧 Paused 计划");
+        let stale_paused_seq = delayed_paused_plan.state_payload.state_seq;
+        assert_eq!(delayed_paused_plan.state_payload.status, TaskStatus::Paused);
+        assert!(state4.clear_active_if(&id4, old_run));
+
+        // 新一轮：先恢复并认领进入新一轮运行，先发布新一轮状态事件。
+        let resumed = service4.resume_task(&id4).expect("释放 active 后应可恢复");
+        assert!(resumed.state_seq > stale_paused_seq);
+        let new_run = state4.run_id(&id4).expect("新轮应有 run_id");
+        assert_ne!(new_run, old_run);
+
+        // 此时延迟的旧 Paused 事件才迟到发布到总线上。
+        publish_terminal_plan(&sink4, &state4, &id4, &delayed_paused_plan);
+
+        // 模拟消费端按 state_seq 单调过滤应用事件：乱序晚到的旧 Paused 被忽略，最终状态属于新一轮。
+        let mut applied_status = TaskStatus::Waiting;
+        let mut last_seq = 0u64;
+        for ev in events4.states_snapshot() {
+            if ev.task_id != id4 {
+                continue;
+            }
+            if ev.state_seq > 0 && ev.state_seq < last_seq {
+                continue;
+            }
+            if ev.state_seq > 0 {
+                last_seq = ev.state_seq;
+            }
+            applied_status = ev.status;
+        }
+        assert!(
+            last_seq > stale_paused_seq,
+            "新轮 state_seq={last_seq} 必须严格大于旧 Paused 的 {stale_paused_seq}"
+        );
+        assert_ne!(
+            applied_status,
+            TaskStatus::Paused,
+            "过期 Paused 不得覆盖新一轮状态"
+        );
+        let current4 = state4.task(&id4).unwrap();
+        assert_eq!(state4.run_id(&id4), Some(new_run));
+        assert_ne!(current4.status, TaskStatus::Paused);
+        let _ = std::fs::remove_dir_all(&root4);
+    }
+
+    #[tokio::test]
+    async fn remove_task_race() {
+        use crate::dto::RemoveTaskRequest;
+        use crate::event_sink::MemoryEventSink;
+        use crate::task_service::{remove_task_with_timeout, TaskService};
+
+        // ①a Waiting 任务先登记移除后 claim_next_waiting 必须跳过，不得与删除目录重叠。
+        let root1 = temp_dir("remove-waiting-registered");
+        let state1 = Arc::new(AppState::new(
+            Settings::default(),
+            root1.join("settings.json"),
+            root1.join("tasks"),
+            root1.join("exe"),
+        ));
+        let task_dir1 = state1.tasks_root().join("waiting-remove-registered");
+        std::fs::create_dir_all(&task_dir1).unwrap();
+        std::fs::write(task_dir1.join("keep.txt"), b"data").unwrap();
+        let task1 = task_for(&task_dir1, None);
+        let id1 = task1.task_id.clone();
+        state1.insert_task(task1, Arc::new(AtomicBool::new(false)));
+        let ticket1 = state1.begin_remove_task(&id1).expect("应登记移除");
+        assert!(ticket1.active_run_id.is_none());
+        assert!(
+            state1.claim_next_waiting().is_none(),
+            "正在移除的任务不得被认领"
+        );
+        assert!(task_dir1.is_dir(), "登记移除时不得提前删除目录");
+        assert!(state1.finalize_remove_task(&id1).is_ok());
+        std::fs::remove_dir_all(&task_dir1).unwrap();
+        assert!(state1.task(&id1).is_none());
+        let _ = std::fs::remove_dir_all(&root1);
+
+        // ①b Waiting 任务并发执行移除与 claim_next_waiting：
+        // 无论谁先，删除目录与执行者持有 active / 使用任务目录都绝不重叠。
+        for i in 0..6u8 {
+            let root = temp_dir(&format!("remove-claim-race-{i}"));
+            let state = Arc::new(AppState::new(
+                Settings::default(),
+                root.join("settings.json"),
+                root.join("tasks"),
+                root.join("exe"),
+            ));
+            let task_dir = state.tasks_root().join(format!("waiting-race-{i}"));
+            std::fs::create_dir_all(&task_dir).unwrap();
+            let task = task_for(&task_dir, None);
+            let id = task.task_id.clone();
+            state.insert_task(task, Arc::new(AtomicBool::new(false)));
+            let req = RemoveTaskRequest {
+                task_id: id.clone(),
+                delete_dir: true,
+            };
+            let state_remove = state.clone();
+            let remove_fut = async move {
+                remove_task_with_timeout(&state_remove, &req, Duration::from_millis(500)).await
+            };
+            let state_claim = state.clone();
+            let claim_fut = async move {
+                let claimed = state_claim.claim_next_waiting();
+                if let Some((task, run_id)) = claimed {
+                    // 仍持有 active 时让出一次，给并发移除入口有机会运行并等待 active。
+                    tokio::task::yield_now().await;
+                    let dir_existed_while_active = Path::new(&task.task_dir).is_dir();
+                    let wrote_probe =
+                        std::fs::write(Path::new(&task.task_dir).join("probe.txt"), b"active")
+                            .is_ok();
+                    let released = state_claim.clear_active_if(&task.task_id, run_id);
+                    Some((
+                        task.task_id,
+                        dir_existed_while_active,
+                        wrote_probe,
+                        released,
+                    ))
+                } else {
+                    tokio::task::yield_now().await;
+                    None
+                }
+            };
+            let (remove_result, claim_result) = if i % 2 == 0 {
+                let (remove_out, claim_out) = tokio::join!(remove_fut, claim_fut);
+                (remove_out, claim_out)
+            } else {
+                let (claim_out, remove_out) = tokio::join!(claim_fut, remove_fut);
+                (remove_out, claim_out)
+            };
+            match claim_result {
+                Some((claimed_id, existed, wrote_probe, released)) => {
+                    assert_eq!(claimed_id, id);
+                    assert!(existed, "认领成功时任务目录不得已被删除");
+                    assert!(wrote_probe, "执行者持有 active 期间目录必须可安全使用");
+                    assert!(released);
+                    assert!(
+                        remove_result.is_ok(),
+                        "移除应在 active 释放后完成：{remove_result:?}"
+                    );
+                    assert!(state.task(&id).is_none());
+                    assert!(!task_dir.exists(), "等待 active 释放后应删除目录");
+                }
+                None => {
+                    assert!(
+                        remove_result.is_ok(),
+                        "未被认领时移除应直接成功：{remove_result:?}"
+                    );
+                    assert!(state.task(&id).is_none());
+                    assert!(!task_dir.exists());
+                    assert!(state.active_task().is_none());
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // ①c 执行者持有 active 时移除必须等待，不得提前删除目录；释放后才完成删除。
+        let root2 = temp_dir("remove-active-wait");
+        let state2 = Arc::new(AppState::new(
+            Settings::default(),
+            root2.join("settings.json"),
+            root2.join("tasks"),
+            root2.join("exe"),
+        ));
+        let task_dir2 = state2.tasks_root().join("active-remove-wait");
+        std::fs::create_dir_all(&task_dir2).unwrap();
+        let task2 = task_for(&task_dir2, None);
+        let id2 = task2.task_id.clone();
+        state2.insert_task(task2, Arc::new(AtomicBool::new(false)));
+        let (_, run2) = state2.claim_next_waiting().expect("应认领任务");
+        let req2 = RemoveTaskRequest {
+            task_id: id2.clone(),
+            delete_dir: true,
+        };
+        let state2_bg = state2.clone();
+        let remove_handle = tokio::spawn(async move {
+            remove_task_with_timeout(&state2_bg, &req2, Duration::from_secs(2)).await
+        });
+        for _ in 0..100 {
+            if state2.task(&id2).is_some_and(|task| task.cancelling) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            state2.task(&id2).is_some_and(|task| task.cancelling),
+            "移除应登记到运行任务"
+        );
+        assert!(state2.is_task_active(&id2));
+        assert!(task_dir2.is_dir(), "等待执行者退出前不得删除目录");
+        assert!(!remove_handle.is_finished(), "移除必须等待 active 释放");
+        assert!(state2.clear_active_if(&id2, run2));
+        let result2 = remove_handle.await.expect("移除任务不应 panic");
+        assert!(result2.is_ok(), "等待退出后移除应成功：{result2:?}");
+        assert!(state2.task(&id2).is_none());
+        assert!(!task_dir2.exists(), "槽位释放后才删除目录");
+        let _ = std::fs::remove_dir_all(&root2);
+
+        // ② 运行任务登记 Remove 后原执行者退出，但移除收尾前 resume_task 必须拒绝且不分配新 run_id。
+        let root3 = temp_dir("remove-resume-race");
+        let state3 = Arc::new(AppState::new(
+            Settings::default(),
+            root3.join("settings.json"),
+            root3.join("tasks"),
+            root3.join("exe"),
+        ));
+        let task_dir3 = state3.tasks_root().join("remove-resume-race");
+        std::fs::create_dir_all(&task_dir3).unwrap();
+        let task3 = task_for(&task_dir3, None);
+        let id3 = task3.task_id.clone();
+        state3.insert_task(task3, Arc::new(AtomicBool::new(false)));
+        let (_, run3) = state3.claim_next_waiting().expect("应认领任务");
+        let ticket3 = state3.begin_remove_task(&id3).expect("运行中应可登记移除");
+        assert_eq!(ticket3.active_run_id, Some(run3));
+        assert!(state3.task(&id3).unwrap().cancelling);
+        // 原执行者按 Remove 意图退出并释放 active，但移除尚未 finalize。
+        let plan3 = finish_interrupted_plan(&state3, &id3, run3).expect("中断收尾计划");
+        assert_eq!(plan3.state_payload.status, TaskStatus::Cancelled);
+        assert!(state3.clear_active_if(&id3, run3));
+        assert!(state3.active_task().is_none());
+        let events3 = Arc::new(MemoryEventSink::new());
+        let sink3: Arc<dyn EventSink> = events3.clone();
+        let service3 = TaskService::new(state3.clone(), sink3);
+        let err = service3.resume_task(&id3).unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("移除"), "{err}");
+        assert_eq!(state3.run_id(&id3), Some(run3), "被拒恢复不得分配新 run_id");
+        assert_eq!(state3.task(&id3).unwrap().status, TaskStatus::Cancelled);
+        assert!(
+            state3.claim_next_waiting().is_none(),
+            "移除中的任务不得被重新调度"
+        );
+        assert!(
+            !state3.try_begin_completion_if(&id3, run3),
+            "移除中的任务不得再进入完成提交点"
+        );
+        assert!(state3.finalize_remove_task(&id3).is_ok());
+        assert!(state3.task(&id3).is_none());
+        std::fs::remove_dir_all(&task_dir3).unwrap();
+        let _ = std::fs::remove_dir_all(&root3);
+
+        // ③ 带有效断点的暂停任务：list_resumable_tasks_for_state 扫出候选后、入表前在同步点暂停，
+        // 执行移除并在删除目录附近恢复扫描，旧候选不得重现于结果或内存队列，且无新 run_id 启动。
+        let root4 = temp_dir("remove-resumable-scan-race");
+        let tasks_root4 = root4.join("tasks");
+        let task_dir4 = tasks_root4.join("1700000000004-000004-paused-race");
+        let manifest4 = manifest_with(18, 40);
+        let store4 = TaskStore::open(&task_dir4).unwrap();
+        store4.save_manifest(&manifest4).unwrap();
+        store4.append_result(&valid_record(&manifest4, 0)).unwrap();
+
+        let state4 = Arc::new(AppState::new(
+            Settings::default(),
+            root4.join("settings.json"),
+            tasks_root4.clone(),
+            root4.join("exe"),
+        ));
+        let restored4 = read_resumable(&tasks_root4);
+        assert_eq!(restored4.len(), 1);
+        let id4 = restored4[0].task_id.clone();
+        state4
+            .try_insert_task(
+                task_from_resumable(&restored4[0]),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        let initial_run4 = state4.run_id(&id4).unwrap();
+
+        let (scan_paused_tx, scan_paused_rx) = tokio::sync::oneshot::channel::<()>();
+        let (scan_resume_tx, scan_resume_rx) = tokio::sync::oneshot::channel::<()>();
+        *state4.list_resumable_after_scan_hook.lock().unwrap() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = scan_paused_tx.send(());
+                let _ = scan_resume_rx.await;
+            })
+        }));
+
+        let (del_paused_tx, del_paused_rx) = tokio::sync::oneshot::channel::<()>();
+        let (del_resume_tx, del_resume_rx) = tokio::sync::oneshot::channel::<()>();
+        *state4.before_remove_dir_hook.lock().unwrap() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = del_paused_tx.send(());
+                let _ = del_resume_rx.await;
+            })
+        }));
+
+        let state4_scan = state4.clone();
+        let scan_handle = tokio::spawn(async move {
+            crate::commands::list_resumable_tasks_for_state(&state4_scan).await
+        });
+        scan_paused_rx.await.unwrap();
+
+        let state4_remove = state4.clone();
+        let req4 = RemoveTaskRequest {
+            task_id: id4.clone(),
+            delete_dir: true,
+        };
+        let remove_handle = tokio::spawn(async move {
+            remove_task_with_timeout(&state4_remove, &req4, Duration::from_secs(2)).await
+        });
+        del_paused_rx.await.unwrap();
+
+        // 此时 finalize_remove_task 已完成，但 remove_dir_all 尚未删完：removing_dirs 仍持续保护该目录。
+        assert!(state4.is_removing_dir(&task_dir4));
+        assert!(state4.task(&id4).is_none());
+
+        // 恢复扫描：旧候选必须被 removing_dirs 与原子复核过滤，绝不重新入表或出现在返回列表中。
+        scan_resume_tx.send(()).unwrap();
+        let scan_list = scan_handle.await.unwrap().unwrap();
+        assert!(
+            scan_list.is_empty(),
+            "删目录期间恢复扫描不得返回已移除候选：{scan_list:?}"
+        );
+        assert!(state4.task(&id4).is_none(), "不得把已移除任务重新入表");
+        assert!(
+            state4.claim_next_waiting().is_none(),
+            "不得启动任何新 run_id"
+        );
+
+        // 放行删目录并确认 RAII 守卫释放 removing_dirs。
+        del_resume_tx.send(()).unwrap();
+        remove_handle.await.unwrap().unwrap();
+        assert!(!state4.is_removing_dir(&task_dir4));
+        assert!(!task_dir4.exists());
+        assert!(crate::commands::list_resumable_tasks_for_state(&state4)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_ne!(Some(initial_run4), state4.run_id(&id4));
+        assert!(state4.claim_next_waiting().is_none());
+        let _ = std::fs::remove_dir_all(&root4);
+
+        // ④ 阻塞删除进入测试屏障后，取消（drop）外层 remove future，立即触发恢复扫描：
+        //    放开屏障前目录仍受 removing_dirs 保护（候选既不入表也不返回），实际删除完成后才释放。
+        let root5 = temp_dir("remove-drop-future-guard");
+        let tasks_root5 = root5.join("tasks");
+        let task_dir5 = tasks_root5.join("1700000000005-000005-paused-drop-guard");
+        let manifest5 = manifest_with(18, 40);
+        let store5 = TaskStore::open(&task_dir5).unwrap();
+        store5.save_manifest(&manifest5).unwrap();
+        store5.append_result(&valid_record(&manifest5, 0)).unwrap();
+
+        let state5 = Arc::new(AppState::new(
+            Settings::default(),
+            root5.join("settings.json"),
+            tasks_root5.clone(),
+            root5.join("exe"),
+        ));
+        let restored5 = read_resumable(&tasks_root5);
+        assert_eq!(restored5.len(), 1);
+        let id5 = restored5[0].task_id.clone();
+        state5
+            .try_insert_task(
+                task_from_resumable(&restored5[0]),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *state5.blocking_remove_dir_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+
+        let req5 = RemoveTaskRequest {
+            task_id: id5.clone(),
+            delete_dir: true,
+        };
+        let mut remove_fut = Box::pin(remove_task_with_timeout(
+            &state5,
+            &req5,
+            Duration::from_secs(2),
+        ));
+        tokio::select! {
+            _ = &mut remove_fut => panic!("阻塞删除屏障未放行前 remove_fut 不应结束"),
+            res = entered_rx => res.unwrap(),
+        }
+        // 外层 future 在阻塞删除进行中被取消（drop）。
+        drop(remove_fut);
+
+        assert!(
+            state5.is_removing_dir(&task_dir5),
+            "外层 remove future 被取消后，blocking 删除期间目录保护仍不得释放"
+        );
+        let scan_during_blocking = crate::commands::list_resumable_tasks_for_state(&state5)
+            .await
+            .unwrap();
+        assert!(
+            scan_during_blocking.is_empty(),
+            "blocking 删除未完成前恢复扫描不得返回该候选：{scan_during_blocking:?}"
+        );
+        assert!(state5.task(&id5).is_none(), "不得把删除中任务重新入表");
+
+        // 放行 blocking 删除并等待其完成删除与 RemoveDirGuard 释放。
+        release_tx.send(()).unwrap();
+        for _ in 0..200 {
+            if !state5.is_removing_dir(&task_dir5) && !task_dir5.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!state5.is_removing_dir(&task_dir5));
+        assert!(!task_dir5.exists());
+        let _ = std::fs::remove_dir_all(&root5);
+    }
+
+    #[tokio::test]
+    async fn cancelled_not_resumable_after_restart() {
+        use crate::event_sink::MemoryEventSink;
+        use crate::task_service::TaskService;
+
+        let root = temp_dir("cancelled-not-resumable");
+        let tasks_root = root.join("tasks");
+        let paused_dir = tasks_root.join("1700000000001-000001-paused");
+        let cancel_dir = tasks_root.join("1700000000002-000002-cancel");
+        let manifest = manifest_with(18, 40);
+        for dir in [&paused_dir, &cancel_dir] {
+            let store = TaskStore::open(dir).unwrap();
+            store.save_manifest(&manifest).unwrap();
+            store.append_result(&valid_record(&manifest, 0)).unwrap();
+            std::fs::write(dir.join("output.srt"), b"artifact\n").unwrap();
+        }
+
+        let first = Arc::new(AppState::new(
+            Settings::default(),
+            root.join("settings.json"),
+            tasks_root.clone(),
+            root.join("exe"),
+        ));
+        let restored = read_resumable(&tasks_root);
+        assert_eq!(restored.len(), 2, "两处未完成断点最初都应可恢复");
+        for item in &restored {
+            first
+                .try_insert_task(task_from_resumable(item), Arc::new(AtomicBool::new(false)))
+                .unwrap();
+        }
+        let events = Arc::new(MemoryEventSink::new());
+        let service = TaskService::new(first.clone(), events.clone());
+        let cancel_id = cancel_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let paused_id = paused_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        // 1) 向已有断点目录注入目录探测错误与 .cancelled 写失败：
+        //    首次取消（Paused）遇探测错误不得提交 Cancelled，保持原状态并返回 io 错误。
+        set_fail_probe_cancelled_dir(&cancel_dir, true);
+        let probe_err = service.cancel_task(&cancel_id).unwrap_err();
+        assert_eq!(probe_err.code, "io");
+        assert_eq!(
+            first.task(&cancel_id).unwrap().status,
+            TaskStatus::Paused,
+            "目录探测失败时不得提交 Cancelled"
+        );
+        assert!(!cancel_dir.join(CANCELLED_MARKER).exists());
+        set_fail_probe_cancelled_dir(&cancel_dir, false);
+
+        // 注入写 .cancelled 失败：同样不得提交 Cancelled 状态。
+        set_fail_cancelled_marker_dir(&cancel_dir, true);
+        let cancel_err = service.cancel_task(&cancel_id).unwrap_err();
+        assert_eq!(cancel_err.code, "io");
+        assert_eq!(
+            first.task(&cancel_id).unwrap().status,
+            TaskStatus::Paused,
+            "写入 .cancelled 失败时不得宣称取消持久化成功"
+        );
+        assert!(!cancel_dir.join(CANCELLED_MARKER).exists());
+
+        // 恢复写权限后重试 cancel_task：成功持久化 .cancelled 并落入 Cancelled 终态。
+        set_fail_cancelled_marker_dir(&cancel_dir, false);
+        let cancelled = service
+            .cancel_task(&cancel_id)
+            .expect("恢复权限后重试取消应成功");
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+        assert!(cancelled.error.is_none());
+        assert!(cancel_dir.join(CANCELLED_MARKER).is_file());
+        assert!(
+            cancel_dir.join("output.srt").is_file(),
+            "取消必须保留磁盘产物"
+        );
+        assert!(!cancel_dir.join(COMPLETED_MARKER).exists());
+
+        // 2) 运行中任务取消收尾时写 .cancelled 失败：错误记录到日志与 TaskDto.error；
+        //    恢复权限后再次调用 cancel_task 补写 .cancelled，清除持久化错误并确认终态。
+        let running_cancel_dir = tasks_root.join("1700000000003-000003-running-cancel");
+        let running_store = TaskStore::open(&running_cancel_dir).unwrap();
+        running_store.save_manifest(&manifest).unwrap();
+        running_store
+            .append_result(&valid_record(&manifest, 0))
+            .unwrap();
+        std::fs::write(running_cancel_dir.join("output.srt"), b"running-artifact\n").unwrap();
+        let running_cancel_id = running_cancel_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let mut running_dto = task_for(&running_cancel_dir, None);
+        running_dto.task_id = running_cancel_id.clone();
+        first
+            .try_insert_task(running_dto, Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        let (_, run_cancel_id) = first.claim_next_waiting().expect("应认领运行中任务");
+        assert!(service.cancel_task(&running_cancel_id).unwrap().cancelling);
+
+        set_fail_cancelled_marker_dir(&running_cancel_dir, true);
+        let fail_plan = finish_interrupted_plan(&first, &running_cancel_id, run_cancel_id)
+            .expect("应生成中断取消计划");
+        assert!(first.clear_active_if(&running_cancel_id, run_cancel_id));
+        let sink: Arc<dyn EventSink> = events.clone();
+        publish_terminal_plan(&sink, &first, &running_cancel_id, &fail_plan);
+
+        let after_fail = first.task(&running_cancel_id).unwrap();
+        assert_eq!(after_fail.status, TaskStatus::Cancelled);
+        assert!(
+            after_fail.error.is_some(),
+            "运行取消写 .cancelled 失败必须把原因记录到 TaskDto.error"
+        );
+        assert!(!running_cancel_dir.join(CANCELLED_MARKER).exists());
+        assert!(events.logs_snapshot().iter().any(|entry| {
+            entry.task_id.as_deref() == Some(running_cancel_id.as_str())
+                && entry.level == "error"
+                && entry.text.contains("取消标记")
+        }));
+
+        // 已取消任务在补写 .cancelled 时遇目录探测错误：保留错误并返回 io 错误；
+        // 恢复目录权限并再次调用 cancel_task 补写 .cancelled 后清除错误。
+        set_fail_cancelled_marker_dir(&running_cancel_dir, false);
+        set_fail_probe_cancelled_dir(&running_cancel_dir, true);
+        let retry_probe_err = service.cancel_task(&running_cancel_id).unwrap_err();
+        assert_eq!(retry_probe_err.code, "io");
+        assert!(
+            first.task(&running_cancel_id).unwrap().error.is_some(),
+            "补写遇目录探测失败时必须保留 TaskDto.error"
+        );
+        assert!(!running_cancel_dir.join(CANCELLED_MARKER).exists());
+
+        set_fail_probe_cancelled_dir(&running_cancel_dir, false);
+        let repaired = service
+            .cancel_task(&running_cancel_id)
+            .expect("恢复权限后应可补写 .cancelled");
+        assert_eq!(repaired.status, TaskStatus::Cancelled);
+        assert!(repaired.error.is_none(), "补写成功后应清除持久化错误");
+        assert!(running_cancel_dir.join(CANCELLED_MARKER).is_file());
+        drop(service);
+        drop(first);
+
+        // 模拟应用重启：全新内存状态从同一任务根目录恢复可续跑任务。
+        let restarted = Arc::new(AppState::new(
+            Settings::default(),
+            root.join("settings.json"),
+            tasks_root.clone(),
+            root.join("exe"),
+        ));
+        let list = crate::commands::list_resumable_tasks_for_state(&restarted)
+            .await
+            .expect("重启扫描应成功");
+        let ids: Vec<&str> = list.iter().map(|item| item.task_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![paused_id.as_str()],
+            "重启后仅应恢复未取消任务：{ids:?}"
+        );
+        assert!(
+            restarted.task(&paused_id).is_some(),
+            "暂停任务应恢复入内存队列"
+        );
+        assert!(restarted.task(&cancel_id).is_none(), "已取消任务不得恢复");
+        assert!(
+            restarted.task(&running_cancel_id).is_none(),
+            "补写取消标记后的任务重启不得恢复"
+        );
+        assert_eq!(
+            restarted.task(&paused_id).unwrap().status,
+            TaskStatus::Paused
+        );
+        assert_eq!(list[0].batches_done, 1);
+
+        // 取消任务记录与产物仍在、带 .cancelled 标记且无 .completed。
+        for dir in [&cancel_dir, &running_cancel_dir] {
+            assert!(dir.is_dir());
+            assert!(dir.join("manifest.json").is_file());
+            assert!(dir.join("results.jsonl").is_file());
+            assert!(dir.join("output.srt").is_file());
+            assert!(dir.join(CANCELLED_MARKER).is_file());
+            assert!(!dir.join(COMPLETED_MARKER).exists());
+        }
+        assert_eq!(
+            std::fs::read_to_string(cancel_dir.join("output.srt")).unwrap(),
+            "artifact\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(running_cancel_dir.join("output.srt")).unwrap(),
+            "running-artifact\n"
+        );
+        assert!(!paused_dir.join(CANCELLED_MARKER).exists());
+        assert!(!paused_dir.join(COMPLETED_MARKER).exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

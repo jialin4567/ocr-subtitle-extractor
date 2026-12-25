@@ -8,7 +8,7 @@ vi.mock("../ipc/commands", () => ({
 import * as ipc from "../ipc/commands";
 import type { Settings } from "../ipc/types";
 import { validateRun } from "../lib/settings";
-import { DEFAULT_SETTINGS, useSettings } from "./useSettings";
+import { DEFAULT_MCP_SETTINGS, DEFAULT_SETTINGS, useSettings } from "./useSettings";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -698,5 +698,42 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     const loaded = useSettings.getState().settings;
     expect(loaded.run.mode).toBe("en");
     expect(loaded.run.target_language).toBe("韩语");
+  });
+
+  it("旧 settings.json 缺少 mcp 字段时自动填充 DEFAULT_MCP_SETTINGS", async () => {
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      mcp: undefined,
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    const loaded = useSettings.getState().settings;
+    expect(loaded.mcp).toEqual(DEFAULT_MCP_SETTINGS);
+    expect(loaded.mcp).not.toHaveProperty("token");
+  });
+
+  it("旧 settings.json 局部 mcp 字段安全深度合并默认值且不携带 Token", async () => {
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      mcp: {
+        enabled: true,
+        bind_mode: { kind: "interface_ip", ip: "100.64.0.2" },
+        port: undefined,
+        access_mode: "read_write",
+        token: "secret-token",
+      },
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    const loaded = useSettings.getState().settings;
+    expect(loaded.mcp).toEqual({
+      enabled: true,
+      bind_mode: { kind: "interface_ip", ip: "100.64.0.2" },
+      port: DEFAULT_MCP_SETTINGS.port,
+      access_mode: "read_write",
+    });
+    expect(loaded.mcp).not.toHaveProperty("token");
   });
 });

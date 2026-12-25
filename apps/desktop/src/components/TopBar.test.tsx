@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { McpSettings, McpStatusDto } from "../ipc/types";
 import { TopBar } from "./TopBar";
 
 afterEach(cleanup);
@@ -104,5 +106,156 @@ describe("TopBar 视图切换", () => {
     const startBtn = screen.getByRole("button", { name: "开始提取" });
     expect(startBtn.className).toMatch(/startBtn/);
     expect(startBtn.parentElement?.className).toMatch(/startWrap/);
+  });
+});
+
+const MCP_CONFIG: McpSettings = {
+  enabled: true,
+  bind_mode: { kind: "local_only" },
+  port: 37421,
+  access_mode: "read_only",
+};
+
+function makeMcpStatus(patch: Partial<McpStatusDto> = {}): McpStatusDto {
+  return {
+    state: "running",
+    desired_config: MCP_CONFIG,
+    effective_config: MCP_CONFIG,
+    effective_listen_addr: "127.0.0.1:37421",
+    access_mode: "read_only",
+    last_error: null,
+    token_configured: true,
+    ...patch,
+  };
+}
+
+function renderTopBar(extra: Partial<ComponentProps<typeof TopBar>> = {}) {
+  return render(
+    <TopBar
+      appearance="system"
+      onCycleAppearance={vi.fn()}
+      onAdd={vi.fn()}
+      onOpenLogs={vi.fn()}
+      onOpenSettings={vi.fn()}
+      onStart={vi.fn()}
+      canStart={false}
+      view="extract"
+      onViewChange={vi.fn()}
+      {...extra}
+    />,
+  );
+}
+
+describe("TopBar MCP 状态药丸", () => {
+  it("disabled / starting / stopping / null 不渲染 MCP 药丸", () => {
+    const { rerender } = renderTopBar({ mcpStatus: null });
+    expect(screen.queryByRole("button", { name: /MCP/ })).not.toBeInTheDocument();
+
+    for (const state of ["disabled", "starting", "stopping"] as const) {
+      rerender(
+        <TopBar
+          appearance="system"
+          onCycleAppearance={vi.fn()}
+          onAdd={vi.fn()}
+          onOpenLogs={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onStart={vi.fn()}
+          canStart={false}
+          view="extract"
+          onViewChange={vi.fn()}
+          mcpStatus={makeMcpStatus({ state })}
+        />,
+      );
+      expect(screen.queryByRole("button", { name: /MCP/ })).not.toBeInTheDocument();
+    }
+  });
+
+  it("running 本机渲染 MCP · 本机，Tooltip 展示监听地址与权限且不含 Token", () => {
+    renderTopBar({ mcpStatus: makeMcpStatus() });
+
+    const pill = screen.getByRole("button", { name: /MCP · 本机/ });
+    expect(pill).toHaveTextContent("MCP · 本机");
+
+    fireEvent.pointerEnter(pill.parentElement!);
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip).toHaveTextContent("127.0.0.1:37421");
+    expect(tooltip).toHaveTextContent("仅只读");
+    expect(tooltip).not.toHaveTextContent(/token/i);
+  });
+
+  it("running 远程接口渲染 MCP · 远程，并展示实际监听地址与可控制权限", () => {
+    const config: McpSettings = {
+      ...MCP_CONFIG,
+      bind_mode: { kind: "interface_ip", ip: "192.168.1.20" },
+      access_mode: "read_write",
+    };
+    renderTopBar({
+      mcpStatus: makeMcpStatus({
+        effective_config: config,
+        effective_listen_addr: "192.168.1.20:37421",
+        access_mode: "read_write",
+      }),
+    });
+
+    const pill = screen.getByRole("button", { name: /MCP · 远程/ });
+    expect(pill).toHaveTextContent("MCP · 远程");
+    fireEvent.pointerEnter(pill.parentElement!);
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip).toHaveTextContent("192.168.1.20:37421");
+    expect(tooltip).toHaveTextContent("可控制");
+  });
+
+  it("缺少 effective_config 时按 effective_listen_addr 非回环地址判定为远程", () => {
+    renderTopBar({
+      mcpStatus: makeMcpStatus({
+        effective_config: null,
+        effective_listen_addr: "192.168.1.20:37421",
+      }),
+    });
+    expect(screen.getByRole("button", { name: /MCP · 远程/ })).toHaveTextContent(
+      "MCP · 远程",
+    );
+  });
+
+  it("effective_listen_addr 为裸 ::1 或带方括号/端口的 ::1 时识别为本机回环", () => {
+    for (const address of ["::1", "[::1]", "[::1]:37421", "::1:37421"]) {
+      const { unmount } = renderTopBar({
+        mcpStatus: makeMcpStatus({
+          effective_config: null,
+          effective_listen_addr: address,
+        }),
+      });
+      expect(screen.getByRole("button", { name: /MCP · 本机/ })).toHaveTextContent(
+        "MCP · 本机",
+      );
+      unmount();
+    }
+  });
+
+  it("failed 渲染 MCP · 异常并使用危险样式，Tooltip 展示脱敏后的 last_error", () => {
+    renderTopBar({
+      mcpStatus: makeMcpStatus({
+        state: "failed",
+        last_error: "bind failed: Bearer secret-token-123 token=abc123456",
+      }),
+    });
+
+    const pill = screen.getByRole("button", { name: /MCP · 异常/ });
+    expect(pill).toHaveTextContent("MCP · 异常");
+    expect(pill.className).toMatch(/mcpPillFailed/);
+
+    fireEvent.pointerEnter(pill.parentElement!);
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip).toHaveTextContent("bind failed");
+    expect(tooltip).not.toHaveTextContent("secret-token-123");
+    expect(tooltip).not.toHaveTextContent("abc123456");
+  });
+
+  it("点击 MCP 药丸触发 onOpenMcpSettings", () => {
+    const onOpenMcpSettings = vi.fn();
+    renderTopBar({ mcpStatus: makeMcpStatus(), onOpenMcpSettings });
+
+    fireEvent.click(screen.getByRole("button", { name: /MCP · 本机/ }));
+    expect(onOpenMcpSettings).toHaveBeenCalledTimes(1);
   });
 });

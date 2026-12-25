@@ -2,6 +2,7 @@
 //!
 //! 错误与日志中不得出现 `api_key` 明文：`ApiSettings` 手写 `Debug` 做脱敏。
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use ocr_core::config::{ApiConfig, EndTimeMode, PreOcrFilterConfig};
@@ -14,6 +15,8 @@ use ocr_core::types::{
 };
 use ocr_core::vad::VadConfig;
 use serde::{Deserialize, Serialize};
+
+use crate::mcp::McpAccessMode;
 
 pub const BUILTIN_SAMPLE_JPEG: &[u8] = include_bytes!("../../assets/sample.jpg");
 
@@ -839,6 +842,158 @@ pub enum OutputPolicy {
 /// 当前 VAD 默认值/迁移版本号；旧配置缺失该字段时反序列化为 0，触发一次性迁移。
 pub const VAD_DEFAULTS_VERSION: u32 = 1;
 
+/// MCP 默认监听端口。
+pub const DEFAULT_MCP_PORT: u16 = 37421;
+/// MCP 监听端口下限（避开特权端口段）。
+pub const MCP_PORT_MIN: u16 = 1024;
+
+/// MCP 服务监听绑定模式。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum McpBindMode {
+    /// 仅监听本机回环 `127.0.0.1`。
+    #[default]
+    LocalOnly,
+    /// 绑定到指定网卡的精确 IP。
+    InterfaceIp {
+        #[serde(default)]
+        ip: String,
+    },
+}
+
+impl McpBindMode {
+    /// 解析实际绑定 IP；拒绝空值、非法地址与通配地址（`0.0.0.0` / `::`）。
+    pub fn resolve_ip(&self) -> IpcResult<IpAddr> {
+        match self {
+            Self::LocalOnly => Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            Self::InterfaceIp { ip } => {
+                let trimmed = ip.trim();
+                if trimmed.is_empty() {
+                    return Err(IpcError::new("config", "MCP 绑定 IP 不能为空"));
+                }
+                let parsed: IpAddr = trimmed
+                    .parse()
+                    .map_err(|_| IpcError::new("config", format!("MCP 绑定 IP 非法：{trimmed}")))?;
+                if is_unspecified_ip(parsed) {
+                    return Err(IpcError::new(
+                        "config",
+                        "MCP 绑定 IP 不允许为通配地址（0.0.0.0 / ::）",
+                    ));
+                }
+                Ok(parsed)
+            }
+        }
+    }
+}
+
+fn is_unspecified_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+        }
+    }
+}
+
+/// MCP 服务持久化配置（不含 Token 明文）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpSettings {
+    pub enabled: bool,
+    pub bind_mode: McpBindMode,
+    pub port: u16,
+    pub access_mode: McpAccessMode,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_mode: McpBindMode::LocalOnly,
+            port: DEFAULT_MCP_PORT,
+            access_mode: McpAccessMode::ReadOnly,
+        }
+    }
+}
+
+impl McpSettings {
+    /// 校验端口范围与绑定模式。
+    pub fn validate(&self) -> IpcResult<()> {
+        if self.port < MCP_PORT_MIN {
+            return Err(IpcError::new(
+                "config",
+                format!("MCP 端口应在 {MCP_PORT_MIN}~65535"),
+            ));
+        }
+        self.bind_mode.resolve_ip()?;
+        Ok(())
+    }
+
+    /// 解析实际监听套接字地址。
+    pub fn bind_socket_addr(&self) -> IpcResult<SocketAddr> {
+        self.validate()?;
+        Ok(SocketAddr::new(self.bind_mode.resolve_ip()?, self.port))
+    }
+}
+
+/// MCP 服务生命周期状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpServerState {
+    #[default]
+    Disabled,
+    Starting,
+    Running,
+    Stopping,
+    Failed,
+}
+
+/// MCP 服务运行状态 DTO（绝不包含 Token 明文）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct McpStatusDto {
+    pub state: McpServerState,
+    pub desired_config: McpSettings,
+    pub effective_config: Option<McpSettings>,
+    pub effective_listen_addr: Option<String>,
+    pub access_mode: McpAccessMode,
+    pub last_error: Option<String>,
+    pub token_configured: bool,
+}
+
+/// 专用 IPC 返回的 MCP Token DTO；`Debug` 始终脱敏。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTokenDto {
+    pub token: String,
+}
+
+impl std::fmt::Debug for McpTokenDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpTokenDto")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// 网络接口分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkInterfaceKind {
+    Loopback,
+    Tailscale,
+    Lan,
+    Other,
+}
+
+/// 可绑定网络接口条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInterfaceDto {
+    pub name: String,
+    pub ip: String,
+    pub kind: NetworkInterfaceKind,
+    pub recommended: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     /// 已完成 VAD 默认值迁移的版本号；0/缺失表示旧配置。
@@ -894,6 +1049,9 @@ pub struct Settings {
     /// 预览画面「字幕对照」叠加字号（px）；旧 settings.json 缺省为 20。
     #[serde(default = "default_preview_comparison_font_size")]
     pub preview_comparison_font_size: u32,
+    /// MCP 服务配置；旧配置缺省全部走默认值。
+    #[serde(default)]
+    pub mcp: McpSettings,
 }
 
 /// AI 审阅默认并发请求数。
@@ -939,6 +1097,7 @@ impl Default for Settings {
             review_concurrency: default_review_concurrency(),
             review_batch_size: default_review_batch_size(),
             preview_comparison_font_size: default_preview_comparison_font_size(),
+            mcp: McpSettings::default(),
         }
     }
 }
@@ -970,6 +1129,7 @@ impl Settings {
         for profile in &self.profiles {
             profile.validate()?;
         }
+        self.mcp.validate()?;
         Ok(())
     }
 
@@ -1042,6 +1202,8 @@ pub enum TaskStatus {
     Partial,
     Done,
     Error,
+    /// 用户主动取消的终态；保留任务记录与磁盘产物供诊断追溯，不参与自动恢复。
+    Cancelled,
 }
 
 impl TaskStatus {
@@ -1128,6 +1290,12 @@ pub struct TaskDto {
     pub error: Option<IpcError>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resumable: bool,
+    /// 后台执行者仍在退出中（已请求暂停/取消，等待其释放 `active` 槽位）；旧 JSON 缺省为 false。
+    #[serde(default)]
+    pub cancelling: bool,
+    /// 单调递增的状态/意图变更序号（旧 JSON 缺省为 0）。
+    #[serde(default)]
+    pub state_seq: u64,
 }
 
 impl TaskDto {
@@ -1251,6 +1419,8 @@ pub struct ProgressPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogPayload {
+    #[serde(default)]
+    pub id: u64,
     pub ts: u64,
     pub level: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1258,6 +1428,8 @@ pub struct LogPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1271,6 +1443,12 @@ pub struct TaskStatePayload {
     /// 当前进度快照，状态切换时前端可一次性对齐，避免只更新状态导致数字滞后。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<TaskProgress>,
+    /// 后台执行者仍在停止/完成收尾；旧 JSON 缺省为 false。
+    #[serde(default)]
+    pub cancelling: bool,
+    /// 单调递增的状态/意图变更序号（旧 JSON 缺省为 0）。
+    #[serde(default)]
+    pub state_seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3809,5 +3987,178 @@ mod tests {
         let stop_round: StopVideoPlaybackRequest =
             serde_json::from_str(&serde_json::to_string(&stop_some).unwrap()).unwrap();
         assert_eq!(stop_round, stop_some);
+    }
+
+    #[test]
+    fn legacy_settings_without_mcp_field_gets_default_mcp_config() {
+        let legacy = serde_json::json!({
+            "vad_defaults_version": VAD_DEFAULTS_VERSION,
+            "currency": "CNY",
+            "review_concurrency": 6,
+            "review_batch_size": 20,
+            "preview_comparison_font_size": 20
+        });
+        let settings: Settings = serde_json::from_value(legacy).unwrap();
+        assert!(!settings.mcp.enabled);
+        assert_eq!(settings.mcp.bind_mode, McpBindMode::LocalOnly);
+        assert_eq!(settings.mcp.port, 37421);
+        assert_eq!(settings.mcp.access_mode, McpAccessMode::ReadOnly);
+        assert_eq!(settings.mcp, McpSettings::default());
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn settings_and_status_serialization_never_include_token() {
+        let settings = Settings::default();
+        let text = serde_json::to_string(&settings).unwrap();
+        assert!(!text.contains("\"auth_token\""), "{text}");
+        assert!(!text.contains("\"token\""), "{text}");
+
+        let status = McpStatusDto {
+            state: McpServerState::Running,
+            desired_config: McpSettings::default(),
+            effective_config: Some(McpSettings::default()),
+            effective_listen_addr: Some("127.0.0.1:37421".into()),
+            access_mode: McpAccessMode::ReadOnly,
+            last_error: None,
+            token_configured: true,
+        };
+        let json = serde_json::to_value(&status).unwrap();
+        assert!(json.get("auth_token").is_none());
+        assert!(json.get("token").is_none());
+        assert!(json["desired_config"].get("auth_token").is_none());
+        assert!(json["desired_config"].get("token").is_none());
+        let text = serde_json::to_string(&status).unwrap();
+        assert!(!text.contains("\"auth_token\""), "{text}");
+        assert_eq!(json["state"], "running");
+        assert_eq!(json["token_configured"], true);
+    }
+
+    #[test]
+    fn mcp_settings_validation_rejects_bad_port_and_bind_ip() {
+        let defaults = McpSettings::default();
+        assert_eq!(
+            defaults.bind_socket_addr().unwrap().to_string(),
+            "127.0.0.1:37421"
+        );
+
+        for port in [0, 80, 1023] {
+            let settings = McpSettings {
+                port,
+                ..McpSettings::default()
+            };
+            assert!(settings.validate().is_err(), "port={port}");
+            assert!(settings.bind_socket_addr().is_err(), "port={port}");
+        }
+        let min_port = McpSettings {
+            port: 1024,
+            ..McpSettings::default()
+        };
+        assert!(min_port.validate().is_ok());
+        assert_eq!(min_port.bind_socket_addr().unwrap().port(), 1024);
+
+        for ip in [
+            "",
+            "   ",
+            "not-an-ip",
+            "0.0.0.0",
+            "::",
+            "0:0:0:0:0:0:0:0",
+            "::ffff:0.0.0.0",
+            "::ffff:0:0",
+        ] {
+            let mode = McpBindMode::InterfaceIp { ip: ip.into() };
+            assert!(mode.resolve_ip().is_err(), "ip={ip:?}");
+            let settings = McpSettings {
+                bind_mode: mode,
+                ..McpSettings::default()
+            };
+            assert!(settings.validate().is_err(), "ip={ip:?}");
+        }
+
+        let lan_ip = McpBindMode::InterfaceIp {
+            ip: " 192.168.1.20 ".into(),
+        };
+        assert_eq!(lan_ip.resolve_ip().unwrap().to_string(), "192.168.1.20");
+        let lan_settings = McpSettings {
+            bind_mode: lan_ip,
+            port: 40000,
+            ..McpSettings::default()
+        };
+        assert_eq!(
+            lan_settings.bind_socket_addr().unwrap().to_string(),
+            "192.168.1.20:40000"
+        );
+
+        let ipv6 = McpBindMode::InterfaceIp {
+            ip: "fd7a:115c:a1e0::1".into(),
+        };
+        assert!(ipv6.resolve_ip().is_ok());
+
+        // Settings::validate 必须传播 MCP 配置错误。
+        let mut settings = Settings::default();
+        settings.mcp.port = 80;
+        assert!(settings.validate().is_err());
+        settings.mcp.port = 37421;
+        settings.mcp.bind_mode = McpBindMode::InterfaceIp {
+            ip: "0.0.0.0".into(),
+        };
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn mcp_bind_mode_serde_uses_kind_tag() {
+        let local = serde_json::json!({"kind": "local_only"});
+        let parsed: McpBindMode = serde_json::from_value(local.clone()).unwrap();
+        assert_eq!(parsed, McpBindMode::LocalOnly);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), local);
+
+        let iface = McpBindMode::InterfaceIp {
+            ip: "100.64.0.1".into(),
+        };
+        let json = serde_json::to_value(&iface).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "interface_ip", "ip": "100.64.0.1"})
+        );
+        let back: McpBindMode = serde_json::from_value(json).unwrap();
+        assert_eq!(back, iface);
+
+        let mcp = McpSettings {
+            enabled: true,
+            bind_mode: iface,
+            port: 38000,
+            access_mode: McpAccessMode::ReadWrite,
+        };
+        let back: McpSettings =
+            serde_json::from_value(serde_json::to_value(&mcp).unwrap()).unwrap();
+        assert_eq!(back, mcp);
+    }
+
+    #[test]
+    fn mcp_server_state_and_token_dto_serde() {
+        for (state, expected) in [
+            (McpServerState::Disabled, "disabled"),
+            (McpServerState::Starting, "starting"),
+            (McpServerState::Running, "running"),
+            (McpServerState::Stopping, "stopping"),
+            (McpServerState::Failed, "failed"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&state).unwrap(),
+                format!("\"{expected}\"")
+            );
+        }
+
+        let token = McpTokenDto {
+            token: "secret-token-value".into(),
+        };
+        let json = serde_json::to_value(&token).unwrap();
+        assert_eq!(json["token"], "secret-token-value");
+        let back: McpTokenDto = serde_json::from_value(json).unwrap();
+        assert_eq!(back, token);
+        let rendered = format!("{token:?}");
+        assert!(!rendered.contains("secret-token-value"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
     }
 }

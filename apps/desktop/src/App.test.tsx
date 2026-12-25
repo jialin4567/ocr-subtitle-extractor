@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
@@ -32,6 +33,9 @@ vi.mock("./ipc/commands", async (importOriginal) => {
     ...actual,
     isTauriRuntime: vi.fn(() => false),
     detectFfmpeg: vi.fn().mockResolvedValue({ ok: true, version: "7.0" }),
+    getMcpStatus: vi.fn(),
+    applyMcpConfig: vi.fn(),
+    getMcpToken: vi.fn().mockResolvedValue({ token: "secret-token-123" }),
     listResumableTasks: vi.fn().mockResolvedValue([]),
     listLogs: vi.fn().mockResolvedValue([]),
     loadSettings: vi.fn().mockResolvedValue(undefined),
@@ -68,6 +72,7 @@ vi.mock("./ipc/commands", async (importOriginal) => {
 vi.mock("./ipc/events", () => ({
   subscribeTaskEvents: vi.fn().mockResolvedValue(() => {}),
   subscribeReviewProgress: vi.fn().mockResolvedValue(() => {}),
+  subscribeMcpStatus: vi.fn().mockResolvedValue(() => {}),
 }));
 
 import * as ipc from "./ipc/commands";
@@ -75,6 +80,8 @@ import * as events from "./ipc/events";
 import type {
   AnalyzeSubtitleAnchorsResult,
   AutoDetectRoiResponse,
+  McpSettings,
+  McpStatusDto,
   PrepareVideoPlaybackResponse,
   ProbeFrameAnchorsResult,
   SubtitleAnchorLineDto,
@@ -120,6 +127,26 @@ function doneTask(patch: Partial<TaskDto> = {}): TaskDto {
   };
 }
 
+const MCP_CONFIG: McpSettings = {
+  enabled: true,
+  bind_mode: { kind: "local_only" },
+  port: 37421,
+  access_mode: "read_only",
+};
+
+function mcpStatus(patch: Partial<McpStatusDto> = {}): McpStatusDto {
+  return {
+    state: "running",
+    desired_config: MCP_CONFIG,
+    effective_config: MCP_CONFIG,
+    effective_listen_addr: "127.0.0.1:37421",
+    access_mode: "read_only",
+    last_error: null,
+    token_configured: true,
+    ...patch,
+  };
+}
+
 describe("App 队列校对未保存切换保护", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -136,6 +163,8 @@ describe("App 队列校对未保存切换保护", () => {
       }),
     });
     vi.mocked(events.subscribeTaskEvents).mockResolvedValue(() => {});
+    vi.mocked(ipc.getMcpStatus).mockResolvedValue(mcpStatus({ state: "disabled" }));
+    vi.mocked(events.subscribeMcpStatus).mockResolvedValue(() => {});
     vi.mocked(ipc.listTasks).mockResolvedValue([]);
     useToastStore.setState({ items: [] });
     useProject.setState(useProject.getInitialState(), true);
@@ -148,7 +177,7 @@ describe("App 队列校对未保存切换保护", () => {
       error: undefined,
     });
     vi.mocked(ipc.loadSettings).mockImplementation(async () => useSettings.getState().settings);
-    useQueue.setState({ tasks: [doneTask()], selectedId: undefined, busy: false });
+    useQueue.setState({ tasks: [doneTask()], lastStateSeq: {}, selectedId: undefined, busy: false });
   });
 
   afterEach(cleanup);
@@ -416,6 +445,131 @@ describe("App 队列校对未保存切换保护", () => {
     expect(doneToast?.message).toMatch(/^任务完成：/);
     expect(doneToast?.details).toBe("实耗 182 批 · 23.4万 tok · 实费 ¥0.168");
   });
+
+  it("外部 task://state 事件同步运行态 cancelling 置位，并在取消终态清除且仅提示一次", async () => {
+    let taskHandlers!: Parameters<typeof events.subscribeTaskEvents>[0];
+    vi.mocked(events.subscribeTaskEvents).mockImplementation(async (handlers) => {
+      taskHandlers = handlers;
+      return () => {};
+    });
+
+    // 后端运行态枚举为 probing/extracting/recognizing（无独立 running 值）。
+    const running = doneTask({
+      task_id: "t-cancel-ext",
+      path: "/videos/ep1.mkv",
+      name: "ep1.mkv",
+      status: "recognizing",
+      resumable: false,
+      srt_path: undefined,
+      cancelling: false,
+    });
+    const cancelled: TaskDto = { ...running, status: "cancelled", cancelling: false };
+    vi.mocked(ipc.listTasks).mockResolvedValue([running]);
+    useQueue.setState({ tasks: [running], selectedId: undefined, busy: false });
+
+    render(<App />);
+    await waitFor(() => expect(taskHandlers).toBeDefined());
+    expect(await screen.findByText("识别中")).toBeInTheDocument();
+
+    // 不经本地控制按钮，直接投递外部控制产生的运行态 + cancelling 置位事件。
+    await act(async () => {
+      taskHandlers.onState?.({
+        task_id: running.task_id,
+        status: "recognizing",
+        cancelling: true,
+      });
+    });
+
+    expect(screen.getByText("停止中…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /暂停/ })).toBeDisabled();
+    expect(
+      useQueue.getState().tasks.find((t) => t.task_id === running.task_id)?.cancelling,
+    ).toBe(true);
+    expect(useToastStore.getState().items).toHaveLength(0);
+
+    // 执行者收尾后投递终态事件：清除 cancelling、不可恢复且终态提示仅一次。
+    vi.mocked(ipc.listTasks).mockResolvedValue([cancelled]);
+    await act(async () => {
+      taskHandlers.onState?.({
+        task_id: running.task_id,
+        status: "cancelled",
+        cancelling: false,
+      });
+    });
+
+    expect(await screen.findByText("已取消")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /继续/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /暂停/ })).not.toBeInTheDocument();
+    const latest = useQueue.getState().tasks.find((t) => t.task_id === running.task_id);
+    expect(latest?.status).toBe("cancelled");
+    expect(latest?.cancelling).toBe(false);
+    expect(
+      useToastStore
+        .getState()
+        .items.filter((item) => item.message.startsWith("任务")),
+    ).toHaveLength(1);
+    expect(
+      useToastStore
+        .getState()
+        .items.filter((item) => item.message === "任务已取消：ep1.mkv"),
+    ).toHaveLength(1);
+  });
+
+  it("忽略乱序晚到的过期 task://state 事件，避免旧 Paused 覆盖新一轮状态", async () => {
+    let taskHandlers!: Parameters<typeof events.subscribeTaskEvents>[0];
+    vi.mocked(events.subscribeTaskEvents).mockImplementation(async (handlers) => {
+      taskHandlers = handlers;
+      return () => {};
+    });
+
+    const resumed = doneTask({
+      task_id: "t-seq-race",
+      path: "/videos/ep2.mkv",
+      name: "ep2.mkv",
+      status: "waiting",
+      resumable: false,
+      srt_path: undefined,
+      cancelling: false,
+      state_seq: 5,
+    });
+    vi.mocked(ipc.listTasks).mockResolvedValue([resumed]);
+    useQueue.setState({
+      tasks: [resumed],
+      lastStateSeq: { "t-seq-race": 5 },
+      selectedId: undefined,
+      busy: false,
+    });
+
+    render(<App />);
+    await waitFor(() => expect(taskHandlers).toBeDefined());
+    expect(await screen.findByText("等待")).toBeInTheDocument();
+
+    // 投递新一轮 probing（state_seq = 6），再延迟投递旧轮 Paused（state_seq = 4）。
+    await act(async () => {
+      taskHandlers.onState?.({
+        task_id: resumed.task_id,
+        status: "probing",
+        cancelling: false,
+        state_seq: 6,
+      });
+      taskHandlers.onState?.({
+        task_id: resumed.task_id,
+        status: "paused",
+        cancelling: false,
+        state_seq: 4,
+      });
+    });
+
+    expect(await screen.findByText("读取信息")).toBeInTheDocument();
+    const latest = useQueue.getState().tasks.find((t) => t.task_id === resumed.task_id);
+    expect(latest?.status).toBe("probing");
+    expect(useQueue.getState().lastStateSeq[resumed.task_id]).toBe(6);
+    expect(
+      useToastStore
+        .getState()
+        .items.filter((item) => item.message.includes("暂停")),
+    ).toHaveLength(0);
+  });
 });
 
 describe("App 区域设置栏与预估成本", () => {
@@ -443,6 +597,8 @@ describe("App 区域设置栏与预估成本", () => {
       }),
     });
     vi.mocked(events.subscribeTaskEvents).mockResolvedValue(() => {});
+    vi.mocked(ipc.getMcpStatus).mockResolvedValue(mcpStatus({ state: "disabled" }));
+    vi.mocked(events.subscribeMcpStatus).mockResolvedValue(() => {});
     vi.mocked(ipc.listTasks).mockResolvedValue([]);
     vi.mocked(ipc.listResumableTasks).mockResolvedValue([]);
     useToastStore.setState({ items: [] });
@@ -1313,6 +1469,206 @@ describe("App 区域设置栏与预估成本", () => {
     fireEvent.click(startBtn);
     expect(ipc.startTask).not.toHaveBeenCalled();
   });
+
+  it("初始 getMcpStatus 返回 running 时顶栏展示 MCP 药丸，失败静默忽略", async () => {
+    vi.mocked(ipc.getMcpStatus).mockResolvedValueOnce(mcpStatus());
+    render(<App />);
+    expect(await screen.findByRole("button", { name: /MCP · 本机/ })).toHaveTextContent(
+      "MCP · 本机",
+    );
+    cleanup();
+
+    vi.mocked(ipc.getMcpStatus).mockRejectedValueOnce(new Error("当前不在 Tauri 运行时中"));
+    render(<App />);
+    await waitFor(() => expect(ipc.getMcpStatus).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("button", { name: /MCP/ })).not.toBeInTheDocument();
+  });
+
+  it("订阅 mcp://status 推送 running / failed 后展示药丸，点击直达设置抽屉并展开 MCP 服务分组", async () => {
+    let onStatus!: (status: McpStatusDto) => void;
+    vi.mocked(events.subscribeMcpStatus).mockImplementation(async (handler) => {
+      onStatus = handler;
+      return () => {};
+    });
+
+    render(<App />);
+    await waitFor(() => expect(onStatus).toBeDefined());
+    expect(screen.queryByRole("button", { name: /MCP/ })).not.toBeInTheDocument();
+
+    await act(async () => {
+      onStatus(mcpStatus({ state: "running" }));
+    });
+    expect(await screen.findByRole("button", { name: /MCP · 本机/ })).toHaveTextContent(
+      "MCP · 本机",
+    );
+
+    await act(async () => {
+      onStatus(
+        mcpStatus({
+          state: "failed",
+          effective_config: null,
+          effective_listen_addr: null,
+          last_error: "监听端口被占用",
+        }),
+      );
+    });
+    expect(await screen.findByRole("button", { name: /MCP · 异常/ })).toHaveTextContent(
+      "MCP · 异常",
+    );
+
+    await act(async () => {
+      onStatus(mcpStatus({ state: "running" }));
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /MCP · 本机/ }));
+
+    expect(await screen.findByRole("button", { name: "关闭设置" })).toBeInTheDocument();
+    const mcpGroup = screen.getByRole("button", { name: "MCP 服务" });
+    await waitFor(() => expect(mcpGroup).toHaveAttribute("aria-expanded", "true"));
+    expect(screen.getByText("当前运行状态")).toBeInTheDocument();
+  });
+
+  it("StrictMode 下先收到 running 推送时迟到的 disabled 快照不覆盖顶栏与抽屉状态", async () => {
+    let resolveSnapshot!: (status: McpStatusDto) => void;
+    const snapshot = new Promise<McpStatusDto>((resolve) => {
+      resolveSnapshot = resolve;
+    });
+    vi.mocked(ipc.getMcpStatus).mockReturnValueOnce(snapshot);
+    const handlers: Array<(status: McpStatusDto) => void> = [];
+    vi.mocked(events.subscribeMcpStatus).mockImplementation(async (handler) => {
+      handlers.push(handler);
+      return () => {};
+    });
+
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+    await waitFor(() => expect(handlers.length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(ipc.getMcpStatus).toHaveBeenCalledTimes(1));
+
+    const currentHandler = handlers[handlers.length - 1];
+    await act(async () => {
+      currentHandler(mcpStatus({ state: "running" }));
+    });
+    expect(await screen.findByRole("button", { name: /MCP · 本机/ })).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSnapshot(
+        mcpStatus({
+          state: "disabled",
+          effective_config: null,
+          effective_listen_addr: null,
+        }),
+      );
+    });
+    expect(screen.getByRole("button", { name: /MCP · 本机/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /MCP · 异常/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /MCP · 本机/ }));
+    const mcpGroup = await screen.findByRole("button", { name: "MCP 服务" });
+    await waitFor(() => expect(mcpGroup).toHaveAttribute("aria-expanded", "true"));
+    expect(await screen.findByText("运行中（running）")).toBeInTheDocument();
+    expect(screen.queryByText("已停用（disabled）")).not.toBeInTheDocument();
+  });
+
+  it("StrictMode 延迟订阅在清理后完成时只释放旧监听一次，旧回调不能改写状态", async () => {
+    let resolveFirstSub!: (off: () => void) => void;
+    const offFirst = vi.fn();
+    const offSecond = vi.fn();
+    const handlers: Array<(status: McpStatusDto) => void> = [];
+    let subscriptionCall = 0;
+    vi.mocked(events.subscribeMcpStatus).mockImplementation((handler) => {
+      subscriptionCall += 1;
+      handlers.push(handler);
+      if (subscriptionCall === 1) {
+        return new Promise<() => void>((resolve) => {
+          resolveFirstSub = resolve;
+        });
+      }
+      return Promise.resolve(offSecond);
+    });
+    vi.mocked(ipc.getMcpStatus).mockResolvedValue(mcpStatus({ state: "running" }));
+
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+    expect(await screen.findByRole("button", { name: /MCP · 本机/ })).toBeInTheDocument();
+    expect(handlers).toHaveLength(2);
+
+    await act(async () => {
+      resolveFirstSub(offFirst);
+    });
+    expect(offFirst).toHaveBeenCalledTimes(1);
+    expect(offSecond).not.toHaveBeenCalled();
+
+    await act(async () => {
+      handlers[0](
+        mcpStatus({
+          state: "failed",
+          effective_config: null,
+          effective_listen_addr: null,
+          last_error: "旧监听过期事件",
+        }),
+      );
+    });
+    expect(offFirst).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: /MCP · 本机/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /MCP · 异常/ })).not.toBeInTheDocument();
+  });
+
+  it("受控状态拒绝迟到应用回包：父级推送已停用后顶栏与抽屉不分叉", async () => {
+    let onStatus!: (status: McpStatusDto) => void;
+    vi.mocked(events.subscribeMcpStatus).mockImplementation(async (handler) => {
+      onStatus = handler;
+      return () => {};
+    });
+    let resolveApply!: (status: McpStatusDto) => void;
+    vi.mocked(ipc.applyMcpConfig).mockImplementationOnce(
+      () =>
+        new Promise<McpStatusDto>((resolve) => {
+          resolveApply = resolve;
+        }),
+    );
+
+    render(<App />);
+    await waitFor(() => expect(onStatus).toBeDefined());
+    await act(async () => {
+      onStatus(mcpStatus({ state: "running" }));
+    });
+    const pill = await screen.findByRole("button", { name: /MCP · 本机/ });
+    fireEvent.click(pill);
+    expect(await screen.findByText("运行中（running）")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "应用" }));
+    await waitFor(() => expect(ipc.applyMcpConfig).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      onStatus(
+        mcpStatus({
+          state: "disabled",
+          effective_config: null,
+          effective_listen_addr: null,
+        }),
+      );
+    });
+    expect(await screen.findByText("已停用（disabled）")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /MCP · 本机/ })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveApply(mcpStatus({ state: "running" }));
+    });
+
+    expect(screen.queryByRole("button", { name: /MCP · 本机/ })).not.toBeInTheDocument();
+    expect(screen.getByText("已停用（disabled）")).toBeInTheDocument();
+    expect(screen.queryByText("运行中（running）")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /复制连接配置（不含密钥）/ }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: /复制含 Token 配置/ })).toBeDisabled();
+  });
 });
 
 describe("App 窗口关闭未保存校对保护 (BUG-11)", () => {
@@ -1331,6 +1687,8 @@ describe("App 窗口关闭未保存校对保护 (BUG-11)", () => {
       }),
     });
     vi.mocked(events.subscribeTaskEvents).mockResolvedValue(() => {});
+    vi.mocked(ipc.getMcpStatus).mockResolvedValue(mcpStatus({ state: "disabled" }));
+    vi.mocked(events.subscribeMcpStatus).mockResolvedValue(() => {});
     vi.mocked(ipc.listTasks).mockResolvedValue([]);
     vi.mocked(ipc.listResumableTasks).mockResolvedValue([]);
     useToastStore.setState({ items: [] });
@@ -1524,6 +1882,8 @@ describe("App 工字锚点模式端到端", () => {
       }),
     });
     vi.mocked(events.subscribeTaskEvents).mockResolvedValue(() => {});
+    vi.mocked(ipc.getMcpStatus).mockResolvedValue(mcpStatus({ state: "disabled" }));
+    vi.mocked(events.subscribeMcpStatus).mockResolvedValue(() => {});
     vi.mocked(ipc.listTasks).mockResolvedValue([]);
     vi.mocked(ipc.listResumableTasks).mockResolvedValue([]);
     vi.mocked(ipc.analyzeSubtitleAnchors).mockResolvedValue(analysisResult([]));
@@ -4924,6 +5284,8 @@ describe("App Bug2 代表帧跳转与望言式逐帧白框", () => {
       }),
     });
     vi.mocked(events.subscribeTaskEvents).mockResolvedValue(() => {});
+    vi.mocked(ipc.getMcpStatus).mockResolvedValue(mcpStatus({ state: "disabled" }));
+    vi.mocked(events.subscribeMcpStatus).mockResolvedValue(() => {});
     vi.mocked(ipc.listTasks).mockResolvedValue([]);
     vi.mocked(ipc.listResumableTasks).mockResolvedValue([]);
     vi.mocked(ipc.detectFrameRois).mockResolvedValue(emptyRoiResponse({ line_boxes: [] }));
@@ -5851,6 +6213,8 @@ describe("App 内置音画同步播放器", () => {
       }),
     });
     vi.mocked(events.subscribeTaskEvents).mockResolvedValue(() => {});
+    vi.mocked(ipc.getMcpStatus).mockResolvedValue(mcpStatus({ state: "disabled" }));
+    vi.mocked(events.subscribeMcpStatus).mockResolvedValue(() => {});
     vi.mocked(ipc.listTasks).mockResolvedValue([]);
     vi.mocked(ipc.listResumableTasks).mockResolvedValue([]);
     vi.mocked(ipc.loadSettings).mockImplementation(async () => useSettings.getState().settings);

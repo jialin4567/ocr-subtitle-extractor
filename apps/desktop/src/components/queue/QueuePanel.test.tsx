@@ -273,6 +273,27 @@ describe("QueuePanel", () => {
     expect(useQueue.getState().dismissedIds).not.toContain("e-5");
   });
 
+  it("已取消任务展示中性状态并作为终态被清空，保留暂停任务", async () => {
+    seed([
+      task({ status: "cancelled", resumable: false, task_id: "cancel-1" }),
+      task({ status: "paused", resumable: true, task_id: "pause-2" }),
+    ]);
+    render(<QueuePanel onSelectTask={noop} onSelectVideo={noop} onOpenLogs={noop} />);
+
+    expect(screen.getByText("已取消")).toBeInTheDocument();
+    // 仅暂停任务保留「继续」，已取消任务不提供继续入口。
+    expect(screen.getAllByRole("button", { name: "继续" })).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /清空队列/ }));
+
+    await waitFor(() =>
+      expect(useQueue.getState().tasks.map((t) => t.task_id)).toEqual(["pause-2"]),
+    );
+    expect(ipc.removeTask).toHaveBeenCalledTimes(1);
+    expect(ipc.removeTask).toHaveBeenCalledWith({ task_id: "cancel-1", delete_dir: false });
+    expect(useQueue.getState().dismissedIds).toEqual(["cancel-1"]);
+  });
+
   it("有运行中任务时按钮明确为清空已结束，且不破坏运行态", async () => {
     seed([
       task({ status: "recognizing", resumable: false, task_id: "run-1" }),

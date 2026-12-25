@@ -310,6 +310,52 @@ export interface ExportSettings {
   encoding: Encoding;
 }
 
+/** MCP 服务访问权限模式；与 Rust `McpAccessMode` snake_case 序列化一致。 */
+export type McpAccessMode = "read_only" | "read_write";
+
+/** MCP 服务监听绑定模式；与 Rust `McpBindMode` 内部标签 `kind` 序列化一致。 */
+export type McpBindMode =
+  | { kind: "local_only" }
+  | { kind: "interface_ip"; ip: string };
+
+/** MCP 服务持久化配置（与 Rust `McpSettings` 对齐，绝不包含 Token 字段）。 */
+export interface McpSettings {
+  enabled: boolean;
+  bind_mode: McpBindMode;
+  port: number;
+  access_mode: McpAccessMode;
+}
+
+/** MCP 服务生命周期状态；与 Rust `McpServerState` snake_case 序列化一致。 */
+export type McpServerState = "disabled" | "starting" | "running" | "stopping" | "failed";
+
+/** MCP 服务运行状态 DTO（与 Rust `McpStatusDto` 对齐，不包含 Token 明文）。 */
+export interface McpStatusDto {
+  state: McpServerState;
+  desired_config: McpSettings;
+  effective_config: McpSettings | null;
+  effective_listen_addr: string | null;
+  access_mode: McpAccessMode;
+  last_error: string | null;
+  token_configured: boolean;
+}
+
+/** 专用 IPC 返回的 MCP Token DTO。 */
+export interface McpTokenDto {
+  token: string;
+}
+
+/** 网络接口分类；与 Rust `NetworkInterfaceKind` snake_case 序列化一致。 */
+export type NetworkInterfaceKind = "loopback" | "tailscale" | "lan" | "other";
+
+/** 可绑定网络接口条目（与 Rust `NetworkInterfaceDto` 对齐）。 */
+export interface NetworkInterfaceDto {
+  name: string;
+  ip: string;
+  kind: NetworkInterfaceKind;
+  recommended: boolean;
+}
+
 export interface Settings {
   api: ApiSettings;
   run: RunSettings;
@@ -342,6 +388,8 @@ export interface Settings {
   review_batch_size: number;
   /** 预览画面「字幕对照」叠加字号（px，12~40，默认 20）。 */
   preview_comparison_font_size: number;
+  /** MCP 服务配置；旧配置缺省时由前端回退默认值。 */
+  mcp?: McpSettings;
 }
 
 export type TaskStatus =
@@ -352,7 +400,8 @@ export type TaskStatus =
   | "paused"
   | "partial"
   | "done"
-  | "error";
+  | "error"
+  | "cancelled";
 
 export interface TaskProgress {
   frames_extracted: number;
@@ -406,6 +455,10 @@ export interface TaskDto {
   batch_errors?: number;
   error?: IpcError;
   resumable: boolean;
+  /** 后台执行者仍在退出中（已请求暂停/取消，等待释放执行槽位）；旧后端缺省为 false。 */
+  cancelling?: boolean;
+  /** 单调递增的状态/意图变更序号（旧后端缺省为 0）。 */
+  state_seq?: number;
 }
 
 export interface RegionPipelineReportDto {
@@ -492,6 +545,10 @@ export interface TaskStatePayload {
   error?: IpcError;
   /** 当前进度快照，状态切换时一次性对齐数字。 */
   progress?: TaskProgress;
+  /** 后台执行者仍在停止/完成收尾；旧后端缺省按 false 处理。 */
+  cancelling?: boolean;
+  /** 单调递增的状态/意图变更序号（旧后端缺省为 0）。 */
+  state_seq?: number;
 }
 
 export interface SmokeResultDto {

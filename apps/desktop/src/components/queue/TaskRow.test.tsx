@@ -299,4 +299,63 @@ describe("TaskRow", () => {
     screen.getByRole("button", { name: "详情" }).click();
     expect(onOpenLogs).toHaveBeenCalledOnce();
   });
+
+  it("cancelled 展示已取消，不可继续，可查看日志、打开目录与移除", () => {
+    const onOpenLogs = vi.fn();
+    const onOpenTaskDir = vi.fn();
+    const onRemove = vi.fn();
+    const cancelled = task({ status: "cancelled", resumable: true });
+    render(
+      <TaskRow
+        task={cancelled}
+        onOpenLogs={onOpenLogs}
+        onOpenTaskDir={onOpenTaskDir}
+        onRemove={onRemove}
+      />,
+    );
+
+    expect(screen.getByText("已取消")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /继续/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /暂停/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "详情" }));
+    expect(onOpenLogs).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole("button", { name: /打开目录/ }));
+    expect(onOpenTaskDir).toHaveBeenCalledWith(cancelled.task_id);
+
+    fireEvent.click(screen.getByRole("button", { name: `移除 ${cancelled.name}` }));
+    expect(onRemove).toHaveBeenCalledWith(cancelled);
+  });
+
+  it("运行态 cancelling 展示停止中并禁用重复暂停", () => {
+    const onPause = vi.fn();
+    render(
+      <TaskRow
+        task={task({ status: "recognizing", cancelling: true })}
+        onPause={onPause}
+      />,
+    );
+
+    expect(screen.getByText("停止中…")).toBeInTheDocument();
+    const pauseButton = screen.getByRole("button", { name: /暂停/ });
+    expect(pauseButton).toBeDisabled();
+    fireEvent.click(pauseButton);
+    expect(onPause).not.toHaveBeenCalled();
+  });
+
+  it("cancelling 期间禁用继续操作", () => {
+    const onResume = vi.fn();
+    render(
+      <TaskRow
+        task={task({ status: "paused", cancelling: true, resumable: true })}
+        onResume={onResume}
+      />,
+    );
+
+    const resumeButton = screen.getByRole("button", { name: "继续" });
+    expect(resumeButton).toBeDisabled();
+    fireEvent.click(resumeButton);
+    expect(onResume).not.toHaveBeenCalled();
+  });
 });

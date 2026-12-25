@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isTauriRuntime } from "./commands";
 import type {
   LogPayload,
+  McpStatusDto,
   ProgressPayload,
   ReviewProgressPayload,
   TaskStatePayload,
@@ -54,4 +55,26 @@ export async function subscribeReviewProgress(
   return listen<ReviewProgressPayload>("proof://review_progress", (event) =>
     onProgress(event.payload),
   );
+}
+
+/** MCP 服务状态事件名。 */
+export const EVENT_MCP_STATUS = "mcp://status";
+
+/** 订阅 MCP 服务状态事件；非 Tauri 环境返回 no-op，cleanup 幂等。 */
+export async function subscribeMcpStatus(
+  onStatus: (status: McpStatusDto) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    console.warn("[ipc] 当前不在 Tauri 运行时，MCP 状态事件不会被派发。");
+    return () => {};
+  }
+  const unlisten = await listen<McpStatusDto>(EVENT_MCP_STATUS, (event) =>
+    onStatus(event.payload),
+  );
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    unlisten();
+  };
 }

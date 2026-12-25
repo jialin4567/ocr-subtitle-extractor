@@ -1,7 +1,7 @@
 import type { TaskDto, TaskStatus } from "../ipc/types";
 
 const RUNNING: TaskStatus[] = ["probing", "extracting", "recognizing"];
-const ENDED: TaskStatus[] = ["done", "partial", "error"];
+const ENDED: TaskStatus[] = ["done", "partial", "error", "cancelled"];
 
 export function isRunningTask(task: TaskDto): boolean {
   return RUNNING.includes(task.status);
