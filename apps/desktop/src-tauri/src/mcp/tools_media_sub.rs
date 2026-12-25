@@ -1678,7 +1678,7 @@ fn parse_ratio(raw: &str) -> Option<f64> {
     if let Some((num, den)) = text.split_once('/') {
         let num: f64 = num.trim().parse().ok()?;
         let den: f64 = den.trim().parse().ok()?;
-        (den != 0.0).then(|| num / den)
+        (den != 0.0).then_some(num / den)
     } else {
         text.parse().ok()
     }
