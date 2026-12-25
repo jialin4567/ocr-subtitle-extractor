@@ -276,6 +276,30 @@ pub struct ProbeArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args, Clone)]
+pub struct SmokeArgs {
+    /// 手工拼图（纵向 Sprite Sheet）路径，用于校验可读性与行数
+    #[arg(long, value_name = "IMAGE")]
+    pub image: Option<PathBuf>,
+    /// 本批行数（4~30）
+    #[arg(long, default_value_t = 18, value_name = "N")]
+    pub rows: usize,
+    /// 识别模式，用于渲染 User Message
+    #[arg(long, default_value = "bilingual", value_name = "MODE")]
+    pub mode: OcrMode,
+    /// 仅 en 单语模式生效的目标语言（如 韩语/日语）；省略表示仅外文（自动）
+    #[arg(long, value_name = "LANG")]
+    pub target_language: Option<String>,
+    /// 仅打印 Prompt，不打印请求体
+    #[arg(long)]
+    pub prompt_only: bool,
+    /// 真实发起一次请求（需 --image 与 API 配置）
+    #[arg(long)]
+    pub send: bool,
+    #[command(flatten)]
+    pub api: ApiArgs,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,28 +490,4 @@ mod tests {
             "错误信息应说明非法取值：{text}"
         );
     }
-}
-
-#[derive(Debug, Args, Clone)]
-pub struct SmokeArgs {
-    /// 手工拼图（纵向 Sprite Sheet）路径，用于校验可读性与行数
-    #[arg(long, value_name = "IMAGE")]
-    pub image: Option<PathBuf>,
-    /// 本批行数（4~30）
-    #[arg(long, default_value_t = 18, value_name = "N")]
-    pub rows: usize,
-    /// 识别模式，用于渲染 User Message
-    #[arg(long, default_value = "bilingual", value_name = "MODE")]
-    pub mode: OcrMode,
-    /// 仅 en 单语模式生效的目标语言（如 韩语/日语）；省略表示仅外文（自动）
-    #[arg(long, value_name = "LANG")]
-    pub target_language: Option<String>,
-    /// 仅打印 Prompt，不打印请求体
-    #[arg(long)]
-    pub prompt_only: bool,
-    /// 真实发起一次请求（需 --image 与 API 配置）
-    #[arg(long)]
-    pub send: bool,
-    #[command(flatten)]
-    pub api: ApiArgs,
 }
