@@ -2,6 +2,18 @@
 
 本文件记录 OCR 字幕提取工具各版本的面向用户的更新与修复内容，按发布时间倒序排列。
 
+## [v1.0.18] - 2026-12-25
+
+### 修复
+
+- **Windows MCP Token / 撤权记录目录同步报错（`os error 5`）（提交 `3456449`）**：修复 `token_store::sync_directory` 在 Windows 上对目录句柄调用 `FlushFileBuffers`（`sync_all()`）必返 `ERROR_ACCESS_DENIED (os error 5)` 的跨平台缺陷，在非 Unix 平台改为 no-op（保留文件级 `sync_all()`），同步将 `config_store` 目录同步限定为 `#[cfg(unix)]`，消除首次生成 Token、重置 Token 与保存撤权守护记录时的拒绝访问报错。
+- **全应用剪贴板复制按钮失效（提交 `3456449`）**：在 `capabilities/default.json` 显式补齐 Tauri v2 权限 `clipboard-manager:allow-write-text`（`clipboard-manager:default` 默认权限表为空），同步修复 MCP Token、连接配置、FFmpeg、API Key 与任务行等所有复制按钮；为前端 `clipboard.ts` 增加 `Tauri 插件 → navigator.clipboard → 临时 textarea + execCommand` 三级稳妥回退与全生命周期 DOM/焦点清理，并补齐静态通道诊断上报与 17 项单测。
+- **MCP `query_logs` 关键诊断日志缺失（提交 `3456449`）**：将 `DEFAULT_LOG_FILTER` 显式补齐 `ocr_desktop_lib=info`；为应用启动、MCP 启停/配置/Token 读写与设置保存失败补齐脱敏 `tracing` 日志；新增 `report_client_log` 前端轻量脱敏上报 IPC（含 `SecretRegistry::redact_bounded_prefix` 有界前缀窗口脱敏与跨边界防泄露、零重复双写），让前端剪贴板失败等异常亦可通过 MCP `query_logs` 排查。
+
+### 质量门禁基线
+
+- 全仓 Rust **915 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 369）+ 前端 **49 文件 783 passed / 0 failed**，合计 **1,698 passed / 0 failed**（较 `v1.0.17` 净增 **+24** 项单测）；7 项 CI 门禁全绿。
+
 ## [v1.0.17] - 2026-12-25
 
 ### 新增与优化

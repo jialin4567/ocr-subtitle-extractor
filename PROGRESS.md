@@ -1,6 +1,18 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-25（**v1.0.17 桌面端内嵌 Streamable HTTP MCP Server 已正式发版准备收口**——核心提交 `912d07c`（MCP Server Slice 1–5 全量）、`768657d`（Rust 1.101 Clippy 修复 + CI Actions v6）与 `350103f`（`cli.rs` 测试模块位置修复）；版本文件已同步 `1.0.16 → 1.0.17`，`CHANGELOG.md` / `PROGRESS.md` / 当日工作日志已同步；**全仓 7 项门禁基线**：`cargo fmt`、`clippy` 0 warnings、`cargo test --workspace` **908 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 362，`mcp::` 99）、`cargo check --workspace --locked`、`npx tsc --noEmit --incremental false` 0 errors、`npx vitest run` **48 文件 / 766 passed**、`npm run build`，合计 **1,674 passed / 0 failed**（较 `v1.0.16` 净增 **+217**）；待提交 `chore(release): v1.0.17` 并推送 tag `v1.0.17` 触发 GitHub Release。**下次接手入口**：`bugs.md` Bug 1（区域框 OCR 误识别侵入的 OST 歌词，需先与用户讨论方案后再实施）及 `v1.0.16` / MCP 实机验收。详见 `docs/worklog/2026-12-25.md`）
+> 更新时间：2026-12-25（**v1.0.18 Windows 实机三项热修已提交（`3456449`）并发版准备收口**——修复 Windows MCP Token/撤权记录目录同步 `os error 5`、全应用剪贴板复制按钮权限缺失与 MCP `query_logs` 关键诊断日志缺失；版本文件已同步 `1.0.17 → 1.0.18`，`CHANGELOG.md` / `PROGRESS.md` / 当日工作日志已同步；**全仓 7 项门禁基线**：Rust **915 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 369）+ 前端 **49 文件 783 passed / 0 failed**，合计 **1,698 passed / 0 failed**（较 `v1.0.17` 净增 **+24**）；待提交 `chore(release): v1.0.18` 并推送 tag `v1.0.18` 触发 GitHub Release。**下次接手入口**：`bugs.md` Bug 1 Phase 1（区域框 OCR 误识别侵入的 OST 歌词，需先与用户讨论方案后再实施）。详见 `docs/worklog/2026-12-25.md`）
+
+## 2026-12-25 v1.0.18 Windows MCP 实机三项热修
+
+- **核心提交**：`3456449` `fix(desktop): 修复 Windows MCP 目录同步报错、剪贴板权限与诊断日志缺失`。
+- **三项实机 Bug 修复**：
+  1. **Windows MCP Token / 撤权记录目录同步报错（`os error 5`）**：`token_store::sync_directory` 在非 Unix 平台改为 no-op（保留文件级 `sync_all()`），`config_store` 目录同步限定为 `#[cfg(unix)]`，消除 Windows 对目录句柄调用 `FlushFileBuffers` 返回 `ERROR_ACCESS_DENIED`；
+  2. **全应用剪贴板复制按钮失效**：`capabilities/default.json` 显式补齐 Tauri v2 权限 `clipboard-manager:allow-write-text`（`clipboard-manager:default` 默认权限表为空），`clipboard.ts` 增加 `Tauri 插件 → navigator.clipboard → 临时 textarea + execCommand` 三级回退与全生命周期 DOM/焦点清理，并补齐静态通道诊断上报与 17 项单测；
+  3. **MCP `query_logs` 关键诊断日志缺失**：`DEFAULT_LOG_FILTER` 显式补齐 `ocr_desktop_lib=info`；为应用启动、MCP 启停/配置/Token 读写与设置保存失败补齐脱敏 `tracing` 日志；新增 `report_client_log` 前端轻量脱敏上报 IPC（含 `SecretRegistry::redact_bounded_prefix` 有界前缀窗口脱敏与跨边界防泄露、零重复双写）。
+- **审查与闭环**：3 项实机 Bug 排查 → 3 步编码 + 交叉审查闭环，全部核销。
+- **版本同步（`1.0.17` → `1.0.18`）**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-cli`/`ocr-core`/`ocr-desktop`）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json` 已同步至 `1.0.18`；已更新 `CHANGELOG.md`（新增 `## [v1.0.18] - 2026-12-25`，严格匹配 `release.yml` 提取正则）与 `PROGRESS.md`；准备提交 `chore(release): v1.0.18` 并推送 tag `v1.0.18` 触发 GitHub Release。
+- **全仓 7 项门禁基线（实测）**：Rust **915 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 369）+ 前端 **49 文件 783 passed / 0 failed**，合计 **1,698 passed / 0 failed**（较 `v1.0.17` 净增 **+24** 项单测）；7 项 CI 门禁全绿。
+- **当前状态与下一步**：待提交 `chore(release): v1.0.18` 并推送 tag `v1.0.18`；下次接手入口为 `bugs.md` Bug 1 Phase 1（区域框 OCR 误识别侵入的 OST 歌词）。详见 `docs/worklog/2026-12-25.md`。
 
 ## 2026-12-25 v1.0.17 桌面端内嵌 Streamable HTTP MCP Server（已正式发布）
 
