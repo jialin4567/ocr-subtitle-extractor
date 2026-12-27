@@ -1,10 +1,44 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-25（**v1.0.18 Windows 实机三项热修已提交（`3456449`）并发版准备收口**——修复 Windows MCP Token/撤权记录目录同步 `os error 5`、全应用剪贴板复制按钮权限缺失与 MCP `query_logs` 关键诊断日志缺失；版本文件已同步 `1.0.17 → 1.0.18`，`CHANGELOG.md` / `PROGRESS.md` / 当日工作日志已同步；**全仓 7 项门禁基线**：Rust **915 passed / 0 failed**（`ocr-core` 531 + `ocr-cli` 15 + `ocr-desktop` 369）+ 前端 **49 文件 783 passed / 0 failed**，合计 **1,698 passed / 0 failed**（较 `v1.0.17` 净增 **+24**）；待提交 `chore(release): v1.0.18` 并推送 tag `v1.0.18` 触发 GitHub Release。**下次接手入口**：`bugs.md` Bug 1 Phase 1（区域框 OCR 误识别侵入的 OST 歌词，需先与用户讨论方案后再实施）。详见 `docs/worklog/2026-12-25.md`）
+> 更新时间：2026-12-27（**`v1.0.19` 功能与修复提交 `a088f68` 已完成**：落地 Bug 1 v2.1 区域级视觉样式筛选规则 + 截图 AI 一键提炼与跨区域反向规则同步、Bug 2 非对称 VAD 两阶段时间轴精修与顶部区域隔离、Bug 4 `merge` 语义引号与 VAD 静音断档保护、Bug 5 极宽扁 ROI 离散宽度分桶检测；**全仓 7 项 CI 门禁基线**：Rust **1,025 passed / 0 failed**（`ocr-core` 609 + `ocr-cli` 15 + `ocr-desktop` 401）+ 前端 **50 文件 835 passed / 0 failed**，合计 **1,860 passed / 0 failed**（较 `v1.0.18` 净增 **+162**）；**版本同步完成**：5 个版本文件已同步 `1.0.18 → 1.0.19`，`CHANGELOG.md` / `PROGRESS.md` / `docs/worklog/2026-12-27.md` 已更新，待提交 `chore(release): v1.0.19` 与用户确认推送 tag `v1.0.19`。**下一步接手入口**：Bug 3 顶部普通框 88.59% 空帧穿透取证与降本方案。详见 `docs/worklog/2026-12-27.md`）
 
-## 2026-12-25 v1.0.18 Windows MCP 实机三项热修
+## 2026-12-27 v1.0.19 区域视觉样式规则、非对称 VAD 精修与实片双 Bug 修复（本地就绪，待确认推送）
 
-- **核心提交**：`3456449` `fix(desktop): 修复 Windows MCP 目录同步报错、剪贴板权限与诊断日志缺失`。
+- **核心提交**：`a088f68` `feat(ocr): 落地区域视觉样式筛选规则、非对称 VAD 精修与引号/宽扁 ROI 修复`。
+- **四项交付**：
+  1. **Bug 1 v2.1（区域级视觉样式筛选规则与截图 AI 一键提炼）**：
+     - 每个区域框支持独立 `style_rule`（`None` 时原提示词逐字节不变，最大 500 Unicode 标量）；
+     - 支持粘贴/拖入或采样当前视频帧（1~3 张主样本 + 可选 1~2 张对比样本，支持 JPEG/PNG/WebP），单次调用 VLM 拼接样本图自动提炼视觉筛选规则，运行期 0 额外图片 Token；
+     - 前端新增「一键同步反向规则到其他框」（零额外 AI 调用，已有规则时提供内联覆盖确认）；
+     - 全链路补齐续跑前置冻结校验、共享 RPM 限流器的异构分组单帧预览与 MCP 工具同步对齐。
+  2. **Bug 2（VAD 后置时间轴精修结尾大量失效与非底部区误精修）**：引入非对称 `VadAlignPolicy`（默认尾缩上限 `1500ms`、起吸/尾延上限 `frame_step.clamp(1,500)`、额外尾留白 `0ms` 避免与 `pad_ms=100` 双重叠加）与两阶段解耦精修（先安全缩尾再前吸/微延），解决长尾空拖静音顶死下句开头问题；非底部区域（`An4..An9`，如顶部注释框 `an7/an8/an9`）默认跳过 VAD 精修，保持音频缓存指纹兼容。
+  3. **Bug 4（后处理 `merge` 误剥离语义引号且无视 VAD 静音断档）**：收紧 `normalize_for_compare` 保留语义引号与角括号（`"`/`“`/`”`/`'`/`‘`/`’`/`「`/`」`/`『`/`』`）并在判空逻辑排除纯引号/纯角括号空壳；在相邻合并前基于不可变原始段预计算 VAD 静音阻断边界（`>= 300ms` 静音且允许尾音落在正视觉间隙内则禁止合并），修复相邻同词/引号对话（如 `"是吗"` vs `"\"是吗\""`）被误合并问题，同时保持仅空格差与同人声段正常合并。
+  4. **Bug 5（极宽扁 ROI 下极短单字字幕被本地文本检测误判空框漏检）**：在 `text_detector` ROI 路径新增单次推理离散宽度分桶 `[960, 1088, 1280]`（严格仅在 `width > 640 && baseline_scaled_h < 32 && height >= 36` 时触发，绝不放大原图、封顶 `1280` 保护 16-plan 缓存），将 `1601×72` 极宽扁主字幕框有效高度从 `29px` 提升至 `49px`（`1088×64` 画布），解决 `你..` 等单字漏检，同时精确隔离顶部 Free 框 `1118×77`（`baseline_scaled_h=44`）保持零回归。
+- **评审与质量门禁**：经 Advisor 盲审与多轮代码审查收口；全仓 Rust **1,025 passed / 0 failed**（`ocr-core` 609 + `ocr-cli` 15 + `ocr-desktop` 401）+ 前端 **50 文件 835 passed / 0 failed**，合计 **1,860 passed / 0 failed**（较 `v1.0.18` 净增 **+162** 项单测）；7 项 CI 门禁全绿。
+- **版本同步与发版准备**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-cli`/`ocr-core`/`ocr-desktop`）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json` 已同步至 `1.0.19`；`CHANGELOG.md` 新增 `## [v1.0.19] - 2026-12-27`（匹配 `release.yml` 提取正则）；`PROGRESS.md` 与本日志已更新；待提交 `chore(release): v1.0.19` 并待用户确认推送 tag `v1.0.19`。
+- **下一步接手入口**：Bug 3 顶部普通框 88.59% 空帧穿透取证与降本方案。详见 `docs/worklog/2026-12-27.md`。
+
+## 2026-12-25 晚间交接：Bug 1 v2.1 终稿盲审闭环 & Bug 2 Step 1 完成（未提交，待明日续推）
+
+## 2026-12-25 晚间交接：Bug 1 v2.1 终稿盲审闭环 & Bug 2 Step 1 完成（未提交，待明日续推）
+
+- **实机全集取证（`v1.0.18`，任务 `1798184401154-000000`）**：
+  - 顶部框（`region_index=0`，`an8`，80 批 / 640 帧）：纯空 **567 帧（88.59%）**（单列为 **Bug 3** 待专项取证）、纯 OST 歌词残片 **33 帧（5.16%，8 条脏字幕）**、混合帧 **0 帧**、纯真注释 **40 帧（6.25%，25 条正常注释）**；
+  - 底部主字幕（`region_index=1`）：VAD 覆盖率 97.9%（1483/1515），但结尾对齐率仅 **22.6%（342 条）**，`#1491 ~ #1497` 实锤复现滞留 `544~1440ms` 超 500ms 放弃收缩并连锁顶死 `#1497` 开头前吸。
+- **Bug 1 v2.1 方案定稿与盲审闭环**：
+  - 设计文档：`docs/plans/region-style-filter-design.md`（v2.1 终稿）与 `bugs.md`；
+  - 经 `方案参谋`（`opencode/acp/gpt-6.3-astra`，`mcp:82cfcd46-3592-45e1-9e4d-21dd798d7a3d`）盲审修订，全部吸收 2 项 P0（`Manifest.effective_style_rule` 子任务持久化 + 续跑全量前置冻结校验；单帧试识别按 `(mode, lang, style_rule)` 异构分组独立请求防污染 `None` 框）、6 项 P1 契约补强及 P2 中性视觉特征提炼 + 黑/白名单对称模板方案。
+- **Bug 2（VAD 精修）Step 1 完成自检**：
+  - `crates/ocr-core/src/srt.rs`（未提交，待明日第一步送 `代码审查`）：实现 `VadAlignPolicy` 非对称策略（默认尾缩 `1500ms`、起/延上限 `frame_step.clamp(1,500)`、额外尾留白 `0ms` 不与 `pad_ms=100` 双重叠加）、`VadAlignStats` 新增 `end_shrunk_count` / `end_extended_count`、Pass 1（安全收尾 + 句内短尾音保护 + 基线幸存校验）+ Pass 2（前吸 + 保守微延）两阶段精修；
+  - 自检：`cargo test -p ocr-core srt::tests::` **60 passed / 0 failed**（含 `#1491 ~ #1497` 完整 7 段实机对照用例），`clippy -D warnings` 与 `cargo fmt --check` 通过。
+- **明日接手清单**：
+  1. Bug 2：`srt.rs` 送审 → Step 2 `pipeline.rs` 接入（含顶部 `an7/an8/an9` 跳过 VAD 精修、增强日志、解耦 VAD 音频指纹）→ 审查收口；
+  2. Bug 1 v2.1：按 `docs/plans/region-style-filter-design.md` §5 四小步落地并逐审；
+  3. 跑全仓 7 项 CI 门禁验收，准备 `v1.0.19`。
+
+## 2026-12-25 v1.0.18 Windows MCP 实机三项热修（已正式发布）
+
+- **核心提交**：`3456449` `fix(desktop): 修复 Windows MCP 目录同步报错、剪贴板权限与诊断日志缺失`；发版提交 `777927f` `chore(release): v1.0.18`（tag `v1.0.18` 已推送）。
 - **三项实机 Bug 修复**：
   1. **Windows MCP Token / 撤权记录目录同步报错（`os error 5`）**：`token_store::sync_directory` 在非 Unix 平台改为 no-op（保留文件级 `sync_all()`），`config_store` 目录同步限定为 `#[cfg(unix)]`，消除 Windows 对目录句柄调用 `FlushFileBuffers` 返回 `ERROR_ACCESS_DENIED`；
   2. **全应用剪贴板复制按钮失效**：`capabilities/default.json` 显式补齐 Tauri v2 权限 `clipboard-manager:allow-write-text`（`clipboard-manager:default` 默认权限表为空），`clipboard.ts` 增加 `Tauri 插件 → navigator.clipboard → 临时 textarea + execCommand` 三级回退与全生命周期 DOM/焦点清理，并补齐静态通道诊断上报与 17 项单测；
