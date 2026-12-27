@@ -3864,6 +3864,8 @@ describe("App 工字锚点模式端到端", () => {
           name: "ep2.mkv",
           roi: legacyRoi,
           secondary_roi: legacySecondary,
+          regions: [],
+          style_rule: "  排除花体\r\n ",
           primary_alignment: "an2",
           secondary_alignment: "an8",
           primary_wrap: { prefix: "<", suffix: ">" },
@@ -3893,6 +3895,8 @@ describe("App 工字锚点模式端到端", () => {
       { prefix: "[", suffix: "]" },
     ]);
     expect(state.regions.every((region) => region.anchor === undefined)).toBe(true);
+    expect(state.regions[0].styleRule).toBe("排除花体");
+    expect(state.regions[1].styleRule).toBeUndefined();
   });
 
   it("任务区域恢复：PGS 任务跳过区域覆盖", async () => {

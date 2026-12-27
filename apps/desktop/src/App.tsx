@@ -2149,6 +2149,7 @@ export default function App() {
             secondaryAlignment: task.secondary_alignment,
             primaryWrap: task.primary_wrap,
             secondaryWrap: task.secondary_wrap,
+            styleRule: task.style_rule,
           });
           if (legacy.length > 0) {
             migration = { selectionMode: "box", regions: legacy };
@@ -2445,6 +2446,8 @@ export default function App() {
                       selectedRegionId={selectedRegion?.id}
                       videoWidth={video.width}
                       videoHeight={video.height}
+                      videoPath={video.path}
+                      previewTimeSec={Math.round(timeMs) / 1000}
                       showAuxiliaryBoxes={showAuxiliaryBoxes}
                       analyzing={analyzingAnchors}
                       probeRoisById={probeRoisById}
@@ -2470,6 +2473,9 @@ export default function App() {
                       onUpdateAnchorRegion={updateAnchorRegion}
                       onUpdateRegionRoi={(id, nextRoi) =>
                         updateRegion(id, { roi: nextRoi })
+                      }
+                      onChangeStyleRule={(id, styleRule) =>
+                        updateRegion(id, { styleRule })
                       }
                       onCopyToAll={() => {
                         const state = useProject.getState();

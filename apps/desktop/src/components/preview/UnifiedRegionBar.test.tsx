@@ -1,6 +1,17 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("../../ipc/commands", () => ({
+  analyzeRegionStyleRule: vi.fn(),
+}));
+
+import { analyzeRegionStyleRule } from "../../ipc/commands";
 import type { RoiDto, SubtitleAnchorLineDto } from "../../ipc/types";
 import {
   createAnchorRegion,
@@ -741,5 +752,158 @@ describe("UnifiedRegionBar 外部拖动同步与 disabled 透传", () => {
     ).not.toBeInTheDocument();
     expect(onChangeAlignment).not.toHaveBeenCalled();
     expect(onChangeWrap).not.toHaveBeenCalled();
+  });
+});
+
+describe("UnifiedRegionBar 视觉样式筛选面板接入", () => {
+  it("选中区域后默认折叠显示面板入口；无视频路径时当前帧采样开关禁用", () => {
+    const box = makeBoxRegion(1, { x: 0.1, y: 0.5, w: 0.5, h: 0.1 });
+    renderBar({ regions: [box], selectedRegionId: box.id });
+
+    const toggle = screen.getByRole("button", {
+      name: "视觉样式筛选（可选）",
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("已设规则")).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("视觉样式筛选规则"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByLabelText("视觉样式筛选规则")).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: "采样当前视频帧（按当前框裁剪）" }),
+    ).toBeDisabled();
+  });
+
+  it("已有 styleRule 时折叠头部显示已设规则徽标，并透传视频路径、时间戳与编辑回调", () => {
+    const region = createRegion({
+      slot: 1,
+      roi: { x: 0.1, y: 0.5, w: 0.5, h: 0.1 },
+      styleRule: "忽略花体",
+    });
+    const onChangeStyleRule = vi.fn();
+    renderBar({
+      regions: [region],
+      selectedRegionId: region.id,
+      videoPath: "/videos/movie.mkv",
+      previewTimeSec: 12.5,
+      onChangeStyleRule,
+    });
+
+    expect(screen.getByText("已设规则")).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "视觉样式筛选（可选）" }),
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "采样当前视频帧（按当前框裁剪）" }),
+    ).toBeEnabled();
+    const textarea = screen.getByLabelText("视觉样式筛选规则");
+    expect(textarea).toHaveValue("忽略花体");
+
+    fireEvent.change(textarea, { target: { value: "新规则" } });
+    expect(onChangeStyleRule).toHaveBeenLastCalledWith(region.id, "新规则");
+  });
+
+  it("disabled=true 时面板内输入、样本操作与分析按钮全部禁用", () => {
+    const region = createRegion({
+      slot: 1,
+      roi: { x: 0.1, y: 0.5, w: 0.5, h: 0.1 },
+      styleRule: "忽略花体",
+    });
+    renderBar({
+      regions: [region],
+      selectedRegionId: region.id,
+      disabled: true,
+      videoPath: "/videos/movie.mkv",
+      previewTimeSec: 12.5,
+      onChangeStyleRule: vi.fn(),
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "视觉样式筛选（可选）" }),
+    );
+    expect(screen.getByLabelText("视觉样式筛选规则")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "清空规则" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "排除这类样式" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "仅识别这类样式" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("checkbox", { name: "采样当前视频帧（按当前框裁剪）" }),
+    ).toBeDisabled();
+    expect(screen.getByLabelText("添加主样本图片")).toBeDisabled();
+    expect(screen.getByLabelText("添加对比样本图片")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "AI 分析样式" })).toBeDisabled();
+  });
+
+  it("框 3 白名单分析后可一键把 excludeStyleRule 同步给框 2，且不重复调 AI", async () => {
+    const keepRule = "仅识别 OST 花体";
+    const excludeRule = "排除 OST 花体";
+    vi.mocked(analyzeRegionStyleRule).mockReset();
+    vi.mocked(analyzeRegionStyleRule).mockResolvedValueOnce({
+      usable: true,
+      visualTraits: "花体",
+      contrastTraits: "印刷体",
+      warning: "",
+      styleRule: keepRule,
+      excludeStyleRule: excludeRule,
+      keepStyleRule: keepRule,
+      autoApply: true,
+      model: "test-vision-model",
+      elapsedMs: 100,
+    });
+    const box2 = createRegion({
+      slot: 2,
+      roi: { x: 0.1, y: 0.1, w: 0.5, h: 0.1 },
+    });
+    const box3 = createRegion({
+      slot: 3,
+      roi: { x: 0.1, y: 0.5, w: 0.5, h: 0.1 },
+    });
+    const onChangeStyleRule = vi.fn();
+    renderBar({
+      regions: [box3, box2],
+      selectedRegionId: box3.id,
+      videoPath: "/videos/movie.mkv",
+      previewTimeSec: 12.5,
+      onChangeStyleRule,
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "视觉样式筛选（可选）" }),
+    );
+    const fileInput = screen.getByLabelText("添加主样本图片");
+    const file = new File([new Uint8Array([1, 2, 3])], "ost.png", {
+      type: "image/png",
+    });
+    Object.defineProperty(fileInput, "files", {
+      configurable: true,
+      value: [file],
+    });
+    fireEvent.change(fileInput);
+    await waitFor(() => {
+      expect(screen.getByAltText(/^主样本 1 预览$/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "仅识别这类样式" }));
+    fireEvent.click(screen.getByRole("button", { name: "AI 分析样式" }));
+    await waitFor(() => {
+      expect(onChangeStyleRule).toHaveBeenCalledWith(box3.id, keepRule);
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "应用到 区域框 2" }),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "应用到 区域框 2" }),
+    );
+    expect(onChangeStyleRule).toHaveBeenLastCalledWith(box2.id, excludeRule);
+    expect(analyzeRegionStyleRule).toHaveBeenCalledTimes(1);
   });
 });

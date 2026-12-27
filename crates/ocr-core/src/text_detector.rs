@@ -35,6 +35,15 @@ const ROI_MAX_HEIGHT: usize = 384;
 const ROI_MIN_HEIGHT: usize = 64;
 const MAX_CACHED_PLANS: usize = 16;
 
+/// 超宽浅 ROI 的离散宽度 bucket（均为 32 的倍数，上限受 16 个计划缓存约束）。
+const WIDE_ROI_WIDTH_BUCKETS: [usize; 3] = [960, 1088, 1280];
+/// 超宽浅 ROI 的目标有效高度下限。
+const WIDE_ROI_TARGET_HEIGHT: usize = 48;
+/// 触发超宽浅 ROI 扩展的最小原始高度。
+const WIDE_ROI_MIN_SOURCE_HEIGHT: usize = 36;
+/// 触发超宽浅 ROI 扩展的基线缩放高度上界（严格小于该值）。
+const WIDE_ROI_BASELINE_HEIGHT_LIMIT: usize = 32;
+
 /// 预处理归一化参数（与 PaddleOCR `NormalizeImage` 一致，按 BGR 通道顺序应用）。
 const NORM_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const NORM_STD: [f32; 3] = [0.229, 0.224, 0.225];
@@ -76,8 +85,9 @@ impl TractTextDetector {
 
     /// 轻量判定一个 ROI 是否包含文本（供去重后无字幕帧过滤）。
     ///
-    /// 等比缩放到宽 ≤640、高 ≤384，右下补零到 32 倍数且最小高 64，
-    /// 使用召回优先阈值 `prob_thresh=0.20, box_thresh=0.30`。
+    /// 等比缩放到宽 ≤640、高 ≤384（超宽浅 ROI 按离散宽度 bucket 扩展到 ≤1280），
+    /// 右下补零到 32 倍数且最小高 64，使用召回优先阈值
+    /// `prob_thresh=0.20, box_thresh=0.30`。
     pub fn detect_roi_has_text(&self, rgb: &[u8], width: u32, height: u32) -> Result<bool> {
         let detail = self.detect_roi_detail(rgb, width, height)?;
         Ok(!detail.boxes.is_empty())
@@ -85,8 +95,9 @@ impl TractTextDetector {
 
     /// 检测 ROI 内文本并返回明细：框坐标精确映射回原始 ROI 归一化坐标。
     ///
-    /// 等比缩放到宽 ≤640、高 ≤384，右下补零到 32 倍数且最小高 64；推理后按有效缩放区域
-    /// （去掉右侧/底部补零）还原坐标并 clamp 到 `[0.0, 1.0]`。
+    /// 等比缩放到宽 ≤640、高 ≤384（超宽浅 ROI 按离散宽度 bucket 扩展到 ≤1280），
+    /// 右下补零到 32 倍数且最小高 64；推理后按有效缩放区域（去掉右侧/底部补零）
+    /// 还原坐标并 clamp 到 `[0.0, 1.0]`。
     pub fn detect_roi_detail(
         &self,
         rgb: &[u8],
@@ -103,14 +114,11 @@ impl TractTextDetector {
 
         let src_w = width as usize;
         let src_h = height as usize;
-        // 等比缩放同时限制宽 ≤640 与高 ≤384，避免异常窄高 ROI 生成巨大张量。
-        let scale = (ROI_MAX_WIDTH as f32 / src_w as f32)
-            .min(ROI_MAX_HEIGHT as f32 / src_h as f32)
-            .min(1.0);
-        let nw = ((src_w as f32 * scale).round() as usize).clamp(1, ROI_MAX_WIDTH);
-        let nh = ((src_h as f32 * scale).round() as usize).clamp(1, ROI_MAX_HEIGHT);
-        let canvas_w = nw.div_ceil(32) * 32;
-        let canvas_h = (nh.div_ceil(32) * 32).max(ROI_MIN_HEIGHT);
+        let geometry = compute_roi_resize_geometry(src_w, src_h);
+        let nw = geometry.scaled_w;
+        let nh = geometry.scaled_h;
+        let canvas_w = geometry.canvas_w;
+        let canvas_h = geometry.canvas_h;
 
         let input = resize_to_chw(rgb, src_w, src_h, nw, nh, canvas_w, canvas_h);
         let (prob, map_w, map_h) = self.run_plan(canvas_h, canvas_w, input)?;
@@ -350,6 +358,69 @@ impl TextDetector for TractTextDetector {
             FULL_FRAME_CANVAS_H,
             &params,
         )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RoiResizeGeometry {
+    scaled_w: usize,
+    scaled_h: usize,
+    canvas_w: usize,
+    canvas_h: usize,
+}
+
+/// 计算 ROI 预处理的缩放尺寸与画布尺寸。
+///
+/// 常规路径保持等比缩放到宽 ≤640、高 ≤384。仅当 ROI 超宽且基线缩放后高度过浅
+/// （`width > 640 && baseline_scaled_h < 32 && height >= 36`）时，才按离散宽度
+/// bucket 扩展，保证有效高度尽量达到 48px 且从不超过原始宽度（不放大）。
+fn compute_roi_resize_geometry(src_w: usize, src_h: usize) -> RoiResizeGeometry {
+    let baseline_scale = (ROI_MAX_WIDTH as f32 / src_w as f32)
+        .min(ROI_MAX_HEIGHT as f32 / src_h as f32)
+        .min(1.0);
+    let baseline_scaled_w =
+        ((src_w as f32 * baseline_scale).round() as usize).clamp(1, ROI_MAX_WIDTH);
+    let baseline_scaled_h =
+        ((src_h as f32 * baseline_scale).round() as usize).clamp(1, ROI_MAX_HEIGHT);
+
+    let wide_roi_trigger = src_w > ROI_MAX_WIDTH
+        && baseline_scaled_h < WIDE_ROI_BASELINE_HEIGHT_LIMIT
+        && src_h >= WIDE_ROI_MIN_SOURCE_HEIGHT;
+    if wide_roi_trigger {
+        let chosen_bucket = WIDE_ROI_WIDTH_BUCKETS
+            .iter()
+            .copied()
+            .find(|&bucket| {
+                if bucket >= src_w {
+                    return true;
+                }
+                let scale = (bucket as f32 / src_w as f32)
+                    .min(ROI_MAX_HEIGHT as f32 / src_h as f32)
+                    .min(1.0);
+                let scaled_h = ((src_h as f32 * scale).round() as usize).clamp(1, ROI_MAX_HEIGHT);
+                scaled_h >= WIDE_ROI_TARGET_HEIGHT
+            })
+            .unwrap_or(WIDE_ROI_WIDTH_BUCKETS[WIDE_ROI_WIDTH_BUCKETS.len() - 1]);
+        let scale = (chosen_bucket as f32 / src_w as f32)
+            .min(ROI_MAX_HEIGHT as f32 / src_h as f32)
+            .min(1.0);
+        let scaled_w = ((src_w as f32 * scale).round() as usize).clamp(1, chosen_bucket);
+        let scaled_h = ((src_h as f32 * scale).round() as usize).clamp(1, ROI_MAX_HEIGHT);
+        let canvas_w = chosen_bucket;
+        let canvas_h = (scaled_h.div_ceil(32) * 32).max(ROI_MIN_HEIGHT);
+        return RoiResizeGeometry {
+            scaled_w,
+            scaled_h,
+            canvas_w,
+            canvas_h,
+        };
+    }
+
+    RoiResizeGeometry {
+        scaled_w: baseline_scaled_w,
+        scaled_h: baseline_scaled_h,
+        canvas_w: baseline_scaled_w.div_ceil(32) * 32,
+        canvas_h: (baseline_scaled_h.div_ceil(32) * 32).max(ROI_MIN_HEIGHT),
     }
 }
 
@@ -718,6 +789,237 @@ mod tests {
         assert_eq!(scan_h, 7);
         assert!((exact_w - 160.0).abs() < 1e-5, "{exact_w}");
         assert!((exact_h - 6.75).abs() < 1e-5, "{exact_h}");
+    }
+
+    #[test]
+    fn roi_geometry_expands_ultrawide_shallow_roi_to_discrete_bucket() {
+        let g = compute_roi_resize_geometry(1601, 72);
+        assert_eq!((g.scaled_w, g.scaled_h), (1088, 49));
+        assert_eq!((g.canvas_w, g.canvas_h), (1088, 64));
+    }
+
+    #[test]
+    fn roi_geometry_keeps_normal_aspect_roi_on_baseline_path() {
+        // Bug 3 顶部 Free-mode ROI：基线缩放后高度 44 >= 32，不应触发超宽浅 ROI 扩展。
+        let g = compute_roi_resize_geometry(1118, 77);
+        assert_eq!((g.scaled_w, g.scaled_h), (640, 44));
+        assert_eq!((g.canvas_w, g.canvas_h), (640, 64));
+    }
+
+    #[test]
+    fn roi_geometry_caps_ultrawide_roi_at_max_bucket() {
+        let g = compute_roi_resize_geometry(2560, 72);
+        assert_eq!((g.scaled_w, g.scaled_h), (1280, 36));
+        assert_eq!((g.canvas_w, g.canvas_h), (1280, 64));
+    }
+
+    #[test]
+    fn roi_geometry_does_not_upscale_short_wide_roi() {
+        let g = compute_roi_resize_geometry(800, 36);
+        assert_eq!((g.scaled_w, g.scaled_h), (800, 36));
+        assert_eq!((g.canvas_w, g.canvas_h), (960, 64));
+    }
+
+    #[test]
+    fn roi_geometry_stops_at_first_bucket_at_or_above_width() {
+        let g = compute_roi_resize_geometry(1000, 36);
+        assert_eq!((g.scaled_w, g.scaled_h), (1000, 36));
+        assert_eq!((g.canvas_w, g.canvas_h), (1088, 64));
+    }
+
+    #[test]
+    fn roi_geometry_boundary_cases_stay_on_baseline_path() {
+        let cases = [
+            // 宽高均未超过基线阈值。
+            ((500, 20), (500, 20), (512, 64)),
+            // 宽度等于 640，不满足 width > 640。
+            ((640, 36), (640, 36), (640, 64)),
+            // 高度 35 < 36，不触发扩展。
+            ((900, 35), (640, 25), (640, 64)),
+            // 基线缩放高度恰为 32，不满足 baseline_scaled_h < 32。
+            ((800, 40), (640, 32), (640, 64)),
+        ];
+        for ((src_w, src_h), expected_scaled, expected_canvas) in cases {
+            let g = compute_roi_resize_geometry(src_w, src_h);
+            assert_eq!(
+                (g.scaled_w, g.scaled_h),
+                expected_scaled,
+                "scaled mismatch for {src_w}x{src_h}"
+            );
+            assert_eq!(
+                (g.canvas_w, g.canvas_h),
+                expected_canvas,
+                "canvas mismatch for {src_w}x{src_h}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_roi_full_width_bucket_valid_bounds_and_bbox_unmapping() {
+        let g = compute_roi_resize_geometry(1601, 72);
+        assert_eq!((g.scaled_w, g.scaled_h), (1088, 49));
+        assert_eq!((g.canvas_w, g.canvas_h), (1088, 64));
+
+        let (map_w, map_h) = (g.canvas_w / 4, g.canvas_h / 4);
+        assert_eq!((map_w, map_h), (272, 16));
+        let (scan_w, scan_h, exact_w, exact_h) =
+            compute_valid_map_bounds(g.scaled_w, g.scaled_h, g.canvas_w, g.canvas_h, map_w, map_h);
+        assert_eq!((scan_w, scan_h), (272, 13));
+        assert!((exact_w - 272.0).abs() < 1e-5, "{exact_w}");
+        // 49 * 16 / 64 = 12.25，底部补零应从扫描上界 13（ceil）之后排除。
+        assert!((exact_h - 12.25).abs() < 1e-5, "{exact_h}");
+
+        let mut prob = vec![0.0f32; map_w * map_h];
+        for y in 4..7 {
+            for x in 40..60 {
+                prob[y * map_w + x] = 0.90;
+            }
+        }
+        // 底部补零区伪高概率块（行 13..16，位于有效区之外）。
+        for y in 13..16 {
+            for x in 40..60 {
+                prob[y * map_w + x] = 0.99;
+            }
+        }
+
+        let params = DbPostProcessParams {
+            thresh: 0.20,
+            box_thresh: 0.30,
+            unclip_ratio: 1.6,
+            min_area: 4.0,
+            min_side: 2.0,
+        };
+        let boxes = dbnet_postprocess_exact(
+            &prob, map_w, map_h, scan_w, scan_h, exact_w, exact_h, &params,
+        );
+        assert_eq!(boxes.len(), 1, "底部补零区伪框应被排除：{boxes:?}");
+
+        let area = 20.0f64 * 3.0;
+        let d = area * 1.6 / (2.0 * (20.0 + 3.0));
+        let expected_x = (40.0 - d) / 272.0;
+        let expected_y = (4.0 - d) / 12.25;
+        let expected_w = (20.0 + 2.0 * d) / 272.0;
+        let expected_h = (3.0 + 2.0 * d) / 12.25;
+        let b = boxes[0];
+        assert!(
+            (b.x as f64 - expected_x).abs() < 1e-4,
+            "{b:?} vs {expected_x}"
+        );
+        assert!(
+            (b.y as f64 - expected_y).abs() < 1e-4,
+            "{b:?} vs {expected_y}"
+        );
+        assert!(
+            (b.w as f64 - expected_w).abs() < 1e-4,
+            "{b:?} vs {expected_w}"
+        );
+        assert!(
+            (b.h as f64 - expected_h).abs() < 1e-4,
+            "{b:?} vs {expected_h}"
+        );
+        // 若误用画布高 64（概率图高 16）作分母，高度会被明显低估。
+        let canvas_skewed_h = (3.0 + 2.0 * d) / 16.0;
+        assert!(
+            (b.h as f64 - canvas_skewed_h).abs() > 1e-2,
+            "不应使用 canvas_h 回映射：actual={}, skewed={canvas_skewed_h}",
+            b.h
+        );
+        assert!(
+            b.x >= 0.0
+                && b.y >= 0.0
+                && b.w > 0.0
+                && b.h > 0.0
+                && b.x + b.w <= 1.0 + 1e-5
+                && b.y + b.h <= 1.0 + 1e-5,
+            "框应归一化且不越界：{b:?}"
+        );
+    }
+
+    #[test]
+    fn wide_roi_right_padded_bucket_valid_bounds_and_bbox_unmapping() {
+        let g = compute_roi_resize_geometry(800, 36);
+        assert_eq!((g.scaled_w, g.scaled_h), (800, 36));
+        assert_eq!((g.canvas_w, g.canvas_h), (960, 64));
+
+        let (map_w, map_h) = (g.canvas_w / 4, g.canvas_h / 4);
+        assert_eq!((map_w, map_h), (240, 16));
+        let (scan_w, scan_h, exact_w, exact_h) =
+            compute_valid_map_bounds(g.scaled_w, g.scaled_h, g.canvas_w, g.canvas_h, map_w, map_h);
+        // 800 * 240 / 960 = 200，36 * 16 / 64 = 9。
+        assert_eq!((scan_w, scan_h), (200, 9));
+        assert!((exact_w - 200.0).abs() < 1e-5, "{exact_w}");
+        assert!((exact_h - 9.0).abs() < 1e-5, "{exact_h}");
+
+        let mut prob = vec![0.0f32; map_w * map_h];
+        for y in 3..6 {
+            for x in 30..54 {
+                prob[y * map_w + x] = 0.90;
+            }
+        }
+        // 右侧补零区伪高概率块（列 205..220，位于 valid_map_w=200 之外）。
+        for y in 3..6 {
+            for x in 205..220 {
+                prob[y * map_w + x] = 0.99;
+            }
+        }
+        // 底部补零区伪高概率块（行 10..14，位于 valid_map_h=9 之外）。
+        for y in 10..14 {
+            for x in 30..54 {
+                prob[y * map_w + x] = 0.99;
+            }
+        }
+
+        let params = DbPostProcessParams {
+            thresh: 0.20,
+            box_thresh: 0.30,
+            unclip_ratio: 1.6,
+            min_area: 4.0,
+            min_side: 2.0,
+        };
+        let boxes = dbnet_postprocess_exact(
+            &prob, map_w, map_h, scan_w, scan_h, exact_w, exact_h, &params,
+        );
+        assert_eq!(boxes.len(), 1, "左右/底部补零区伪框应被排除：{boxes:?}");
+
+        let area = 24.0f64 * 3.0;
+        let d = area * 1.6 / (2.0 * (24.0 + 3.0));
+        let expected_x = (30.0 - d) / 200.0;
+        let expected_y = (3.0 - d) / 9.0;
+        let expected_w = (24.0 + 2.0 * d) / 200.0;
+        let expected_h = (3.0 + 2.0 * d) / 9.0;
+        let b = boxes[0];
+        assert!(
+            (b.x as f64 - expected_x).abs() < 1e-4,
+            "{b:?} vs {expected_x}"
+        );
+        assert!(
+            (b.y as f64 - expected_y).abs() < 1e-4,
+            "{b:?} vs {expected_y}"
+        );
+        assert!(
+            (b.w as f64 - expected_w).abs() < 1e-4,
+            "{b:?} vs {expected_w}"
+        );
+        assert!(
+            (b.h as f64 - expected_h).abs() < 1e-4,
+            "{b:?} vs {expected_h}"
+        );
+        // 若误用 canvas_w=960（概率图宽 240）作分母，横向坐标会整体偏小。
+        let canvas_skewed_x = (30.0 - d) / 240.0;
+        assert!(
+            (b.x as f64 - canvas_skewed_x).abs() > 1e-2,
+            "不应使用 canvas_w 回映射：actual={}, skewed={canvas_skewed_x}",
+            b.x
+        );
+        assert!(
+            b.x >= 0.0
+                && b.y >= 0.0
+                && b.w > 0.0
+                && b.h > 0.0
+                && b.x + b.w <= 1.0 + 1e-5
+                && b.y + b.h <= 1.0 + 1e-5,
+            "框应归一化且不越界：{b:?}"
+        );
     }
 
     #[test]

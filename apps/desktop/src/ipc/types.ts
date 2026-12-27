@@ -112,7 +112,10 @@ export interface RegionAnchorLineInput {
   vlm_safe_roi?: RoiDto | null;
 }
 
-/** 多字幕框配置 DTO（与 Rust `SubtitleRegionDto` 对齐，含可选锚点行）。 */
+/** 样式规则分析意图：决定将中性视觉特征渲染成白名单还是黑名单规则。 */
+export type StyleRuleIntent = "keep_matching" | "exclude_matching";
+
+/** 多字幕框配置 DTO（与 Rust `SubtitleRegionDto` 对齐，含可选锚点行与样式规则）。 */
 export interface SubtitleRegionDto extends Omit<SubtitleRegion, "anchor"> {
   /** 可选工字字幕锚点行；旧请求缺省为空。 */
   anchor?: RegionAnchorLineDto;
@@ -132,6 +135,8 @@ export interface SubtitleRegionInput {
   wrap?: SubtitleWrap;
   origin?: string | null;
   anchor?: RegionAnchorLineInput | null;
+  /** 区域级视觉样式筛选规则；缺省不做样式筛选。 */
+  styleRule?: string;
 }
 
 export interface PreviewFrameDto {
@@ -443,6 +448,8 @@ export interface TaskDto {
   secondary_wrap: SubtitleWrap;
   /** 多字幕框配置；为空时后端按旧 `roi` / `secondary_roi` 回退。 */
   regions?: SubtitleRegionDto[];
+  /** 旧单框 `roi` 路径的视觉样式筛选规则；`regions` 非空时不得设置。 */
+  style_rule?: string;
   /** 内封 PGS 字幕轨序号（0-based）；存在时任务走 PGS 直出 OCR。 */
   pgs_subtitle_index?: number;
   run: RunSettings;
@@ -619,8 +626,50 @@ export interface PreviewOcrFrameRequest {
   primary_wrap?: SubtitleWrap;
   /** 多字幕框配置；缺省时后端回退单框 `roi`。 */
   regions?: SubtitleRegionInput[];
+  /** 旧单框 `roi` 路径的视觉样式筛选规则；`regions` 非空时不得设置。 */
+  styleRule?: string;
   ffmpeg_path?: string;
   ffprobe_path?: string;
+}
+
+/**
+ * 一次性样本视觉样式分析请求（`analyze_region_style_rule`）。
+ * 字段与 Rust `AnalyzeRegionStyleRuleRequest`（`rename_all = "camelCase"`）对齐。
+ * `captureCurrentFrame=true` 时会额外从视频当前时间点按 `roi` 裁剪一张主样本，
+ * 因此必须完整提供 `path` / `timestampSec` / `roi`。
+ */
+export interface AnalyzeRegionStyleRuleRequest {
+  intent: StyleRuleIntent;
+  /** 主样本图（base64，1~3 张；含 `captureCurrentFrame` 计入上限）。 */
+  sampleImages?: string[];
+  /** 可选对比样本图（base64，0~2 张）。 */
+  contrastImages?: string[];
+  path?: string;
+  timestampSec?: number;
+  roi?: RoiDto;
+  captureCurrentFrame?: boolean;
+  /** 覆盖当前 API 设置；缺省读取全局设置。 */
+  api?: ApiSettings;
+  ffmpegPath?: string;
+  ffprobePath?: string;
+}
+
+/** 一次性样本视觉样式分析结果（与 Rust `AnalyzeRegionStyleRuleResult` 对齐）。 */
+export interface AnalyzeRegionStyleRuleResult {
+  usable: boolean;
+  visualTraits: string;
+  contrastTraits: string;
+  warning: string;
+  /** 按请求意图生成的最终规则；不可用/需警告不自动套用时缺省。 */
+  styleRule?: string;
+  /** 基于同一组中性特征生成的黑名单规则（排除匹配样式）。 */
+  excludeStyleRule?: string;
+  /** 基于同一组中性特征生成的白名单规则（仅保留匹配样式）。 */
+  keepStyleRule?: string;
+  /** 是否可无确认地直接套用 `styleRule`。 */
+  autoApply: boolean;
+  model: string;
+  elapsedMs: number;
 }
 
 /** 多框试识别结果中的单框结果。 */
@@ -855,6 +904,8 @@ export interface EnqueueTasksRequest {
   secondary_wrap: SubtitleWrap;
   /** 多字幕框配置（最多 6 个）；为空时后端回退 `roi` / `secondary_roi`。 */
   regions?: SubtitleRegionInput[];
+  /** 旧单框 `roi` 路径的视觉样式筛选规则；`regions` 非空时不得设置。 */
+  styleRule?: string;
   /** 该批视频统一使用内封 PGS 字幕轨直出 OCR（0-based）；缺省按硬字幕 ROI 提取。 */
   pgs_subtitle_index?: number;
   run: RunSettingsInput;

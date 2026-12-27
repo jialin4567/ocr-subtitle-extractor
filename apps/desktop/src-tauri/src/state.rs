@@ -1559,6 +1559,7 @@ mod tests {
             primary_wrap: ocr_core::types::SubtitleWrap::default(),
             secondary_wrap: ocr_core::types::SubtitleWrap::default(),
             regions: Vec::new(),
+            style_rule: None,
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),

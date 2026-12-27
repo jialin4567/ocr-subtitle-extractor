@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import type {
+  AnalyzeRegionStyleRuleRequest,
+  AnalyzeRegionStyleRuleResult,
   AnalyzeSubtitleAnchorsRequest,
   AnalyzeSubtitleAnchorsResult,
   AspectRequest,
@@ -171,6 +173,10 @@ export const clearCompletedCache = () =>
 
 export const previewOcrFrame = (req: PreviewOcrFrameRequest) =>
   call<PreviewOcrResultDto>("preview_ocr_frame", { req });
+
+/** 一次性样本视觉样式分析：传图或按视频时间戳 + ROI 采当前帧生成 styleRule。 */
+export const analyzeRegionStyleRule = (req: AnalyzeRegionStyleRuleRequest) =>
+  call<AnalyzeRegionStyleRuleResult>("analyze_region_style_rule", { req });
 
 /** 自动框选：两阶段抽样整帧文本检测并聚类出字幕带/预填多框。 */
 export const autoDetectRoi = (req: AutoDetectRoiRequest) =>

@@ -33,6 +33,11 @@ pub mod text_detector;
 pub mod vad;
 
 pub use types::SubtitleWrap;
+pub use vlm::{
+    OcrRequestContext, StyleRuleAnalyzeRequest, StyleRuleAnalyzeResult, MAX_STYLE_SAMPLE_BYTES,
+    MAX_STYLE_SAMPLE_DIM, MAX_STYLE_SAMPLE_PIXELS, MAX_STYLE_STITCH_HEIGHT, MAX_STYLE_STITCH_WIDTH,
+    MAX_STYLE_TOTAL_INPUT_PIXELS,
+};
 
 pub const APP_NAME: &str = "ocr-hardsub";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

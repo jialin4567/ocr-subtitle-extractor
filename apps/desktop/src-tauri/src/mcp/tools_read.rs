@@ -1131,6 +1131,7 @@ fn region_config_json(region: &SubtitleRegionConfig) -> Value {
         "alignment": region.alignment.as_str(),
         "wrap": wrap_json(&region.wrap),
         "anchor": anchor,
+        "style_rule": region.style_rule,
     })
 }
 
@@ -1224,6 +1225,10 @@ fn manifest_summary(
     object.insert("secondary_wrap".into(), wrap_json(&manifest.secondary_wrap));
     object.insert("regions".into(), Value::Array(regions));
     object.insert("effective_regions".into(), Value::Array(effective_regions));
+    object.insert(
+        "effective_style_rule".into(),
+        json!(manifest.effective_style_rule),
+    );
     object.insert("frame_count".into(), json!(manifest.frames.len()));
     object.insert("vad_enabled".into(), json!(manifest.vad_enabled));
     object.insert(
@@ -2382,6 +2387,7 @@ mod tests {
             primary_wrap: Default::default(),
             secondary_wrap: Default::default(),
             regions: Vec::new(),
+            style_rule: None,
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),
@@ -2423,6 +2429,15 @@ mod tests {
     }
 
     fn write_manifest(dir: &Path, frames: Vec<Value>, regions: Option<Vec<Value>>) {
+        write_manifest_with_style_rule(dir, frames, regions, None);
+    }
+
+    fn write_manifest_with_style_rule(
+        dir: &Path,
+        frames: Vec<Value>,
+        regions: Option<Vec<Value>>,
+        effective_style_rule: Option<&str>,
+    ) {
         fs::create_dir_all(dir).expect("创建任务目录失败");
         let mut value = json!({
             "schema_version": 1,
@@ -2444,6 +2459,9 @@ mod tests {
         });
         if let Some(regions) = regions {
             value["regions"] = Value::Array(regions);
+        }
+        if let Some(effective_style_rule) = effective_style_rule {
+            value["effective_style_rule"] = Value::String(effective_style_rule.to_string());
         }
         write_text(
             &dir.join("manifest.json"),
@@ -3249,7 +3267,23 @@ mod tests {
             &mem_dir.join("output.srt"),
             "1\n00:00:00,000 --> 00:00:01,000\nhello\n",
         );
-        write_manifest(&mem_dir, vec![], None);
+        let mem_regions = vec![
+            json!({
+                "slot": 1,
+                "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+                "style_rule": "忽略连笔花体\n第二行"
+            }),
+            json!({
+                "slot": 2,
+                "roi": {"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.08}
+            }),
+        ];
+        write_manifest_with_style_rule(
+            &mem_dir,
+            vec![],
+            Some(mem_regions),
+            Some("忽略连笔花体\n第二行"),
+        );
         let mut run_value =
             serde_json::to_value(RunSettings::default()).expect("序列化 RunSettings 失败");
         run_value["batch_size"] = json!(4);
@@ -3310,7 +3344,14 @@ mod tests {
         write_text(&c_cancelled.join(CANCELLED_MARKER), "");
         let b_paused = tasks_root.join("b-paused");
         fs::create_dir_all(&b_paused).expect("创建 b-paused 失败");
-        write_manifest(&b_paused, vec![], None);
+        write_manifest(
+            &b_paused,
+            vec![],
+            Some(vec![json!({
+                "slot": 1,
+                "roi": {"x": 0.0, "y": 0.8, "w": 1.0, "h": 0.2}
+            })]),
+        );
         let _a_empty = tasks_root.join("a-empty");
         fs::create_dir_all(&_a_empty).expect("创建 a-empty 失败");
         let z_removing = tasks_root.join("z-removing");
@@ -3491,6 +3532,26 @@ mod tests {
         assert_eq!(root_region["manifest"]["duration_ms"], 60000);
         assert_eq!(root_region["manifest"]["fps"], 2.0);
         assert_eq!(root_region["manifest"]["dedup_mode"], "iou");
+        assert_eq!(
+            root_region["manifest"]["regions"][0]["style_rule"],
+            "忽略连笔花体\n第二行"
+        );
+        assert_eq!(
+            root_region["manifest"]["regions"][1]["style_rule"],
+            Value::Null
+        );
+        assert_eq!(
+            root_region["manifest"]["effective_regions"][0]["style_rule"],
+            "忽略连笔花体\n第二行"
+        );
+        assert_eq!(
+            root_region["manifest"]["effective_regions"][1]["style_rule"],
+            Value::Null
+        );
+        assert_eq!(
+            root_region["manifest"]["effective_style_rule"],
+            "忽略连笔花体\n第二行"
+        );
         let root_results = &root_region["results"];
         assert_eq!(root_results["exists"], true);
         assert_eq!(root_results["total_batches"], 2);
@@ -3589,6 +3650,39 @@ mod tests {
         assert_eq!(disk_regions[0]["exists"], false);
         assert_eq!(disk_regions[0]["manifest"], Value::Null);
         assert_eq!(disk_regions[0]["results"]["exists"], false);
+
+        // 旧清单缺少 style_rule / effective_style_rule：兼容输出 null 且不报错。
+        let legacy_detail = env
+            .call_tool_ok("get_task_detail", json!({"task_id": "b-paused"}))
+            .await;
+        let legacy_manifest = &legacy_detail["regions"][0]["manifest"];
+        let legacy_manifest_object = legacy_manifest
+            .as_object()
+            .expect("旧清单 manifest 必须是 JSON 对象");
+        assert!(
+            legacy_manifest_object.contains_key("effective_style_rule"),
+            "旧清单兼容输出应显式包含 effective_style_rule 键：{legacy_manifest}"
+        );
+        assert_eq!(legacy_manifest["effective_style_rule"], Value::Null);
+        let legacy_region = legacy_manifest["regions"][0]
+            .as_object()
+            .expect("旧清单 regions[0] 必须是 JSON 对象");
+        assert!(
+            legacy_region.contains_key("style_rule"),
+            "旧清单兼容输出应显式包含 regions[].style_rule 键：{legacy_manifest}"
+        );
+        assert_eq!(legacy_manifest["regions"][0]["style_rule"], Value::Null);
+        let legacy_effective_region = legacy_manifest["effective_regions"][0]
+            .as_object()
+            .expect("旧清单 effective_regions[0] 必须是 JSON 对象");
+        assert!(
+            legacy_effective_region.contains_key("style_rule"),
+            "旧清单兼容输出应显式包含 effective_regions[].style_rule 键：{legacy_manifest}"
+        );
+        assert_eq!(
+            legacy_manifest["effective_regions"][0]["style_rule"],
+            Value::Null
+        );
 
         // ---- 路径越权拦截 ----
         let missing = env

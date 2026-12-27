@@ -20,7 +20,8 @@ use ocr_core::pipeline::{
 };
 use ocr_core::store::TaskStore;
 use ocr_core::types::{
-    Manifest, Roi, SubtitleAlignment, SubtitleRegionConfig, MAX_SUBTITLE_REGIONS,
+    normalize_style_rule, Manifest, Roi, SubtitleAlignment, SubtitleRegionConfig,
+    MAX_SUBTITLE_REGIONS,
 };
 
 pub const EVENT_PROGRESS: &str = "task://progress";
@@ -155,6 +156,7 @@ pub fn build_run_config(
     primary_wrap: ocr_core::types::SubtitleWrap,
     secondary_wrap: ocr_core::types::SubtitleWrap,
     regions: Vec<crate::dto::SubtitleRegionDto>,
+    style_rule: Option<String>,
     run: &crate::dto::RunSettings,
     export: &crate::dto::ExportSettings,
     api: &crate::dto::ApiSettings,
@@ -165,7 +167,14 @@ pub fn build_run_config(
     ffprobe: Option<PathBuf>,
     pgs_subtitle_index: Option<usize>,
 ) -> Result<RunConfig, OcrError> {
-    let regions = regions
+    let normalized_style_rule =
+        normalize_style_rule(style_rule.as_deref()).map_err(OcrError::Config)?;
+    if !regions.is_empty() && normalized_style_rule.is_some() {
+        return Err(OcrError::Config(
+            "已提供 regions 时不得同时设置顶层 style_rule（请写入对应字幕区域）".into(),
+        ));
+    }
+    let mut regions = regions
         .iter()
         .map(|region| {
             region.to_config_with_expand(
@@ -174,6 +183,41 @@ pub fn build_run_config(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(style_rule) = normalized_style_rule {
+        // 旧单框/双框请求的顶层规则只能映射到显式主 ROI 对应的首区域，避免被 core
+        // `effective_regions()` 中固定的 `style_rule = None` 静默丢弃，或把副框
+        // 当作首区域而丢失规则。`regions` 非空已在上方拒绝，此处必为空。
+        let Some(primary_roi) = roi else {
+            return Err(OcrError::Config(
+                "顶层 style_rule 需要配合 roi（主字幕区域）使用，缺少可应用的旧主 ROI".into(),
+            ));
+        };
+        if pgs_subtitle_index.is_some() {
+            return Err(OcrError::Config(
+                "PGS 任务不支持顶层 style_rule 视觉样式筛选规则".into(),
+            ));
+        }
+        regions.push(SubtitleRegionConfig {
+            slot: 1,
+            roi: primary_roi,
+            mode: Some(run.mode),
+            alignment: primary_alignment,
+            wrap: primary_wrap.clone(),
+            anchor: None,
+            style_rule: Some(style_rule),
+        });
+        if let Some(secondary_roi) = secondary_roi {
+            regions.push(SubtitleRegionConfig {
+                slot: (regions.len() + 1) as u8,
+                roi: secondary_roi,
+                mode: Some(run.mode),
+                alignment: secondary_alignment,
+                wrap: secondary_wrap.clone(),
+                anchor: None,
+                style_rule: None,
+            });
+        }
+    }
     Ok(RunConfig {
         input,
         roi,
@@ -337,6 +381,9 @@ fn resolve_resume_log_regions(
     } else {
         manifest.primary_wrap.clone()
     };
+    let primary_style = normalize_style_rule(manifest.effective_style_rule.as_deref())
+        .ok()
+        .flatten();
     let mut regions = vec![SubtitleRegionConfig {
         slot: 1,
         roi: primary_roi,
@@ -344,19 +391,23 @@ fn resolve_resume_log_regions(
         alignment: primary_alignment,
         wrap: primary_wrap,
         anchor: None,
+        style_rule: primary_style,
     }];
 
     let secondary_dir = task_dir.join("secondary");
     let has_secondary_manifest = secondary_dir.join(ocr_core::MANIFEST_FILE).is_file();
+    let secondary_manifest = if has_secondary_manifest {
+        TaskStore::open(&secondary_dir)
+            .ok()
+            .and_then(|store| store.load_manifest().ok())
+    } else {
+        None
+    };
     let secondary_roi = cfg.secondary_roi.or(manifest.secondary_roi);
     if secondary_roi.is_some() || has_secondary_manifest {
-        let roi = secondary_roi.unwrap_or_else(|| {
-            TaskStore::open(&secondary_dir)
-                .ok()
-                .and_then(|store| store.load_manifest().ok())
-                .map(|m| m.roi)
-                .unwrap_or(primary_roi)
-        });
+        let roi = secondary_roi
+            .or_else(|| secondary_manifest.as_ref().map(|m| m.roi))
+            .unwrap_or(primary_roi);
         let alignment = if cfg.secondary_alignment != SubtitleAlignment::An8 {
             cfg.secondary_alignment
         } else {
@@ -367,6 +418,11 @@ fn resolve_resume_log_regions(
         } else {
             manifest.secondary_wrap.clone()
         };
+        let secondary_style = secondary_manifest.as_ref().and_then(|m| {
+            normalize_style_rule(m.effective_style_rule.as_deref())
+                .ok()
+                .flatten()
+        });
         regions.push(SubtitleRegionConfig {
             slot: (regions.len() + 1) as u8,
             roi,
@@ -374,6 +430,7 @@ fn resolve_resume_log_regions(
             alignment,
             wrap,
             anchor: None,
+            style_rule: secondary_style,
         });
     }
     regions
@@ -825,6 +882,7 @@ pub fn task_from_resumable(item: &ResumableTaskDto) -> TaskDto {
         primary_wrap: item.primary_wrap.clone(),
         secondary_wrap: item.secondary_wrap.clone(),
         regions: item.regions.clone(),
+        style_rule: None,
         pgs_subtitle_index: item.pgs_subtitle_index,
         run: item.run.clone(),
         export: ExportSettings::default(),
@@ -1506,15 +1564,26 @@ pub fn cfg_from_task(
     };
     let secondary_roi = task.secondary_roi.as_ref().map(|r| r.to_roi());
     if resume {
+        // 显式提交了区域配置（旧顶层规则或显式 regions）时，必须保留主 ROI 与完整
+        // 区域列表，由 core 与冻结清单比对；未显式提交时保持 roi=None 以继承清单。
+        let top_level_style_rule =
+            normalize_style_rule(task.style_rule.as_deref()).map_err(OcrError::Config)?;
+        let has_explicit_region_config = top_level_style_rule.is_some() || !task.regions.is_empty();
+        let resume_roi = if has_explicit_region_config {
+            task.roi.as_ref().map(|r| r.to_roi())
+        } else {
+            None
+        };
         build_run_config(
             None,
-            None,
+            resume_roi,
             task.primary_alignment,
             secondary_roi,
             task.secondary_alignment,
             task.primary_wrap.clone(),
             task.secondary_wrap.clone(),
             task.regions.clone(),
+            task.style_rule.clone(),
             &task.run,
             &task.export,
             &api,
@@ -1535,6 +1604,7 @@ pub fn cfg_from_task(
             task.primary_wrap.clone(),
             task.secondary_wrap.clone(),
             task.regions.clone(),
+            task.style_rule.clone(),
             &task.run,
             &task.export,
             &api,
@@ -1648,6 +1718,7 @@ mod tests {
             primary_wrap: ocr_core::types::SubtitleWrap::default(),
             secondary_wrap: ocr_core::types::SubtitleWrap::default(),
             regions: Vec::new(),
+            style_rule: None,
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),
@@ -1990,6 +2061,433 @@ mod tests {
         assert_eq!(anchor1.language.as_deref(), Some("en"));
         assert!((anchor1.dedup_expand_x - 0.5).abs() < 1e-12);
         assert!((anchor1.dedup_expand_y - 0.15).abs() < 1e-12);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_run_config_normalizes_legacy_top_level_style_rule_for_single_and_dual_roi() {
+        use ocr_core::types::SubtitleAlignment;
+
+        let root = temp_dir("legacy-style-rule");
+        let video = root.join("ep1.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let settings = settings_with_valid_api();
+        let primary_roi = Roi::new(0.1, 0.8, 0.8, 0.1);
+        let secondary_roi = Roi::new(0.1, 0.05, 0.8, 0.1);
+
+        // 旧单框：顶层 style_rule 归一化后落到隐式单区域。
+        let mut single = task_for(
+            &root.join("single"),
+            Some(RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }),
+        );
+        single.path = video.display().to_string();
+        single.style_rule = Some("  忽略花体  \r\n第二行  ".into());
+        let cfg = cfg_from_task(&single, &settings, false).unwrap();
+        assert_eq!(cfg.regions.len(), 1);
+        assert_eq!(cfg.regions[0].slot, 1);
+        assert_eq!(cfg.regions[0].roi, primary_roi);
+        assert_eq!(
+            cfg.regions[0].style_rule.as_deref(),
+            Some("忽略花体\n第二行")
+        );
+        assert_eq!(cfg.primary_alignment, SubtitleAlignment::An2);
+        assert_eq!(cfg.roi, Some(primary_roi));
+        cfg.validate().expect("旧单框带样式规则配置应通过校验");
+
+        // 旧双框：仅主区域携带顶层规则，副区域保持 None。
+        let mut dual = single.clone();
+        dual.secondary_roi = Some(RoiDto {
+            x: 0.1,
+            y: 0.05,
+            w: 0.8,
+            h: 0.1,
+        });
+        dual.secondary_alignment = SubtitleAlignment::An8;
+        let cfg = cfg_from_task(&dual, &settings, false).unwrap();
+        assert_eq!(cfg.regions.len(), 2);
+        assert_eq!(cfg.regions[0].slot, 1);
+        assert_eq!(cfg.regions[0].roi, primary_roi);
+        assert_eq!(
+            cfg.regions[0].style_rule.as_deref(),
+            Some("忽略花体\n第二行")
+        );
+        assert_eq!(cfg.regions[1].slot, 2);
+        assert_eq!(cfg.regions[1].roi, secondary_roi);
+        assert_eq!(cfg.regions[1].style_rule, None);
+        assert_eq!(cfg.roi, Some(primary_roi));
+        assert_eq!(cfg.secondary_roi, Some(secondary_roi));
+        cfg.validate().expect("旧双框带样式规则配置应通过校验");
+
+        // 空白规则归一化为 None，不生成显式区域。
+        let mut blank = single.clone();
+        blank.style_rule = Some(" \r\n  ".into());
+        let cfg = cfg_from_task(&blank, &settings, false).unwrap();
+        assert!(cfg.regions.is_empty());
+
+        // 非法规则/超长规则显式拒绝。
+        for bad in ["花体\u{0007}规则".to_string(), "花".repeat(501)] {
+            let mut task = single.clone();
+            task.style_rule = Some(bad);
+            let err = cfg_from_task(&task, &settings, false).unwrap_err();
+            assert!(matches!(err, OcrError::Config(_)), "{err:?}");
+        }
+
+        // 顶层规则缺少主 ROI 时显式报配置错误（即使存在副 ROI / PGS）。
+        let mut no_roi = single.clone();
+        no_roi.roi = None;
+        let err = cfg_from_task(&no_roi, &settings, false).unwrap_err();
+        assert!(matches!(err, OcrError::Config(_)), "{err:?}");
+        if let OcrError::Config(msg) = err {
+            assert!(msg.contains("需要配合 roi"), "{msg}");
+        }
+
+        let mut no_primary_with_secondary = no_roi.clone();
+        no_primary_with_secondary.secondary_roi = Some(RoiDto {
+            x: 0.1,
+            y: 0.05,
+            w: 0.8,
+            h: 0.1,
+        });
+        no_primary_with_secondary.pgs_subtitle_index = Some(0);
+        for resume in [false, true] {
+            let err = cfg_from_task(&no_primary_with_secondary, &settings, resume).unwrap_err();
+            assert!(matches!(err, OcrError::Config(_)), "{err:?}");
+            if let OcrError::Config(msg) = err {
+                assert!(msg.contains("需要配合 roi"), "{msg}");
+            }
+        }
+
+        // 已提供 regions 时禁止再设置顶层 style_rule。
+        let mut conflict = single;
+        conflict.regions = vec![serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1}
+        }))
+        .unwrap()];
+        let err = cfg_from_task(&conflict, &settings, false).unwrap_err();
+        assert!(matches!(err, OcrError::Config(_)), "{err:?}");
+        if let OcrError::Config(msg) = err {
+            assert!(msg.contains("不得同时设置顶层"), "{msg}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_pgs_style_rule_rejected_with_primary_roi_in_build_run_config() {
+        let root = temp_dir("legacy-pgs-style-rule");
+        let video = root.join("ep1.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let settings = settings_with_valid_api();
+        let mut task = task_for(
+            &root.join("pgs"),
+            Some(RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }),
+        );
+        task.path = video.display().to_string();
+        task.pgs_subtitle_index = Some(0);
+        task.style_rule = Some("忽略花体".into());
+
+        for resume in [false, true] {
+            let err = cfg_from_task(&task, &settings, resume).unwrap_err();
+            assert!(matches!(err, OcrError::Config(_)), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("style_rule"), "{msg}");
+        }
+
+        // 去掉规则（或仅空白规则）后，合法 PGS 请求不被该校验拒绝。
+        task.style_rule = None;
+        cfg_from_task(&task, &settings, false).expect("无规则 PGS 应放行");
+        task.style_rule = Some(" \r\n ".into());
+        cfg_from_task(&task, &settings, false).expect("空白规则 PGS 应放行");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_resume_frame(dir: &Path) {
+        let frames = dir.join("frames");
+        std::fs::create_dir_all(&frames).unwrap();
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        img.save(frames.join("000001.jpg")).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_single_roi_style_rule_resume_matches_new_run_and_passes_frozen_validation() {
+        use ocr_core::pipeline::{self, PipelineHooks};
+        use ocr_core::types::SubtitleAlignment;
+
+        let root = temp_dir("legacy-style-single-resume");
+        let task_dir = root.join("task");
+        write_resume_frame(&task_dir);
+        let primary_roi = Roi::new(0.1, 0.8, 0.8, 0.1);
+        let normalized_rule = "忽略连笔花体\n第二行";
+        let manifest = manifest_with(4, 1)
+            .with_regions(vec![SubtitleRegionConfig {
+                slot: 1,
+                roi: primary_roi,
+                mode: None,
+                alignment: SubtitleAlignment::An2,
+                wrap: Default::default(),
+                anchor: None,
+                style_rule: Some(normalized_rule.into()),
+            }])
+            .with_effective_style_rule(Some(normalized_rule.into()));
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store.append_result(&valid_record(&manifest, 0)).unwrap();
+
+        let mut task = task_for(
+            &task_dir,
+            Some(RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }),
+        );
+        task.style_rule = Some("  忽略连笔花体  \r\n第二行  ".into());
+        task.run.mode = OcrMode::Bilingual;
+        task.run.fps = 2.0;
+        task.run.batch_size = 4;
+        task.run.stitch_width = 1280;
+        task.run.vad.enabled = false;
+        let mut settings = settings_with_valid_api();
+        settings.output_policy = OutputPolicy::TaskDir;
+
+        let new_cfg = cfg_from_task(&task, &settings, false).unwrap();
+        let resume_cfg = cfg_from_task(&task, &settings, true).unwrap();
+        assert_eq!(resume_cfg.regions.len(), 1);
+        assert_eq!(resume_cfg.regions, new_cfg.regions);
+        assert_eq!(resume_cfg.regions[0].slot, 1);
+        assert_eq!(resume_cfg.regions[0].roi, primary_roi);
+        assert_eq!(
+            resume_cfg.regions[0].style_rule.as_deref(),
+            Some(normalized_rule)
+        );
+
+        let report = pipeline::run_with(&resume_cfg, PipelineHooks::default())
+            .await
+            .expect("旧单框续跑配置应与冻结清单一致并通过校验");
+        assert_eq!(report.batches_skipped, 1);
+        assert_eq!(report.batches_run, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_dual_roi_style_rule_resume_keeps_slots_and_frozen_check_rejects_rule_tamper() {
+        use ocr_core::pipeline::{self, PipelineHooks};
+        use ocr_core::types::SubtitleAlignment;
+
+        let root = temp_dir("legacy-style-dual-resume");
+        let task_dir = root.join("task");
+        let secondary_dir = task_dir.join("secondary");
+        write_resume_frame(&task_dir);
+        write_resume_frame(&secondary_dir);
+        let primary_roi = Roi::new(0.1, 0.8, 0.8, 0.1);
+        let secondary_roi = Roi::new(0.1, 0.05, 0.8, 0.1);
+        let normalized_rule = "忽略连笔花体\n第二行";
+        let region1 = SubtitleRegionConfig {
+            slot: 1,
+            roi: primary_roi,
+            mode: None,
+            alignment: SubtitleAlignment::An2,
+            wrap: Default::default(),
+            anchor: None,
+            style_rule: Some(normalized_rule.into()),
+        };
+        let region2 = SubtitleRegionConfig {
+            slot: 2,
+            roi: secondary_roi,
+            mode: None,
+            alignment: SubtitleAlignment::An8,
+            wrap: Default::default(),
+            anchor: None,
+            style_rule: None,
+        };
+        let primary_manifest = manifest_with(4, 1)
+            .with_dual_roi(
+                SubtitleAlignment::An2,
+                Some(secondary_roi),
+                SubtitleAlignment::An8,
+            )
+            .with_regions(vec![region1, region2])
+            .with_effective_style_rule(Some(normalized_rule.into()));
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&primary_manifest).unwrap();
+        store
+            .append_result(&valid_record(&primary_manifest, 0))
+            .unwrap();
+
+        let mut secondary_manifest = manifest_with(4, 1).with_effective_style_rule(None);
+        secondary_manifest.roi = secondary_roi;
+        secondary_manifest.primary_alignment = SubtitleAlignment::An8;
+        let secondary_store = TaskStore::open(&secondary_dir).unwrap();
+        secondary_store.save_manifest(&secondary_manifest).unwrap();
+        secondary_store
+            .append_result(&valid_record(&secondary_manifest, 0))
+            .unwrap();
+
+        let mut task = task_for(
+            &task_dir,
+            Some(RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }),
+        );
+        task.secondary_roi = Some(RoiDto {
+            x: 0.1,
+            y: 0.05,
+            w: 0.8,
+            h: 0.1,
+        });
+        task.secondary_alignment = SubtitleAlignment::An8;
+        task.style_rule = Some("  忽略连笔花体  \r\n第二行  ".into());
+        task.run.mode = OcrMode::Bilingual;
+        task.run.fps = 2.0;
+        task.run.batch_size = 4;
+        task.run.stitch_width = 1280;
+        task.run.vad.enabled = false;
+        let mut settings = settings_with_valid_api();
+        settings.output_policy = OutputPolicy::TaskDir;
+
+        let new_cfg = cfg_from_task(&task, &settings, false).unwrap();
+        let mut resume_cfg = cfg_from_task(&task, &settings, true).unwrap();
+        assert_eq!(resume_cfg.regions.len(), 2);
+        assert_eq!(resume_cfg.regions, new_cfg.regions);
+        assert_eq!(resume_cfg.regions[0].slot, 1);
+        assert_eq!(resume_cfg.regions[0].roi, primary_roi);
+        assert_eq!(
+            resume_cfg.regions[0].style_rule.as_deref(),
+            Some(normalized_rule)
+        );
+        assert_eq!(resume_cfg.regions[1].slot, 2);
+        assert_eq!(resume_cfg.regions[1].roi, secondary_roi);
+        assert_eq!(resume_cfg.regions[1].style_rule, None);
+
+        let report = pipeline::run_with(&resume_cfg, PipelineHooks::default())
+            .await
+            .expect("旧双框续跑配置应与冻结清单一致并通过校验");
+        assert_eq!(report.batches_skipped, 2);
+        assert_eq!(report.batches_run, 0);
+
+        // 篡改首框规则必须由冻结校验拒绝，且不得静默丢规则恢复运行。
+        resume_cfg.regions[0].style_rule = Some("篡改后的规则".into());
+        let err = pipeline::run_with(&resume_cfg, PipelineHooks::default())
+            .await
+            .expect_err("首框规则与冻结清单不一致必须拒绝续跑");
+        assert!(matches!(err, OcrError::Config(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("与冻结清单不一致"), "{msg}");
+        assert!(msg.contains("请新建任务目录"), "{msg}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_run_config_passes_explicit_region_style_rules() {
+        let root = temp_dir("explicit-style-rule");
+        let video = root.join("ep1.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let settings = settings_with_valid_api();
+        let mut task = task_for(
+            &root.join("explicit"),
+            Some(RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            }),
+        );
+        task.path = video.display().to_string();
+        let keep: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "styleRule": "  仅保留花体  \r\n第二行  "
+        }))
+        .unwrap();
+        let plain: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "r2",
+            "slot": 2,
+            "roi": {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.1}
+        }))
+        .unwrap();
+        task.regions = vec![keep, plain];
+        let cfg = cfg_from_task(&task, &settings, false).unwrap();
+        assert_eq!(cfg.regions.len(), 2);
+        assert_eq!(
+            cfg.regions[0].style_rule.as_deref(),
+            Some("仅保留花体\n第二行")
+        );
+        assert_eq!(cfg.regions[1].style_rule, None);
+        cfg.validate().expect("显式多区域样式规则配置应通过校验");
+
+        // 显式区域内非法规则也必须拒绝。
+        task.regions[0].style_rule = Some("花体\u{0007}".into());
+        assert!(matches!(
+            cfg_from_task(&task, &settings, false).unwrap_err(),
+            OcrError::Config(_)
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn region_log_legacy_resume_reads_effective_style_rule_from_manifests() {
+        let root = temp_dir("region-log-style-resume");
+        let dir = root.join("1700000000004-000005-legacy-style");
+        std::fs::create_dir_all(&dir).unwrap();
+        let primary = manifest_with(4, 1)
+            .with_dual_roi(
+                ocr_core::types::SubtitleAlignment::An2,
+                Some(Roi::new(0.2, 0.05, 0.6, 0.1)),
+                ocr_core::types::SubtitleAlignment::An8,
+            )
+            .with_effective_style_rule(Some("  仅保留花体  \r\n第二行  ".into()));
+        TaskStore::open(&dir)
+            .unwrap()
+            .save_manifest(&primary)
+            .unwrap();
+        let secondary_dir = dir.join("secondary");
+        std::fs::create_dir_all(&secondary_dir).unwrap();
+        let mut secondary =
+            manifest_with(4, 1).with_effective_style_rule(Some("  忽略花体  ".into()));
+        secondary.roi = Roi::new(0.2, 0.05, 0.6, 0.1);
+        TaskStore::open(&secondary_dir)
+            .unwrap()
+            .save_manifest(&secondary)
+            .unwrap();
+
+        let settings = settings_with_valid_api();
+        let task = task_for(&dir, None);
+        let cfg = cfg_from_task(&task, &settings, true).unwrap();
+        assert!(cfg.regions.is_empty());
+
+        let ctx = resolve_logged_region_context(&cfg);
+        assert_eq!(ctx.regions.len(), 2);
+        assert_eq!(
+            ctx.regions[0].style_rule.as_deref(),
+            Some("仅保留花体\n第二行")
+        );
+        assert_eq!(ctx.regions[1].style_rule.as_deref(), Some("忽略花体"));
+
+        // 非法旧清单规则安全回退 None，不阻断续跑。
+        let mut bad_primary = manifest_with(4, 1);
+        bad_primary.effective_style_rule = Some("花体\u{0007}".into());
+        let bad_regions = resolve_resume_log_regions(&cfg, &bad_primary, &dir);
+        assert_eq!(bad_regions[0].style_rule, None);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

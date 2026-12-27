@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
+use image::{ImageFormat, Rgb, RgbImage};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
@@ -9,7 +10,9 @@ use crate::config::ApiConfig;
 use crate::error::{OcrError, Result};
 use crate::prompt;
 use crate::stitch::{self, SpriteRow, StitchConfig};
-use crate::types::{OcrMode, OcrResponse, Segment, SubtitleItem};
+use crate::types::{
+    normalize_style_rule, OcrMode, OcrResponse, Segment, StyleRuleIntent, SubtitleItem,
+};
 
 /// 失败行标记（文档要求：单条持续失败不阻塞整片）。
 pub const OCR_FAILED_MARKER: &str = "[OCR_FAILED]";
@@ -51,6 +54,46 @@ pub fn build_chat_request_with_language(
     target_language: Option<&str>,
     suppress_auto_thinking: bool,
 ) -> serde_json::Value {
+    build_vision_chat_body(
+        api,
+        prompt::SYSTEM_PROMPT,
+        &prompt::user_message_with_language(n, mode, target_language),
+        jpeg,
+        suppress_auto_thinking,
+    )
+}
+
+/// 带区域视觉样式规则的可失败视觉请求构造入口。
+///
+/// 非法 `style_rule` 显式返回错误，绝不降级为无筛选；`style_rule` 为 `None`
+/// 时输出与 [`build_chat_request_with_language`] 逐字节一致。
+pub fn build_chat_request_with_options(
+    api: &ApiConfig,
+    n: usize,
+    mode: OcrMode,
+    jpeg: &[u8],
+    target_language: Option<&str>,
+    style_rule: Option<&str>,
+    suppress_auto_thinking: bool,
+) -> std::result::Result<Value, String> {
+    let system = prompt::system_prompt_with_style_rule(style_rule)?;
+    let user = prompt::user_message_with_options(n, mode, target_language, style_rule)?;
+    Ok(build_vision_chat_body(
+        api,
+        system.as_ref(),
+        &user,
+        jpeg,
+        suppress_auto_thinking,
+    ))
+}
+
+fn build_vision_chat_body(
+    api: &ApiConfig,
+    system: &str,
+    user: &str,
+    jpeg: &[u8],
+    suppress_auto_thinking: bool,
+) -> serde_json::Value {
     let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
     let data_url = format!("data:image/jpeg;base64,{b64}");
     let mut body = serde_json::json!({
@@ -58,9 +101,9 @@ pub fn build_chat_request_with_language(
         "temperature": 0,
         "stream": false,
         "messages": [
-            {"role": "system", "content": prompt::SYSTEM_PROMPT},
+            {"role": "system", "content": system},
             {"role": "user", "content": [
-                {"type": "text", "text": prompt::user_message_with_language(n, mode, target_language)},
+                {"type": "text", "text": user},
                 {"type": "image_url", "image_url": {"url": data_url}},
             ]},
         ],
@@ -118,6 +161,891 @@ pub fn build_text_chat_request(
         }
     }
     body
+}
+
+// ---------------------------------------------------------------------------
+// 区域视觉样式分析器（独立 JSON 通道、解码前安全护栏与拼图标签）
+// ---------------------------------------------------------------------------
+
+/// 单张样本/对比图压缩体积上限（2MB）。
+pub const MAX_STYLE_SAMPLE_BYTES: usize = 2 * 1024 * 1024;
+/// 单张样本/对比图宽高上限。
+pub const MAX_STYLE_SAMPLE_DIM: u32 = 4096;
+/// 单张样本/对比图解码像素上限。
+pub const MAX_STYLE_SAMPLE_PIXELS: u64 = 4_000_000;
+/// 一次分析全部输入图的解码像素总预算。
+pub const MAX_STYLE_TOTAL_INPUT_PIXELS: u64 = 12_000_000;
+/// 样式分析拼图最大宽度。
+pub const MAX_STYLE_STITCH_WIDTH: u32 = 1280;
+/// 样式分析拼图最大高度。
+pub const MAX_STYLE_STITCH_HEIGHT: u32 = 3200;
+
+const STYLE_LABEL_BANNER_HEIGHT: u32 = 32;
+const STYLE_LABEL_BG_SAMPLE: Rgb<u8> = Rgb([24, 72, 140]);
+const STYLE_LABEL_BG_CONTRAST: Rgb<u8> = Rgb([140, 52, 20]);
+
+/// 样式分析请求：1~3 张主样本图 + 0~2 张可选对比图。
+#[derive(Debug, Clone)]
+pub struct StyleRuleAnalyzeRequest {
+    pub intent: StyleRuleIntent,
+    pub sample_images: Vec<Vec<u8>>,
+    pub contrast_images: Vec<Vec<u8>>,
+}
+
+/// 样式分析结果：中性特征 + 确定性渲染的对称白/黑名单规则。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleRuleAnalyzeResult {
+    pub usable: bool,
+    pub visual_traits: String,
+    pub contrast_traits: String,
+    pub warning: String,
+    pub style_rule: Option<String>,
+    pub exclude_style_rule: Option<String>,
+    pub keep_style_rule: Option<String>,
+    pub auto_apply: bool,
+}
+
+/// 独立构造样式分析请求体；不复用 OCR 的 `make_body`。
+///
+/// `extra_body` 中的 `response_format` 显式让位于运行时降级状态：
+/// - `json_object == true` 时强制 `response_format: {"type":"json_object"}`；
+/// - `json_object == false` 时从请求体彻底剔除 `response_format`，避免死循环。
+#[allow(clippy::too_many_arguments)]
+pub fn build_style_analyze_request(
+    api: &ApiConfig,
+    jpeg: &[u8],
+    intent: StyleRuleIntent,
+    sample_count: usize,
+    contrast_count: usize,
+    json_object: bool,
+    suppress_auto_thinking: bool,
+) -> Value {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let data_url = format!("data:image/jpeg;base64,{b64}");
+    let user = prompt::style_analyzer_user_message(intent, sample_count, contrast_count);
+    let mut body = serde_json::json!({
+        "model": api.model,
+        "temperature": 0,
+        "stream": false,
+        "messages": [
+            {"role": "system", "content": prompt::STYLE_ANALYZER_SYSTEM_PROMPT},
+            {"role": "user", "content": [
+                {"type": "text", "text": user},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ]},
+        ],
+    });
+    if !suppress_auto_thinking {
+        if let Some((key, value)) = auto_thinking_field(api) {
+            body[key] = value;
+        }
+    }
+    if let Some(extra) = &api.extra_body {
+        for (key, value) in extra {
+            if key != "messages" {
+                body[key.as_str()] = value.clone();
+            }
+        }
+    }
+    if json_object {
+        body["response_format"] = serde_json::json!({"type": "json_object"});
+    } else if let Some(map) = body.as_object_mut() {
+        map.remove("response_format");
+    }
+    body
+}
+
+fn sniff_style_image_format(bytes: &[u8]) -> std::result::Result<ImageFormat, String> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Ok(ImageFormat::Jpeg);
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(ImageFormat::Png);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok(ImageFormat::WebP);
+    }
+    Err("仅支持 JPEG / PNG / WebP 格式".to_string())
+}
+
+/// 单张输入图解码时的明确资源上限（字节）。
+const STYLE_DECODE_MAX_ALLOC: u64 = 64 * 1024 * 1024;
+
+fn style_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_STYLE_SAMPLE_DIM);
+    limits.max_image_height = Some(MAX_STYLE_SAMPLE_DIM);
+    limits.max_alloc = Some(STYLE_DECODE_MAX_ALLOC);
+    limits
+}
+
+#[derive(Clone, Default)]
+struct StyleCancelToken {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StyleCancelToken {
+    fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn check_style_cancel(cancel: &StyleCancelToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        Err(OcrError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+async fn wait_style_cancelled<F>(is_cancelled: &F, token: &StyleCancelToken)
+where
+    F: Fn() -> bool,
+{
+    loop {
+        if is_cancelled() {
+            token.cancel();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StyleStitchInput<'a> {
+    label: &'a str,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StyleStitchItemLayout {
+    width: u32,
+    height: u32,
+    banner_y: u32,
+    image_x: u32,
+    image_y: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StyleStitchLayout {
+    canvas_width: u32,
+    canvas_height: u32,
+    label_min_width: u32,
+    items: Vec<StyleStitchItemLayout>,
+}
+
+impl StyleStitchLayout {
+    fn validate(&self, inputs: &[StyleStitchInput<'_>]) -> std::result::Result<(), String> {
+        if self.canvas_width == 0 || self.canvas_width > MAX_STYLE_STITCH_WIDTH {
+            return Err(format!(
+                "画布宽度 {} 超出上限 {}",
+                self.canvas_width, MAX_STYLE_STITCH_WIDTH
+            ));
+        }
+        if self.canvas_height == 0 || self.canvas_height > MAX_STYLE_STITCH_HEIGHT {
+            return Err(format!(
+                "画布高度 {} 超出上限 {}",
+                self.canvas_height, MAX_STYLE_STITCH_HEIGHT
+            ));
+        }
+        let pixels = self.canvas_width as u64 * self.canvas_height as u64;
+        if pixels > MAX_STYLE_SAMPLE_PIXELS {
+            return Err(format!(
+                "画布总像素 {pixels} 超出上限 {MAX_STYLE_SAMPLE_PIXELS}"
+            ));
+        }
+        if self.label_min_width == 0 || self.label_min_width > self.canvas_width {
+            return Err(format!(
+                "标签所需宽度 {} 超出画布宽度 {}",
+                self.label_min_width, self.canvas_width
+            ));
+        }
+        if self.items.len() != inputs.len() {
+            return Err("拼图布局条目数量与输入不一致".to_string());
+        }
+        for (index, (item, input)) in self.items.iter().zip(inputs.iter()).enumerate() {
+            if item.width == 0 || item.height == 0 {
+                return Err(format!("第 {} 张图缩放后尺寸非法", index + 1));
+            }
+            if item.width > input.width || item.height > input.height {
+                return Err(format!("第 {} 张图缩放后尺寸超过原图", index + 1));
+            }
+            if item.width > MAX_STYLE_STITCH_WIDTH || item.height > MAX_STYLE_STITCH_HEIGHT {
+                return Err(format!("第 {} 张图缩放后尺寸超出拼图上限", index + 1));
+            }
+            let banner_end = item
+                .banner_y
+                .checked_add(STYLE_LABEL_BANNER_HEIGHT)
+                .ok_or_else(|| format!("第 {} 张图标签位置溢出", index + 1))?;
+            if banner_end > self.canvas_height {
+                return Err(format!("第 {} 张图标签超出画布范围", index + 1));
+            }
+            let image_end_x = item
+                .image_x
+                .checked_add(item.width)
+                .ok_or_else(|| format!("第 {} 张图横向位置溢出", index + 1))?;
+            let image_end_y = item
+                .image_y
+                .checked_add(item.height)
+                .ok_or_else(|| format!("第 {} 张图纵向位置溢出", index + 1))?;
+            if image_end_x > self.canvas_width || image_end_y > self.canvas_height {
+                return Err(format!("第 {} 张图超出画布范围", index + 1));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn style_scaled_dimension(original: u32, scale: f64) -> u32 {
+    let scaled = (original as f64 * scale).floor();
+    if scaled.is_finite() && scaled >= 1.0 {
+        (scaled as u32).clamp(1, original)
+    } else {
+        1
+    }
+}
+
+fn build_style_stitch_layout_for_scale(
+    inputs: &[StyleStitchInput<'_>],
+    scale: f64,
+    label_min_width: u32,
+) -> Result<StyleStitchLayout> {
+    let mut canvas_width = label_min_width.max(1);
+    let mut target_dims = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let width = style_scaled_dimension(input.width, scale);
+        let height = style_scaled_dimension(input.height, scale);
+        canvas_width = canvas_width.max(width);
+        target_dims.push((width, height));
+    }
+    let mut y = 0u64;
+    let mut items = Vec::with_capacity(inputs.len());
+    for (width, height) in target_dims {
+        let banner_y_u64 = y;
+        let image_y_u64 = banner_y_u64
+            .checked_add(STYLE_LABEL_BANNER_HEIGHT as u64)
+            .ok_or_else(|| OcrError::Media("样式分析拼图高度溢出".to_string()))?;
+        y = image_y_u64
+            .checked_add(height as u64)
+            .ok_or_else(|| OcrError::Media("样式分析拼图高度溢出".to_string()))?;
+        let banner_y = u32::try_from(banner_y_u64)
+            .map_err(|_| OcrError::Media("样式分析拼图高度非法".to_string()))?;
+        let image_y = u32::try_from(image_y_u64)
+            .map_err(|_| OcrError::Media("样式分析拼图高度非法".to_string()))?;
+        let image_x = canvas_width.saturating_sub(width) / 2;
+        items.push(StyleStitchItemLayout {
+            width,
+            height,
+            banner_y,
+            image_x,
+            image_y,
+        });
+    }
+    if y == 0 || y > u32::MAX as u64 {
+        return Err(OcrError::Media("样式分析拼图高度非法".to_string()));
+    }
+    Ok(StyleStitchLayout {
+        canvas_width,
+        canvas_height: y as u32,
+        label_min_width,
+        items,
+    })
+}
+
+fn compute_style_stitch_layout(inputs: &[StyleStitchInput<'_>]) -> Result<StyleStitchLayout> {
+    if inputs.is_empty() {
+        return Err(OcrError::Media("样式分析拼图缺少图片".to_string()));
+    }
+    if inputs
+        .iter()
+        .any(|input| input.width == 0 || input.height == 0)
+    {
+        return Err(OcrError::Config("样式分析图片宽高非法".to_string()));
+    }
+    let banners_total = (inputs.len() as u64)
+        .checked_mul(STYLE_LABEL_BANNER_HEIGHT as u64)
+        .ok_or_else(|| OcrError::Media("样式分析拼图高度溢出".to_string()))?;
+    if banners_total >= MAX_STYLE_STITCH_HEIGHT as u64 {
+        return Err(OcrError::Media("样式分析拼图标签高度超出预算".to_string()));
+    }
+    let available_height = MAX_STYLE_STITCH_HEIGHT as u64 - banners_total;
+    let longest_label_units = inputs
+        .iter()
+        .map(|input| input.label.chars().count() as u64 * 6)
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
+    let label_min_width = u32::try_from(longest_label_units.saturating_add(6))
+        .unwrap_or(MAX_STYLE_STITCH_WIDTH)
+        .clamp(1, MAX_STYLE_STITCH_WIDTH);
+
+    let mut scale = 1.0_f64;
+    for _ in 0..64 {
+        let layout = build_style_stitch_layout_for_scale(inputs, scale, label_min_width)?;
+        let pixels = layout.canvas_width as u64 * layout.canvas_height as u64;
+        if layout.canvas_width <= MAX_STYLE_STITCH_WIDTH
+            && layout.canvas_height <= MAX_STYLE_STITCH_HEIGHT
+            && pixels <= MAX_STYLE_SAMPLE_PIXELS
+        {
+            layout
+                .validate(inputs)
+                .map_err(|e| OcrError::Media(format!("样式分析拼图布局校验失败：{e}")))?;
+            return Ok(layout);
+        }
+
+        let mut factor = 1.0_f64;
+        if layout.canvas_width > MAX_STYLE_STITCH_WIDTH {
+            let max_width = layout
+                .items
+                .iter()
+                .map(|item| item.width)
+                .max()
+                .unwrap_or(1);
+            factor = factor.min(MAX_STYLE_STITCH_WIDTH as f64 / max_width.max(1) as f64);
+        }
+        if layout.canvas_height > MAX_STYLE_STITCH_HEIGHT {
+            let image_height_sum: u64 = layout.items.iter().map(|item| item.height as u64).sum();
+            if image_height_sum > 0 {
+                factor = factor.min(available_height as f64 / image_height_sum as f64);
+            }
+        }
+        if pixels > MAX_STYLE_SAMPLE_PIXELS {
+            factor = factor.min((MAX_STYLE_SAMPLE_PIXELS as f64 / pixels as f64).sqrt());
+        }
+        let factor = if factor.is_finite() && factor > 0.0 {
+            factor
+        } else {
+            0.5
+        };
+        // 留出整数取整余量，确保布局单调收敛到预算内。
+        let next_scale = scale * (factor.min(0.999_999) * 0.995).max(1e-6);
+        if !next_scale.is_finite() || next_scale >= scale {
+            return Err(OcrError::Media("样式分析拼图无法收敛到预算内".to_string()));
+        }
+        scale = next_scale;
+    }
+    Err(OcrError::Media(
+        "样式分析拼图布局迭代次数超出上限".to_string(),
+    ))
+}
+
+fn prepare_style_analysis_jpeg(
+    req: &StyleRuleAnalyzeRequest,
+    cancel: &StyleCancelToken,
+) -> Result<Vec<u8>> {
+    check_style_cancel(cancel)?;
+    let sample_count = req.sample_images.len();
+    let contrast_count = req.contrast_images.len();
+    if !(1..=3).contains(&sample_count) {
+        return Err(OcrError::Config(format!(
+            "样式分析主样本图数量必须为 1~3 张，当前 {sample_count} 张"
+        )));
+    }
+    if contrast_count > 2 {
+        return Err(OcrError::Config(format!(
+            "样式分析对比图数量必须为 0~2 张，当前 {contrast_count} 张"
+        )));
+    }
+
+    let mut listed: Vec<(String, bool, &Vec<u8>)> =
+        Vec::with_capacity(sample_count + contrast_count);
+    for (index, bytes) in req.sample_images.iter().enumerate() {
+        listed.push((format!("SAMPLE-{}", index + 1), true, bytes));
+    }
+    for (index, bytes) in req.contrast_images.iter().enumerate() {
+        listed.push((format!("CONTRAST-{}", index + 1), false, bytes));
+    }
+
+    struct Inspected<'a> {
+        label: String,
+        is_sample: bool,
+        bytes: &'a Vec<u8>,
+        format: ImageFormat,
+        width: u32,
+        height: u32,
+    }
+
+    let mut inspected = Vec::with_capacity(listed.len());
+    let mut total_pixels: u64 = 0;
+    for (label, is_sample, bytes) in listed {
+        check_style_cancel(cancel)?;
+        if bytes.is_empty() {
+            return Err(OcrError::Config(format!("{label} 图片为空")));
+        }
+        if bytes.len() > MAX_STYLE_SAMPLE_BYTES {
+            return Err(OcrError::Config(format!(
+                "{label} 图片体积 {} 字节超过上限 {} 字节",
+                bytes.len(),
+                MAX_STYLE_SAMPLE_BYTES
+            )));
+        }
+        let format = sniff_style_image_format(bytes)
+            .map_err(|reason| OcrError::Config(format!("{label} 格式不受支持：{reason}")))?;
+        // 必须先只读取头部尺寸，通过全部预算校验后再完整解码，防解压炸弹 OOM。
+        let mut reader =
+            image::ImageReader::with_format(std::io::Cursor::new(bytes.as_slice()), format);
+        reader.limits(style_decode_limits());
+        let (width, height) = match reader.into_dimensions() {
+            Ok(dims) => dims,
+            Err(image::ImageError::Limits(err)) => {
+                return Err(OcrError::Config(format!(
+                    "{label} 图片尺寸超过上限 {MAX_STYLE_SAMPLE_DIM}x{MAX_STYLE_SAMPLE_DIM}（{err}）"
+                )));
+            }
+            Err(e) => {
+                return Err(OcrError::Media(format!("{label} 读取图片尺寸失败：{e}")));
+            }
+        };
+        check_style_cancel(cancel)?;
+        if width == 0 || height == 0 {
+            return Err(OcrError::Config(format!(
+                "{label} 图片宽高非法：{width}x{height}"
+            )));
+        }
+        if width > MAX_STYLE_SAMPLE_DIM || height > MAX_STYLE_SAMPLE_DIM {
+            return Err(OcrError::Config(format!(
+                "{label} 图片尺寸 {width}x{height} 超过上限 {MAX_STYLE_SAMPLE_DIM}x{MAX_STYLE_SAMPLE_DIM}"
+            )));
+        }
+        let pixels = (width as u64)
+            .checked_mul(height as u64)
+            .ok_or_else(|| OcrError::Config(format!("{label} 像素数溢出")))?;
+        if pixels > MAX_STYLE_SAMPLE_PIXELS {
+            return Err(OcrError::Config(format!(
+                "{label} 像素数 {pixels} 超过单图上限 {MAX_STYLE_SAMPLE_PIXELS}"
+            )));
+        }
+        total_pixels = total_pixels
+            .checked_add(pixels)
+            .ok_or_else(|| OcrError::Config("样式分析输入总像素数溢出".to_string()))?;
+        inspected.push(Inspected {
+            label,
+            is_sample,
+            bytes,
+            format,
+            width,
+            height,
+        });
+    }
+    check_style_cancel(cancel)?;
+    if total_pixels > MAX_STYLE_TOTAL_INPUT_PIXELS {
+        return Err(OcrError::Config(format!(
+            "样式分析输入总像素数 {total_pixels} 超过上限 {MAX_STYLE_TOTAL_INPUT_PIXELS}"
+        )));
+    }
+
+    // 在分配任何画布之前，先依据预检尺寸求出预算内的完整最终布局。
+    let layout_inputs: Vec<StyleStitchInput<'_>> = inspected
+        .iter()
+        .map(|item| StyleStitchInput {
+            label: item.label.as_str(),
+            width: item.width,
+            height: item.height,
+        })
+        .collect();
+    let layout = compute_style_stitch_layout(&layout_inputs)?;
+    check_style_cancel(cancel)?;
+
+    let mut decoded: Vec<(String, bool, RgbImage)> = Vec::with_capacity(inspected.len());
+    for (item, slot) in inspected.into_iter().zip(layout.items.iter()) {
+        check_style_cancel(cancel)?;
+        let mut reader = image::ImageReader::with_format(
+            std::io::Cursor::new(item.bytes.as_slice()),
+            item.format,
+        );
+        reader.limits(style_decode_limits());
+        let decoded_image = reader.decode().map_err(|e| {
+            OcrError::Media(format!(
+                "{} 解码失败（{}x{}）：{e}",
+                item.label, item.width, item.height
+            ))
+        })?;
+        check_style_cancel(cancel)?;
+        let (actual_width, actual_height) = (decoded_image.width(), decoded_image.height());
+        if actual_width != item.width || actual_height != item.height {
+            return Err(OcrError::Media(format!(
+                "{} 解码尺寸 {actual_width}x{actual_height} 与预检尺寸 {}x{} 不一致",
+                item.label, item.width, item.height
+            )));
+        }
+        let image = decoded_image.to_rgb8();
+        check_style_cancel(cancel)?;
+        let scaled = if image.width() != slot.width || image.height() != slot.height {
+            image::imageops::resize(
+                &image,
+                slot.width,
+                slot.height,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            image
+        };
+        check_style_cancel(cancel)?;
+        decoded.push((item.label, item.is_sample, scaled));
+    }
+
+    check_style_cancel(cancel)?;
+    let canvas_w = layout.canvas_width;
+    let canvas_h = layout.canvas_height;
+    let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, Rgb([0, 0, 0]));
+    for ((label, is_sample, img), slot) in decoded.iter().zip(layout.items.iter()) {
+        check_style_cancel(cancel)?;
+        let banner_color = if *is_sample {
+            STYLE_LABEL_BG_SAMPLE
+        } else {
+            STYLE_LABEL_BG_CONTRAST
+        };
+        let banner_end = slot
+            .banner_y
+            .saturating_add(STYLE_LABEL_BANNER_HEIGHT)
+            .min(canvas_h);
+        for py in slot.banner_y..banner_end {
+            for px in 0..canvas_w {
+                canvas.put_pixel(px, py, banner_color);
+            }
+        }
+        let _ = draw_style_label(
+            &mut canvas,
+            0,
+            slot.banner_y,
+            canvas_w,
+            STYLE_LABEL_BANNER_HEIGHT,
+            label,
+            Rgb([255, 255, 255]),
+        );
+        image::imageops::replace(&mut canvas, img, slot.image_x as i64, slot.image_y as i64);
+    }
+    check_style_cancel(cancel)?;
+
+    let mut jpeg = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90);
+    encoder
+        .encode_image(&canvas)
+        .map_err(|e| OcrError::Media(format!("样式分析拼图 JPEG 编码失败：{e}")))?;
+    check_style_cancel(cancel)?;
+    Ok(jpeg)
+}
+
+fn style_label_glyph(ch: char) -> Option<[u8; 7]> {
+    let g = match ch {
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        '-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+        ],
+        '3' => [
+            0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        _ => return None,
+    };
+    Some(g)
+}
+
+fn draw_style_label(
+    canvas: &mut RgbImage,
+    area_x: u32,
+    area_y: u32,
+    area_w: u32,
+    area_h: u32,
+    text: &str,
+    color: Rgb<u8>,
+) -> bool {
+    const GLYPH_W: u32 = 5;
+    const GLYPH_H: u32 = 7;
+    const GLYPH_GAP: u32 = 1;
+    let chars = text.chars().count() as u32;
+    if chars == 0 || area_w < GLYPH_W || area_h < GLYPH_H {
+        return false;
+    }
+    let units_w = chars * (GLYPH_W + GLYPH_GAP) - GLYPH_GAP;
+    if area_w < units_w {
+        return false;
+    }
+    let scale_w = area_w.saturating_sub(6) / units_w.max(1);
+    let scale_h = area_h.saturating_sub(6) / GLYPH_H;
+    let scale = scale_w.min(scale_h).clamp(1, 6);
+    let text_w = units_w * scale;
+    let text_h = GLYPH_H * scale;
+    let mut x = area_x.saturating_add(area_w.saturating_sub(text_w) / 2);
+    let y = area_y.saturating_add(area_h.saturating_sub(text_h) / 2);
+    let area_end_x = area_x.saturating_add(area_w);
+    let area_end_y = area_y.saturating_add(area_h);
+    let mut drew = false;
+    for ch in text.chars() {
+        let Some(bits) = style_label_glyph(ch) else {
+            x = x.saturating_add((GLYPH_W + GLYPH_GAP) * scale);
+            continue;
+        };
+        drew = true;
+        for (row, bits) in bits.iter().enumerate() {
+            for col in 0..GLYPH_W {
+                if bits & (1 << (GLYPH_W - 1 - col)) == 0 {
+                    continue;
+                }
+                let px = x.saturating_add(col * scale);
+                let py = y.saturating_add(row as u32 * scale);
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let (px, py) = (px.saturating_add(dx), py.saturating_add(dy));
+                        if px >= area_x
+                            && px < area_end_x
+                            && py >= area_y
+                            && py < area_end_y
+                            && px < canvas.width()
+                            && py < canvas.height()
+                        {
+                            canvas.put_pixel(px, py, color);
+                        }
+                    }
+                }
+            }
+        }
+        x = x.saturating_add((GLYPH_W + GLYPH_GAP) * scale);
+    }
+    drew
+}
+
+#[derive(Debug)]
+struct StyleAnalyzePayload {
+    usable: bool,
+    visual_traits: String,
+    contrast_traits: String,
+    warning: String,
+}
+
+impl<'de> serde::Deserialize<'de> for StyleAnalyzePayload {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StyleAnalyzePayloadVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StyleAnalyzePayloadVisitor {
+            type Value = StyleAnalyzePayload;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("样式分析 JSON 对象")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut seen = std::collections::HashSet::new();
+                let mut usable = None;
+                let mut visual_traits = None;
+                let mut contrast_traits = None;
+                let mut warning = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(<A::Error as serde::de::Error>::custom(format!(
+                            "样式分析 JSON 存在重复字段：{key}"
+                        )));
+                    }
+                    match key.as_str() {
+                        "usable" => usable = Some(map.next_value::<bool>()?),
+                        "visual_traits" => {
+                            visual_traits = Some(map.next_value::<String>()?);
+                        }
+                        "contrast_traits" => {
+                            contrast_traits = Some(map.next_value::<String>()?);
+                        }
+                        "warning" => warning = Some(map.next_value::<String>()?),
+                        _ => {
+                            return Err(<A::Error as serde::de::Error>::unknown_field(
+                                key.as_str(),
+                                &["usable", "visual_traits", "contrast_traits", "warning"],
+                            ));
+                        }
+                    }
+                }
+                Ok(StyleAnalyzePayload {
+                    usable: usable
+                        .ok_or_else(|| <A::Error as serde::de::Error>::missing_field("usable"))?,
+                    visual_traits: visual_traits.ok_or_else(|| {
+                        <A::Error as serde::de::Error>::missing_field("visual_traits")
+                    })?,
+                    contrast_traits: contrast_traits.ok_or_else(|| {
+                        <A::Error as serde::de::Error>::missing_field("contrast_traits")
+                    })?,
+                    warning: warning
+                        .ok_or_else(|| <A::Error as serde::de::Error>::missing_field("warning"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(StyleAnalyzePayloadVisitor)
+    }
+}
+
+fn extract_strict_style_json(raw: &str) -> std::result::Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("响应为空".to_string());
+    }
+    if trimmed.starts_with('{') {
+        return Ok(trimmed);
+    }
+    if !trimmed.starts_with("```") {
+        return Err("响应不是裸 JSON 对象或完整 Markdown 代码围栏".to_string());
+    }
+    let after_open = &trimmed[3..];
+    let newline = after_open
+        .find('\n')
+        .ok_or_else(|| "Markdown 代码围栏不完整：缺少开头换行".to_string())?;
+    let lang = after_open[..newline].trim_end_matches('\r').trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("json") {
+        return Err(format!("不支持的 Markdown 代码围栏语言标记：{lang}"));
+    }
+    let rest = &after_open[newline + 1..];
+    let before_close = rest
+        .strip_suffix("```")
+        .ok_or_else(|| "Markdown 代码围栏未闭合（尾部不得有多余文本）".to_string())?;
+    let body = if let Some(stripped) = before_close.strip_suffix("\r\n") {
+        stripped
+    } else if let Some(stripped) = before_close.strip_suffix('\n') {
+        stripped
+    } else {
+        return Err("Markdown 代码围栏闭合标记必须独占一行".to_string());
+    };
+    let body = body.trim();
+    if body.is_empty() {
+        return Err("Markdown 代码围栏内容为空".to_string());
+    }
+    Ok(body)
+}
+
+fn parse_style_analyze_payload(raw: &str) -> Result<StyleAnalyzePayload> {
+    let body = extract_strict_style_json(raw)
+        .map_err(|e| OcrError::Parse(format!("样式分析响应格式不合法：{e}")))?;
+    serde_json::from_str::<StyleAnalyzePayload>(body)
+        .map_err(|e| OcrError::Parse(format!("样式分析 JSON 解析失败：{e}")))
+}
+
+fn normalize_style_trait_field(field: &str, raw: &str) -> Result<Option<String>> {
+    normalize_style_rule(Some(raw)).map_err(|e| OcrError::Parse(format!("{field} 字段不合法：{e}")))
+}
+
+fn finalize_style_analyze_result(
+    intent: StyleRuleIntent,
+    payload: StyleAnalyzePayload,
+) -> Result<StyleRuleAnalyzeResult> {
+    let visual_traits =
+        normalize_style_trait_field("visual_traits", &payload.visual_traits)?.unwrap_or_default();
+    let contrast_traits = normalize_style_trait_field("contrast_traits", &payload.contrast_traits)?
+        .unwrap_or_default();
+    let mut warning = payload.warning.trim().to_string();
+    if !payload.usable || visual_traits.is_empty() {
+        if warning.is_empty() {
+            warning = if !payload.usable {
+                "模型判定样本不可用，请重新裁剪更清晰、文字主体完整的样本图后再试".to_string()
+            } else {
+                "未能从样本中提炼出有效视觉特征，请重新裁剪更清晰、文字主体完整的样本图后再试"
+                    .to_string()
+            };
+        }
+        return Ok(StyleRuleAnalyzeResult {
+            usable: false,
+            visual_traits,
+            contrast_traits,
+            warning,
+            style_rule: None,
+            exclude_style_rule: None,
+            keep_style_rule: None,
+            auto_apply: false,
+        });
+    }
+
+    let contrast_opt = if contrast_traits.is_empty() {
+        None
+    } else {
+        Some(contrast_traits.as_str())
+    };
+    let main_rule = prompt::render_style_rule_from_traits(intent, &visual_traits, contrast_opt)
+        .map_err(|e| OcrError::Parse(format!("生成 style_rule 失败：{e}")))?;
+    let other_intent = match intent {
+        StyleRuleIntent::KeepMatching => StyleRuleIntent::ExcludeMatching,
+        StyleRuleIntent::ExcludeMatching => StyleRuleIntent::KeepMatching,
+    };
+    let other_rule =
+        prompt::render_style_rule_from_traits(other_intent, &visual_traits, contrast_opt).ok();
+    let (style_rule, exclude_style_rule, keep_style_rule) = match intent {
+        StyleRuleIntent::ExcludeMatching => (Some(main_rule.clone()), Some(main_rule), other_rule),
+        StyleRuleIntent::KeepMatching => (Some(main_rule.clone()), other_rule, Some(main_rule)),
+    };
+    let auto_apply = warning.is_empty();
+    Ok(StyleRuleAnalyzeResult {
+        usable: true,
+        visual_traits,
+        contrast_traits,
+        warning,
+        style_rule,
+        exclude_style_rule,
+        keep_style_rule,
+        auto_apply,
+    })
 }
 
 /// 选择关闭思考的字段：DashScope/千问系用 `enable_thinking`，其余走
@@ -491,6 +1419,16 @@ fn chunk_error_summary(err: &ChunkError) -> String {
     }
 }
 
+fn chunk_error_to_ocr_error(err: ChunkError) -> OcrError {
+    match err {
+        ChunkError::Cancelled => OcrError::Cancelled,
+        ChunkError::RateLimited(reason) => OcrError::Api(format!("429 退避耗尽：{reason}")),
+        ChunkError::Network(reason) => OcrError::Api(format!("网络重试耗尽：{reason}")),
+        ChunkError::Http(reason) => OcrError::Api(reason),
+        ChunkError::Parse(reason) => OcrError::Parse(reason),
+    }
+}
+
 struct ParsedChunk {
     segments: Vec<RecognizedSegment>,
     suspicious_reason: Option<&'static str>,
@@ -608,6 +1546,14 @@ pub fn build_http_client(timeout_secs: u64, proxy_url: Option<&str>) -> Result<r
 }
 
 /// OpenAI 兼容视觉客户端：`recognize_all` 内部用信号量控制并发（默认 4）。
+/// 不可变 OCR 请求上下文：模式、目标语言与已归一化样式规则随重试/拆批/降级全程透传。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrRequestContext {
+    pub mode: OcrMode,
+    pub target_language: Option<String>,
+    pub style_rule: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct VlmClient {
     http: reqwest::Client,
@@ -622,6 +1568,8 @@ pub struct VlmClient {
     rate_limiter: RpmLimiter,
     /// 仅 `en` 单语模式生效的目标语言；`None` 表示“仅外文（自动）”。
     target_language: Option<String>,
+    /// 该客户端所有 OCR 请求统一使用的已归一化视觉样式规则。
+    style_rule: Option<String>,
 }
 
 impl VlmClient {
@@ -640,6 +1588,7 @@ impl VlmClient {
             suppress_thinking,
             rate_limiter,
             target_language: None,
+            style_rule: None,
         })
     }
 
@@ -649,6 +1598,23 @@ impl VlmClient {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         self
+    }
+
+    /// 设置区域视觉样式规则（链式调用）；非法或超长规则显式返回错误。
+    pub fn with_style_rule(
+        mut self,
+        style_rule: Option<String>,
+    ) -> std::result::Result<Self, String> {
+        self.style_rule = normalize_style_rule(style_rule.as_deref())?;
+        Ok(self)
+    }
+
+    fn request_context(&self, mode: OcrMode) -> OcrRequestContext {
+        OcrRequestContext {
+            mode,
+            target_language: self.target_language.clone(),
+            style_rule: self.style_rule.clone(),
+        }
     }
 
     /// 当前主动限速的最小发包间隔（测试与日志使用）。
@@ -756,6 +1722,7 @@ impl VlmClient {
         if rows.is_empty() {
             return Ok(BatchOutcome::default());
         }
+        let context = self.request_context(mode);
         let batch = self.stitch_cfg.batch_size.max(1);
         let chunks: Vec<Vec<SpriteRow>> = rows.chunks(batch).map(<[SpriteRow]>::to_vec).collect();
         let mut outcome = BatchOutcome::default();
@@ -765,7 +1732,7 @@ impl VlmClient {
                 return Err(OcrError::Cancelled);
             }
             match self
-                .process_chunk_tree(&chunk, mode, &mut outcome, &is_cancelled, true)
+                .process_chunk_tree(&chunk, &context, &mut outcome, &is_cancelled, true)
                 .await
             {
                 Ok(segments) => outcome.segments.extend(segments),
@@ -790,7 +1757,7 @@ impl VlmClient {
     async fn process_chunk_tree<F: Fn() -> bool + Send + Sync>(
         &self,
         chunk: &[SpriteRow],
-        mode: OcrMode,
+        context: &OcrRequestContext,
         outcome: &mut BatchOutcome,
         is_cancelled: &F,
         allow_shift_recheck: bool,
@@ -800,7 +1767,7 @@ impl VlmClient {
         }
         let started = Instant::now();
         let result = self
-            .try_chunk_once(chunk, mode, outcome, is_cancelled)
+            .try_chunk_once(chunk, context, outcome, is_cancelled)
             .await;
         outcome.latency += started.elapsed();
 
@@ -838,10 +1805,10 @@ impl VlmClient {
 
                 let failures_before = outcome.failures.len();
                 let left_result =
-                    Box::pin(self.process_chunk_tree(left, mode, outcome, is_cancelled, false))
+                    Box::pin(self.process_chunk_tree(left, context, outcome, is_cancelled, false))
                         .await;
                 let right_result =
-                    Box::pin(self.process_chunk_tree(right, mode, outcome, is_cancelled, false))
+                    Box::pin(self.process_chunk_tree(right, context, outcome, is_cancelled, false))
                         .await;
 
                 match (left_result, right_result) {
@@ -906,12 +1873,17 @@ impl VlmClient {
                     let mid = chunk.len() / 2;
                     let (left, right) = chunk.split_at(mid);
                     tracing::warn!(reason = %reason, from = chunk.len(), "解析失败，触发二分拆图");
-                    let mut left_segments =
-                        Box::pin(self.process_chunk_tree(left, mode, outcome, is_cancelled, false))
-                            .await?;
+                    let mut left_segments = Box::pin(self.process_chunk_tree(
+                        left,
+                        context,
+                        outcome,
+                        is_cancelled,
+                        false,
+                    ))
+                    .await?;
                     let mut right_segments = Box::pin(self.process_chunk_tree(
                         right,
-                        mode,
+                        context,
                         outcome,
                         is_cancelled,
                         false,
@@ -938,7 +1910,7 @@ impl VlmClient {
     async fn try_chunk_once<F: Fn() -> bool + Send + Sync>(
         &self,
         chunk: &[SpriteRow],
-        mode: OcrMode,
+        context: &OcrRequestContext,
         outcome: &mut BatchOutcome,
         is_cancelled: &F,
     ) -> std::result::Result<ParsedChunk, ChunkError> {
@@ -974,7 +1946,7 @@ impl VlmClient {
         if let Some(sprite) = prepared.sprite {
             let active_n = prepared.active_indices.len();
             let (content, usage) = self
-                .send_chat(&sprite.jpeg, active_n, mode, is_cancelled, outcome)
+                .send_chat(&sprite.jpeg, active_n, context, is_cancelled, outcome)
                 .await?;
             outcome.usage.merge(usage);
 
@@ -1018,22 +1990,25 @@ impl VlmClient {
     }
 
     /// 构造请求体；`json_object` / `suppress_thinking` 覆盖运行时降级开关。
+    ///
+    /// 始终基于调用方传入的不可变上下文，重试/拆批/降级均不会丢失 `style_rule`。
     fn make_body(
         &self,
         jpeg: &[u8],
         n: usize,
-        mode: OcrMode,
+        context: &OcrRequestContext,
         json_object: bool,
         suppress_thinking: bool,
-    ) -> Value {
+    ) -> std::result::Result<Value, String> {
         let mut api = self.api.clone();
         api.json_object = json_object;
-        build_chat_request_with_language(
+        build_chat_request_with_options(
             &api,
             n,
-            mode,
+            context.mode,
             jpeg,
-            self.target_language.as_deref(),
+            context.target_language.as_deref(),
+            context.style_rule.as_deref(),
             suppress_thinking,
         )
     }
@@ -1046,14 +2021,16 @@ impl VlmClient {
         &self,
         jpeg: &[u8],
         n: usize,
-        mode: OcrMode,
+        context: &OcrRequestContext,
         is_cancelled: &F,
         outcome: &mut BatchOutcome,
     ) -> std::result::Result<(String, Usage), ChunkError> {
         use std::sync::atomic::Ordering;
         let mut use_json = self.api.json_object && self.json_object.load(Ordering::SeqCst);
         let mut suppress_thinking = self.suppress_thinking.load(Ordering::SeqCst);
-        let mut body = self.make_body(jpeg, n, mode, use_json, suppress_thinking);
+        let mut body = self
+            .make_body(jpeg, n, context, use_json, suppress_thinking)
+            .map_err(ChunkError::Http)?;
         let url = self.endpoint();
         let mut rate_attempt = 0u32;
         let mut net_attempt = 0u32;
@@ -1118,7 +2095,9 @@ impl VlmClient {
                             tracing::warn!(%status, "服务端拒绝思考关闭字段，自动降级重试");
                             suppress_thinking = true;
                             self.suppress_thinking.store(true, Ordering::SeqCst);
-                            body = self.make_body(jpeg, n, mode, use_json, suppress_thinking);
+                            body = self
+                                .make_body(jpeg, n, context, use_json, suppress_thinking)
+                                .map_err(ChunkError::Http)?;
                             continue;
                         }
                         // 不支持 json_object 的服务端常用 400/422：仅在明确与 response_format 相关时去掉重试。
@@ -1126,7 +2105,9 @@ impl VlmClient {
                             tracing::warn!(%status, "服务端拒绝 response_format，自动降级重试");
                             use_json = false;
                             self.json_object.store(false, Ordering::SeqCst);
-                            body = self.make_body(jpeg, n, mode, false, suppress_thinking);
+                            body = self
+                                .make_body(jpeg, n, context, false, suppress_thinking)
+                                .map_err(ChunkError::Http)?;
                             continue;
                         }
                         return Err(ChunkError::Http(http_error_message(status.as_u16(), &raw)));
@@ -1212,12 +2193,51 @@ impl VlmClient {
 
     /// 冒烟：发一次真实请求并返回原文/解析结果/token 统计。
     pub async fn smoke(&self, jpeg: &[u8], n: usize, mode: OcrMode) -> Result<SmokeResult> {
+        self.smoke_with_options(
+            jpeg,
+            n,
+            mode,
+            self.target_language.as_deref(),
+            self.style_rule.as_deref(),
+        )
+        .await
+    }
+
+    /// 冒烟（按次选项）：使用调用方传入的模式/目标语言/样式规则构造一次专属不可变
+    /// 上下文，同时复用 `self` 的 HTTP 客户端与共享 RPM 限速器；不修改客户端状态。
+    pub async fn smoke_with_options(
+        &self,
+        jpeg: &[u8],
+        n: usize,
+        mode: OcrMode,
+        target_language: Option<&str>,
+        style_rule: Option<&str>,
+    ) -> Result<SmokeResult> {
+        let context = OcrRequestContext {
+            mode,
+            target_language: target_language
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            style_rule: normalize_style_rule(style_rule).map_err(OcrError::Config)?,
+        };
+        self.smoke_with_context(jpeg, n, &context).await
+    }
+
+    async fn smoke_with_context(
+        &self,
+        jpeg: &[u8],
+        n: usize,
+        context: &OcrRequestContext,
+    ) -> Result<SmokeResult> {
         use std::sync::atomic::Ordering;
         // 测试连接可能传入内置样图或很小的预览图，统一补边到模型最小尺寸。
         let jpeg = stitch::ensure_min_bounds(jpeg)?;
         let mut use_json = self.api.json_object && self.json_object.load(Ordering::SeqCst);
         let mut suppress_thinking = self.suppress_thinking.load(Ordering::SeqCst);
-        let mut body = self.make_body(&jpeg, n, mode, use_json, suppress_thinking);
+        let mut body = self
+            .make_body(&jpeg, n, context, use_json, suppress_thinking)
+            .map_err(OcrError::Config)?;
         let started = Instant::now();
         let mut requests = 0u32;
         let mut rate_attempt = 0u32;
@@ -1265,13 +2285,17 @@ impl VlmClient {
                     {
                         suppress_thinking = true;
                         self.suppress_thinking.store(true, Ordering::SeqCst);
-                        body = self.make_body(&jpeg, n, mode, use_json, suppress_thinking);
+                        body = self
+                            .make_body(&jpeg, n, context, use_json, suppress_thinking)
+                            .map_err(OcrError::Config)?;
                         continue;
                     }
                     if use_json && json_object_related_rejection(&raw) {
                         use_json = false;
                         self.json_object.store(false, Ordering::SeqCst);
-                        body = self.make_body(&jpeg, n, mode, false, suppress_thinking);
+                        body = self
+                            .make_body(&jpeg, n, context, false, suppress_thinking)
+                            .map_err(OcrError::Config)?;
                         continue;
                     }
                     return Err(OcrError::Api(http_error_message(status.as_u16(), &raw)));
@@ -1349,6 +2373,330 @@ impl VlmClient {
             latency: started.elapsed(),
             requests,
         })
+    }
+
+    /// 一次性样本视觉样式分析：使用独立 JSON 请求/降级通道，不依赖 OCR Prompt。
+    pub async fn analyze_region_style_rule(
+        &self,
+        request: StyleRuleAnalyzeRequest,
+    ) -> Result<StyleRuleAnalyzeResult> {
+        self.analyze_region_style_rule_with_cancel(request, || false)
+            .await
+    }
+
+    /// 支持协作式取消的样式分析入口。
+    pub async fn analyze_region_style_rule_with_cancel<F>(
+        &self,
+        request: StyleRuleAnalyzeRequest,
+        is_cancelled: F,
+    ) -> Result<StyleRuleAnalyzeResult>
+    where
+        F: Fn() -> bool + Send + Sync,
+    {
+        self.analyze_region_style_rule_with_cancel_inner::<F, fn()>(request, &is_cancelled, None)
+            .await
+    }
+
+    #[cfg(test)]
+    async fn analyze_region_style_rule_with_cancel_and_hook<F, H>(
+        &self,
+        request: StyleRuleAnalyzeRequest,
+        is_cancelled: F,
+        hook: H,
+    ) -> Result<StyleRuleAnalyzeResult>
+    where
+        F: Fn() -> bool + Send + Sync,
+        H: FnOnce() + Send + 'static,
+    {
+        self.analyze_region_style_rule_with_cancel_inner(request, &is_cancelled, Some(hook))
+            .await
+    }
+
+    async fn analyze_region_style_rule_with_cancel_inner<F, H>(
+        &self,
+        request: StyleRuleAnalyzeRequest,
+        is_cancelled: &F,
+        preprocess_hook: Option<H>,
+    ) -> Result<StyleRuleAnalyzeResult>
+    where
+        F: Fn() -> bool + Send + Sync,
+        H: FnOnce() + Send + 'static,
+    {
+        use std::sync::atomic::Ordering;
+        if is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
+        let intent = request.intent;
+        let sample_count = request.sample_images.len();
+        let contrast_count = request.contrast_images.len();
+        let cancel_token = StyleCancelToken::default();
+        let task_cancel = cancel_token.clone();
+        let mut preprocess = tokio::task::spawn_blocking(move || {
+            if let Some(hook) = preprocess_hook {
+                hook();
+            }
+            check_style_cancel(&task_cancel)?;
+            prepare_style_analysis_jpeg(&request, &task_cancel)
+        });
+        let joined = tokio::select! {
+            res = &mut preprocess => res,
+            _ = wait_style_cancelled(is_cancelled, &cancel_token) => {
+                return Err(OcrError::Cancelled);
+            }
+        };
+        if is_cancelled() {
+            cancel_token.cancel();
+            return Err(OcrError::Cancelled);
+        }
+        let jpeg = match joined {
+            Ok(Ok(jpeg)) => jpeg,
+            Ok(Err(err)) => {
+                if is_cancelled() {
+                    cancel_token.cancel();
+                    return Err(OcrError::Cancelled);
+                }
+                return Err(err);
+            }
+            Err(join_err) => {
+                if is_cancelled() {
+                    cancel_token.cancel();
+                    return Err(OcrError::Cancelled);
+                }
+                return Err(OcrError::Media(format!(
+                    "样式分析图片预处理任务异常：{join_err}"
+                )));
+            }
+        };
+        if is_cancelled() {
+            cancel_token.cancel();
+            return Err(OcrError::Cancelled);
+        }
+
+        let url = self.endpoint();
+        let mut use_json = self.api.json_object && self.json_object.load(Ordering::SeqCst);
+        let mut suppress_thinking = self.suppress_thinking.load(Ordering::SeqCst);
+        let mut body = build_style_analyze_request(
+            &self.api,
+            &jpeg,
+            intent,
+            sample_count,
+            contrast_count,
+            use_json,
+            suppress_thinking,
+        );
+        let mut rate_attempt = 0u32;
+        let mut net_attempt = 0u32;
+
+        let content = loop {
+            if is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
+            self.rate_limiter.acquire_or_cancel(is_cancelled).await?;
+            if is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
+            let response = run_or_cancel(
+                self.http
+                    .post(&url)
+                    .bearer_auth(&self.api.api_key)
+                    .json(&body)
+                    .send(),
+                is_cancelled,
+            )
+            .await
+            .map_err(chunk_error_to_ocr_error)?;
+            if is_cancelled() {
+                return Err(OcrError::Cancelled);
+            }
+            match response {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.as_u16() == 429 {
+                        if rate_attempt >= self.retry.rate_limit_max_retries {
+                            if is_cancelled() {
+                                return Err(OcrError::Cancelled);
+                            }
+                            return Err(OcrError::Api(format!(
+                                "429 退避耗尽：已重试 {rate_attempt} 次"
+                            )));
+                        }
+                        let header = resp
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| parse_retry_after(v, SystemTime::now()));
+                        let delay = header.unwrap_or_else(|| {
+                            jittered(
+                                self.retry
+                                    .rate_limit_base
+                                    .mul_f64(2f64.powi(rate_attempt as i32)),
+                                self.retry.jitter_ratio,
+                            )
+                        });
+                        tracing::warn!(?delay, "样式分析收到 429，按 Retry-After/指数退避");
+                        sleep_or_cancel(delay, is_cancelled)
+                            .await
+                            .map_err(chunk_error_to_ocr_error)?;
+                        rate_attempt += 1;
+                        continue;
+                    }
+
+                    if matches!(status.as_u16(), 400 | 422) {
+                        let raw = match run_or_cancel(resp.text(), is_cancelled).await {
+                            Ok(Ok(raw)) => raw,
+                            Ok(Err(_)) => String::new(),
+                            Err(e) => return Err(chunk_error_to_ocr_error(e)),
+                        };
+                        if is_cancelled() {
+                            return Err(OcrError::Cancelled);
+                        }
+                        if self.api.disable_thinking
+                            && !suppress_thinking
+                            && thinking_related_rejection(&raw)
+                        {
+                            tracing::warn!(%status, "样式分析服务端拒绝思考关闭字段，自动降级重试");
+                            suppress_thinking = true;
+                            self.suppress_thinking.store(true, Ordering::SeqCst);
+                            body = build_style_analyze_request(
+                                &self.api,
+                                &jpeg,
+                                intent,
+                                sample_count,
+                                contrast_count,
+                                use_json,
+                                suppress_thinking,
+                            );
+                            continue;
+                        }
+                        if use_json && json_object_related_rejection(&raw) {
+                            tracing::warn!(%status, "样式分析服务端拒绝 response_format，自动降级重试");
+                            use_json = false;
+                            self.json_object.store(false, Ordering::SeqCst);
+                            body = build_style_analyze_request(
+                                &self.api,
+                                &jpeg,
+                                intent,
+                                sample_count,
+                                contrast_count,
+                                false,
+                                suppress_thinking,
+                            );
+                            continue;
+                        }
+                        if is_cancelled() {
+                            return Err(OcrError::Cancelled);
+                        }
+                        return Err(OcrError::Api(http_error_message(status.as_u16(), &raw)));
+                    }
+
+                    if status.is_server_error() {
+                        if net_attempt >= self.retry.network_max_retries {
+                            if is_cancelled() {
+                                return Err(OcrError::Cancelled);
+                            }
+                            return Err(OcrError::Api(format!("HTTP {status}")));
+                        }
+                        let delay = jittered(
+                            self.retry
+                                .network_base
+                                .mul_f64(2f64.powi(net_attempt as i32)),
+                            self.retry.jitter_ratio,
+                        );
+                        tracing::warn!(?delay, %status, "样式分析 5xx，退避重试");
+                        sleep_or_cancel(delay, is_cancelled)
+                            .await
+                            .map_err(chunk_error_to_ocr_error)?;
+                        net_attempt += 1;
+                        continue;
+                    }
+
+                    match run_or_cancel(resp.text(), is_cancelled).await {
+                        Ok(Ok(raw)) => {
+                            if is_cancelled() {
+                                return Err(OcrError::Cancelled);
+                            }
+                            if !status.is_success() {
+                                return Err(OcrError::Api(http_error_message(
+                                    status.as_u16(),
+                                    &raw,
+                                )));
+                            }
+                            let value: Value = serde_json::from_str(&raw)
+                                .map_err(|e| OcrError::Api(format!("响应不是 JSON：{e}")))?;
+                            if response_has_error(&value) {
+                                return Err(OcrError::Api(http_error_message(
+                                    status.as_u16(),
+                                    &raw,
+                                )));
+                            }
+                            let content = extract_message_content(&value).ok_or_else(|| {
+                                OcrError::Parse(format!(
+                                    "响应缺少 choices[0].message.content：{}",
+                                    truncate(&raw, 200)
+                                ))
+                            })?;
+                            if is_cancelled() {
+                                return Err(OcrError::Cancelled);
+                            }
+                            break content;
+                        }
+                        Ok(Err(e)) => {
+                            if net_attempt >= self.retry.network_max_retries {
+                                if is_cancelled() {
+                                    return Err(OcrError::Cancelled);
+                                }
+                                return Err(OcrError::Api(format!("读取响应失败：{e}")));
+                            }
+                            let delay = jittered(
+                                self.retry
+                                    .network_base
+                                    .mul_f64(2f64.powi(net_attempt as i32)),
+                                self.retry.jitter_ratio,
+                            );
+                            tracing::warn!(?delay, error = %e, "样式分析读取响应失败，退避重试");
+                            sleep_or_cancel(delay, is_cancelled)
+                                .await
+                                .map_err(chunk_error_to_ocr_error)?;
+                            net_attempt += 1;
+                        }
+                        Err(e) => return Err(chunk_error_to_ocr_error(e)),
+                    }
+                }
+                Err(e) => {
+                    if net_attempt >= self.retry.network_max_retries {
+                        if is_cancelled() {
+                            return Err(OcrError::Cancelled);
+                        }
+                        return Err(OcrError::Api(format!("网络错误：{e}")));
+                    }
+                    let delay = jittered(
+                        self.retry
+                            .network_base
+                            .mul_f64(2f64.powi(net_attempt as i32)),
+                        self.retry.jitter_ratio,
+                    );
+                    tracing::warn!(?delay, error = %e, "样式分析网络错误，退避重试");
+                    sleep_or_cancel(delay, is_cancelled)
+                        .await
+                        .map_err(chunk_error_to_ocr_error)?;
+                    net_attempt += 1;
+                }
+            }
+        };
+
+        if is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
+        let payload_result = parse_style_analyze_payload(&content);
+        if is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
+        let payload = payload_result?;
+        let result = finalize_style_analyze_result(intent, payload);
+        if is_cancelled() {
+            return Err(OcrError::Cancelled);
+        }
+        result
     }
 }
 
@@ -1455,7 +2803,7 @@ pub fn merge_items(items: &[SubtitleItem], base_id: u32) -> Vec<SubtitleItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -3442,5 +4790,1041 @@ mod tests {
         assert_eq!(smoke.parsed.unwrap().items[0].zh, "数组文本");
         assert_eq!(server.hits.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_image_bytes(format: ImageFormat, width: u32, height: u32) -> Vec<u8> {
+        let img = RgbImage::from_pixel(width, height, Rgb([88, 96, 104]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, format)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    fn sample_png() -> Vec<u8> {
+        sample_image_bytes(ImageFormat::Png, 64, 48)
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// 复用真实 PNG 结构但伪造 IHDR 宽高，用于验证解码前尺寸/像素预算拦截。
+    fn forged_png_with_dims(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = sample_image_bytes(ImageFormat::Png, 4, 4);
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = crc32(&bytes[12..29]);
+        bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+        bytes
+    }
+
+    fn style_chat_response(content: &str) -> String {
+        serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": content}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        })
+        .to_string()
+    }
+
+    fn style_payload_json(usable: bool, visual: &str, contrast: &str, warning: &str) -> String {
+        serde_json::json!({
+            "usable": usable,
+            "visual_traits": visual,
+            "contrast_traits": contrast,
+            "warning": warning
+        })
+        .to_string()
+    }
+
+    fn style_request(
+        intent: StyleRuleIntent,
+        samples: Vec<Vec<u8>>,
+        contrasts: Vec<Vec<u8>>,
+    ) -> StyleRuleAnalyzeRequest {
+        StyleRuleAnalyzeRequest {
+            intent,
+            sample_images: samples,
+            contrast_images: contrasts,
+        }
+    }
+
+    #[test]
+    fn build_chat_request_with_options_passes_style_rule_and_rejects_invalid() {
+        let api = ApiConfig {
+            model: "m".into(),
+            ..Default::default()
+        };
+        let jpeg = [0xFF, 0xD8, 0xFF];
+
+        // None 与原有入口逐字节一致。
+        let legacy = build_chat_request_with_language(
+            &api,
+            2,
+            OcrMode::Bilingual,
+            &jpeg,
+            Some("韩语"),
+            false,
+        );
+        let none = build_chat_request_with_options(
+            &api,
+            2,
+            OcrMode::Bilingual,
+            &jpeg,
+            Some("韩语"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(none, legacy);
+        assert_eq!(
+            none,
+            build_chat_request_with(&api, 2, OcrMode::Bilingual, &jpeg, false)
+        );
+
+        // 白名单 / 黑名单规则与归一化结果进入 System 与 User Prompt。
+        for rule in [
+            "忽略符合以下视觉样式特征的文字：倾斜连笔花体",
+            "仅保留视觉样式明显匹配以下特征的文字：倾斜连笔花体",
+        ] {
+            let raw = format!("  {rule} \r\n ");
+            let body = build_chat_request_with_options(
+                &api,
+                2,
+                OcrMode::Bilingual,
+                &jpeg,
+                Some("韩语"),
+                Some(&raw),
+                false,
+            )
+            .unwrap();
+            let expected_system = prompt::system_prompt_with_style_rule(Some(rule)).unwrap();
+            let expected_user =
+                prompt::user_message_with_options(2, OcrMode::Bilingual, Some("韩语"), Some(rule))
+                    .unwrap();
+            assert_eq!(
+                body["messages"][0]["content"].as_str().unwrap(),
+                expected_system.as_ref()
+            );
+            assert_eq!(
+                body["messages"][1]["content"][0]["text"].as_str().unwrap(),
+                expected_user
+            );
+            assert!(body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(rule));
+            assert!(!body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("\r\n"));
+        }
+
+        // 非法规则显式报错，不静默降级为无筛选模板。
+        let illegal = build_chat_request_with_options(
+            &api,
+            1,
+            OcrMode::Auto,
+            &jpeg,
+            None,
+            Some(" \t "),
+            false,
+        )
+        .unwrap_err();
+        assert!(illegal.contains("控制字符"), "{illegal}");
+        let overlong = "字".repeat(crate::types::MAX_STYLE_RULE_CHARS + 1);
+        let err = build_chat_request_with_options(
+            &api,
+            1,
+            OcrMode::Auto,
+            &jpeg,
+            None,
+            Some(&overlong),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("500"), "{err}");
+    }
+
+    #[test]
+    fn vlm_client_with_style_rule_validates_and_normalizes() {
+        let api = api_for("http://127.0.0.1:9");
+        let err = match VlmClient::new(api.clone(), RetryConfig::fast(), StitchConfig::default())
+            .unwrap()
+            .with_style_rule(Some(" \t ".into()))
+        {
+            Ok(_) => panic!("非法 style_rule 应返回 Err"),
+            Err(err) => err,
+        };
+        assert!(err.contains("控制字符"), "{err}");
+        let client = VlmClient::new(api, RetryConfig::fast(), StitchConfig::default())
+            .unwrap()
+            .with_style_rule(Some("  忽略花体 \r\n ".into()))
+            .unwrap();
+        assert_eq!(client.style_rule.as_deref(), Some("忽略花体"));
+        let client_none = client.clone().with_style_rule(None).unwrap();
+        assert_eq!(client_none.style_rule, None);
+    }
+
+    #[tokio::test]
+    async fn ocr_style_rule_survives_downgrade_and_smoke_retries() {
+        let rule = "忽略倾斜连笔花体";
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = bodies.clone();
+        let server = start_mock(move |index, body| {
+            captured.lock().unwrap().push(body.to_string());
+            match index {
+                1 => (
+                    400,
+                    vec![],
+                    r#"{"error":{"message":"response_format json_object is unsupported"}}"#.into(),
+                ),
+                2 => (
+                    400,
+                    vec![],
+                    r#"{"error":{"message":"reasoning_effort is not supported"}}"#.into(),
+                ),
+                _ => (
+                    200,
+                    vec![],
+                    chat_response(r#"[{"id":1,"zh":"好","en":""}]"#, 5),
+                ),
+            }
+        })
+        .await;
+        let dir = temp_dir();
+        let rows = rows(1, &dir);
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_style_rule(Some(format!(" {rule} ")))
+        .unwrap();
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
+        assert_eq!(outcome.segments.len(), 1);
+        assert_eq!(outcome.requests, 3);
+        {
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 3);
+            for (index, body) in bodies.iter().enumerate() {
+                assert!(
+                    body.contains(rule),
+                    "第 {} 次请求丢失 style_rule",
+                    index + 1
+                );
+                assert!(body.contains("STYLE_RULE_DATA"), "第 {} 次", index + 1);
+            }
+            assert!(bodies[0].contains("response_format"));
+            assert!(bodies[0].contains("reasoning_effort"));
+            assert!(!bodies[1].contains("response_format"));
+            assert!(bodies[1].contains("reasoning_effort"));
+            assert!(!bodies[2].contains("response_format"));
+            assert!(!bodies[2].contains("reasoning_effort"));
+        }
+
+        // smoke 同样在响应格式/思考降级后保留规则。
+        let smoke_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_smoke = smoke_bodies.clone();
+        let smoke_server = start_mock(move |index, body| {
+            captured_smoke.lock().unwrap().push(body.to_string());
+            match index {
+                1 => (
+                    400,
+                    vec![],
+                    r#"{"error":{"message":"reasoning_effort unsupported"}}"#.into(),
+                ),
+                2 => (
+                    400,
+                    vec![],
+                    r#"{"error":{"message":"json_object response_format unsupported"}}"#.into(),
+                ),
+                _ => (
+                    200,
+                    vec![],
+                    chat_response(r#"[{"id":1,"zh":"冒烟","en":""}]"#, 5),
+                ),
+            }
+        })
+        .await;
+        let smoke_client = VlmClient::new(
+            api_for(&smoke_server.base),
+            RetryConfig::fast(),
+            StitchConfig::default(),
+        )
+        .unwrap()
+        .with_style_rule(Some(rule.into()))
+        .unwrap();
+        let smoke = smoke_client
+            .smoke(&sample_jpeg(), 1, OcrMode::Zh)
+            .await
+            .unwrap();
+        assert_eq!(smoke.requests, 3);
+        assert_eq!(smoke.parsed.unwrap().items[0].zh, "冒烟");
+        let smoke_bodies = smoke_bodies.lock().unwrap();
+        assert_eq!(smoke_bodies.len(), 3);
+        for body in smoke_bodies.iter() {
+            assert!(body.contains(rule), "smoke 请求丢失 style_rule");
+        }
+        assert!(smoke_bodies[0].contains("reasoning_effort"));
+        assert!(!smoke_bodies[1].contains("reasoning_effort"));
+        assert!(smoke_bodies[1].contains("response_format"));
+        assert!(!smoke_bodies[2].contains("response_format"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ocr_style_rule_survives_binary_split() {
+        let rule = "仅保留倾斜花体";
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = bodies.clone();
+        let server = start_mock(move |index, body| {
+            captured.lock().unwrap().push(body.to_string());
+            if index == 1 {
+                (200, vec![], chat_response("not-json", 5))
+            } else {
+                assert!(body.contains("本批共 1 行"), "{body}");
+                (
+                    200,
+                    vec![],
+                    chat_response(r#"[{"id":1,"zh":"单","en":""}]"#, 5),
+                )
+            }
+        })
+        .await;
+        let dir = temp_dir();
+        let rows = rows(2, &dir);
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig {
+                width: 480,
+                label_width: 60,
+                batch_size: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_style_rule(Some(rule.into()))
+        .unwrap();
+        let outcome = client
+            .recognize_batch(&rows, OcrMode::Bilingual)
+            .await
+            .unwrap();
+        assert_eq!(outcome.requests, 3);
+        assert_eq!(outcome.splits, 1);
+        assert_eq!(outcome.segments.len(), 2);
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        for body in bodies.iter() {
+            assert!(body.contains(rule), "拆批请求丢失 style_rule");
+            assert!(body.contains("STYLE_RULE_DATA"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn style_analyzer_rejects_invalid_inputs_before_request() {
+        let client = VlmClient::new(
+            api_for("http://127.0.0.1:9"),
+            RetryConfig::fast(),
+            StitchConfig::default(),
+        )
+        .unwrap();
+        let png = sample_png();
+        let huge_dim = forged_png_with_dims(MAX_STYLE_SAMPLE_DIM + 1, 16);
+        let huge_pixels = forged_png_with_dims(3000, 2000);
+        let near_budget = forged_png_with_dims(2000, 2000);
+        let mut oversized_bytes = png.clone();
+        oversized_bytes.resize(MAX_STYLE_SAMPLE_BYTES + 1, 0);
+        let cases = vec![
+            (
+                style_request(StyleRuleIntent::KeepMatching, vec![], vec![]),
+                "主样本图数量必须为 1~3 张",
+            ),
+            (
+                style_request(StyleRuleIntent::KeepMatching, vec![png.clone(); 4], vec![]),
+                "主样本图数量必须为 1~3 张",
+            ),
+            (
+                style_request(
+                    StyleRuleIntent::KeepMatching,
+                    vec![png.clone()],
+                    vec![png.clone(); 3],
+                ),
+                "对比图数量必须为 0~2 张",
+            ),
+            (
+                style_request(StyleRuleIntent::KeepMatching, vec![oversized_bytes], vec![]),
+                "图片体积",
+            ),
+            (
+                style_request(
+                    StyleRuleIntent::KeepMatching,
+                    vec![b"GIF89a-not-supported".to_vec()],
+                    vec![],
+                ),
+                "格式不受支持",
+            ),
+            (
+                style_request(StyleRuleIntent::KeepMatching, vec![vec![]], vec![]),
+                "图片为空",
+            ),
+            (
+                style_request(StyleRuleIntent::KeepMatching, vec![huge_dim], vec![]),
+                "图片尺寸超过上限 4096x4096",
+            ),
+            (
+                style_request(StyleRuleIntent::KeepMatching, vec![huge_pixels], vec![]),
+                "像素数 6000000 超过单图上限 4000000",
+            ),
+            (
+                style_request(
+                    StyleRuleIntent::KeepMatching,
+                    vec![near_budget.clone(); 3],
+                    vec![png],
+                ),
+                "输入总像素数 12003072 超过上限 12000000",
+            ),
+        ];
+        for (req, expected) in cases {
+            let err = client.analyze_region_style_rule(req).await.unwrap_err();
+            match err {
+                OcrError::Config(msg) => assert!(
+                    msg.contains(expected),
+                    "期望错误信息包含 {expected:?}，实际：{msg}"
+                ),
+                other => panic!("应返回输入配置错误，实际：{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn style_analyzer_stitch_layout_respects_budget_before_allocation() {
+        let inputs = vec![
+            StyleStitchInput {
+                label: "SAMPLE-1",
+                width: 1280,
+                height: 1,
+            },
+            StyleStitchInput {
+                label: "SAMPLE-2",
+                width: 1,
+                height: 4096,
+            },
+            StyleStitchInput {
+                label: "SAMPLE-3",
+                width: 1,
+                height: 4096,
+            },
+            StyleStitchInput {
+                label: "CONTRAST-1",
+                width: 1,
+                height: 4096,
+            },
+            StyleStitchInput {
+                label: "CONTRAST-2",
+                width: 1,
+                height: 4096,
+            },
+        ];
+        let layout = compute_style_stitch_layout(&inputs).unwrap();
+        assert!(layout.canvas_width <= MAX_STYLE_STITCH_WIDTH);
+        assert!(layout.canvas_height <= 3200, "{}", layout.canvas_height);
+        assert!(
+            layout.canvas_width as u64 * layout.canvas_height as u64 <= 4_000_000,
+            "{}x{}",
+            layout.canvas_width,
+            layout.canvas_height
+        );
+        assert!(layout.validate(&inputs).is_ok());
+
+        let small = sample_image_bytes(ImageFormat::Png, 1, 4096);
+        let wide = sample_image_bytes(ImageFormat::Png, 1280, 1);
+        let req = style_request(
+            StyleRuleIntent::KeepMatching,
+            vec![wide, small.clone(), small.clone()],
+            vec![small.clone(), small],
+        );
+        let jpeg = prepare_style_analysis_jpeg(&req, &StyleCancelToken::default()).unwrap();
+        let image = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!(image.width(), layout.canvas_width);
+        assert_eq!(image.height(), layout.canvas_height);
+        assert!(image.height() <= 3200);
+        assert!(image.width() as u64 * image.height() as u64 <= 4_000_000);
+    }
+
+    #[test]
+    fn style_analyzer_stitch_tiny_axis_blocks_stay_in_bounds() {
+        for (width, height) in [(4096, 1), (1, 4096)] {
+            let inputs = vec![StyleStitchInput {
+                label: "SAMPLE-1",
+                width,
+                height,
+            }];
+            let layout = compute_style_stitch_layout(&inputs).unwrap();
+            assert!(layout.canvas_width <= MAX_STYLE_STITCH_WIDTH);
+            assert!(layout.canvas_height <= MAX_STYLE_STITCH_HEIGHT);
+            assert!(
+                layout.canvas_width as u64 * layout.canvas_height as u64 <= MAX_STYLE_SAMPLE_PIXELS
+            );
+            assert!(layout.validate(&inputs).is_ok());
+            assert!(layout.label_min_width <= layout.canvas_width);
+            let item = layout.items[0];
+            assert!(item.width >= 1 && item.height >= 1);
+            assert!(item.image_x.saturating_add(item.width) <= layout.canvas_width);
+            assert!(item.image_y.saturating_add(item.height) <= layout.canvas_height);
+            assert!(
+                item.banner_y + STYLE_LABEL_BANNER_HEIGHT <= layout.canvas_height,
+                "标签超出最终画布"
+            );
+            let mut canvas =
+                RgbImage::from_pixel(layout.canvas_width, layout.canvas_height, Rgb([0, 0, 0]));
+            assert!(draw_style_label(
+                &mut canvas,
+                0,
+                item.banner_y,
+                layout.canvas_width,
+                STYLE_LABEL_BANNER_HEIGHT,
+                "SAMPLE-1",
+                Rgb([255, 255, 255]),
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn style_analyzer_cancel_returns_during_preprocessing_before_send() {
+        let server = start_mock(|_, _| {
+            (
+                200,
+                vec![],
+                style_chat_response(&style_payload_json(true, "花体", "", "")),
+            )
+        })
+        .await;
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig::default(),
+        )
+        .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let hook = move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        };
+        let future = client.analyze_region_style_rule_with_cancel_and_hook(
+            style_request(StyleRuleIntent::KeepMatching, vec![sample_png()], vec![]),
+            move || flag.load(Ordering::SeqCst),
+            hook,
+        );
+        tokio::pin!(future);
+        tokio::select! {
+            entered = entered_rx => {
+                entered.expect("应收到预处理进入信号");
+            }
+            result = future.as_mut() => panic!("预处理未卡住就返回：{result:?}"),
+        }
+        cancelled.store(true, Ordering::SeqCst);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), future.as_mut())
+            .await
+            .expect("取消后应立即返回，不应等待阻塞预处理结束");
+        assert!(
+            matches!(outcome, Err(OcrError::Cancelled)),
+            "实际：{outcome:?}"
+        );
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+        let _ = release_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn style_analyzer_cancel_preempts_preprocess_media_error() {
+        let server = start_mock(|_, _| {
+            (
+                200,
+                vec![],
+                style_chat_response(&style_payload_json(true, "花体", "", "")),
+            )
+        })
+        .await;
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig::default(),
+        )
+        .unwrap();
+        let corrupt = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x11, 0x22, 0x33];
+        let make_request =
+            || style_request(StyleRuleIntent::KeepMatching, vec![corrupt.clone()], vec![]);
+        let baseline =
+            prepare_style_analysis_jpeg(&make_request(), &StyleCancelToken::default()).unwrap_err();
+        assert!(
+            matches!(baseline, OcrError::Media(_)),
+            "损坏 JPEG 应返回 Media，实际：{baseline:?}"
+        );
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let hook = move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        };
+        let future = client.analyze_region_style_rule_with_cancel_and_hook(
+            make_request(),
+            move || flag.load(Ordering::SeqCst),
+            hook,
+        );
+        tokio::pin!(future);
+        tokio::select! {
+            entered = entered_rx => {
+                entered.expect("应收到预处理进入信号");
+            }
+            result = future.as_mut() => panic!("预处理未卡住就返回：{result:?}"),
+        }
+        cancelled.store(true, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), future.as_mut())
+            .await
+            .expect("已取消时应立即返回而不是等待 Media 错误");
+        assert!(
+            matches!(outcome, Err(OcrError::Cancelled)),
+            "已取消时 Media 错误不得抢先返回：{outcome:?}"
+        );
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn style_analyzer_supports_bare_and_fenced_json_and_symmetric_rules() {
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = bodies.clone();
+        let visual = "倾斜连笔的花写字体，白色字芯配柔和暗色外发光阴影";
+        let contrast = "端正规整的无衬线黑体印刷字，白芯配紧贴硬黑描边";
+        let bare = style_payload_json(true, visual, contrast, "");
+        let fenced = format!("```json\n{bare}\n```");
+        let server = start_mock(move |index, body| {
+            captured.lock().unwrap().push(body.to_string());
+            let content = if index == 1 {
+                bare.clone()
+            } else {
+                fenced.clone()
+            };
+            (200, vec![], style_chat_response(&content))
+        })
+        .await;
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig::default(),
+        )
+        .unwrap();
+
+        let keep = client
+            .analyze_region_style_rule(style_request(
+                StyleRuleIntent::KeepMatching,
+                vec![sample_png(), sample_image_bytes(ImageFormat::WebP, 32, 32)],
+                vec![sample_image_bytes(ImageFormat::Png, 80, 40)],
+            ))
+            .await
+            .unwrap();
+        assert!(keep.usable);
+        assert_eq!(keep.visual_traits, visual);
+        assert_eq!(keep.contrast_traits, contrast);
+        assert!(keep.warning.is_empty());
+        assert!(keep.auto_apply);
+        let keep_rule = keep.keep_style_rule.clone().unwrap();
+        assert_eq!(keep.style_rule.as_deref(), Some(keep_rule.as_str()));
+        assert!(keep_rule.contains("仅保留视觉样式明显匹配"));
+        assert!(keep_rule.contains(visual));
+        let keep_exclude = keep.exclude_style_rule.clone().unwrap();
+        assert!(keep_exclude.contains("忽略符合以下视觉样式特征"));
+        assert!(keep_exclude.contains(visual));
+        assert!(keep_exclude.contains(contrast));
+
+        let exclude = client
+            .analyze_region_style_rule(style_request(
+                StyleRuleIntent::ExcludeMatching,
+                vec![sample_png()],
+                vec![],
+            ))
+            .await
+            .unwrap();
+        assert!(exclude.usable);
+        assert!(exclude.auto_apply);
+        let exclude_rule = exclude.exclude_style_rule.clone().unwrap();
+        assert_eq!(exclude.style_rule.as_deref(), Some(exclude_rule.as_str()));
+        assert!(exclude_rule.contains("忽略符合以下视觉样式特征"));
+        assert!(exclude_rule.contains(visual));
+        assert!(exclude_rule.contains(contrast));
+        let exclude_keep = exclude.keep_style_rule.clone().unwrap();
+        assert!(exclude_keep.contains("仅保留视觉样式明显匹配"));
+        assert!(exclude_keep.contains(visual));
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        let first: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(
+            first["messages"][0]["content"].as_str().unwrap(),
+            prompt::STYLE_ANALYZER_SYSTEM_PROMPT
+        );
+        let user_text = first["messages"][1]["content"][0]["text"].as_str().unwrap();
+        assert!(user_text.contains("SAMPLE-1..SAMPLE-2"), "{user_text}");
+        assert!(user_text.contains("CONTRAST-1..CONTRAST-1"), "{user_text}");
+        assert!(user_text.contains("仅识别并保留"), "{user_text}");
+        assert!(
+            !bodies[0].contains("本批共 "),
+            "分析器不得复用 OCR Prompt 模板"
+        );
+
+        let data_url = first["messages"][1]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        let b64 = data_url
+            .strip_prefix("data:image/jpeg;base64,")
+            .expect("分析图应为 JPEG data URL");
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let image = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        assert!(image.width() <= MAX_STYLE_STITCH_WIDTH);
+        assert!(image.height() <= MAX_STYLE_STITCH_HEIGHT);
+        assert!(image.width() >= 80);
+        let top = image.get_pixel(0, 0).0;
+        assert!(
+            top[2] > top[0].saturating_add(20),
+            "SAMPLE 横幅应为独立蓝色纯色条：{top:?}"
+        );
+        let contrast_y = STYLE_LABEL_BANNER_HEIGHT + 48 + STYLE_LABEL_BANNER_HEIGHT + 32;
+        let contrast_px = image.get_pixel(0, contrast_y).0;
+        assert!(
+            contrast_px[0] > contrast_px[2].saturating_add(20),
+            "CONTRAST 横幅应为独立暖色纯色条：{contrast_px:?}"
+        );
+        let white_pixels = (0..STYLE_LABEL_BANNER_HEIGHT)
+            .flat_map(|y| (0..image.width()).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let p = image.get_pixel(x, y).0;
+                p[0] > 200 && p[1] > 200 && p[2] > 200
+            })
+            .count();
+        assert!(white_pixels > 0, "分析横幅必须绘制清晰标签文字");
+    }
+
+    #[tokio::test]
+    async fn style_analyzer_response_format_downgrade_removes_extra_body_conflict() {
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "response_format".into(),
+            serde_json::json!({"type": "text"}),
+        );
+        extra.insert("custom_flag".into(), serde_json::json!(7));
+        let api = ApiConfig {
+            extra_body: Some(extra.clone()),
+            ..api_for("http://127.0.0.1:9")
+        };
+        let without_json = build_style_analyze_request(
+            &api,
+            b"jpeg",
+            StyleRuleIntent::ExcludeMatching,
+            1,
+            0,
+            false,
+            false,
+        );
+        assert!(without_json.get("response_format").is_none());
+        assert_eq!(without_json["custom_flag"], serde_json::json!(7));
+        let with_json = build_style_analyze_request(
+            &api,
+            b"jpeg",
+            StyleRuleIntent::ExcludeMatching,
+            1,
+            0,
+            true,
+            false,
+        );
+        assert_eq!(with_json["response_format"]["type"], "json_object");
+
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = bodies.clone();
+        let content = style_payload_json(true, "倾斜花体", "", "");
+        let server = start_mock(move |index, body| {
+            captured.lock().unwrap().push(body.to_string());
+            if index == 1 {
+                (
+                    400,
+                    vec![],
+                    r#"{"error":{"message":"response_format json_object is unsupported"}}"#.into(),
+                )
+            } else {
+                (200, vec![], style_chat_response(&content))
+            }
+        })
+        .await;
+        let client = VlmClient::new(
+            ApiConfig {
+                extra_body: Some(extra),
+                ..api_for(&server.base)
+            },
+            RetryConfig::fast(),
+            StitchConfig::default(),
+        )
+        .unwrap();
+        let first = client
+            .analyze_region_style_rule(style_request(
+                StyleRuleIntent::ExcludeMatching,
+                vec![sample_png()],
+                vec![],
+            ))
+            .await
+            .unwrap();
+        assert!(first.usable);
+        let second = client
+            .analyze_region_style_rule(style_request(
+                StyleRuleIntent::ExcludeMatching,
+                vec![sample_png()],
+                vec![],
+            ))
+            .await
+            .unwrap();
+        assert!(second.usable);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 3);
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        let first_body: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(first_body["response_format"]["type"], "json_object");
+        assert_eq!(first_body["custom_flag"], serde_json::json!(7));
+        for body in bodies.iter() {
+            assert!(
+                body.contains("影视字幕视觉样式分析器"),
+                "分析请求必须始终使用独立分析 Prompt"
+            );
+            assert!(!body.contains("本批共 "), "不得回退到 OCR Prompt");
+            assert!(body.contains("custom_flag"));
+        }
+        for body in bodies.iter().skip(1) {
+            let value: Value = serde_json::from_str(body).unwrap();
+            assert!(value.get("response_format").is_none(), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn style_analyzer_strict_json_and_boundary_outcomes() {
+        let visual = "倾斜连笔的花写字体";
+        let cases: Vec<(String, std::result::Result<(), OcrError>)> = vec![
+            (
+                format!("分析结果：{}", style_payload_json(true, visual, "", "")),
+                Err(OcrError::Parse("prose".into())),
+            ),
+            (
+                format!(
+                    "```json\n{}\n```\n补充说明",
+                    style_payload_json(true, visual, "", "")
+                ),
+                Err(OcrError::Parse("trailing".into())),
+            ),
+            (
+                format!("[{}]", style_payload_json(true, visual, "", "")),
+                Err(OcrError::Parse("array".into())),
+            ),
+            (style_payload_json(false, visual, "", ""), Ok(())),
+            (style_payload_json(true, "   ", "", ""), Ok(())),
+            (
+                style_payload_json(true, visual, "常规印刷体", "样本与对比图视觉接近，难以区分"),
+                Ok(()),
+            ),
+            (
+                style_payload_json(
+                    true,
+                    &"字".repeat(crate::types::MAX_STYLE_RULE_CHARS),
+                    "",
+                    "",
+                ),
+                Err(OcrError::Parse("overlong".into())),
+            ),
+            (
+                style_payload_json(true, "花体\u{202E}", "", ""),
+                Err(OcrError::Parse("control".into())),
+            ),
+        ];
+        let queue: std::collections::VecDeque<String> =
+            cases.iter().map(|(payload, _)| payload.clone()).collect();
+        let queue = Arc::new(std::sync::Mutex::new(queue));
+        let handler_queue = queue.clone();
+        let server = start_mock(move |_, _| {
+            let payload = handler_queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("mock 响应队列耗尽");
+            (200, vec![], style_chat_response(&payload))
+        })
+        .await;
+        let client = VlmClient::new(
+            api_for(&server.base),
+            RetryConfig::fast(),
+            StitchConfig::default(),
+        )
+        .unwrap();
+        for (index, (_, expected)) in cases.iter().enumerate() {
+            let req = style_request(StyleRuleIntent::KeepMatching, vec![sample_png()], vec![]);
+            let result = client.analyze_region_style_rule(req).await;
+            match (index, expected) {
+                (0..=2, Err(OcrError::Parse(_))) => {
+                    assert!(matches!(result, Err(OcrError::Parse(_))), "case {index}");
+                }
+                (3, Ok(())) => {
+                    let r = result.unwrap();
+                    assert!(!r.usable, "case 3");
+                    assert!(!r.auto_apply);
+                    assert!(r.style_rule.is_none());
+                    assert!(r.exclude_style_rule.is_none());
+                    assert!(r.keep_style_rule.is_none());
+                    assert!(!r.warning.is_empty(), "usable=false 应补充中文说明");
+                }
+                (4, Ok(())) => {
+                    let r = result.unwrap();
+                    assert!(!r.usable, "空 visual_traits 必须降级为不可用");
+                    assert!(!r.auto_apply);
+                    assert!(r.style_rule.is_none());
+                    assert!(!r.warning.is_empty());
+                }
+                (5, Ok(())) => {
+                    let r = result.unwrap();
+                    assert!(r.usable, "含 warning 仍可用但不自动套用");
+                    assert!(!r.auto_apply, "warning 非空时绝不自动套用");
+                    assert!(r.warning.contains("难以区分"));
+                    assert!(r.style_rule.is_some());
+                    assert!(r.exclude_style_rule.is_some());
+                    assert!(r.keep_style_rule.is_some());
+                }
+                (6 | 7, Err(OcrError::Parse(_))) => {
+                    assert!(matches!(result, Err(OcrError::Parse(_))), "case {index}");
+                }
+                _ => panic!("未覆盖 case {index}"),
+            }
+        }
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
+    fn parse_error_message(err: OcrError) -> String {
+        match err {
+            OcrError::Parse(msg) => msg,
+            other => panic!("期望 OcrError::Parse，实际：{other:?}"),
+        }
+    }
+
+    fn analyze_raw_style_content(raw_content: &str) -> Result<StyleRuleAnalyzeResult> {
+        let payload = parse_style_analyze_payload(raw_content)?;
+        finalize_style_analyze_result(StyleRuleIntent::KeepMatching, payload)
+    }
+
+    #[test]
+    fn style_analyzer_validates_raw_traits_before_trim_and_unusable_short_circuit() {
+        let visual_err = analyze_raw_style_content(&style_payload_json(true, "\t花体", "", ""))
+            .expect_err("首尾 TAB 不得被 trim 掩盖");
+        let msg = parse_error_message(visual_err);
+        assert!(msg.contains("visual_traits"), "{msg}");
+        assert!(msg.contains("U+0009"), "{msg}");
+
+        let contrast_err =
+            analyze_raw_style_content(&style_payload_json(false, "花体", "印刷体\u{0000}", ""))
+                .expect_err("usable=false 也不得跳过 contrast_traits 校验");
+        let msg = parse_error_message(contrast_err);
+        assert!(msg.contains("contrast_traits"), "{msg}");
+        assert!(msg.contains("U+0000"), "{msg}");
+
+        let blank = analyze_raw_style_content(&style_payload_json(true, "   ", "", ""))
+            .expect("合法纯空白 visual_traits 应返回不可用结果");
+        assert!(!blank.usable);
+        assert!(!blank.auto_apply);
+        assert!(blank.style_rule.is_none());
+
+        let normalized =
+            analyze_raw_style_content(&style_payload_json(true, " 花体 ", " 印刷体 ", ""))
+                .expect("规范化后的特征应可用");
+        assert_eq!(normalized.visual_traits, "花体");
+        assert_eq!(normalized.contrast_traits, "印刷体");
+        assert!(normalized.usable);
+        assert!(normalized.auto_apply);
+    }
+
+    #[test]
+    fn style_analyzer_rejects_inline_fence_and_strict_contract_violations() {
+        let valid = style_payload_json(true, "花体", "", "");
+
+        let fenced = format!("```json\n{valid}\n```");
+        let ok = analyze_raw_style_content(&fenced).expect("合法完整围栏应通过");
+        assert!(ok.usable);
+        assert!(ok.auto_apply);
+
+        let inline_close = format!("```json\n{valid}```");
+        let err = analyze_raw_style_content(&inline_close).expect_err("闭合围栏须独占一行");
+        let msg = parse_error_message(err);
+        assert!(msg.contains("闭合"), "{msg}");
+
+        let null_warning =
+            r#"{"usable":true,"visual_traits":"花体","contrast_traits":"","warning":null}"#;
+        assert!(matches!(
+            analyze_raw_style_content(null_warning),
+            Err(OcrError::Parse(_))
+        ));
+
+        let missing_warning = r#"{"usable":true,"visual_traits":"花体","contrast_traits":""}"#;
+        assert!(matches!(
+            analyze_raw_style_content(missing_warning),
+            Err(OcrError::Parse(_))
+        ));
+
+        let duplicate_warning = r#"{"usable":true,"visual_traits":"花体","contrast_traits":"","warning":"需注意","warning":""}"#;
+        let err = analyze_raw_style_content(duplicate_warning).expect_err("重复键必须拒绝");
+        let msg = parse_error_message(err);
+        assert!(msg.contains("重复"), "{msg}");
+
+        let missing_contrast = r#"{"usable":true,"visual_traits":"花体","warning":""}"#;
+        assert!(matches!(
+            analyze_raw_style_content(missing_contrast),
+            Err(OcrError::Parse(_))
+        ));
+
+        let null_contrast =
+            r#"{"usable":true,"visual_traits":"花体","contrast_traits":null,"warning":""}"#;
+        assert!(matches!(
+            analyze_raw_style_content(null_contrast),
+            Err(OcrError::Parse(_))
+        ));
+
+        let unknown_field = r#"{"usable":true,"visual_traits":"花体","contrast_traits":"","warning":"","extra":null}"#;
+        let err = analyze_raw_style_content(unknown_field).expect_err("未知顶层字段必须拒绝");
+        let msg = parse_error_message(err);
+        assert!(msg.contains("extra"), "{msg}");
+
+        let without_extra =
+            r#"{"usable":true,"visual_traits":"花体","contrast_traits":"","warning":""}"#;
+        let ok = analyze_raw_style_content(without_extra).expect("去掉 extra 后应通过");
+        assert!(ok.usable);
+        assert!(ok.auto_apply);
     }
 }

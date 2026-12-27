@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ocr_core::types::{OcrMode, SubtitleAlignment, SubtitleWrap, MAX_SUBTITLE_REGIONS};
+use ocr_core::types::{
+    normalize_style_rule, OcrMode, SubtitleAlignment, SubtitleWrap, MAX_SUBTITLE_REGIONS,
+};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -221,7 +223,7 @@ pub fn register_vision_tools(registry: &mut ToolRegistry) {
     registry.register(
         tool_def(
             "preview_ocr_frame",
-            "对合法视频指定时间点抽帧，按 ROI（或最多 6 个 regions）裁剪并发送一次 VLM 单帧试识别；仅使用本地设置中的 API/FFmpeg 配置，重型操作受并发限流与 60s 超时取消保护。",
+            "对合法视频指定时间点抽帧，按 ROI（或最多 6 个 regions）裁剪，并按 (mode, target_language, style_rule) 异构分组独立请求 VLM 单帧试识别并保留各框结果；仅使用本地设置中的 API/FFmpeg 配置，重型操作受并发限流与 60s 超时取消保护。",
             json!({
                 "type": "object",
                 "properties": {
@@ -252,6 +254,10 @@ pub fn register_vision_tools(registry: &mut ToolRegistry) {
                     "target_language": {
                         "type": "string",
                         "description": "仅 en 单语模式生效的目标语言，缺省使用当前设置"
+                    },
+                    "style_rule": {
+                        "type": "string",
+                        "description": "可选：兼容旧单框 roi 入口的视觉样式筛选规则（最多 500 字符）；提供非空 regions 时不得同时传入"
                     },
                     "stitch_width": {
                         "type": "integer",
@@ -291,7 +297,11 @@ pub fn register_vision_tools(registry: &mut ToolRegistry) {
                                     "type": "string",
                                     "enum": ["an1", "an2", "an3", "an4", "an5", "an6", "an7", "an8", "an9"]
                                 },
-                                "wrap": wrap_schema()
+                                "wrap": wrap_schema(),
+                                "style_rule": {
+                                    "type": "string",
+                                    "description": "可选：本区域视觉样式筛选规则（最多 500 字符）"
+                                }
                             },
                             "required": ["roi"],
                             "additionalProperties": false
@@ -851,6 +861,8 @@ struct PreviewRegionArgs {
     alignment: SubtitleAlignment,
     #[serde(default)]
     wrap: PreviewWrapArgs,
+    #[serde(default, rename = "style_rule", alias = "styleRule")]
+    style_rule: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -867,6 +879,8 @@ struct PreviewOcrArgs {
     mode: Option<OcrMode>,
     #[serde(default)]
     target_language: Option<String>,
+    #[serde(default, rename = "style_rule", alias = "styleRule")]
+    style_rule: Option<String>,
     #[serde(default)]
     stitch_width: Option<u32>,
     #[serde(default, alias = "wrap")]
@@ -900,6 +914,16 @@ impl PreviewOcrArgs {
                 &format!("regions 最多 {MAX_SUBTITLE_REGIONS} 个"),
             ));
         }
+        let top_level_style_rule =
+            normalize_style_rule(self.style_rule.as_deref()).map_err(|err| {
+                tool_error("invalid_params", &format!("顶层 style_rule 不合法：{err}"))
+            })?;
+        if !self.regions.is_empty() && top_level_style_rule.is_some() {
+            return Err(tool_error(
+                "invalid_params",
+                "已提供 regions 时不得同时设置顶层 style_rule（请写入对应字幕区域）",
+            ));
+        }
         let mut seen_slots = BTreeSet::new();
         let mut regions = Vec::with_capacity(self.regions.len());
         for region in self.regions {
@@ -913,6 +937,15 @@ impl PreviewOcrArgs {
                 return Err(tool_error("invalid_params", "regions 中存在重复的 slot"));
             }
             let roi = region.roi.validate()?;
+            let style_rule = normalize_style_rule(region.style_rule.as_deref()).map_err(|err| {
+                tool_error(
+                    "invalid_params",
+                    &format!(
+                        "regions 中第 {} 个区域 style_rule 不合法：{err}",
+                        region.slot
+                    ),
+                )
+            })?;
             regions.push(SubtitleRegionDto {
                 id: region.id,
                 slot: region.slot,
@@ -923,6 +956,7 @@ impl PreviewOcrArgs {
                 wrap: region.wrap.into(),
                 origin: None,
                 anchor: None,
+                style_rule,
             });
         }
         let roi = match self.roi {
@@ -953,6 +987,7 @@ impl PreviewOcrArgs {
             stitch_width: self.stitch_width,
             primary_wrap: self.primary_wrap.into(),
             regions,
+            style_rule: top_level_style_rule,
             ffmpeg_path: None,
             ffprobe_path: None,
         })
@@ -1356,6 +1391,7 @@ mod tests {
                 wrap: SubtitleWrap::default(),
                 origin: None,
                 anchor: None,
+                style_rule: None,
             }],
             bands: Vec::new(),
             samples: Vec::new(),
@@ -1484,6 +1520,7 @@ mod tests {
             preview_schema["properties"]["primary_wrap"]["additionalProperties"],
             false
         );
+        assert_eq!(preview_schema["properties"]["style_rule"]["type"], "string");
         let region_item = &preview_schema["properties"]["regions"]["items"];
         assert_eq!(region_item["additionalProperties"], false);
         assert_eq!(
@@ -1494,7 +1531,122 @@ mod tests {
             region_item["properties"]["wrap"]["additionalProperties"],
             false
         );
+        assert_eq!(region_item["properties"]["style_rule"]["type"], "string");
+        assert!(region_item["properties"]["style_rule"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("500"));
         assert_eq!(preview_schema["properties"]["regions"]["maxItems"], 6);
+    }
+
+    #[test]
+    fn preview_ocr_args_normalizes_and_validates_style_rules() {
+        let path = PathBuf::from("/tmp/opencode/mock-preview.mp4");
+        let parse = |value: Value| -> PreviewOcrArgs {
+            serde_json::from_value(value).expect("preview 参数反序列化失败")
+        };
+
+        // 多区域：逐区域归一化（兼容 snake_case 与 camelCase），空白规则归一化为 None。
+        let args = parse(json!({
+            "video_path": "/tmp/opencode/episode.mp4",
+            "timestamp_sec": 1.0,
+            "regions": [
+                {
+                    "slot": 1,
+                    "roi": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.3},
+                    "style_rule": "  忽略连笔花体  \r\n第二行  "
+                },
+                {
+                    "slot": 2,
+                    "roi": {"x": 0.1, "y": 0.6, "w": 0.5, "h": 0.3},
+                    "styleRule": " \r\n "
+                }
+            ]
+        }));
+        let request = args
+            .into_request(path.clone())
+            .expect("合法多区域参数应通过");
+        assert_eq!(
+            request.regions[0].style_rule.as_deref(),
+            Some("忽略连笔花体\n第二行")
+        );
+        assert_eq!(request.regions[1].style_rule, None);
+        assert_eq!(request.style_rule, None);
+
+        // 旧单框 roi 入口：顶层 style_rule 归一化透传（含 styleRule 别名）。
+        let legacy = parse(json!({
+            "video_path": "/tmp/opencode/episode.mp4",
+            "timestamp_sec": 1.0,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "styleRule": "  仅保留花体  \r\n第二行  "
+        }));
+        let request = legacy
+            .into_request(path.clone())
+            .expect("合法单框参数应通过");
+        assert!(request.regions.is_empty());
+        assert_eq!(request.style_rule.as_deref(), Some("仅保留花体\n第二行"));
+
+        // regions 非空时顶层空白 style_rule 归一化为 None，允许通过。
+        let blank_top_level = parse(json!({
+            "video_path": "/tmp/opencode/episode.mp4",
+            "timestamp_sec": 1.0,
+            "regions": [
+                {"slot": 1, "roi": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.3}}
+            ],
+            "style_rule": " \r\n "
+        }));
+        assert!(
+            blank_top_level.into_request(path.clone()).is_ok(),
+            "空白顶层规则归一化为 None 后不应与 regions 冲突"
+        );
+
+        let invalid_cases = [
+            json!({
+                "video_path": "/tmp/opencode/episode.mp4",
+                "timestamp_sec": 1.0,
+                "regions": [{
+                    "slot": 1,
+                    "roi": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.3},
+                    "style_rule": "花体\u{0007}"
+                }]
+            }),
+            json!({
+                "video_path": "/tmp/opencode/episode.mp4",
+                "timestamp_sec": 1.0,
+                "regions": [{
+                    "slot": 1,
+                    "roi": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.3},
+                    "style_rule": "花".repeat(501)
+                }]
+            }),
+            json!({
+                "video_path": "/tmp/opencode/episode.mp4",
+                "timestamp_sec": 1.0,
+                "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+                "style_rule": "花体\u{0007}"
+            }),
+            json!({
+                "video_path": "/tmp/opencode/episode.mp4",
+                "timestamp_sec": 1.0,
+                "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+                "style_rule": "花".repeat(501)
+            }),
+            json!({
+                "video_path": "/tmp/opencode/episode.mp4",
+                "timestamp_sec": 1.0,
+                "regions": [
+                    {"slot": 1, "roi": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.3}}
+                ],
+                "style_rule": "忽略花体"
+            }),
+        ];
+        for args in invalid_cases {
+            let error = err_json(&parse(args).into_request(path.clone()).unwrap_err());
+            assert_eq!(
+                error["error"], "invalid_params",
+                "非法或冲突 style_rule 应返回 invalid_params：{error}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

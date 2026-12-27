@@ -4287,6 +4287,7 @@ mod tests {
                 alignment: SubtitleAlignment::An2,
                 wrap: SubtitleWrap::default(),
                 anchor: None,
+                style_rule: None,
             })
             .collect();
         assert_eq!(many.effective_regions().len(), 6);
@@ -4297,12 +4298,17 @@ mod tests {
     // 3 框合并导出（真实流水线 + Mock OpenAI 服务）
     // -----------------------------------------------------------------------
 
-    fn write_region_manifest(dir: &Path, start_ms: u64) {
+    fn write_region_manifest(
+        dir: &Path,
+        start_ms: u64,
+        roi: Roi,
+        regions: Vec<SubtitleRegionConfig>,
+    ) {
         std::fs::create_dir_all(dir.join("frames")).unwrap();
         let image = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
         image.save(dir.join("frames/000001.jpg")).unwrap();
         let store = TaskStore::open(dir).unwrap();
-        let manifest = Manifest::new(
+        let mut manifest = Manifest::new(
             VideoMeta {
                 path: dir.join("dummy.mp4"),
                 width: 320,
@@ -4316,7 +4322,7 @@ mod tests {
                 container: None,
                 audio_codec: None,
             },
-            Roi::new(0.08, 0.84, 0.84, 0.10),
+            roi,
             OcrMode::Bilingual,
             2.0,
             DedupMode::Iou,
@@ -4329,6 +4335,7 @@ mod tests {
                 image: "frames/000001.jpg".into(),
             }],
         );
+        manifest.regions = regions;
         store.save_manifest(&manifest).unwrap();
     }
 
@@ -4343,9 +4350,38 @@ mod tests {
         let primary_dir = root.clone();
         let secondary_dir = root.join("secondary");
         let third_dir = root.join("region_3");
-        write_region_manifest(&primary_dir, 1000);
-        write_region_manifest(&secondary_dir, 2000);
-        write_region_manifest(&third_dir, 3000);
+        let regions = vec![
+            SubtitleRegionConfig {
+                slot: 1,
+                roi: Roi::new(0.08, 0.84, 0.84, 0.10),
+                mode: Some(OcrMode::Bilingual),
+                alignment: SubtitleAlignment::An2,
+                wrap: SubtitleWrap::default(),
+                anchor: None,
+                style_rule: None,
+            },
+            SubtitleRegionConfig {
+                slot: 2,
+                roi: Roi::new(0.08, 0.04, 0.84, 0.10),
+                mode: Some(OcrMode::Bilingual),
+                alignment: SubtitleAlignment::An8,
+                wrap: SubtitleWrap::new("(", ")"),
+                anchor: None,
+                style_rule: None,
+            },
+            SubtitleRegionConfig {
+                slot: 3,
+                roi: Roi::new(0.10, 0.44, 0.80, 0.10),
+                mode: Some(OcrMode::Bilingual),
+                alignment: SubtitleAlignment::An5,
+                wrap: SubtitleWrap::default(),
+                anchor: None,
+                style_rule: None,
+            },
+        ];
+        write_region_manifest(&primary_dir, 1000, regions[0].roi, regions.clone());
+        write_region_manifest(&secondary_dir, 2000, regions[1].roi, Vec::new());
+        write_region_manifest(&third_dir, 3000, regions[2].roi, Vec::new());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4407,32 +4443,6 @@ mod tests {
             }
         });
 
-        let regions = vec![
-            SubtitleRegionConfig {
-                slot: 1,
-                roi: Roi::new(0.08, 0.84, 0.84, 0.10),
-                mode: Some(OcrMode::Bilingual),
-                alignment: SubtitleAlignment::An2,
-                wrap: SubtitleWrap::default(),
-                anchor: None,
-            },
-            SubtitleRegionConfig {
-                slot: 2,
-                roi: Roi::new(0.08, 0.04, 0.84, 0.10),
-                mode: Some(OcrMode::Bilingual),
-                alignment: SubtitleAlignment::An8,
-                wrap: SubtitleWrap::new("(", ")"),
-                anchor: None,
-            },
-            SubtitleRegionConfig {
-                slot: 3,
-                roi: Roi::new(0.10, 0.44, 0.80, 0.10),
-                mode: Some(OcrMode::Bilingual),
-                alignment: SubtitleAlignment::An5,
-                wrap: SubtitleWrap::default(),
-                anchor: None,
-            },
-        ];
         let cfg = RunConfig {
             regions,
             resume_dir: Some(root.clone()),

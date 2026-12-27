@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ocr_core::types::{SubtitleAlignment, SubtitleWrap};
+use ocr_core::types::{normalize_style_rule, SubtitleAlignment, SubtitleWrap};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -231,12 +231,59 @@ fn handler_export_text_subtitle<'a>(ctx: &'a McpContext, args: Value) -> McpTool
 
 /// 注册切片 4.1 的 4 个业务控制/写入工具（全部要求 `ReadWrite`）。
 pub fn register_control_tools(registry: &mut ToolRegistry) {
+    let anchor_schema = json!({
+        "type": "object",
+        "description": "可选工字字幕锚点行；dedup_expand_x/dedup_expand_y 缺省时逐轴回退全局拓展系数，显式 null 被拒绝",
+        "properties": {
+            "id": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": u32::MAX,
+                "description": "1-based 锚点序号"
+            },
+            "cx": {
+                "type": "number",
+                "description": "归一化水平中心点 [0, 1]"
+            },
+            "cy": {
+                "type": "number",
+                "description": "归一化行中心纵坐标 [0, 1]"
+            },
+            "height": {
+                "type": "number",
+                "description": "归一化字幕行高 (0, 1]"
+            },
+            "language": {
+                "type": ["string", "null"],
+                "description": "可选语种标签"
+            },
+            "dedup_expand_x": {
+                "type": "number",
+                "description": "缺省回退全局横向拓展系数；不可显式传 null"
+            },
+            "dedup_expand_y": {
+                "type": "number",
+                "description": "缺省回退全局纵向拓展系数；不可显式传 null"
+            },
+            "vlm_safe_roi": {
+                "type": ["object", "null"],
+                "properties": {
+                    "x": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "y": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "w": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "h": { "type": "number", "minimum": 0, "maximum": 1 }
+                },
+                "required": ["x", "y", "w", "h"]
+            }
+        }
+    });
     registry.register(
         tool_def(
             "start_task",
-            "校验视频路径后立即创建任务并入队（不等待整片完成）；支持 idempotency_key 幂等重放，入队会开启全局 auto_advance。",
+            "校验视频路径后立即创建任务并入队（不等待整片完成）；支持 idempotency_key 幂等重放，入队会开启全局 auto_advance。PGS 模式（设置 pgs_subtitle_index）不支持视觉样式规则。",
             json!({
                 "type": "object",
+                "description": "PGS 模式（设置 pgs_subtitle_index）不支持任何视觉样式规则（顶层 style_rule 或 regions[].style_rule）。",
                 "properties": {
                     "videos": {
                         "type": "array",
@@ -248,6 +295,10 @@ pub fn register_control_tools(registry: &mut ToolRegistry) {
                     "roi": {
                         "type": "object",
                         "description": "主字幕区域相对比例 {x,y,w,h}"
+                    },
+                    "style_rule": {
+                        "type": "string",
+                        "description": "可选：兼容旧单框 roi 入口的视觉样式筛选规则（最多 500 字符）；提供非空 regions 时不得同时传入，且需要配合 roi、PGS 任务不支持"
                     },
                     "primary_alignment": {
                         "type": "string",
@@ -274,13 +325,66 @@ pub fn register_control_tools(registry: &mut ToolRegistry) {
                     "regions": {
                         "type": "array",
                         "maxItems": 6,
-                        "items": { "type": "object" },
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {
+                                    "type": "string",
+                                    "description": "稳定区域 ID（可选）"
+                                },
+                                "slot": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 6,
+                                    "description": "1-based 槽位序号，缺省 1"
+                                },
+                                "roi": {
+                                    "type": "object",
+                                    "properties": {
+                                        "x": { "type": "number", "minimum": 0, "maximum": 1 },
+                                        "y": { "type": "number", "minimum": 0, "maximum": 1 },
+                                        "w": { "type": "number", "minimum": 0, "maximum": 1 },
+                                        "h": { "type": "number", "minimum": 0, "maximum": 1 }
+                                    },
+                                    "required": ["x", "y", "w", "h"]
+                                },
+                                "language": {
+                                    "type": "string",
+                                    "description": "框体语言：auto / zh / zh-tw / en / ja / ko"
+                                },
+                                "detectedLanguage": {
+                                    "type": "string",
+                                    "description": "自动框选检测到的语言（仅展示记录）"
+                                },
+                                "alignment": {
+                                    "type": "string",
+                                    "enum": ["an1", "an2", "an3", "an4", "an5", "an6", "an7", "an8", "an9"]
+                                },
+                                "wrap": {
+                                    "type": "object",
+                                    "properties": {
+                                        "prefix": { "type": "string" },
+                                        "suffix": { "type": "string" }
+                                    }
+                                },
+                                "origin": {
+                                    "type": "string",
+                                    "description": "区域来源：manual / auto / preset / legacy"
+                                },
+                                "anchor": anchor_schema,
+                                "style_rule": {
+                                    "type": "string",
+                                    "description": "可选：本区域视觉样式筛选规则（最多 500 字符；PGS 模式不支持）"
+                                }
+                            },
+                            "required": ["roi"]
+                        },
                         "description": "多字幕框区域配置，最多 6 个"
                     },
                     "pgs_subtitle_index": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "内封 PGS 字幕轨序号（0-based）"
+                        "description": "内封 PGS 字幕轨序号（0-based）；PGS 模式不支持任何视觉样式规则"
                     },
                     "run": {
                         "type": "object",
@@ -538,6 +642,8 @@ struct StartTaskArgs {
     #[serde(default)]
     roi: Option<RoiDto>,
     #[serde(default)]
+    style_rule: Option<String>,
+    #[serde(default)]
     primary_alignment: SubtitleAlignment,
     #[serde(default)]
     secondary_roi: Option<RoiDto>,
@@ -563,6 +669,7 @@ struct StartTaskArgs {
 struct StartTaskFingerprint<'a> {
     videos: &'a [String],
     roi: &'a Option<RoiDto>,
+    style_rule: &'a Option<String>,
     primary_alignment: &'a SubtitleAlignment,
     secondary_roi: &'a Option<RoiDto>,
     secondary_alignment: &'a SubtitleAlignment,
@@ -578,6 +685,7 @@ fn start_request_fingerprint(args: &StartTaskArgs, videos: &[String]) -> String 
     let canonical = StartTaskFingerprint {
         videos,
         roi: &args.roi,
+        style_rule: &args.style_rule,
         primary_alignment: &args.primary_alignment,
         secondary_roi: &args.secondary_roi,
         secondary_alignment: &args.secondary_alignment,
@@ -633,6 +741,55 @@ enum StartTaskBlockingError {
     Service(IpcError),
 }
 
+fn normalize_start_task_style_rules(args: &mut StartTaskArgs) -> Result<(), McpToolCallResult> {
+    let top_level_style_rule = normalize_style_rule(args.style_rule.as_deref())
+        .map_err(|err| tool_error("invalid_params", &format!("顶层 style_rule 不合法：{err}")))?;
+    for (index, region) in args.regions.iter_mut().enumerate() {
+        let normalized = normalize_style_rule(region.style_rule.as_deref()).map_err(|err| {
+            tool_error(
+                "invalid_params",
+                &format!("第 {} 个字幕区域 style_rule 不合法：{err}", index + 1),
+            )
+        })?;
+        region.style_rule = normalized;
+    }
+    if args.pgs_subtitle_index.is_some() {
+        if let Some(index) = args
+            .regions
+            .iter()
+            .position(|region| region.style_rule.is_some())
+        {
+            return Err(tool_error(
+                "invalid_params",
+                &format!(
+                    "PGS 任务不支持第 {} 个字幕区域的 style_rule 视觉样式筛选规则",
+                    index + 1
+                ),
+            ));
+        }
+    }
+    if !args.regions.is_empty() && top_level_style_rule.is_some() {
+        return Err(tool_error(
+            "invalid_params",
+            "已提供 regions 时不得同时设置顶层 style_rule（请写入对应字幕区域）",
+        ));
+    }
+    if top_level_style_rule.is_some() && args.roi.is_none() {
+        return Err(tool_error(
+            "invalid_params",
+            "顶层 style_rule 需要配合 roi（主字幕区域）使用，缺少可应用的旧主 ROI",
+        ));
+    }
+    if top_level_style_rule.is_some() && args.pgs_subtitle_index.is_some() {
+        return Err(tool_error(
+            "invalid_params",
+            "PGS 任务不支持顶层 style_rule 视觉样式筛选规则",
+        ));
+    }
+    args.style_rule = top_level_style_rule;
+    Ok(())
+}
+
 async fn handle_start_task(ctx: &McpContext, args: Value) -> McpToolCallResult {
     if let Err(result) = ensure_read_write(ctx) {
         return result;
@@ -654,6 +811,9 @@ async fn handle_start_task(ctx: &McpContext, args: Value) -> McpToolCallResult {
             return tool_error("invalid_params", "videos 中包含非法路径字符");
         }
         videos.push(trimmed.to_string());
+    }
+    if let Err(result) = normalize_start_task_style_rules(&mut parsed) {
+        return result;
     }
     let idempotency_key = match normalize_idempotency_key(parsed.idempotency_key.take()) {
         Ok(key) => key,
@@ -694,6 +854,7 @@ async fn handle_start_task(ctx: &McpContext, args: Value) -> McpToolCallResult {
         primary_wrap: parsed.primary_wrap,
         secondary_wrap: parsed.secondary_wrap,
         regions: parsed.regions,
+        style_rule: parsed.style_rule,
         pgs_subtitle_index: parsed.pgs_subtitle_index,
         run: parsed.run,
         export: parsed.export,
@@ -1733,6 +1894,534 @@ mod tests {
         let conflict = env.call_tool_error_json("start_task", conflict_args).await;
         assert_eq!(conflict["error"], "idempotency_conflict");
         assert_eq!(count_tasks(&env), 2, "幂等冲突不得产生副作用");
+
+        env.shutdown().await;
+    }
+
+    /// 测试用最小 JSON Schema 校验器：覆盖 start_task schema 实际使用的关键字，
+    /// 用于对照 schema 声明与服务端反序列化结果是否一致。
+    fn schema_accepts(schema: &Value, value: &Value) -> bool {
+        if let Some(expected_type) = schema.get("type") {
+            let matches_type = |name: &str| match name {
+                "object" => value.is_object(),
+                "array" => value.is_array(),
+                "string" => value.is_string(),
+                "number" => value.is_number(),
+                "integer" => value.is_i64() || value.is_u64(),
+                "boolean" => value.is_boolean(),
+                "null" => value.is_null(),
+                _ => false,
+            };
+            let type_ok = match expected_type {
+                Value::String(name) => matches_type(name),
+                Value::Array(names) => names.iter().filter_map(Value::as_str).any(matches_type),
+                _ => false,
+            };
+            if !type_ok {
+                return false;
+            }
+        }
+        if let Some(enum_values) = schema.get("enum").and_then(Value::as_array) {
+            if !enum_values.contains(value) {
+                return false;
+            }
+        }
+        if let Some(number) = value.as_f64() {
+            if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
+                if number < minimum {
+                    return false;
+                }
+            }
+            if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64) {
+                if number > maximum {
+                    return false;
+                }
+            }
+        }
+        if let (Some(required), Some(object)) = (
+            schema.get("required").and_then(Value::as_array),
+            value.as_object(),
+        ) {
+            for key in required {
+                let Some(key) = key.as_str() else {
+                    return false;
+                };
+                if !object.contains_key(key) {
+                    return false;
+                }
+            }
+        }
+        if let Some(object) = value.as_object() {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            for (key, property_value) in object {
+                if let Some(property_schema) = properties.and_then(|props| props.get(key)) {
+                    if !schema_accepts(property_schema, property_value) {
+                        return false;
+                    }
+                } else if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+                    return false;
+                }
+            }
+        }
+        if let (Some(items_schema), Some(array)) = (schema.get("items"), value.as_array()) {
+            if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64) {
+                if array.len() < min_items as usize {
+                    return false;
+                }
+            }
+            if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64) {
+                if array.len() > max_items as usize {
+                    return false;
+                }
+            }
+            if !array.iter().all(|item| schema_accepts(items_schema, item)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn start_task_schema_exposes_region_and_top_level_style_rule() {
+        let registry = build_default_tool_registry();
+        let tools = registry.list_tools();
+        let start = tools
+            .iter()
+            .find(|tool| tool.name == "start_task")
+            .expect("缺少 start_task 工具");
+        let schema = &start.input_schema;
+        assert_eq!(schema["additionalProperties"], false);
+        let top_props = schema["properties"]
+            .as_object()
+            .expect("start_task properties 必须是对象");
+        assert!(top_props.contains_key("style_rule"));
+        assert!(
+            !top_props.contains_key("styleRule"),
+            "start_task schema 不应声明未支持的 camelCase styleRule 别名"
+        );
+        assert_eq!(top_props["style_rule"]["type"], "string");
+        assert!(
+            schema["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("PGS"),
+            "start_task schema 描述应写明 PGS 模式不支持视觉样式规则"
+        );
+        let region_item = &schema["properties"]["regions"]["items"];
+        let region_props = region_item["properties"]
+            .as_object()
+            .expect("start_task regions.items.properties 必须是对象");
+        for key in [
+            "id",
+            "slot",
+            "roi",
+            "language",
+            "detectedLanguage",
+            "alignment",
+            "wrap",
+            "origin",
+            "anchor",
+            "style_rule",
+        ] {
+            assert!(
+                region_props.contains_key(key),
+                "start_task regions.items schema 缺少字段 {key}"
+            );
+        }
+        assert_eq!(region_props["style_rule"]["type"], "string");
+        assert_eq!(region_item["required"], json!(["roi"]));
+        let anchor = &region_props["anchor"];
+        assert_eq!(anchor["type"], "object");
+        let anchor_props = anchor["properties"]
+            .as_object()
+            .expect("start_task regions.items.anchor.properties 必须是对象");
+        for (key, expected_type) in [
+            ("id", json!("integer")),
+            ("cx", json!("number")),
+            ("cy", json!("number")),
+            ("height", json!("number")),
+            ("language", json!(["string", "null"])),
+            ("dedup_expand_x", json!("number")),
+            ("dedup_expand_y", json!("number")),
+            ("vlm_safe_roi", json!(["object", "null"])),
+        ] {
+            assert!(
+                anchor_props.contains_key(key),
+                "start_task anchor schema 缺少字段 {key}"
+            );
+            assert_eq!(
+                anchor_props[key]["type"], expected_type,
+                "start_task anchor 字段 {key} 类型不符"
+            );
+        }
+        assert_eq!(
+            anchor_props["id"]["minimum"],
+            json!(0),
+            "start_task anchor.id 下界应为 0"
+        );
+        assert_eq!(
+            anchor_props["id"]["maximum"],
+            json!(u32::MAX),
+            "start_task anchor.id 上界应为 u32::MAX"
+        );
+
+        let base_roi = json!({"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.3});
+        let valid_style_rule_args = json!({
+            "videos": ["/tmp/opencode/valid.mp4"],
+            "roi": base_roi.clone(),
+            "style_rule": "忽略花体"
+        });
+        assert!(
+            schema_accepts(schema, &valid_style_rule_args),
+            "合法顶层 style_rule 应通过 schema"
+        );
+        serde_json::from_value::<StartTaskArgs>(valid_style_rule_args)
+            .expect("合法顶层 style_rule 应通过反序列化");
+
+        // 反例①：顶层 styleRule 未在 schema 声明，两侧均应拒绝。
+        let camel_case_style_rule = json!({
+            "videos": ["/tmp/opencode/valid.mp4"],
+            "roi": base_roi.clone(),
+            "styleRule": "忽略花体"
+        });
+        assert!(
+            !schema_accepts(schema, &camel_case_style_rule),
+            "schema 应拒绝未声明的顶层 styleRule"
+        );
+        assert!(
+            serde_json::from_value::<StartTaskArgs>(camel_case_style_rule).is_err(),
+            "反序列化应拒绝未声明的顶层 styleRule"
+        );
+
+        // 可空可选字段：language / vlm_safe_roi 显式 null 应两侧通过。
+        let nullable_anchor = json!({
+            "videos": ["/tmp/opencode/valid.mp4"],
+            "regions": [{
+                "slot": 1,
+                "roi": base_roi.clone(),
+                "anchor": {"language": null, "vlm_safe_roi": null}
+            }]
+        });
+        assert!(
+            schema_accepts(schema, &nullable_anchor),
+            "schema 应接受 anchor.language/vlm_safe_roi 显式 null"
+        );
+        let parsed = serde_json::from_value::<StartTaskArgs>(nullable_anchor)
+            .expect("anchor.language/vlm_safe_roi 显式 null 应通过反序列化");
+        let anchor = parsed.regions[0]
+            .anchor
+            .as_ref()
+            .expect("反序列化后应保留 anchor");
+        assert!(anchor.language.is_none());
+        assert!(anchor.vlm_safe_roi.is_none());
+
+        // 反例③：anchor.id 超出 u32 上界应被两侧拒绝。
+        let overflow_id_anchor = json!({
+            "videos": ["/tmp/opencode/valid.mp4"],
+            "regions": [{
+                "slot": 1,
+                "roi": base_roi.clone(),
+                "anchor": {"id": 4294967296u64}
+            }]
+        });
+        assert!(
+            !schema_accepts(schema, &overflow_id_anchor),
+            "schema 应拒绝超出 u32::MAX 的 anchor.id"
+        );
+        assert!(
+            serde_json::from_value::<StartTaskArgs>(overflow_id_anchor).is_err(),
+            "反序列化应拒绝超出 u32::MAX 的 anchor.id"
+        );
+
+        // 反例②：逐轴参数化覆盖 dedup_expand_x / dedup_expand_y 显式 null 拒绝与省略通过。
+        for null_axis in ["dedup_expand_x", "dedup_expand_y"] {
+            let other_axis = if null_axis == "dedup_expand_x" {
+                "dedup_expand_y"
+            } else {
+                "dedup_expand_x"
+            };
+            let mut explicit_null = serde_json::Map::new();
+            explicit_null.insert(null_axis.to_string(), Value::Null);
+            let explicit_null_anchor = json!({
+                "videos": ["/tmp/opencode/valid.mp4"],
+                "regions": [{
+                    "slot": 1,
+                    "roi": base_roi.clone(),
+                    "anchor": Value::Object(explicit_null)
+                }]
+            });
+            assert!(
+                !schema_accepts(schema, &explicit_null_anchor),
+                "schema 应拒绝 anchor.{null_axis} 显式 null"
+            );
+            assert!(
+                serde_json::from_value::<StartTaskArgs>(explicit_null_anchor).is_err(),
+                "反序列化应拒绝 anchor.{null_axis} 显式 null"
+            );
+
+            let mut omitted_anchor = serde_json::Map::new();
+            omitted_anchor.insert("id".into(), json!(1));
+            omitted_anchor.insert("cx".into(), json!(0.5));
+            omitted_anchor.insert("cy".into(), json!(0.8));
+            omitted_anchor.insert("height".into(), json!(0.1));
+            omitted_anchor.insert(other_axis.into(), json!(1.25));
+            let omitted_axis_anchor = json!({
+                "videos": ["/tmp/opencode/valid.mp4"],
+                "regions": [{
+                    "slot": 1,
+                    "roi": base_roi.clone(),
+                    "anchor": Value::Object(omitted_anchor)
+                }]
+            });
+            assert!(
+                schema_accepts(schema, &omitted_axis_anchor),
+                "schema 应接受省略 {null_axis} 的 anchor"
+            );
+            let parsed = serde_json::from_value::<StartTaskArgs>(omitted_axis_anchor)
+                .unwrap_or_else(|err| panic!("省略 {null_axis} 的 anchor 应通过反序列化：{err}"));
+            let anchor = parsed.regions[0]
+                .anchor
+                .as_ref()
+                .expect("反序列化后应保留 anchor");
+            if null_axis == "dedup_expand_x" {
+                assert!(anchor.dedup_expand_x.is_none());
+                assert_eq!(anchor.dedup_expand_y, Some(1.25));
+            } else {
+                assert_eq!(anchor.dedup_expand_x, Some(1.25));
+                assert!(anchor.dedup_expand_y.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn start_task_normalizes_style_rules_and_fingerprints_them() {
+        let (root, env) =
+            start_test_server("start-style", Settings::default(), McpAccessMode::ReadWrite).await;
+        let root_path = root.path();
+        install_active_blocker(&env, root_path);
+        let clip = root_path.join("media/style.mp4");
+        write_text(&clip, "fake video");
+        let clip_string = clip.display().to_string();
+        let roi = json!({"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1});
+
+        let args = json!({
+            "videos": [clip_string],
+            "regions": [{
+                "slot": 1,
+                "roi": roi,
+                "style_rule": "  忽略连笔花体  \r\n第二行  "
+            }],
+            "idempotency_key": "style-key-1"
+        });
+        let result = env.call_tool_ok("start_task", args.clone()).await;
+        assert_eq!(result["idempotent_replay"], false);
+        let task_id = result["task_ids"][0]
+            .as_str()
+            .expect("task_id 应为字符串")
+            .to_string();
+        let stored = env.ctx.state.task(&task_id).expect("任务应写入状态表");
+        assert_eq!(stored.regions.len(), 1);
+        assert_eq!(
+            stored.regions[0].style_rule.as_deref(),
+            Some("忽略连笔花体\n第二行"),
+            "入队任务应保留归一化后的区域 style_rule"
+        );
+        assert_eq!(stored.style_rule, None);
+        assert_eq!(count_tasks(&env), 2);
+
+        // 等价空白/换行规则归一化后指纹一致，应命中幂等重放。
+        let replay_args = json!({
+            "videos": [clip_string],
+            "regions": [{
+                "slot": 1,
+                "roi": roi,
+                "style_rule": "忽略连笔花体\r\n第二行  \r"
+            }],
+            "idempotency_key": "style-key-1"
+        });
+        let replay = env.call_tool_ok("start_task", replay_args).await;
+        assert_eq!(replay["idempotent_replay"], true);
+        assert_eq!(replay["task_ids"], result["task_ids"]);
+        assert_eq!(count_tasks(&env), 2, "等价规则重放不得重复入队");
+
+        // 仅修改 style_rule 也必须触发幂等冲突。
+        let mut conflict_args = args;
+        conflict_args["regions"][0]["style_rule"] = json!("仅保留印刷体");
+        let conflict = env.call_tool_error_json("start_task", conflict_args).await;
+        assert_eq!(conflict["error"], "idempotency_conflict");
+        assert_eq!(count_tasks(&env), 2, "幂等冲突不得产生副作用");
+
+        // 旧单框 roi 顶层 style_rule 归一化并写入任务。
+        let top_result = env
+            .call_tool_ok(
+                "start_task",
+                json!({
+                    "videos": [clip_string],
+                    "roi": roi,
+                    "style_rule": "  仅保留花体  \r\n第二行  "
+                }),
+            )
+            .await;
+        let top_task_id = top_result["task_ids"][0]
+            .as_str()
+            .expect("task_id 应为字符串")
+            .to_string();
+        let top_stored = env
+            .ctx
+            .state
+            .task(&top_task_id)
+            .expect("顶层规则任务应写入状态表");
+        assert_eq!(top_stored.style_rule.as_deref(), Some("仅保留花体\n第二行"));
+        assert!(top_stored.regions.is_empty());
+        assert_eq!(count_tasks(&env), 3);
+
+        let before_tasks = count_tasks(&env);
+        let before_idempotency = env.ctx.idempotency.len();
+        let invalid_cases = vec![
+            json!({
+                "videos": [clip_string],
+                "regions": [{
+                    "slot": 1,
+                    "roi": roi,
+                    "style_rule": "花体\u{0007}"
+                }],
+                "idempotency_key": "invalid-style-key"
+            }),
+            json!({
+                "videos": [clip_string],
+                "regions": [{
+                    "slot": 1,
+                    "roi": roi,
+                    "style_rule": "花".repeat(501)
+                }]
+            }),
+            json!({
+                "videos": [clip_string],
+                "roi": roi,
+                "style_rule": "花体\u{0007}"
+            }),
+            json!({
+                "videos": [clip_string],
+                "roi": roi,
+                "style_rule": "花".repeat(501)
+            }),
+            json!({
+                "videos": [clip_string],
+                "regions": [{
+                    "slot": 1,
+                    "roi": roi,
+                    "style_rule": "忽略花体"
+                }],
+                "style_rule": "忽略花体"
+            }),
+            json!({
+                "videos": [clip_string],
+                "style_rule": "忽略花体"
+            }),
+            json!({
+                "videos": [clip_string],
+                "roi": roi,
+                "pgs_subtitle_index": 0,
+                "style_rule": "忽略花体"
+            }),
+        ];
+        for args in invalid_cases {
+            let error = env.call_tool_error_json("start_task", args).await;
+            assert_eq!(
+                error["error"], "invalid_params",
+                "非法或冲突 style_rule 应返回 invalid_params：{error}"
+            );
+        }
+        assert_eq!(count_tasks(&env), before_tasks, "非法规则不得入队");
+        assert_eq!(
+            env.ctx.idempotency.len(),
+            before_idempotency,
+            "非法规则应在占用幂等键之前被拒绝"
+        );
+
+        // regions 非空时顶层纯空白规则归一化为 None，不构成冲突。
+        let blank_top = env
+            .call_tool_ok(
+                "start_task",
+                json!({
+                    "videos": [clip_string],
+                    "regions": [{
+                        "slot": 1,
+                        "roi": roi
+                    }],
+                    "style_rule": " \r\n "
+                }),
+            )
+            .await;
+        assert_eq!(blank_top["idempotent_replay"], false);
+        assert_eq!(count_tasks(&env), before_tasks + 1);
+
+        // PGS 区域级非空 style_rule：必须在占用幂等键前拒绝且不入队。
+        let pgs_before_tasks = count_tasks(&env);
+        let pgs_before_idempotency = env.ctx.idempotency.len();
+        let second_roi = json!({"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.1});
+        let pgs_style_rule_args = json!({
+            "videos": [clip_string],
+            "pgs_subtitle_index": 0,
+            "regions": [
+                {"slot": 1, "roi": roi},
+                {
+                    "slot": 2,
+                    "roi": second_roi.clone(),
+                    "style_rule": "忽略花体"
+                }
+            ],
+            "idempotency_key": "pgs-region-style-key"
+        });
+        let pgs_error = env
+            .call_tool_error_json("start_task", pgs_style_rule_args)
+            .await;
+        assert_eq!(
+            pgs_error["error"], "invalid_params",
+            "PGS 区域非空 style_rule 应被拒绝：{pgs_error}"
+        );
+        assert_eq!(
+            count_tasks(&env),
+            pgs_before_tasks,
+            "PGS 区域非空 style_rule 不得入队"
+        );
+        assert_eq!(
+            env.ctx.idempotency.len(),
+            pgs_before_idempotency,
+            "PGS 区域非空 style_rule 应在占用幂等键之前被拒绝"
+        );
+
+        // 同一请求仅将规则改为纯空白：归一化为 None 后允许入队，且同幂等键未被占用。
+        let pgs_blank_args = json!({
+            "videos": [clip_string],
+            "pgs_subtitle_index": 0,
+            "regions": [
+                {"slot": 1, "roi": roi},
+                {
+                    "slot": 2,
+                    "roi": second_roi,
+                    "style_rule": " \r\n "
+                }
+            ],
+            "idempotency_key": "pgs-region-style-key"
+        });
+        let pgs_blank = env.call_tool_ok("start_task", pgs_blank_args).await;
+        assert_eq!(pgs_blank["idempotent_replay"], false);
+        let pgs_task_id = pgs_blank["task_ids"][0]
+            .as_str()
+            .expect("task_id 应为字符串")
+            .to_string();
+        let pgs_stored = env
+            .ctx
+            .state
+            .task(&pgs_task_id)
+            .expect("PGS 任务应写入状态表");
+        assert_eq!(pgs_stored.regions.len(), 2);
+        assert_eq!(
+            pgs_stored.regions[1].style_rule, None,
+            "PGS 区域纯空白规则应归一化为 None"
+        );
+        assert_eq!(count_tasks(&env), pgs_before_tasks + 1);
 
         env.shutdown().await;
     }

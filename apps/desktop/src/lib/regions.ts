@@ -12,6 +12,78 @@ import { EMPTY_SUBTITLE_WRAP, normalizeSubtitleWrap } from "./subtitleWrap";
 export const MAX_REGIONS = 6;
 export const DEFAULT_AUTO_MAX_REGIONS = 4;
 
+/** 区域视觉样式筛选规则的长度上限（按 Unicode 标量值计数）。 */
+export const MAX_STYLE_RULE_CHARS = 500;
+
+/** 与 Rust `is_forbidden_style_rule_char` 对齐：仅允许 `\n` 作为控制字符。 */
+function isForbiddenStyleRuleChar(cp: number): boolean {
+  return (
+    (cp !== 0x0a && (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f))) ||
+    cp === 0x061c ||
+    cp === 0x200b ||
+    cp === 0x200e ||
+    cp === 0x200f ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    cp === 0x2060 ||
+    (cp >= 0x2066 && cp <= 0x2069) ||
+    cp === 0xfeff
+  );
+}
+
+/**
+ * 唯一规范化入口（严格对齐 Rust `ocr_core::normalize_style_rule`）：
+ * 1. `null`/`undefined` 返回 `{ value: undefined }`；
+ * 2. 统一 `\r\n` 与 `\r` 为 `\n`；
+ * 3. 在 trim 之前拒绝控制字符、零宽/BOM 及双向控制符；
+ * 4. 清理每行行尾空白并整体 trim，保留内部空格与换行；
+ * 5. 空串返回 `{ value: undefined }`；
+ * 6. 按 Unicode 标量值校验不超过 {@link MAX_STYLE_RULE_CHARS}。
+ */
+export function normalizeStyleRule(
+  raw?: string | null,
+): { value?: string; error?: string } {
+  if (raw == null) return { value: undefined };
+  const unified = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  for (const ch of unified) {
+    const cp = ch.codePointAt(0)!;
+    if (cp >= 0xd800 && cp <= 0xdfff) {
+      const hex = cp.toString(16).toUpperCase().padStart(4, "0");
+      return {
+        error: `style_rule 含有孤立 UTF-16 代理项 U+${hex}，无法作为 Unicode 标量值`,
+      };
+    }
+    if (isForbiddenStyleRuleChar(cp)) {
+      const hex = cp.toString(16).toUpperCase().padStart(4, "0");
+      return {
+        error: `style_rule 含有非法控制字符 U+${hex}，仅允许换行与可见字符`,
+      };
+    }
+  }
+  const cleaned = unified
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n");
+  const normalized = cleaned.trim();
+  if (normalized.length === 0) return { value: undefined };
+  const count = Array.from(normalized).length;
+  if (count > MAX_STYLE_RULE_CHARS) {
+    return {
+      error: `style_rule 过长：${count} 个 Unicode 字符，上限为 ${MAX_STYLE_RULE_CHARS}`,
+    };
+  }
+  return { value: normalized };
+}
+
+/**
+ * 区域字段归一化：合法规则返回规范化文本，纯空白归一为 `undefined`；
+ * 非法规则保留原值以免静默丢失用户输入（与后端 `SubtitleRegionDto::from_config` 一致）。
+ */
+function normalizeRegionStyleRule(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const result = normalizeStyleRule(raw);
+  return result.error ? raw : result.value;
+}
+
 /** 槽位从 1 开始，决定颜色与「框N」名称，删除后不重排。 */
 export type RegionSlot = 1 | 2 | 3 | 4 | 5 | 6;
 
@@ -35,6 +107,8 @@ export interface SubtitleRegion {
   origin?: RegionOrigin;
   /** 工字锚点行区域携带的锚点行；自由框区域缺省。 */
   anchor?: RegionAnchorLineDto;
+  /** 区域级视觉样式筛选规则；缺省不做样式筛选。 */
+  styleRule?: string;
 }
 
 const REGION_LANGUAGES: RegionLanguage[] = ["auto", "zh", "zh-tw", "en", "ja", "ko"];
@@ -179,7 +253,7 @@ export function createAnchorRegion(
   anchor: SubtitleAnchorLineDto,
   slot: number,
   overrides?: Partial<
-    Pick<SubtitleRegion, "id" | "alignment" | "wrap" | "origin" | "language">
+    Pick<SubtitleRegion, "id" | "alignment" | "wrap" | "origin" | "language" | "styleRule">
   >,
 ): SubtitleRegion {
   const region = createRegion({
@@ -190,6 +264,7 @@ export function createAnchorRegion(
     alignment: overrides?.alignment,
     wrap: overrides?.wrap,
     origin: overrides?.origin ?? "auto",
+    styleRule: overrides?.styleRule,
   });
   if (isValidRegionAnchor(anchor)) region.anchor = cloneAnchorLine(anchor);
   return region;
@@ -215,11 +290,42 @@ export function migrateLegacySelectionToMixedRegions(
   const hasRegions = Array.isArray(regions) && regions.length > 0;
   const hasAnchors = Array.isArray(anchorLines) && anchorLines.length > 0;
 
-  const fromAnchors = (lines: SubtitleAnchorLineDto[]): SubtitleRegion[] =>
-    lines
-      .filter(isValidRegionAnchor)
-      .slice(0, MAX_REGIONS)
-      .map((line, index) => createAnchorRegion(line, index + 1));
+  const fromAnchors = (
+    lines: SubtitleAnchorLineDto[],
+    inheritedStyleRules?: Map<number, string>,
+  ): SubtitleRegion[] => {
+    const validAnchors = lines.filter(isValidRegionAnchor).slice(0, MAX_REGIONS);
+    const targetCounts = new Map<number, number>();
+    for (const line of validAnchors) {
+      targetCounts.set(line.id, (targetCounts.get(line.id) ?? 0) + 1);
+    }
+    return validAnchors.map((line, index) =>
+      createAnchorRegion(line, index + 1, {
+        // 仅当目标侧该 anchor.id 也唯一时，才继承源侧唯一匹配的规则。
+        styleRule:
+          targetCounts.get(line.id) === 1
+            ? inheritedStyleRules?.get(line.id)
+            : undefined,
+      }),
+    );
+  };
+
+  // 显式锚点模式迁移时，仅为 anchor.id 在既有 regions 中唯一匹配的锚点继承 styleRule。
+  const collectInheritedStyleRules = (): Map<number, string> => {
+    const counts = new Map<number, number>();
+    const rules = new Map<number, string>();
+    for (const region of regions ?? []) {
+      if (!isValidRegionAnchor(region.anchor)) continue;
+      const id = region.anchor.id;
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+      if (typeof region.styleRule === "string") rules.set(id, region.styleRule);
+    }
+    const unique = new Map<number, string>();
+    for (const [id, rule] of rules) {
+      if (counts.get(id) === 1) unique.set(id, rule);
+    }
+    return unique;
+  };
 
   const stripAnchor = (list: SubtitleRegion[]): SubtitleRegion[] =>
     list.map((region) => {
@@ -247,7 +353,10 @@ export function migrateLegacySelectionToMixedRegions(
   };
 
   if (selectionMode === "anchor") {
-    if (hasAnchors) return uniqueIds(normalizeRegions(fromAnchors(anchorLines)));
+    if (hasAnchors) {
+      const inherited = hasRegions ? collectInheritedStyleRules() : undefined;
+      return uniqueIds(normalizeRegions(fromAnchors(anchorLines, inherited)));
+    }
     if (hasRegions) return uniqueIds(normalizeRegions(regions));
     return [];
   }
@@ -421,6 +530,7 @@ export interface CreateRegionInput {
   wrap?: SubtitleWrap;
   origin?: RegionOrigin;
   id?: string;
+  styleRule?: string;
 }
 
 export function createRegion(input: CreateRegionInput): SubtitleRegion {
@@ -435,6 +545,8 @@ export function createRegion(input: CreateRegionInput): SubtitleRegion {
     origin: input.origin ?? "manual",
   };
   if (input.detectedLanguage) region.detectedLanguage = input.detectedLanguage;
+  const styleRule = normalizeRegionStyleRule(input.styleRule);
+  if (styleRule !== undefined) region.styleRule = styleRule;
   return region;
 }
 
@@ -447,6 +559,12 @@ function withRegion(region: SubtitleRegion, patch: Partial<SubtitleRegion>): Sub
     alignment: merged.alignment ?? alignmentForRoi(merged.roi),
     wrap: normalizeSubtitleWrap(merged.wrap),
   };
+  const styleRule = normalizeRegionStyleRule(merged.styleRule);
+  if (styleRule !== undefined) {
+    next.styleRule = styleRule;
+  } else {
+    delete next.styleRule;
+  }
   if (isValidRegionAnchor(merged.anchor)) {
     next.anchor = cloneAnchorLine(merged.anchor);
   } else {
@@ -509,6 +627,12 @@ export function normalizeRegions(regions: SubtitleRegion[]): SubtitleRegion[] {
 export function copyRegions(regions: SubtitleRegion[]): SubtitleRegion[] {
   return sortRegions(regions).map((region) => {
     const copy: SubtitleRegion = { ...region, id: newRegionId(), roi: { ...region.roi } };
+    const styleRule = normalizeRegionStyleRule(region.styleRule);
+    if (styleRule !== undefined) {
+      copy.styleRule = styleRule;
+    } else {
+      delete copy.styleRule;
+    }
     if (isValidRegionAnchor(region.anchor)) {
       copy.anchor = cloneAnchorLine(region.anchor);
     } else {
@@ -601,6 +725,8 @@ export interface LegacyRegionFields {
   secondaryAlignment: SubtitleAlignment;
   primaryWrap?: SubtitleWrap;
   secondaryWrap?: SubtitleWrap;
+  /** 旧单框顶层视觉样式筛选规则；仅作用于槽位 1。 */
+  styleRule?: string;
 }
 
 export interface LegacyRegionSnapshot {
@@ -624,6 +750,7 @@ export function regionsFromLegacy(fields: LegacyRegionFields): SubtitleRegion[] 
         alignment: fields.primaryAlignment,
         wrap: fields.primaryWrap,
         origin: "legacy",
+        styleRule: fields.styleRule,
       }),
     );
   }

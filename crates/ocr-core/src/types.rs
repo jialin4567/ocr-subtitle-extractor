@@ -642,6 +642,72 @@ impl SubtitleWrap {
 /// 多字幕框上限。旧单/双框完全兼容，多框仅在此基础上扩展。
 pub const MAX_SUBTITLE_REGIONS: usize = 6;
 
+/// 区域视觉样式筛选规则的长度上限（按 Unicode 标量值计数）。
+pub const MAX_STYLE_RULE_CHARS: usize = 500;
+
+/// 样式规则分析意图：决定由中性视觉特征渲染成白名单还是黑名单规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StyleRuleIntent {
+    /// 仅识别/保留匹配样本视觉样式的文字（白名单，降低跨框重复优先）。
+    KeepMatching,
+    /// 排除匹配样本视觉样式的文字（黑名单，保召回优先）。
+    ExcludeMatching,
+}
+
+fn is_forbidden_style_rule_char(ch: char) -> bool {
+    (ch != '\n' && ch.is_control())
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// 唯一规范化入口：统一换行、拒绝控制字符与双向控制符、清理行尾空白并校验长度。
+///
+/// 规则（严格按顺序）：
+/// 1. `None` 直接返回 `Ok(None)`；
+/// 2. 统一 `\r\n` 与 `\r` 为 `\n`；
+/// 3. 在 trim 之前检查控制字符（仅允许 `\n` 与可见字符/空格）；
+/// 4. 清理每行行尾空白后按 `\n` 拼接，再整体 `trim()`，保留内部空格与换行；
+/// 5. 结果为空返回 `Ok(None)`；
+/// 6. 按 Unicode 标量值校验不超过 [`MAX_STYLE_RULE_CHARS`]。
+pub fn normalize_style_rule(raw: Option<&str>) -> std::result::Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+    if let Some(ch) = unified.chars().find(|&ch| is_forbidden_style_rule_char(ch)) {
+        return Err(format!(
+            "style_rule 含有非法控制字符 U+{:04X}，仅允许换行与可见字符",
+            ch as u32
+        ));
+    }
+    let cleaned = unified
+        .split('\n')
+        .map(|line| line.trim_end_matches(|c: char| c.is_whitespace()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let normalized = cleaned.trim();
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    let count = normalized.chars().count();
+    if count > MAX_STYLE_RULE_CHARS {
+        return Err(format!(
+            "style_rule 过长：{count} 个 Unicode 字符，上限为 {MAX_STYLE_RULE_CHARS}"
+        ));
+    }
+    Ok(Some(normalized.to_string()))
+}
+
 fn default_region_slot() -> u8 {
     1
 }
@@ -668,6 +734,9 @@ pub struct SubtitleRegionConfig {
     /// 可选工字字幕锚点行（Phase 2/3）；旧配置缺省为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<SubtitleAnchorLine>,
+    /// 区域级视觉样式筛选规则；旧配置缺省为 `None`（不做样式筛选）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_rule: Option<String>,
 }
 
 impl SubtitleRegionConfig {
@@ -679,14 +748,16 @@ impl SubtitleRegionConfig {
             alignment,
             wrap: SubtitleWrap::default(),
             anchor: None,
+            style_rule: None,
         }
     }
 
-    /// 校验区域内的可选锚点配置（ROI 本身仍由调用方独立校验）。
+    /// 校验区域内的可选锚点配置与样式规则（ROI 本身仍由调用方独立校验）。
     pub fn validate(&self) -> Result<()> {
         if let Some(ref anchor) = self.anchor {
             anchor.validate()?;
         }
+        normalize_style_rule(self.style_rule.as_deref()).map_err(OcrError::Config)?;
         Ok(())
     }
 
@@ -715,6 +786,7 @@ fn legacy_regions(
             alignment: primary_alignment,
             wrap: primary_wrap.clone(),
             anchor: None,
+            style_rule: None,
         });
     }
     if let Some(roi) = secondary {
@@ -725,6 +797,7 @@ fn legacy_regions(
             alignment: secondary_alignment,
             wrap: secondary_wrap.clone(),
             anchor: None,
+            style_rule: None,
         });
     }
     out
@@ -817,6 +890,9 @@ pub struct Manifest {
     /// 多字幕框（最多 6 个）；旧清单缺省为空，回退到 `roi` + `secondary_roi`。
     #[serde(default)]
     pub regions: Vec<SubtitleRegionConfig>,
+    /// 当前任务目录实际执行的归一化样式筛选规则（子任务目录真源）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_style_rule: Option<String>,
     pub mode: OcrMode,
     /// 仅 `en` 单语模式生效的目标语言；旧清单缺省为 `None`（仅外文自动）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -872,6 +948,7 @@ impl Manifest {
             primary_wrap: SubtitleWrap::default(),
             secondary_wrap: SubtitleWrap::default(),
             regions: Vec::new(),
+            effective_style_rule: None,
             mode,
             target_language: None,
             fps,
@@ -924,6 +1001,12 @@ impl Manifest {
     /// 写入多字幕框配置（构建器链式调用，最多 [`MAX_SUBTITLE_REGIONS`] 个）。
     pub fn with_regions(mut self, regions: Vec<SubtitleRegionConfig>) -> Self {
         self.regions = regions.into_iter().take(MAX_SUBTITLE_REGIONS).collect();
+        self
+    }
+
+    /// 写入当前任务目录实际执行的归一化样式规则（构建器链式调用）。
+    pub fn with_effective_style_rule(mut self, effective_style_rule: Option<String>) -> Self {
+        self.effective_style_rule = effective_style_rule;
         self
     }
 
@@ -1625,5 +1708,158 @@ mod tests {
         assert_eq!(roundtrip.pixel_diff_thresh, Some(25));
         assert_eq!(roundtrip.min_duration_ms, Some(100));
         assert_eq!(roundtrip.end_time_mode.as_deref(), Some("next_frame"));
+    }
+
+    #[test]
+    fn normalize_style_rule_handles_none_blank_and_whitespace_cleanup() {
+        assert_eq!(normalize_style_rule(None).unwrap(), None);
+        assert_eq!(normalize_style_rule(Some("")).unwrap(), None);
+        assert_eq!(normalize_style_rule(Some("   \r\n  ")).unwrap(), None);
+
+        // 统一 CRLF / CR，清理每行行尾空白并整体 trim，保留内部空格与空行。
+        let raw = "  第一行  \r\n第二  行   \r第三行\n\n";
+        let normalized = normalize_style_rule(Some(raw)).unwrap();
+        assert_eq!(normalized.as_deref(), Some("第一行\n第二  行\n第三行"));
+
+        // 内部引号与换行保留给后续 Prompt 转义。
+        let quoted = normalize_style_rule(Some(" 花体 \"连笔\" \n 阴影 ")).unwrap();
+        assert_eq!(quoted.as_deref(), Some("花体 \"连笔\"\n 阴影"));
+    }
+
+    #[test]
+    fn normalize_style_rule_rejects_control_and_bidi_chars_before_trim() {
+        for bad in [
+            "\0abc",
+            "abc\0",
+            " \0 ",
+            " \t ",
+            "a\tb",
+            "a\u{0007}b",
+            "a\u{007F}b",
+            "前缀'\u{202E}反转",
+            "a\u{2066}b",
+            "\u{061C}abc",
+            "abc\u{200E}",
+            "abc\u{200F}",
+            "\u{2069}abc",
+            "\u{2060}abc",
+            "行一\r\n第\u{202A}二行",
+        ] {
+            let err = normalize_style_rule(Some(bad)).expect_err("应拒绝非法控制字符");
+            assert!(err.contains("控制字符"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn normalize_style_rule_rejects_invisible_format_chars_with_codepoint() {
+        // U+200B 零宽空格不会进入 trim，必须显式拒绝，防止视觉空规则变成有效规则。
+        let err = normalize_style_rule(Some(" \u{200B}\r\n ")).expect_err("应拒绝 U+200B");
+        assert!(err.contains("U+200B"), "{err}");
+        assert_eq!(normalize_style_rule(Some(" \r\n ")).unwrap(), None);
+
+        // U+FEFF BOM 同样必须显式拒绝。
+        let err =
+            normalize_style_rule(Some("白色字芯\u{FEFF}、黑色描边")).expect_err("应拒绝 U+FEFF");
+        assert!(err.contains("U+FEFF"), "{err}");
+        assert_eq!(
+            normalize_style_rule(Some("白色字芯、黑色描边"))
+                .unwrap()
+                .as_deref(),
+            Some("白色字芯、黑色描边")
+        );
+
+        // U+200C/U+200D 可能参与正常字形组合，不得误拦。
+        let joined = "白色字芯\u{200C}\u{200D}描边";
+        assert_eq!(
+            normalize_style_rule(Some(joined)).unwrap().as_deref(),
+            Some(joined)
+        );
+
+        let mut region =
+            SubtitleRegionConfig::new(1, Roi::new(0.1, 0.8, 0.8, 0.1), SubtitleAlignment::An2);
+        region.style_rule = Some(" \u{200B}\r\n ".into());
+        let err = region.validate().expect_err("validate 应拒绝 U+200B");
+        assert!(err.to_string().contains("U+200B"), "{err}");
+        region.style_rule = Some(" \r\n ".into());
+        region.validate().unwrap();
+    }
+
+    #[test]
+    fn normalize_style_rule_enforces_500_unicode_scalar_limit() {
+        let ok_500 = "字".repeat(MAX_STYLE_RULE_CHARS);
+        let normalized = normalize_style_rule(Some(&ok_500)).unwrap();
+        assert_eq!(normalized.as_deref(), Some(ok_500.as_str()));
+
+        // 中文 3 字节/字，按 Unicode 标量值计数而非字节数。
+        let too_long = "字".repeat(MAX_STYLE_RULE_CHARS + 1);
+        let err = normalize_style_rule(Some(&too_long)).expect_err("超限应报错");
+        assert!(err.contains("500"), "{err}");
+        assert!(err.contains("501"), "{err}");
+    }
+
+    #[test]
+    fn style_rule_fields_are_backward_compatible_and_roundtrip() {
+        let legacy_region: SubtitleRegionConfig =
+            serde_json::from_str(r#"{"slot":1,"roi":{"x":0.1,"y":0.8,"w":0.8,"h":0.1}}"#).unwrap();
+        assert!(legacy_region.style_rule.is_none());
+        legacy_region.validate().unwrap();
+        let json = serde_json::to_string(&legacy_region).unwrap();
+        assert!(!json.contains("style_rule"), "None 不应序列化：{json}");
+
+        let legacy_manifest_json = r#"{
+            "schema_version": 1,
+            "tool_version": "0.1.0",
+            "video": {"path":"a.mp4","width":1920,"height":1080,"duration_ms":1000,"fps":24.0},
+            "roi": {"x":0.1,"y":0.8,"w":0.8,"h":0.1},
+            "mode": "bilingual",
+            "fps": 2.0,
+            "dedup_mode": "iou",
+            "stitch_width": 1280,
+            "batch_size": 18,
+            "frames": []
+        }"#;
+        let legacy_manifest: Manifest = serde_json::from_str(legacy_manifest_json).unwrap();
+        assert!(legacy_manifest.effective_style_rule.is_none());
+        let manifest_json = serde_json::to_string(&legacy_manifest).unwrap();
+        assert!(!manifest_json.contains("effective_style_rule"));
+
+        let mut region = SubtitleRegionConfig::new(1, legacy_region.roi, SubtitleAlignment::An2);
+        region.style_rule = Some("倾斜连笔手写花体".into());
+        let roundtrip_region: SubtitleRegionConfig =
+            serde_json::from_str(&serde_json::to_string(&region).unwrap()).unwrap();
+        assert_eq!(
+            roundtrip_region.style_rule.as_deref(),
+            Some("倾斜连笔手写花体")
+        );
+
+        let manifest = legacy_manifest
+            .with_regions(vec![region])
+            .with_effective_style_rule(Some("仅保留手写花体".into()));
+        let roundtrip_manifest: Manifest =
+            serde_json::from_str(&serde_json::to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            roundtrip_manifest.effective_style_rule.as_deref(),
+            Some("仅保留手写花体")
+        );
+        assert_eq!(
+            roundtrip_manifest.regions[0].style_rule.as_deref(),
+            Some("倾斜连笔手写花体")
+        );
+    }
+
+    #[test]
+    fn region_validate_rejects_illegal_style_rule() {
+        let mut region =
+            SubtitleRegionConfig::new(1, Roi::new(0.1, 0.8, 0.8, 0.1), SubtitleAlignment::An2);
+        region.style_rule = Some("正常规则".into());
+        region.validate().unwrap();
+
+        region.style_rule = Some("含\u{202E}双向控制符".into());
+        let err = region.validate().expect_err("非法控制符应报错");
+        assert!(err.to_string().contains("控制字符"), "{err}");
+
+        region.style_rule = Some("x".repeat(MAX_STYLE_RULE_CHARS + 1));
+        let err = region.validate().expect_err("超限应报错");
+        assert!(err.to_string().contains("500"), "{err}");
     }
 }

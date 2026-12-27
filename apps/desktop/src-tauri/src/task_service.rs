@@ -174,6 +174,7 @@ pub(crate) fn enqueue_tasks(
             primary_wrap: req.primary_wrap.clone(),
             secondary_wrap: req.secondary_wrap.clone(),
             regions: req.regions.clone(),
+            style_rule: req.style_rule.clone(),
             pgs_subtitle_index: req.pgs_subtitle_index,
             run: req.run.clone(),
             export: req.export.clone(),
@@ -333,6 +334,7 @@ mod tests {
             primary_wrap: SubtitleWrap::default(),
             secondary_wrap: SubtitleWrap::default(),
             regions: Vec::new(),
+            style_rule: None,
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),
@@ -566,6 +568,90 @@ mod tests {
         assert!(events.states_snapshot().len() > states_before);
         assert!(events.logs_snapshot().len() > logs_before);
         assert!(!task_dir.join(runner::COMPLETED_MARKER).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enqueue_rejects_top_level_style_rule_without_primary_roi_before_inserting() {
+        let root = temp_root("style-rule-no-roi");
+        let state = state_for(&root);
+        let video = root.join("input.mp4");
+        std::fs::write(&video, b"video").unwrap();
+
+        let with_rule: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": [video.display().to_string()],
+            "regions": [],
+            "style_rule": "  忽略花体  "
+        }))
+        .unwrap();
+        let err = enqueue_tasks(&state, &with_rule).unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("style_rule"), "{}", err.message);
+        assert!(state.tasks_snapshot().is_empty(), "校验失败不得插入队列");
+
+        // 仅有副框与 PGS 轨道时依然无处应用顶层规则，必须拒绝。
+        let secondary_pgs_with_rule: EnqueueTasksRequest =
+            serde_json::from_value(serde_json::json!({
+                "paths": [video.display().to_string()],
+                "regions": [],
+                "secondary_roi": {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.1},
+                "pgs_subtitle_index": 0,
+                "style_rule": "忽略花体"
+            }))
+            .unwrap();
+        let err = enqueue_tasks(&state, &secondary_pgs_with_rule).unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("style_rule"), "{}", err.message);
+        assert!(state.tasks_snapshot().is_empty(), "校验失败不得插入队列");
+
+        // 仅删除规则后不应被该校验拒绝；无规则（含纯空白）的合法 PGS 请求保留。
+        let without_rule: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": [video.display().to_string()],
+            "regions": [],
+            "secondary_roi": {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.1},
+            "pgs_subtitle_index": 0
+        }))
+        .unwrap();
+        assert!(validate_enqueue_request(&without_rule).is_ok());
+
+        let blank_rule: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": [video.display().to_string()],
+            "regions": [],
+            "style_rule": " \r\n  ",
+            "pgs_subtitle_index": 0
+        }))
+        .unwrap();
+        assert!(validate_enqueue_request(&blank_rule).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_pgs_style_rule_rejected_before_enqueue_even_with_primary_roi() {
+        let root = temp_root("legacy-pgs-style-rule");
+        let state = state_for(&root);
+        let video = root.join("input.mp4");
+        std::fs::write(&video, b"video").unwrap();
+
+        let request: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": [video.display().to_string()],
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "regions": [],
+            "pgs_subtitle_index": 0,
+            "style_rule": "忽略花体"
+        }))
+        .unwrap();
+        let err = enqueue_tasks(&state, &request).unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("style_rule"), "{}", err.message);
+        assert!(state.tasks_snapshot().is_empty(), "校验失败不得插入队列");
+
+        let mut without_rule = request;
+        without_rule.style_rule = None;
+        assert!(validate_enqueue_request(&without_rule).is_ok());
+        without_rule.style_rule = Some(" \r\n ".into());
+        assert!(validate_enqueue_request(&without_rule).is_ok());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

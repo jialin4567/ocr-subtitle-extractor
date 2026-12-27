@@ -415,6 +415,33 @@ pub fn render_single_jpeg(jpeg: &[u8], cfg: &StitchConfig) -> Result<SpriteInfo>
     render_scaled(&[scaled], cfg)
 }
 
+/// 多帧内存拼图：将内存 JPEG 字节切片按与 `render_sprite` 完全一致的缩放、
+/// 双侧 `[01]..[kk]` 编号与 JPEG 编码布局拼成一张图，全程不落盘。
+pub fn render_sprite_from_jpegs(jpegs: &[&[u8]], cfg: &StitchConfig) -> Result<Vec<u8>> {
+    cfg.validate()?;
+    if jpegs.is_empty() {
+        return Err(OcrError::Config("拼图行数为 0".into()));
+    }
+    let content_w = cfg.content_width();
+    let scaled = jpegs
+        .iter()
+        .enumerate()
+        .map(|(index, jpeg)| {
+            let img = image::load_from_memory(jpeg)
+                .map_err(|e| OcrError::Media(format!("读取第 {} 行拼图帧失败：{e}", index + 1)))?
+                .to_rgb8();
+            if img.width() == 0 || img.height() == 0 {
+                return Err(OcrError::Media(format!(
+                    "第 {} 行拼图帧尺寸非法",
+                    index + 1
+                )));
+            }
+            Ok(resize_for_row(&img, content_w))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(render_scaled(&scaled, cfg)?.jpeg)
+}
+
 /// 若 JPEG 宽或高小于 [`MIN_VLM_SIDE`]，在右下角补黑边到最小边长（不拉伸内容）。
 ///
 /// 供 `smoke` 等直接发送外部 JPEG 的入口兜底；拼图/预览路径在 `render_scaled`

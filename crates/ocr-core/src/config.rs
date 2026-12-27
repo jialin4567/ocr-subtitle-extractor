@@ -668,6 +668,7 @@ impl RunConfig {
                 alignment: self.primary_alignment,
                 wrap: self.primary_wrap.clone(),
                 anchor: None,
+                style_rule: None,
             });
         }
         if let Some(roi) = self.secondary_roi {
@@ -678,6 +679,7 @@ impl RunConfig {
                 alignment: self.secondary_alignment,
                 wrap: self.secondary_wrap.clone(),
                 anchor: None,
+                style_rule: None,
             });
         }
         out

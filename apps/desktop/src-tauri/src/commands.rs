@@ -1305,6 +1305,7 @@ pub(crate) fn map_auto_roi_result(result: AutoRoiResult, elapsed_ms: u64) -> Aut
                 wrap: ocr_core::types::SubtitleWrap::default(),
                 origin: Some("auto".into()),
                 anchor: None,
+                style_rule: None,
             }
         })
         .collect();
@@ -1593,6 +1594,7 @@ pub(crate) fn map_anchor_analysis_result(
                 wrap: ocr_core::types::SubtitleWrap::default(),
                 origin: Some("auto".into()),
                 anchor: None,
+                style_rule: None,
             }
         })
         .collect();
@@ -1977,13 +1979,27 @@ pub async fn probe_frame_anchors(
     .map_err(|e| IpcError::new("io", format!("当前帧锚点探测任务异常：{e}")))?
 }
 
-pub(crate) type PreviewOcrTarget = (
-    String,
-    u8,
-    ocr_core::types::SubtitleWrap,
-    ocr_core::types::Roi,
-);
-pub(crate) type PreviewOcrSprite = (String, u8, ocr_core::types::SubtitleWrap, Vec<u8>);
+#[derive(Debug, Clone)]
+pub(crate) struct PreviewOcrTarget {
+    pub(crate) id: String,
+    pub(crate) slot: u8,
+    pub(crate) wrap: ocr_core::types::SubtitleWrap,
+    pub(crate) roi: ocr_core::types::Roi,
+    pub(crate) effective_mode: OcrMode,
+    pub(crate) effective_target_language: Option<String>,
+    pub(crate) normalized_style_rule: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PreviewOcrSprite {
+    pub(crate) id: String,
+    pub(crate) slot: u8,
+    pub(crate) wrap: ocr_core::types::SubtitleWrap,
+    pub(crate) jpeg: Vec<u8>,
+    pub(crate) effective_mode: OcrMode,
+    pub(crate) effective_target_language: Option<String>,
+    pub(crate) normalized_style_rule: Option<String>,
+}
 
 /// 单帧试识别执行计划：由请求与本地设置解析得到，供命令与 MCP 工具共享。
 #[derive(Debug, Clone)]
@@ -1991,8 +2007,6 @@ pub(crate) struct PreviewOcrPlan {
     pub(crate) api_key: String,
     pub(crate) api: ocr_core::config::ApiConfig,
     pub(crate) model: String,
-    pub(crate) mode: OcrMode,
-    pub(crate) target_language: Option<String>,
     pub(crate) stitch_cfg: StitchConfig,
     pub(crate) ffmpeg_path: Option<PathBuf>,
     pub(crate) ffprobe_path: Option<PathBuf>,
@@ -2002,7 +2016,7 @@ pub(crate) struct PreviewOcrPlan {
     pub(crate) is_multi: bool,
 }
 
-/// 第一阶段：校验时间点/API 设置并展开单框或多框裁剪目标。
+/// 第一阶段：校验时间点/API 设置与样式规则，并展开单框或多框裁剪目标。
 pub(crate) fn build_preview_ocr_plan(
     settings: &Settings,
     req: &PreviewOcrFrameRequest,
@@ -2015,11 +2029,14 @@ pub(crate) fn build_preview_ocr_plan(
     let api_key = api_settings.api_key.clone();
     let api = api_settings.to_api_config();
     let model = api.model.clone();
-    let mode = req.mode.unwrap_or(settings.run.mode);
-    let target_language = req
+    let effective_mode = req.mode.unwrap_or(settings.run.mode);
+    // 归一化空串/纯空白目标语言，确保分组键与 VlmClient 实际生效值一致。
+    let effective_target_language = req
         .target_language
         .clone()
-        .or_else(|| settings.run.target_language.clone());
+        .or_else(|| settings.run.target_language.clone())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     let stitch_width = req.stitch_width.unwrap_or(settings.run.stitch_width);
     let stitch_cfg = StitchConfig::for_width(stitch_width, 1);
     let ffmpeg_path = req
@@ -2032,30 +2049,62 @@ pub(crate) fn build_preview_ocr_plan(
         .or_else(|| settings.ffprobe_pathbuf());
     let time_ms = (req.timestamp_sec * 1000.0).round() as u64;
 
+    let top_level_style_rule = ocr_core::types::normalize_style_rule(req.style_rule.as_deref())
+        .map_err(|err| IpcError::new("config", format!("顶层 style_rule 不合法：{err}")))?;
     let mut regions = req.regions.clone();
     regions.sort_by_key(|region| region.slot);
     let is_multi = !regions.is_empty();
+    if is_multi && top_level_style_rule.is_some() {
+        return Err(IpcError::new(
+            "config",
+            "已提供 regions 时不得同时设置顶层 style_rule（请写入对应字幕区域）",
+        ));
+    }
     let targets: Vec<PreviewOcrTarget> = if is_multi {
         regions
             .iter()
-            .map(|region| {
-                (
-                    region.id.clone(),
-                    region.slot,
-                    region.wrap.clone(),
-                    region.roi.to_roi(),
+            .enumerate()
+            .map(|(index, region)| {
+                region.validate().map_err(|err| IpcError {
+                    message: format!("第 {} 个字幕区域：{}", index + 1, err.message),
+                    ..err
+                })?;
+                let normalized_style_rule = ocr_core::types::normalize_style_rule(
+                    region.style_rule.as_deref(),
                 )
+                .map_err(|err| {
+                    IpcError::new(
+                        "config",
+                        format!("第 {} 个字幕区域 styleRule 不合法：{err}", index + 1),
+                    )
+                })?;
+                Ok(PreviewOcrTarget {
+                    id: region.id.clone(),
+                    slot: region.slot,
+                    wrap: region.wrap.clone(),
+                    roi: region.roi.to_roi(),
+                    effective_mode,
+                    effective_target_language: effective_target_language.clone(),
+                    normalized_style_rule,
+                })
             })
-            .collect()
+            .collect::<IpcResult<Vec<_>>>()?
     } else {
-        vec![(String::new(), 0, req.primary_wrap.clone(), req.roi.to_roi())]
+        req.roi.validate()?;
+        vec![PreviewOcrTarget {
+            id: String::new(),
+            slot: 0,
+            wrap: req.primary_wrap.clone(),
+            roi: req.roi.to_roi(),
+            effective_mode,
+            effective_target_language,
+            normalized_style_rule: top_level_style_rule,
+        }]
     };
     Ok(PreviewOcrPlan {
         api_key,
         api,
         model,
-        mode,
-        target_language,
         stitch_cfg,
         ffmpeg_path,
         ffprobe_path,
@@ -2066,7 +2115,10 @@ pub(crate) fn build_preview_ocr_plan(
     })
 }
 
-/// 第二阶段（阻塞）：抽帧、裁剪各目标 ROI 并渲染为单行 JPEG 拼图。
+/// 第二阶段（阻塞）：抽帧并裁剪各目标 ROI，保留未编号的单框裁剪 JPEG。
+///
+/// 编号与拼图推迟到第三阶段按请求上下文分组后统一完成，确保同组 `k` 个区域
+/// 合并为一张带 `[01]..[kk]` 编号的拼图并按单次逻辑请求识别。
 pub(crate) fn prepare_preview_sprites(
     plan: &PreviewOcrPlan,
     cancel: &AtomicBool,
@@ -2078,14 +2130,20 @@ pub(crate) fn prepare_preview_sprites(
     let frame = ffmpeg::extract_preview_jpeg(&tools, &plan.path, plan.time_ms, None)
         .map_err(IpcError::from)?;
     let mut sprites = Vec::with_capacity(plan.targets.len());
-    for (id, slot, wrap, roi) in &plan.targets {
+    for target in &plan.targets {
         if cancel.load(Ordering::Relaxed) {
             return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
         }
-        let cropped = crop_preview_jpeg(&frame, roi)?;
-        let sprite = ocr_core::stitch::render_single_jpeg(&cropped, &plan.stitch_cfg)
-            .map_err(IpcError::from)?;
-        sprites.push((id.clone(), *slot, wrap.clone(), sprite.jpeg));
+        let cropped = crop_preview_jpeg(&frame, &target.roi)?;
+        sprites.push(PreviewOcrSprite {
+            id: target.id.clone(),
+            slot: target.slot,
+            wrap: target.wrap.clone(),
+            jpeg: cropped,
+            effective_mode: target.effective_mode,
+            effective_target_language: target.effective_target_language.clone(),
+            normalized_style_rule: target.normalized_style_rule.clone(),
+        });
     }
     Ok(sprites)
 }
@@ -2120,7 +2178,73 @@ where
     }
 }
 
-/// 第三阶段：逐框 VLM 试识别并组装结果（单框/多框统一）。
+fn preview_sprites_share_request_context(a: &PreviewOcrSprite, b: &PreviewOcrSprite) -> bool {
+    a.effective_mode == b.effective_mode
+        && a.effective_target_language == b.effective_target_language
+        && a.normalized_style_rule == b.normalized_style_rule
+}
+
+#[cfg(test)]
+type PreviewStitchTestHook = std::sync::Arc<dyn Fn(&[Vec<u8>]) + Send + Sync>;
+
+#[cfg(test)]
+static PREVIEW_STITCH_TEST_HOOK: std::sync::Mutex<Option<PreviewStitchTestHook>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_preview_stitch_test_hook(jpegs: &[Vec<u8>]) {
+    let hook = PREVIEW_STITCH_TEST_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook(jpegs);
+    }
+}
+
+/// 将同组 `k` 张未编号裁剪图通过 `ocr-core::stitch::render_sprite_from_jpegs`
+/// 在纯内存中拼成 1 张带 `[01]..[kk]` 双侧编号的 JPEG（不创建任何临时文件）。
+fn render_preview_group_jpeg(jpegs: &[Vec<u8>], cfg: &StitchConfig) -> IpcResult<Vec<u8>> {
+    if jpegs.is_empty() {
+        return Err(IpcError::new("config", "试识别拼图分组为空"));
+    }
+    let slices: Vec<&[u8]> = jpegs.iter().map(Vec::as_slice).collect();
+    ocr_core::stitch::render_sprite_from_jpegs(&slices, cfg).map_err(IpcError::from)
+}
+
+/// 单个分组请求/解析失败时，把脱敏错误写入组内全部区域结果，保留其他分组结果。
+fn record_preview_group_failure(
+    group: &[(usize, PreviewOcrSprite)],
+    results: &mut [Option<PreviewOcrRegionResult>],
+    parse_errors: &mut [Option<String>],
+    first_transport_error: &mut Option<IpcError>,
+    api_key: &str,
+    err: IpcError,
+) {
+    let ipc = redact_ipc_error(err, api_key);
+    let message = if ipc.message.trim().is_empty() {
+        ipc.code.clone()
+    } else {
+        ipc.message.clone()
+    };
+    if first_transport_error.is_none() {
+        *first_transport_error = Some(ipc);
+    }
+    for (original_index, sprite) in group {
+        parse_errors[*original_index] = Some(message.clone());
+        results[*original_index] = Some(PreviewOcrRegionResult {
+            id: sprite.id.clone(),
+            slot: sprite.slot,
+            text: String::new(),
+            secondary_text: String::new(),
+            tokens: 0,
+            parse_error: Some(message.clone()),
+        });
+    }
+}
+
+/// 第三阶段：按 `(effective_mode, effective_target_language, normalized_style_rule)`
+/// 异构分组，同组拼成一张编号拼图后仅发 1 次请求；结果按原始 `plan.targets` 位置稳定归位。
 pub(crate) async fn recognize_preview_sprites(
     plan: &PreviewOcrPlan,
     sprites: Vec<PreviewOcrSprite>,
@@ -2131,13 +2255,37 @@ pub(crate) async fn recognize_preview_sprites(
     if cancel.load(Ordering::Relaxed) {
         return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
     }
+
+    // 保持首次出现顺序分组；组内保留原始下标，以便最终按 plan.targets 顺序回填。
+    let mut groups: Vec<Vec<(usize, PreviewOcrSprite)>> = Vec::new();
+    let mut total_sprites = 0usize;
+    for (index, sprite) in sprites.into_iter().enumerate() {
+        total_sprites += 1;
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| preview_sprites_share_request_context(&group[0].1, &sprite))
+        {
+            group.push((index, sprite));
+        } else {
+            groups.push(vec![(index, sprite)]);
+        }
+    }
+
+    let api_key = &plan.api_key;
+    let is_multi = plan.is_multi;
+    let mut results: Vec<Option<PreviewOcrRegionResult>> =
+        (0..total_sprites).map(|_| None).collect();
+    let mut parse_errors: Vec<Option<String>> = vec![None; total_sprites];
+    let mut first_transport_error: Option<IpcError> = None;
+    let mut any_call_ok = false;
+    let mut total_tokens = 0u64;
+
+    // 整次试识别仅构造一个共享客户端：各异构组复用其 HTTP 客户端与同一 RPM 限速器，
+    // 确保跨组首发/重试/降级共享最小发包间隔。
     let api = plan.api.clone();
-    let stitch_cfg = plan.stitch_cfg;
-    let target_language = plan.target_language.clone();
+    let stitch_cfg_for_client = plan.stitch_cfg;
     let client = tokio::task::spawn_blocking(move || {
-        VlmClient::new(api, RetryConfig::default(), stitch_cfg)
-            .map(|client| client.with_target_language(target_language))
-            .map_err(IpcError::from)
+        VlmClient::new(api, RetryConfig::default(), stitch_cfg_for_client).map_err(IpcError::from)
     })
     .await
     .map_err(|e| IpcError::new("io", format!("构造客户端异常：{e}")))??;
@@ -2145,50 +2293,164 @@ pub(crate) async fn recognize_preview_sprites(
         return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
     }
 
-    let api_key = &plan.api_key;
-    let mode = plan.mode;
-    let is_multi = plan.is_multi;
-    let mut region_results = Vec::new();
-    let mut first_text: Option<(String, String)> = None;
-    let mut parse_errors: Vec<Option<String>> = Vec::new();
-    let mut total_tokens = 0u64;
-
-    for (index, (id, slot, wrap, jpeg)) in sprites.into_iter().enumerate() {
+    for group in groups {
         if cancel.load(Ordering::Relaxed) {
             return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
         }
-        let smoke = await_preview_call(client.smoke(&jpeg, 1, mode), cancel, notify)
-            .await
-            .map_err(|e| redact_ipc_error(IpcError::from(e), api_key))?;
-        let tokens = smoke.usage.total_tokens;
-        total_tokens = total_tokens.saturating_add(tokens);
-        let (raw_text, raw_secondary) = smoke
-            .parsed
-            .as_ref()
-            .and_then(|parsed| parsed.items.first())
-            .map(|item| map_preview_texts(mode, &item.zh, &item.en))
-            .unwrap_or_default();
-        // 试识别只裁剪主框区（或单个 region），主语与副语都按该框包装统一套壳，
-        // 与批量导出按框区包装的语义保持一致；`[OCR_FAILED]` 与空行由 `apply` 自动跳过。
-        let (text, secondary_text) = apply_preview_wrap(&wrap, raw_text, raw_secondary);
-        let parse_error = redact_preview_parse_error(smoke.parse_error, api_key);
-        parse_errors.push(parse_error.clone());
-        if index == 0 {
-            first_text = Some((text.clone(), secondary_text.clone()));
+        let Some((_, first_sprite)) = group.first() else {
+            continue;
+        };
+        let group_size = group.len();
+        let group_mode = first_sprite.effective_mode;
+        let group_target_language = first_sprite.effective_target_language.clone();
+        let group_style_rule = first_sprite.normalized_style_rule.clone();
+
+        let group_jpegs: Vec<Vec<u8>> = group
+            .iter()
+            .map(|(_, sprite)| sprite.jpeg.clone())
+            .collect();
+        let stitch_cfg_for_stitch = plan.stitch_cfg;
+        let stitched = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            run_preview_stitch_test_hook(&group_jpegs);
+            render_preview_group_jpeg(&group_jpegs, &stitch_cfg_for_stitch)
+        })
+        .await;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
         }
-        if is_multi {
-            region_results.push(PreviewOcrRegionResult {
-                id,
-                slot,
-                text,
-                secondary_text,
-                tokens,
-                parse_error,
-            });
+        let stitched_jpeg = match stitched {
+            Ok(Ok(jpeg)) => jpeg,
+            Ok(Err(err)) => {
+                record_preview_group_failure(
+                    &group,
+                    &mut results,
+                    &mut parse_errors,
+                    &mut first_transport_error,
+                    api_key,
+                    err,
+                );
+                continue;
+            }
+            Err(err) => {
+                record_preview_group_failure(
+                    &group,
+                    &mut results,
+                    &mut parse_errors,
+                    &mut first_transport_error,
+                    api_key,
+                    IpcError::new("io", format!("试识别拼图任务异常：{err}")),
+                );
+                continue;
+            }
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
+        }
+
+        match await_preview_call(
+            client.smoke_with_options(
+                &stitched_jpeg,
+                group_size,
+                group_mode,
+                group_target_language.as_deref(),
+                group_style_rule.as_deref(),
+            ),
+            cancel,
+            notify,
+        )
+        .await
+        {
+            Ok(smoke) => {
+                any_call_ok = true;
+                let tokens = smoke.usage.total_tokens;
+                total_tokens = total_tokens.saturating_add(tokens);
+                if let Some(parsed) = smoke.parsed.as_ref() {
+                    for (group_pos, (original_index, sprite)) in group.iter().enumerate() {
+                        let local_id = group_pos as u32 + 1;
+                        let Some(item) = parsed.items.iter().find(|item| item.id == local_id)
+                        else {
+                            let message = format!("响应缺少编号 {local_id} 对应结果");
+                            parse_errors[*original_index] = Some(message.clone());
+                            results[*original_index] = Some(PreviewOcrRegionResult {
+                                id: sprite.id.clone(),
+                                slot: sprite.slot,
+                                text: String::new(),
+                                secondary_text: String::new(),
+                                tokens: if group_pos == 0 { tokens } else { 0 },
+                                parse_error: Some(message),
+                            });
+                            continue;
+                        };
+                        // 试识别只裁剪主框区（或单个 region），主语与副语都按该框包装统一套壳，
+                        // 与批量导出按框区包装的语义保持一致；`[OCR_FAILED]` 与空行由 `apply` 自动跳过。
+                        let (raw_text, raw_secondary) =
+                            map_preview_texts(group_mode, &item.zh, &item.en);
+                        let (text, secondary_text) =
+                            apply_preview_wrap(&sprite.wrap, raw_text, raw_secondary);
+                        parse_errors[*original_index] = None;
+                        results[*original_index] = Some(PreviewOcrRegionResult {
+                            id: sprite.id.clone(),
+                            slot: sprite.slot,
+                            text,
+                            secondary_text,
+                            // 组内共享一次逻辑请求用量：仅在组内首框归属总用量，避免重复累加。
+                            tokens: if group_pos == 0 { tokens } else { 0 },
+                            parse_error: None,
+                        });
+                    }
+                } else {
+                    let message = redact_preview_parse_error(smoke.parse_error, api_key)
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or_else(|| "响应解析失败".to_string());
+                    for (group_pos, (original_index, sprite)) in group.iter().enumerate() {
+                        parse_errors[*original_index] = Some(message.clone());
+                        results[*original_index] = Some(PreviewOcrRegionResult {
+                            id: sprite.id.clone(),
+                            slot: sprite.slot,
+                            text: String::new(),
+                            secondary_text: String::new(),
+                            tokens: if group_pos == 0 { tokens } else { 0 },
+                            parse_error: Some(message.clone()),
+                        });
+                    }
+                }
+            }
+            Err(ocr_core::error::OcrError::Cancelled) => {
+                return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
+            }
+            Err(err) => {
+                // 单个异构组失败仅记录该组脱敏错误，不影响其他成功组结果。
+                record_preview_group_failure(
+                    &group,
+                    &mut results,
+                    &mut parse_errors,
+                    &mut first_transport_error,
+                    api_key,
+                    IpcError::from(err),
+                );
+            }
         }
     }
 
-    let (text, secondary_text) = first_text.unwrap_or_default();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IpcError::from(ocr_core::error::OcrError::Cancelled));
+    }
+    if !any_call_ok {
+        if let Some(err) = first_transport_error {
+            return Err(err);
+        }
+    }
+
+    let region_results: Vec<PreviewOcrRegionResult> = results
+        .into_iter()
+        .map(|result| result.expect("每个试识别框都应写入结果"))
+        .collect();
+    let (text, secondary_text) = region_results
+        .first()
+        .map(|result| (result.text.clone(), result.secondary_text.clone()))
+        .unwrap_or_default();
+    let output_regions = if is_multi { region_results } else { Vec::new() };
     Ok(PreviewOcrResultDto {
         text,
         secondary_text,
@@ -2196,7 +2458,7 @@ pub(crate) async fn recognize_preview_sprites(
         total_tokens,
         model: plan.model.clone(),
         parse_error: aggregate_preview_parse_errors(&parse_errors),
-        region_results,
+        region_results: output_regions,
     })
 }
 
@@ -2257,6 +2519,242 @@ pub async fn preview_ocr_frame(
         &result,
     );
     result
+}
+
+/// 仅允许严格匹配 `image/(jpeg|jpg|png|webp);base64`（大小写无关）的图片 Data URL 元信息。
+fn is_supported_image_data_url_meta(meta: &str) -> bool {
+    [
+        "image/jpeg;base64",
+        "image/jpg;base64",
+        "image/png;base64",
+        "image/webp;base64",
+    ]
+    .iter()
+    .any(|allowed| meta.eq_ignore_ascii_case(allowed))
+}
+
+/// 解码一张样式分析样本图：允许裸 Base64 或严格图片 `data:image/<subtype>;base64,` 前缀，
+/// 并在解码前按编码长度拦截超过 `MAX_STYLE_SAMPLE_BYTES` 的输入。
+fn decode_style_sample_base64(raw: &str, label: &str) -> IpcResult<Vec<u8>> {
+    let trimmed = raw.trim();
+    let payload = if trimmed.len() >= 5 && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"data:") {
+        let rest = &trimmed[5..];
+        let Some((meta, data)) = rest.split_once(',') else {
+            return Err(IpcError::new(
+                "config",
+                format!("{label} 的 Data URL 缺少逗号分隔符"),
+            ));
+        };
+        if !is_supported_image_data_url_meta(meta) {
+            return Err(IpcError::new(
+                "config",
+                format!(
+                    "{label} 的 Data URL 仅支持 data:image/(jpeg|jpg|png|webp);base64, 图片格式"
+                ),
+            ));
+        }
+        data
+    } else {
+        trimmed
+    };
+    if payload.trim().is_empty() {
+        return Err(IpcError::new("config", format!("{label} 为空")));
+    }
+    let max_encoded_len = ocr_core::MAX_STYLE_SAMPLE_BYTES.div_ceil(3) * 4;
+    if payload.len() > max_encoded_len {
+        return Err(IpcError::new(
+            "config",
+            format!(
+                "{label} 编码长度 {} 超过单图上限（{} 字节）",
+                payload.len(),
+                ocr_core::MAX_STYLE_SAMPLE_BYTES
+            ),
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload.as_bytes())
+        .map_err(|err| IpcError::new("config", format!("{label} Base64 解码失败：{err}")))?;
+    if bytes.is_empty() {
+        return Err(IpcError::new("config", format!("{label} 解码后为空")));
+    }
+    if bytes.len() > ocr_core::MAX_STYLE_SAMPLE_BYTES {
+        return Err(IpcError::new(
+            "config",
+            format!(
+                "{label} 大小 {} 字节超过上限 {} 字节",
+                bytes.len(),
+                ocr_core::MAX_STYLE_SAMPLE_BYTES
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// 校验并执行一次性样本视觉样式分析（供 IPC 与单测共用）。
+pub(crate) async fn execute_analyze_region_style_rule(
+    settings: &Settings,
+    req: AnalyzeRegionStyleRuleRequest,
+) -> IpcResult<AnalyzeRegionStyleRuleResult> {
+    let started = std::time::Instant::now();
+    let api_settings = req.api.clone().unwrap_or_else(|| settings.effective_api());
+    api_settings.validate()?;
+    let api_key = api_settings.api_key.clone();
+    let api = api_settings.to_api_config();
+    let model = api.model.clone();
+
+    let effective_sample_count = req.sample_images.len() + usize::from(req.capture_current_frame);
+    if !(1..=3).contains(&effective_sample_count) {
+        return Err(IpcError::new(
+            "config",
+            format!("主样本图（含当前帧）数量需为 1~3 张，当前为 {effective_sample_count} 张"),
+        ));
+    }
+    if req.contrast_images.len() > 2 {
+        return Err(IpcError::new(
+            "config",
+            format!(
+                "对比样本图最多 2 张，当前为 {} 张",
+                req.contrast_images.len()
+            ),
+        ));
+    }
+
+    if req.capture_current_frame {
+        let Some(path) = req.path.as_ref() else {
+            return Err(IpcError::new(
+                "config",
+                "captureCurrentFrame=true 时必须提供 path",
+            ));
+        };
+        if path.as_os_str().is_empty() {
+            return Err(IpcError::new(
+                "config",
+                "captureCurrentFrame=true 时 path 不得为空",
+            ));
+        }
+        let Some(timestamp_sec) = req.timestamp_sec else {
+            return Err(IpcError::new(
+                "config",
+                "captureCurrentFrame=true 时必须提供 timestampSec",
+            ));
+        };
+        const MAX_CAPTURE_TIMESTAMP_SEC: f64 = 86_400.0 * 365.0;
+        let timestamp_ms = timestamp_sec * 1000.0;
+        if !timestamp_sec.is_finite()
+            || timestamp_sec < 0.0
+            || timestamp_sec > MAX_CAPTURE_TIMESTAMP_SEC
+            || !timestamp_ms.is_finite()
+            || timestamp_ms > u64::MAX as f64
+        {
+            return Err(IpcError::new(
+                "config",
+                format!(
+                    "captureCurrentFrame=true 时 timestampSec 必须为有限、>= 0 且不超过 {MAX_CAPTURE_TIMESTAMP_SEC} 秒的数字"
+                ),
+            ));
+        }
+        let Some(roi) = req.roi.as_ref() else {
+            return Err(IpcError::new(
+                "config",
+                "captureCurrentFrame=true 时必须提供 roi",
+            ));
+        };
+        roi.validate().map_err(|err| IpcError {
+            message: format!("captureCurrentFrame=true 时 ROI 非法：{}", err.message),
+            ..err
+        })?;
+    } else {
+        let mut unexpected = Vec::new();
+        if req.path.is_some() {
+            unexpected.push("path");
+        }
+        if req.timestamp_sec.is_some() {
+            unexpected.push("timestampSec");
+        }
+        if req.roi.is_some() {
+            unexpected.push("roi");
+        }
+        if !unexpected.is_empty() {
+            return Err(IpcError::new(
+                "config",
+                format!(
+                    "captureCurrentFrame=false 时不得提供采帧参数（{}）；如需采帧请显式设置 captureCurrentFrame=true",
+                    unexpected.join("、")
+                ),
+            ));
+        }
+    }
+
+    let mut sample_images = req
+        .sample_images
+        .iter()
+        .enumerate()
+        .map(|(index, raw)| decode_style_sample_base64(raw, &format!("主样本图{}", index + 1)))
+        .collect::<IpcResult<Vec<_>>>()?;
+    let contrast_images = req
+        .contrast_images
+        .iter()
+        .enumerate()
+        .map(|(index, raw)| decode_style_sample_base64(raw, &format!("对比图{}", index + 1)))
+        .collect::<IpcResult<Vec<_>>>()?;
+
+    if req.capture_current_frame {
+        let path = req.path.clone().expect("capture path 已校验");
+        let timestamp_sec = req.timestamp_sec.expect("capture timestampSec 已校验");
+        let roi = req.roi.as_ref().expect("capture roi 已校验").to_roi();
+        let ffmpeg_path = req
+            .ffmpeg_path
+            .clone()
+            .or_else(|| settings.ffmpeg_pathbuf());
+        let ffprobe_path = req
+            .ffprobe_path
+            .clone()
+            .or_else(|| settings.ffprobe_pathbuf());
+        let time_ms = (timestamp_sec * 1000.0).round() as u64;
+        let captured = tokio::task::spawn_blocking(move || -> IpcResult<Vec<u8>> {
+            let tools = detect_tools(ffmpeg_path, ffprobe_path)?;
+            let frame = ffmpeg::extract_preview_jpeg(&tools, &path, time_ms, None)
+                .map_err(IpcError::from)?;
+            crop_preview_jpeg(&frame, &roi)
+        })
+        .await
+        .map_err(|e| IpcError::new("io", format!("当前帧样式采样任务异常：{e}")))??;
+        sample_images.push(captured);
+    }
+
+    let request = ocr_core::vlm::StyleRuleAnalyzeRequest {
+        intent: req.intent,
+        sample_images,
+        contrast_images,
+    };
+    let client = VlmClient::new(api, RetryConfig::default(), StitchConfig::default())
+        .map_err(|err| redact_ipc_error(IpcError::from(err), &api_key))?;
+    let result = client
+        .analyze_region_style_rule(request)
+        .await
+        .map_err(|err| redact_ipc_error(IpcError::from(err), &api_key))?;
+    Ok(AnalyzeRegionStyleRuleResult {
+        usable: result.usable,
+        visual_traits: result.visual_traits,
+        contrast_traits: result.contrast_traits,
+        warning: result.warning,
+        style_rule: result.style_rule,
+        exclude_style_rule: result.exclude_style_rule,
+        keep_style_rule: result.keep_style_rule,
+        auto_apply: result.auto_apply,
+        model,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// 一次性样本视觉样式分析：支持前端传图或按视频时间戳+ROI 取当前帧。
+#[tauri::command]
+pub async fn analyze_region_style_rule(
+    state: State<'_, Arc<AppState>>,
+    req: AnalyzeRegionStyleRuleRequest,
+) -> IpcResult<AnalyzeRegionStyleRuleResult> {
+    let settings = state.settings_snapshot();
+    execute_analyze_region_style_rule(&settings, req).await
 }
 
 fn log_preview_ocr_result(
@@ -2558,6 +3056,7 @@ mod tests {
             stitch_width: None,
             primary_wrap: Default::default(),
             regions: Vec::new(),
+            style_rule: None,
             ffmpeg_path: None,
             ffprobe_path: None,
         };
@@ -2712,6 +3211,7 @@ mod tests {
             primary_wrap: ocr_core::types::SubtitleWrap::default(),
             secondary_wrap: ocr_core::types::SubtitleWrap::default(),
             regions: Vec::new(),
+            style_rule: None,
             pgs_subtitle_index: None,
             run: RunSettings::default(),
             export: ExportSettings::default(),
@@ -4959,5 +5459,1383 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct MockHttpServer {
+        base: String,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
+        request_times: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+        join: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockHttpServer {
+        fn drop(&mut self) {
+            self.join.abort();
+        }
+    }
+
+    async fn start_mock_http<F>(handler: F) -> MockHttpServer
+    where
+        F: Fn(usize, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let requests_for_task = Arc::clone(&requests);
+        let request_times = Arc::new(std::sync::Mutex::new(Vec::<std::time::Instant>::new()));
+        let request_times_for_task = Arc::clone(&request_times);
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let join = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                let requests = Arc::clone(&requests_for_task);
+                let request_times = Arc::clone(&request_times_for_task);
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let headers_end = loop {
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < headers_end + len {
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(
+                        &buf[headers_end..(headers_end + len).min(buf.len())],
+                    )
+                    .to_string();
+                    let index = counter.fetch_add(1, Ordering::SeqCst);
+                    requests.lock().unwrap().push(body.clone());
+                    request_times
+                        .lock()
+                        .unwrap()
+                        .push(std::time::Instant::now());
+                    let (status, response_body) = handler(index, &body);
+                    let reason = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        401 => "Unauthorized",
+                        422 => "Unprocessable Entity",
+                        429 => "Too Many Requests",
+                        _ => "Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response_body.len(),
+                        response_body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        MockHttpServer {
+            base: format!("http://{addr}"),
+            requests,
+            request_times,
+            join,
+        }
+    }
+
+    fn preview_settings(base_url: &str, api_key: &str) -> Settings {
+        Settings {
+            api: ApiSettings {
+                base_url: base_url.to_string(),
+                api_key: api_key.to_string(),
+                model: "mock-vl".into(),
+                concurrency: 4,
+                timeout_secs: 10,
+                json_object: false,
+                disable_thinking: false,
+                ..ApiSettings::default()
+            },
+            ..Settings::default()
+        }
+    }
+
+    fn preview_region(id: &str, slot: u8, style_rule: Option<&str>) -> SubtitleRegionDto {
+        SubtitleRegionDto {
+            id: id.into(),
+            slot,
+            roi: RoiDto {
+                x: 0.1,
+                y: 0.1,
+                w: 0.8,
+                h: 0.2,
+            },
+            language: "auto".into(),
+            detected_language: None,
+            alignment: SubtitleAlignment::An2,
+            wrap: ocr_core::types::SubtitleWrap::default(),
+            origin: None,
+            anchor: None,
+            style_rule: style_rule.map(str::to_string),
+        }
+    }
+
+    fn test_jpeg(color: [u8; 3]) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(160, 160, image::Rgb(color));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut out),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        out
+    }
+
+    struct PreviewStitchHookGuard;
+
+    impl Drop for PreviewStitchHookGuard {
+        fn drop(&mut self) {
+            *PREVIEW_STITCH_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+
+    fn install_preview_stitch_hook(hook: PreviewStitchTestHook) -> PreviewStitchHookGuard {
+        *PREVIEW_STITCH_TEST_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+        PreviewStitchHookGuard
+    }
+
+    #[test]
+    fn preview_stitch_temp_storage() {
+        let cfg = StitchConfig::for_width(512, 4);
+        let jpegs = vec![test_jpeg([200, 30, 30]), test_jpeg([30, 200, 30])];
+        let prefix = "ocr-preview-stitch-";
+        let count_preview_entries = || -> usize {
+            std::fs::read_dir(std::env::temp_dir())
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let before = count_preview_entries();
+        let out = render_preview_group_jpeg(&jpegs, &cfg).expect("纯内存拼图应成功");
+        assert!(out.starts_with(&[0xFF, 0xD8]));
+        let img = image::load_from_memory(&out)
+            .expect("输出应为有效 JPEG")
+            .to_rgb8();
+        assert_eq!(img.width(), 512);
+        assert!(out.len() > 2_000);
+        assert_stitched_row_labels(&out, 2);
+        assert_eq!(
+            count_preview_entries(),
+            before,
+            "纯内存拼图不得创建临时目录或文件"
+        );
+
+        let err = render_preview_group_jpeg(&[b"not-a-jpeg".to_vec()], &cfg)
+            .expect_err("非法 JPEG 应返回媒体错误");
+        assert_eq!(err.code, "media");
+        assert_eq!(
+            count_preview_entries(),
+            before,
+            "非法 JPEG 失败后不得残留任何临时文件"
+        );
+    }
+
+    fn b64_encode(bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn ocr_chat_response_with_items(items: &[(u32, &str, &str)], total_tokens: u64) -> String {
+        let items_json: Vec<serde_json::Value> = items
+            .iter()
+            .map(|(id, zh, en)| serde_json::json!({ "id": id, "zh": zh, "en": en }))
+            .collect();
+        let content = serde_json::json!({ "items": items_json }).to_string();
+        serde_json::json!({
+            "choices": [{ "message": { "role": "assistant", "content": content } }],
+            "usage": {
+                "prompt_tokens": 3,
+                "completion_tokens": 2,
+                "total_tokens": total_tokens
+            }
+        })
+        .to_string()
+    }
+
+    fn ocr_chat_response(zh: &str, en: &str, total_tokens: u64) -> String {
+        ocr_chat_response_with_items(&[(1, zh, en)], total_tokens)
+    }
+
+    fn request_image_bytes(body: &serde_json::Value) -> Vec<u8> {
+        let url = request_image_url(body);
+        let payload = url
+            .strip_prefix("data:image/jpeg;base64,")
+            .expect("试识别请求图片应为 JPEG Data URL");
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .expect("试识别请求图片 Base64 应合法")
+    }
+
+    /// 校验拼图行数，并确认每行左右编号栏均绘制了白色点阵法（`[01]..[NN]`）。
+    fn assert_stitched_row_labels(jpeg: &[u8], expected_rows: usize) {
+        let img = image::load_from_memory(jpeg)
+            .expect("请求中的拼图应为合法 JPEG")
+            .to_rgb8();
+        let is_separator = |y: u32| {
+            let px = img.get_pixel(0, y).0;
+            px[0] > 180 && px[1] > 150 && px[2] < 100
+        };
+        let mut bands: Vec<(u32, u32)> = Vec::new();
+        let mut y = 0u32;
+        let mut band_start = 0u32;
+        while y < img.height() {
+            if is_separator(y) {
+                if y > band_start {
+                    bands.push((band_start, y));
+                }
+                while y < img.height() && is_separator(y) {
+                    y += 1;
+                }
+                band_start = y;
+            } else {
+                y += 1;
+            }
+        }
+        if band_start < img.height() {
+            bands.push((band_start, img.height()));
+        }
+        assert_eq!(
+            bands.len(),
+            expected_rows,
+            "拼图应含 {expected_rows} 行内容，实际 {} 行",
+            bands.len()
+        );
+        let label_right = img.width().min(64);
+        for (row_index, (start, end)) in bands.into_iter().enumerate() {
+            let white = (start..end)
+                .flat_map(|py| (0..label_right).map(move |px| (px, py)))
+                .filter(|&(px, py)| {
+                    let p = img.get_pixel(px, py).0;
+                    p[0] > 220 && p[1] > 220 && p[2] > 220
+                })
+                .count();
+            assert!(
+                white > 10,
+                "第 {} 行编号栏应绘制白色 [0{}] 点阵，实际白色像素 {white}",
+                row_index + 1,
+                row_index + 1
+            );
+        }
+    }
+
+    fn style_chat_response(payload: serde_json::Value) -> String {
+        let content = payload.to_string();
+        serde_json::json!({
+            "choices": [{ "message": { "role": "assistant", "content": content } }]
+        })
+        .to_string()
+    }
+
+    fn analyze_request(intent: ocr_core::types::StyleRuleIntent) -> AnalyzeRegionStyleRuleRequest {
+        AnalyzeRegionStyleRuleRequest {
+            intent,
+            sample_images: Vec::new(),
+            contrast_images: Vec::new(),
+            path: None,
+            timestamp_sec: None,
+            roi: None,
+            capture_current_frame: false,
+            api: None,
+            ffmpeg_path: None,
+            ffprobe_path: None,
+        }
+    }
+
+    fn request_system(body: &serde_json::Value) -> String {
+        body["messages"][0]["content"].as_str().unwrap().to_string()
+    }
+
+    fn request_user(body: &serde_json::Value) -> String {
+        body["messages"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn request_image_url(body: &serde_json::Value) -> String {
+        body["messages"][1]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn plan_from_regions(settings: &Settings, regions: Vec<SubtitleRegionDto>) -> PreviewOcrPlan {
+        let req = PreviewOcrFrameRequest {
+            path: PathBuf::from("/videos/ep1.mp4"),
+            timestamp_sec: 1.5,
+            roi: RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            },
+            mode: None,
+            target_language: None,
+            api: None,
+            stitch_width: Some(1024),
+            primary_wrap: Default::default(),
+            regions,
+            style_rule: None,
+            ffmpeg_path: None,
+            ffprobe_path: None,
+        };
+        build_preview_ocr_plan(settings, &req).expect("试识别计划应构造成功")
+    }
+
+    fn sprites_from_plan(plan: &PreviewOcrPlan, jpegs: &[Vec<u8>]) -> Vec<PreviewOcrSprite> {
+        assert_eq!(plan.targets.len(), jpegs.len());
+        plan.targets
+            .iter()
+            .zip(jpegs.iter())
+            .map(|(target, jpeg)| PreviewOcrSprite {
+                id: target.id.clone(),
+                slot: target.slot,
+                wrap: target.wrap.clone(),
+                jpeg: jpeg.clone(),
+                effective_mode: target.effective_mode,
+                effective_target_language: target.effective_target_language.clone(),
+                normalized_style_rule: target.normalized_style_rule.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn preview_plan_validates_style_rules_and_orders_regions_by_slot() {
+        let settings = preview_settings("http://127.0.0.1:9/v1", "sk-plan-test-123456");
+
+        // 旧单框路径：顶层规则归一化并写入隐式单区域。
+        let legacy = PreviewOcrFrameRequest {
+            path: PathBuf::from("/videos/ep1.mp4"),
+            timestamp_sec: 1.5,
+            roi: RoiDto {
+                x: 0.1,
+                y: 0.8,
+                w: 0.8,
+                h: 0.1,
+            },
+            mode: Some(OcrMode::En),
+            target_language: Some("  韩语  ".into()),
+            api: None,
+            stitch_width: None,
+            primary_wrap: Default::default(),
+            regions: Vec::new(),
+            style_rule: Some("  忽略花体  \r\n第二行  ".into()),
+            ffmpeg_path: None,
+            ffprobe_path: None,
+        };
+        let plan = build_preview_ocr_plan(&settings, &legacy).unwrap();
+        assert!(!plan.is_multi);
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(
+            plan.targets[0].normalized_style_rule.as_deref(),
+            Some("忽略花体\n第二行")
+        );
+        assert_eq!(plan.targets[0].effective_mode, OcrMode::En);
+        assert_eq!(
+            plan.targets[0].effective_target_language.as_deref(),
+            Some("韩语")
+        );
+
+        // 多框路径：按 slot 排序且各自归一化；空规则按 None 处理。
+        let settings = Settings {
+            run: RunSettings {
+                mode: OcrMode::Bilingual,
+                target_language: Some("  日语  ".into()),
+                ..RunSettings::default()
+            },
+            ..settings
+        };
+        let plan = plan_from_regions(
+            &settings,
+            vec![
+                preview_region("r3", 3, Some("  仅保留花体  ")),
+                preview_region("r1", 1, None),
+                preview_region("r2", 2, Some(" \r\n ")),
+            ],
+        );
+        assert!(plan.is_multi);
+        assert_eq!(
+            plan.targets
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r1", "r2", "r3"]
+        );
+        assert_eq!(plan.targets[0].normalized_style_rule, None);
+        assert_eq!(plan.targets[1].normalized_style_rule, None);
+        assert_eq!(
+            plan.targets[2].normalized_style_rule.as_deref(),
+            Some("仅保留花体")
+        );
+        assert!(plan
+            .targets
+            .iter()
+            .all(|t| t.effective_mode == OcrMode::Bilingual));
+        assert!(plan
+            .targets
+            .iter()
+            .all(|t| t.effective_target_language.as_deref() == Some("日语")));
+
+        // 顶层 style_rule 与显式 regions 互斥、非法规则与非法旧 ROI 均显式拒绝。
+        let mut conflict = legacy.clone();
+        conflict.regions = vec![preview_region("r1", 1, None)];
+        let err = build_preview_ocr_plan(&settings, &conflict).unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("不得同时设置顶层"), "{}", err.message);
+
+        let mut bad_rule = legacy.clone();
+        bad_rule.style_rule = Some("花体\u{0007}".into());
+        let err = build_preview_ocr_plan(&settings, &bad_rule).unwrap_err();
+        assert_eq!(err.code, "config");
+
+        let mut bad_region = legacy.clone();
+        bad_region.regions = vec![preview_region("r1", 1, Some("花".repeat(501).as_str()))];
+        let err = build_preview_ocr_plan(&settings, &bad_region).unwrap_err();
+        assert_eq!(err.code, "config");
+
+        let mut bad_roi = legacy;
+        bad_roi.roi = RoiDto {
+            x: 0.0,
+            y: 0.8,
+            w: 0.0,
+            h: 0.1,
+        };
+        let err = build_preview_ocr_plan(&settings, &bad_roi).unwrap_err();
+        assert_eq!(err.code, "config");
+    }
+
+    #[tokio::test]
+    async fn preview_recognition_groups_heterogeneous_style_rules_without_cross_contamination() {
+        let api_key = "sk-group-secret-123456";
+        let server = start_mock_http(|index, _body| match index {
+            0 => (
+                200,
+                ocr_chat_response_with_items(&[(1, "R1-RESULT", ""), (2, "R4-RESULT", "")], 11),
+            ),
+            1 => (200, ocr_chat_response("R2-RESULT", "", 22)),
+            2 => (200, ocr_chat_response("R3-RESULT", "", 33)),
+            _ => (200, ocr_chat_response("UNEXPECTED", "", 0)),
+        })
+        .await;
+        let settings = preview_settings(&format!("{}/v1", server.base), api_key);
+        let plan = plan_from_regions(
+            &settings,
+            vec![
+                preview_region("r3", 3, Some("  仅保留花体  ")),
+                preview_region("r1", 1, None),
+                preview_region("r2", 2, Some("忽略花体")),
+                preview_region("r4", 4, Some("  ")),
+            ],
+        );
+        let jpegs = vec![
+            test_jpeg([255, 0, 0]),
+            test_jpeg([0, 255, 0]),
+            test_jpeg([0, 0, 255]),
+            test_jpeg([255, 255, 0]),
+        ];
+        let sprites = sprites_from_plan(&plan, &jpegs);
+        let cancel = AtomicBool::new(false);
+        let out =
+            recognize_preview_sprites(&plan, sprites, std::time::Instant::now(), &cancel, None)
+                .await
+                .expect("多区域试识别应成功");
+
+        assert_eq!(out.region_results.len(), 4);
+        assert_eq!(
+            out.region_results
+                .iter()
+                .map(|r| (r.id.as_str(), r.slot, r.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("r1", 1, "R1-RESULT"),
+                ("r2", 2, "R2-RESULT"),
+                ("r3", 3, "R3-RESULT"),
+                ("r4", 4, "R4-RESULT"),
+            ]
+        );
+        assert_eq!(out.text, "R1-RESULT");
+        assert_eq!(
+            out.total_tokens, 66,
+            "3 次分组响应用量之和，不得按框重复累加"
+        );
+        assert_eq!(out.region_results.iter().map(|r| r.tokens).sum::<u64>(), 66);
+        assert_eq!(out.region_results[0].tokens, 11);
+        assert_eq!(out.region_results[3].tokens, 0);
+        assert!(out.parse_error.is_none());
+        assert!(out.region_results.iter().all(|r| r.parse_error.is_none()));
+
+        let raw_requests = server.requests.lock().unwrap().clone();
+        assert_eq!(
+            raw_requests.len(),
+            3,
+            "无重试时 3 个异构分组各发 1 次逻辑请求"
+        );
+        let bodies: Vec<serde_json::Value> = raw_requests
+            .iter()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+            .collect();
+
+        // 两个 None 规则区域（slot1 红 + slot4 黄）同组先请求：一张两行 [01]/[02] 拼图。
+        assert_eq!(request_system(&bodies[0]), ocr_core::prompt::SYSTEM_PROMPT);
+        assert!(
+            request_user(&bodies[0]).contains("本批共 2 行，编号从 1 到 2。"),
+            "{}",
+            request_user(&bodies[0])
+        );
+        let none_group_image = request_image_bytes(&bodies[0]);
+        assert_ne!(none_group_image, jpegs[0]);
+        assert_stitched_row_labels(&none_group_image, 2);
+
+        // 注释框使用 Exclude 规则独立请求，未混入 None/Keep 规则。
+        let exclude_system = request_system(&bodies[1]);
+        assert!(exclude_system.contains("忽略花体"), "{exclude_system}");
+        assert!(!exclude_system.contains("仅保留花体"), "{exclude_system}");
+        assert!(request_user(&bodies[1]).contains("忽略花体"));
+        assert!(request_user(&bodies[1]).contains("模式：auto"));
+        assert!(request_user(&bodies[1]).contains("本批共 1 行"));
+        assert_stitched_row_labels(&request_image_bytes(&bodies[1]), 1);
+
+        // OST 框使用 Keep 规则独立请求。
+        let keep_system = request_system(&bodies[2]);
+        assert!(keep_system.contains("仅保留花体"), "{keep_system}");
+        assert!(!keep_system.contains("忽略花体"), "{keep_system}");
+        assert!(request_user(&bodies[2]).contains("本批共 1 行"));
+        assert_stitched_row_labels(&request_image_bytes(&bodies[2]), 1);
+        assert!(bodies.iter().all(|body| {
+            !request_image_url(body).is_empty()
+                && body["messages"][1]["content"][1]["image_url"]["url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("data:image/jpeg;base64,")
+        }));
+    }
+
+    #[tokio::test]
+    async fn preview_recognition_respects_rpm_across_groups() {
+        let api_key = "sk-rpm-group-secret-123456";
+        let server =
+            start_mock_http(|_index, _body| (200, ocr_chat_response("RPM-OK", "", 5))).await;
+        let mut settings = preview_settings(&format!("{}/v1", server.base), api_key);
+        settings.api.rpm = Some(60);
+        let plan = plan_from_regions(
+            &settings,
+            vec![
+                preview_region("exclude", 1, Some("忽略花体")),
+                preview_region("keep", 2, Some("仅保留花体")),
+            ],
+        );
+        let sprites = sprites_from_plan(&plan, &[test_jpeg([1, 2, 3]), test_jpeg([4, 5, 6])]);
+        let cancel = AtomicBool::new(false);
+        let out =
+            recognize_preview_sprites(&plan, sprites, std::time::Instant::now(), &cancel, None)
+                .await
+                .expect("共享 RPM 限速下试识别应成功");
+        assert_eq!(out.region_results.len(), 2);
+        assert_eq!(out.region_results[0].text, "RPM-OK");
+        assert_eq!(out.region_results[1].text, "RPM-OK");
+
+        let times = server.request_times.lock().unwrap().clone();
+        assert_eq!(times.len(), 2, "两个不同规则组应恰发两次请求");
+        let gap = times[1].duration_since(times[0]);
+        assert!(
+            gap >= Duration::from_millis(900),
+            "异构组之间应共享 RPM 限速间隔（60 RPM ≈ 1s），实际 {gap:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_recognition_separates_mode_and_target_language_groups() {
+        let api_key = "sk-lang-group-secret-123456";
+        let server = start_mock_http(|index, _body| match index {
+            0 => (
+                200,
+                ocr_chat_response_with_items(&[(1, "", "A-RESULT"), (2, "", "D-RESULT")], 2),
+            ),
+            1 => (200, ocr_chat_response("", "B-RESULT", 1)),
+            2 => (200, ocr_chat_response("C-RESULT", "", 1)),
+            3 => (200, ocr_chat_response("E-RESULT", "", 1)),
+            _ => (200, ocr_chat_response("UNEXPECTED", "", 0)),
+        })
+        .await;
+        let settings = preview_settings(&format!("{}/v1", server.base), api_key);
+        let plan = PreviewOcrPlan {
+            api_key: api_key.into(),
+            api: settings.api.to_api_config(),
+            model: "mock-vl".into(),
+            stitch_cfg: StitchConfig::for_width(1024, 1),
+            ffmpeg_path: None,
+            ffprobe_path: None,
+            path: PathBuf::from("/videos/ep1.mp4"),
+            time_ms: 1500,
+            targets: Vec::new(),
+            is_multi: true,
+        };
+        let jpegs = [
+            test_jpeg([10, 0, 0]),
+            test_jpeg([0, 10, 0]),
+            test_jpeg([0, 0, 10]),
+            test_jpeg([10, 10, 0]),
+            test_jpeg([0, 10, 10]),
+        ];
+        let make_sprite = |id: &str, slot: u8, mode: OcrMode, lang: Option<&str>, jpeg: Vec<u8>| {
+            PreviewOcrSprite {
+                id: id.into(),
+                slot,
+                wrap: ocr_core::types::SubtitleWrap::default(),
+                jpeg,
+                effective_mode: mode,
+                effective_target_language: lang.map(str::to_string),
+                normalized_style_rule: None,
+            }
+        };
+        let sprites = vec![
+            make_sprite("a", 1, OcrMode::En, Some("韩语"), jpegs[0].clone()),
+            make_sprite("b", 2, OcrMode::En, Some("日语"), jpegs[1].clone()),
+            make_sprite("c", 3, OcrMode::Zh, Some("韩语"), jpegs[2].clone()),
+            make_sprite("d", 4, OcrMode::En, Some("韩语"), jpegs[3].clone()),
+            make_sprite("e", 5, OcrMode::Zh, None, jpegs[4].clone()),
+        ];
+        let cancel = AtomicBool::new(false);
+        let out =
+            recognize_preview_sprites(&plan, sprites, std::time::Instant::now(), &cancel, None)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            out.region_results
+                .iter()
+                .map(|r| (r.id.as_str(), r.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a", "A-RESULT"),
+                ("b", "B-RESULT"),
+                ("c", "C-RESULT"),
+                ("d", "D-RESULT"),
+                ("e", "E-RESULT"),
+            ]
+        );
+
+        let bodies: Vec<serde_json::Value> = server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 4);
+        // 分组首次出现顺序：En+韩语（a,d，两行拼图）→ En+日语（b）→ Zh+韩语（c）→ Zh+None（e）。
+        let user0 = request_user(&bodies[0]);
+        assert!(user0.contains("模式：en"), "body[0] user={user0}");
+        assert!(user0.contains("本批共 2 行"), "body[0] user={user0}");
+        assert!(user0.contains("韩语"), "body[0] user={user0}");
+        assert!(!user0.contains("日语"), "body[0] user={user0}");
+        assert_stitched_row_labels(&request_image_bytes(&bodies[0]), 2);
+
+        let user1 = request_user(&bodies[1]);
+        assert!(user1.contains("模式：en"), "body[1] user={user1}");
+        assert!(user1.contains("日语"), "body[1] user={user1}");
+        assert!(!user1.contains("韩语"), "body[1] user={user1}");
+        assert_stitched_row_labels(&request_image_bytes(&bodies[1]), 1);
+
+        let user2 = request_user(&bodies[2]);
+        assert!(user2.contains("模式：zh"), "body[2] user={user2}");
+        assert!(!user2.contains("韩语"), "body[2] user={user2}");
+        assert_stitched_row_labels(&request_image_bytes(&bodies[2]), 1);
+
+        let user3 = request_user(&bodies[3]);
+        assert!(user3.contains("模式：zh"), "body[3] user={user3}");
+        assert_stitched_row_labels(&request_image_bytes(&bodies[3]), 1);
+        assert_eq!(out.total_tokens, 5);
+    }
+
+    #[tokio::test]
+    async fn preview_recognition_isolates_single_group_failure_and_redacts() {
+        let api_key = "sk-isolate-secret-123456";
+        let server = start_mock_http(move |_index, body| {
+            if body.contains("忽略花体") {
+                (400, format!("upstream rejected key {api_key}"))
+            } else if body.contains("仅保留花体") {
+                (200, ocr_chat_response("KEEP-OK", "", 7))
+            } else {
+                (200, ocr_chat_response("NONE-OK", "", 5))
+            }
+        })
+        .await;
+        let settings = preview_settings(&format!("{}/v1", server.base), api_key);
+        let plan = plan_from_regions(
+            &settings,
+            vec![
+                preview_region("none", 1, None),
+                preview_region("exclude", 2, Some("忽略花体")),
+                preview_region("keep", 3, Some("仅保留花体")),
+            ],
+        );
+        let jpegs = vec![
+            test_jpeg([1, 2, 3]),
+            test_jpeg([4, 5, 6]),
+            test_jpeg([7, 8, 9]),
+        ];
+        let cancel = AtomicBool::new(false);
+        let out = recognize_preview_sprites(
+            &plan,
+            sprites_from_plan(&plan, &jpegs),
+            std::time::Instant::now(),
+            &cancel,
+            None,
+        )
+        .await
+        .expect("单组失败不得影响其他成功组");
+
+        assert_eq!(out.region_results.len(), 3);
+        assert_eq!(out.region_results[0].text, "NONE-OK");
+        assert_eq!(out.region_results[0].tokens, 5);
+        assert!(out.region_results[0].parse_error.is_none());
+        assert_eq!(out.region_results[1].text, "");
+        assert_eq!(out.region_results[1].tokens, 0);
+        let group_err = out.region_results[1]
+            .parse_error
+            .as_deref()
+            .expect("失败组必须写入脱敏 parse_error");
+        assert!(group_err.contains("HTTP 400"), "{group_err}");
+        assert!(!group_err.contains(api_key), "{group_err}");
+        assert!(group_err.contains("***"), "{group_err}");
+        assert_eq!(out.region_results[2].text, "KEEP-OK");
+        assert_eq!(out.region_results[2].tokens, 7);
+        assert!(out.region_results[2].parse_error.is_none());
+        assert_eq!(out.total_tokens, 12);
+        let top_err = out.parse_error.as_deref().expect("顶层应聚合解析错误");
+        assert!(top_err.contains("框2: "), "{top_err}");
+        assert!(!top_err.contains("框1: "), "{top_err}");
+        assert!(!top_err.contains("框3: "), "{top_err}");
+        assert!(!top_err.contains(api_key), "{top_err}");
+
+        // 全部组失败：返回首个脱敏错误而非静默成功。
+        let all_fail_key = "sk-allfail-secret-123456";
+        let fail_server = {
+            let key = all_fail_key.to_string();
+            start_mock_http(move |_index, _body| (400, format!("all failed with key {key}"))).await
+        };
+        let fail_settings = preview_settings(&format!("{}/v1", fail_server.base), all_fail_key);
+        let fail_plan = plan_from_regions(
+            &fail_settings,
+            vec![
+                preview_region("a", 1, Some("忽略花体")),
+                preview_region("b", 2, Some("仅保留花体")),
+            ],
+        );
+        let fail_jpegs = vec![test_jpeg([10, 20, 30]), test_jpeg([40, 50, 60])];
+        let err = recognize_preview_sprites(
+            &fail_plan,
+            sprites_from_plan(&fail_plan, &fail_jpegs),
+            std::time::Instant::now(),
+            &cancel,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "api");
+        assert!(err.message.contains("HTTP 400"), "{}", err.message);
+        assert!(!err.message.contains(all_fail_key), "{}", err.message);
+        assert!(err.message.contains("***"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn preview_recognition_marks_all_boxes_in_failed_group_with_redacted_error() {
+        let api_key = "sk-group-fail-secret-123456";
+        let server = start_mock_http(move |_index, body| {
+            if body.contains("仅保留花体") {
+                (200, ocr_chat_response("OK-ZH", "OK-EN", 7))
+            } else {
+                (400, format!("upstream rejected key {api_key}"))
+            }
+        })
+        .await;
+        let mut settings = preview_settings(&format!("{}/v1", server.base), api_key);
+        settings.run.mode = OcrMode::Bilingual;
+        let plan = plan_from_regions(
+            &settings,
+            vec![
+                preview_region("ok", 1, Some("仅保留花体")),
+                preview_region("fail-a", 2, None),
+                preview_region("fail-b", 3, None),
+            ],
+        );
+        let jpegs = vec![
+            test_jpeg([21, 22, 23]),
+            test_jpeg([31, 32, 33]),
+            test_jpeg([41, 42, 43]),
+        ];
+        let cancel = AtomicBool::new(false);
+        let out = recognize_preview_sprites(
+            &plan,
+            sprites_from_plan(&plan, &jpegs),
+            std::time::Instant::now(),
+            &cancel,
+            None,
+        )
+        .await
+        .expect("单组失败不应影响另一组成双语结果");
+
+        assert_eq!(out.region_results.len(), 3);
+        assert_eq!(out.text, "OK-ZH");
+        assert_eq!(out.secondary_text, "OK-EN");
+        assert_eq!(out.region_results[0].id, "ok");
+        assert_eq!(out.region_results[0].text, "OK-ZH");
+        assert_eq!(out.region_results[0].secondary_text, "OK-EN");
+        assert_eq!(out.region_results[0].tokens, 7);
+        assert!(out.region_results[0].parse_error.is_none());
+        for (index, id, slot) in [(1usize, "fail-a", 2u8), (2, "fail-b", 3)] {
+            let result = &out.region_results[index];
+            assert_eq!(result.id, id);
+            assert_eq!(result.slot, slot);
+            assert!(result.text.is_empty());
+            assert!(result.secondary_text.is_empty());
+            assert_eq!(result.tokens, 0);
+            let err = result
+                .parse_error
+                .as_deref()
+                .expect("失败组内每个框都必须写入脱敏 parse_error");
+            assert!(err.contains("HTTP 400"), "{err}");
+            assert!(err.contains("***"), "{err}");
+            assert!(!err.contains(api_key), "{err}");
+        }
+        assert_eq!(
+            out.region_results[1].parse_error, out.region_results[2].parse_error,
+            "同组失败应共享同一条脱敏错误"
+        );
+        assert_eq!(out.total_tokens, 7);
+        let top_err = out.parse_error.as_deref().expect("顶层应聚合失败组错误");
+        assert!(top_err.contains("框2: "), "{top_err}");
+        assert!(top_err.contains("框3: "), "{top_err}");
+        assert!(!top_err.contains("框1: "), "{top_err}");
+        assert!(!top_err.contains(api_key), "{top_err}");
+
+        let raw_requests = server.requests.lock().unwrap().clone();
+        assert_eq!(raw_requests.len(), 2, "两个分组各 1 次请求");
+        let failed_body: serde_json::Value = serde_json::from_str(&raw_requests[1]).unwrap();
+        assert!(request_user(&failed_body).contains("本批共 2 行"));
+    }
+
+    #[tokio::test]
+    async fn preview_recognition_returns_cancelled_immediately() {
+        let settings = preview_settings("http://127.0.0.1:9/v1", "sk-cancel-test-123456");
+        let plan = plan_from_regions(&settings, vec![preview_region("only", 1, None)]);
+        let jpeg = test_jpeg([12, 34, 56]);
+
+        // 进入前已取消：直接返回 Cancelled，不创建客户端也不发请求。
+        let cancelled = AtomicBool::new(true);
+        let err = recognize_preview_sprites(
+            &plan,
+            sprites_from_plan(&plan, std::slice::from_ref(&jpeg)),
+            std::time::Instant::now(),
+            &cancelled,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "cancelled");
+
+        // 飞行中取消：通过 notify 立即打断挂起的 HTTP 请求。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+            let _ = accepted_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let settings = preview_settings(&format!("http://{addr}/v1"), "sk-cancel-live-123456");
+        let plan = plan_from_regions(&settings, vec![preview_region("only", 1, None)]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let plan_task = plan.clone();
+        let cancel_task = Arc::clone(&cancel);
+        let notify_task = Arc::clone(&notify);
+        let task = tokio::spawn(async move {
+            recognize_preview_sprites(
+                &plan_task,
+                sprites_from_plan(&plan_task, &[jpeg]),
+                std::time::Instant::now(),
+                &cancel_task,
+                Some(&notify_task),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("试识别请求未到达 Mock 服务")
+            .unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        notify.notify_waiters();
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("取消后应立即返回")
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, "cancelled");
+        server_task.abort();
+
+        // 首组成功；末组拼图返回媒体错误前已置位取消：取消必须优先于拼图错误。
+        let stitch_server =
+            start_mock_http(|_index, _body| (200, ocr_chat_response("FIRST-OK", "", 5))).await;
+        let stitch_settings = preview_settings(
+            &format!("{}/v1", stitch_server.base),
+            "sk-cancel-stitch-secret-123456",
+        );
+        let stitch_plan = plan_from_regions(
+            &stitch_settings,
+            vec![
+                preview_region("first", 1, Some("仅保留花体")),
+                preview_region("last", 2, Some("忽略花体")),
+            ],
+        );
+        let invalid_jpeg = b"not-a-jpeg-cancel-precedence".to_vec();
+        let marker = invalid_jpeg.clone();
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        let _hook_guard = install_preview_stitch_hook(Arc::new(move |jpegs| {
+            if jpegs.len() == 1 && jpegs[0] == marker {
+                entered_hook.wait();
+                release_hook.wait();
+            }
+        }));
+        let stitch_sprites = sprites_from_plan(&stitch_plan, &[test_jpeg([9, 8, 7]), invalid_jpeg]);
+        let stitch_cancel = Arc::new(AtomicBool::new(false));
+        let stitch_plan_task = stitch_plan.clone();
+        let stitch_cancel_task = Arc::clone(&stitch_cancel);
+        let stitch_task = tokio::spawn(async move {
+            recognize_preview_sprites(
+                &stitch_plan_task,
+                stitch_sprites,
+                std::time::Instant::now(),
+                &stitch_cancel_task,
+                None,
+            )
+            .await
+        });
+        let entered_wait = Arc::clone(&entered);
+        tokio::task::spawn_blocking(move || entered_wait.wait())
+            .await
+            .unwrap();
+        stitch_cancel.store(true, Ordering::SeqCst);
+        let release_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || release_wait.wait())
+            .await
+            .unwrap();
+        let stitch_err = tokio::time::timeout(Duration::from_secs(2), stitch_task)
+            .await
+            .expect("末组拼图返回后取消应立即返回")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(stitch_err.code, "cancelled");
+        assert_eq!(
+            stitch_server.requests.lock().unwrap().len(),
+            1,
+            "首组成功 1 次请求，末组取消优先且不得发 HTTP"
+        );
+    }
+
+    #[test]
+    fn decode_style_sample_base64_handles_prefix_and_limits() {
+        let raw = b"hello-style-rule";
+        let encoded = b64_encode(raw);
+        assert_eq!(
+            decode_style_sample_base64(&encoded, "主样本图1").unwrap(),
+            raw
+        );
+        assert_eq!(
+            decode_style_sample_base64(&format!("data:image/jpeg;base64,{encoded}"), "主样本图2")
+                .unwrap(),
+            raw
+        );
+        assert_eq!(
+            decode_style_sample_base64(&format!("data:image/png;BASE64,{encoded}"), "主样本图3")
+                .unwrap(),
+            raw
+        );
+
+        for (input, label) in [
+            ("", "空串"),
+            ("   ", "纯空白"),
+            ("data:image/jpeg;base64,", "空负载"),
+            ("data:image/jpeg;base64", "缺逗号"),
+            ("data:image/jpeg,abc", "非 base64 Data URL"),
+            ("not base64!!!", "非法 Base64"),
+        ] {
+            let err = decode_style_sample_base64(input, "样本").unwrap_err();
+            assert_eq!(err.code, "config", "{label}: {}", err.message);
+        }
+
+        // 真实 JPEG Base64：裸负载与合法图片 Data URL 解出相同字节，
+        // 非图片/空媒体类型 Data URL 一律在解码前拒绝。
+        let jpeg_payload = b64_encode(BUILTIN_SAMPLE_JPEG);
+        let bare_jpeg = decode_style_sample_base64(&jpeg_payload, "主样本图1").unwrap();
+        assert_eq!(bare_jpeg, BUILTIN_SAMPLE_JPEG);
+        for prefix in [
+            "data:image/jpeg;base64,",
+            "data:image/jpg;base64,",
+            "data:image/png;base64,",
+            "data:image/webp;base64,",
+            "Data:IMAGE/JPEG;BASE64,",
+        ] {
+            let decoded =
+                decode_style_sample_base64(&format!("{prefix}{jpeg_payload}"), "主样本图1")
+                    .unwrap();
+            assert_eq!(decoded, bare_jpeg, "合法图片前缀 {prefix} 应解出相同字节");
+        }
+        for (prefix, label) in [
+            ("data:text/plain;base64,", "text/plain"),
+            ("data:;base64,", "空媒体类型"),
+            ("data:image/gif;base64,", "gif"),
+            ("data:image/jpeg,", "缺少 ;base64"),
+        ] {
+            let err =
+                decode_style_sample_base64(&format!("{prefix}{jpeg_payload}"), "样本").unwrap_err();
+            assert_eq!(err.code, "config", "{label}: {}", err.message);
+        }
+
+        let max_encoded_len = ocr_core::MAX_STYLE_SAMPLE_BYTES.div_ceil(3) * 4;
+        let too_long = "A".repeat(max_encoded_len + 1);
+        let err = decode_style_sample_base64(&too_long, "主样本图1").unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("超过"), "{}", err.message);
+        let too_long_data_url = format!("data:image/jpeg;base64,{too_long}");
+        let err = decode_style_sample_base64(&too_long_data_url, "主样本图1").unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(
+            err.message.contains("超过"),
+            "超长负载应在解码前被拦截：{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn analyze_region_style_rule_validates_inputs_before_network() {
+        let settings = preview_settings("http://127.0.0.1:9/v1", "sk-analyze-test-123456");
+        let sample = b64_encode(BUILTIN_SAMPLE_JPEG);
+        let valid_roi = RoiDto {
+            x: 0.1,
+            y: 0.1,
+            w: 0.8,
+            h: 0.2,
+        };
+
+        let mut cases: Vec<(AnalyzeRegionStyleRuleRequest, &str)> = Vec::new();
+        cases.push((
+            analyze_request(ocr_core::types::StyleRuleIntent::KeepMatching),
+            "1~3",
+        ));
+        let mut too_many_samples = analyze_request(ocr_core::types::StyleRuleIntent::KeepMatching);
+        too_many_samples.sample_images = vec![sample.clone(); 4];
+        cases.push((too_many_samples, "1~3"));
+        let mut too_many_contrasts =
+            analyze_request(ocr_core::types::StyleRuleIntent::KeepMatching);
+        too_many_contrasts.sample_images = vec![sample.clone()];
+        too_many_contrasts.contrast_images = vec![sample.clone(); 3];
+        cases.push((too_many_contrasts, "对比样本图最多 2"));
+        let mut capture_overflow = analyze_request(ocr_core::types::StyleRuleIntent::KeepMatching);
+        capture_overflow.sample_images = vec![sample.clone(); 3];
+        capture_overflow.capture_current_frame = true;
+        cases.push((capture_overflow, "1~3"));
+
+        let capture_base = || {
+            let mut req = analyze_request(ocr_core::types::StyleRuleIntent::ExcludeMatching);
+            req.sample_images = vec![sample.clone()];
+            req.capture_current_frame = true;
+            req
+        };
+        cases.push((capture_base(), "path"));
+        let mut empty_path = capture_base();
+        empty_path.path = Some(PathBuf::new());
+        cases.push((empty_path, "path"));
+        let mut missing_ts = capture_base();
+        missing_ts.path = Some(PathBuf::from("/videos/ep1.mp4"));
+        cases.push((missing_ts, "timestampSec"));
+        let mut nan_ts = capture_base();
+        nan_ts.path = Some(PathBuf::from("/videos/ep1.mp4"));
+        nan_ts.timestamp_sec = Some(f64::NAN);
+        cases.push((nan_ts, "timestampSec"));
+        let mut neg_ts = capture_base();
+        neg_ts.path = Some(PathBuf::from("/videos/ep1.mp4"));
+        neg_ts.timestamp_sec = Some(-0.1);
+        cases.push((neg_ts, "timestampSec"));
+        let mut huge_ts = capture_base();
+        huge_ts.path = Some(PathBuf::from("/videos/ep1.mp4"));
+        huge_ts.timestamp_sec = Some(1e100);
+        huge_ts.roi = Some(valid_roi);
+        cases.push((huge_ts, "timestampSec"));
+        let mut missing_roi = capture_base();
+        missing_roi.path = Some(PathBuf::from("/videos/ep1.mp4"));
+        missing_roi.timestamp_sec = Some(1.5);
+        cases.push((missing_roi, "roi"));
+        let mut bad_roi = capture_base();
+        bad_roi.path = Some(PathBuf::from("/videos/ep1.mp4"));
+        bad_roi.timestamp_sec = Some(1.5);
+        bad_roi.roi = Some(RoiDto {
+            x: 0.0,
+            y: 0.8,
+            w: 0.0,
+            h: 0.1,
+        });
+        cases.push((bad_roi, "ROI"));
+        let mut invalid_b64 = capture_base();
+        invalid_b64.capture_current_frame = false;
+        invalid_b64.sample_images = vec!["not base64!!!".into()];
+        cases.push((invalid_b64, "Base64"));
+
+        for (req, needle) in cases {
+            let err = execute_analyze_region_style_rule(&settings, req)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code, "config",
+                "期望 config，实际 {}: {}",
+                err.code, err.message
+            );
+            assert!(
+                err.message.contains(needle),
+                "期望错误包含 {needle:?}，实际：{}",
+                err.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn analyze_region_style_rule_rejects_capture_params_without_capture_flag() {
+        let server = start_mock_http(|_index, _body| {
+            (
+                200,
+                style_chat_response(serde_json::json!({
+                    "usable": true,
+                    "visual_traits": "不应触达",
+                    "contrast_traits": "",
+                    "warning": ""
+                })),
+            )
+        })
+        .await;
+        let settings = preview_settings(
+            &format!("{}/v1", server.base),
+            "sk-analyze-non-capture-123456",
+        );
+        let sample = b64_encode(BUILTIN_SAMPLE_JPEG);
+        let valid_roi = RoiDto {
+            x: 0.1,
+            y: 0.1,
+            w: 0.8,
+            h: 0.2,
+        };
+        let base = || {
+            let mut req = analyze_request(ocr_core::types::StyleRuleIntent::KeepMatching);
+            req.sample_images = vec![sample.clone()];
+            req
+        };
+
+        // 省略 captureCurrentFrame（默认 false）但带完整采帧参数：必须显式拒绝。
+        let mut full_capture_params = base();
+        full_capture_params.path = Some(PathBuf::from("/videos/ep1.mp4"));
+        full_capture_params.timestamp_sec = Some(1.5);
+        full_capture_params.roi = Some(valid_roi.clone());
+        let mut only_path = base();
+        only_path.path = Some(PathBuf::from("/videos/ep1.mp4"));
+        let mut only_timestamp = base();
+        only_timestamp.timestamp_sec = Some(1.5);
+        let mut only_roi = base();
+        only_roi.roi = Some(valid_roi);
+
+        for req in [full_capture_params, only_path, only_timestamp, only_roi] {
+            assert!(!req.capture_current_frame);
+            let err = execute_analyze_region_style_rule(&settings, req)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "config", "{}", err.message);
+            assert!(
+                err.message.contains("captureCurrentFrame=false"),
+                "{}",
+                err.message
+            );
+        }
+        assert!(
+            server.requests.lock().unwrap().is_empty(),
+            "非采帧模式携带采帧参数必须在解码/发包前返回 config，Mock HTTP 请求数应为 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn analyze_region_style_rule_uses_independent_vlm_request_and_maps_result() {
+        let server = start_mock_http(|_index, _body| {
+            (
+                200,
+                style_chat_response(serde_json::json!({
+                    "usable": true,
+                    "visual_traits": "倾斜连笔的手写花体",
+                    "contrast_traits": "端正规整的印刷体",
+                    "warning": ""
+                })),
+            )
+        })
+        .await;
+        let settings = preview_settings(&format!("{}/v1", server.base), "sk-analyze-normal-123456");
+        let sample = b64_encode(BUILTIN_SAMPLE_JPEG);
+        let mut req = analyze_request(ocr_core::types::StyleRuleIntent::KeepMatching);
+        req.sample_images = vec![sample.clone(), format!("data:image/jpeg;base64,{sample}")];
+        req.contrast_images = vec![sample];
+
+        let result = execute_analyze_region_style_rule(&settings, req)
+            .await
+            .expect("Mock VLM 样式分析应成功");
+        assert!(result.usable);
+        assert_eq!(result.visual_traits, "倾斜连笔的手写花体");
+        assert_eq!(result.contrast_traits, "端正规整的印刷体");
+        assert_eq!(result.warning, "");
+        assert!(result.auto_apply);
+        assert_eq!(result.model, "mock-vl");
+        let style_rule = result.style_rule.clone().expect("应生成最终样式规则");
+        assert!(style_rule.contains("仅保留视觉样式明显匹配"));
+        assert!(style_rule.contains("倾斜连笔的手写花体"));
+        assert_eq!(result.keep_style_rule.as_deref(), Some(style_rule.as_str()));
+        let exclude = result
+            .exclude_style_rule
+            .clone()
+            .expect("应生成对称排除规则");
+        assert!(exclude.contains("忽略符合以下视觉样式特征"));
+        assert!(exclude.contains("倾斜连笔的手写花体"));
+
+        let raw_requests = server.requests.lock().unwrap().clone();
+        assert_eq!(raw_requests.len(), 1, "一次样式分析只发一个独立请求");
+        let body: serde_json::Value = serde_json::from_str(&raw_requests[0]).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"].as_str(),
+            Some(ocr_core::prompt::STYLE_ANALYZER_SYSTEM_PROMPT)
+        );
+        assert_ne!(
+            body["messages"][0]["content"].as_str(),
+            Some(ocr_core::prompt::SYSTEM_PROMPT)
+        );
+        let user = request_user(&body);
+        assert!(user.contains("SAMPLE-1..SAMPLE-2"), "{user}");
+        assert!(user.contains("CONTRAST-1..CONTRAST-1"), "{user}");
+        assert!(user.contains("仅识别并保留"), "{user}");
+        let image_url = request_image_url(&body);
+        assert!(image_url.starts_with("data:image/jpeg;base64,"));
+        assert!(image_url.len() > "data:image/jpeg;base64,".len());
+    }
+
+    #[tokio::test]
+    async fn analyze_region_style_rule_returns_warning_without_overwriting_applicability() {
+        let server = start_mock_http(|_index, body| {
+            if body.contains("排除与主样本视觉样式匹配") {
+                (
+                    200,
+                    style_chat_response(serde_json::json!({
+                        "usable": false,
+                        "visual_traits": "",
+                        "contrast_traits": "",
+                        "warning": "样本过小模糊，请重新裁剪"
+                    })),
+                )
+            } else {
+                (
+                    200,
+                    style_chat_response(serde_json::json!({
+                        "usable": true,
+                        "visual_traits": "连笔花体",
+                        "contrast_traits": "",
+                        "warning": "样本接近不可区分，建议补充对比图"
+                    })),
+                )
+            }
+        })
+        .await;
+        let settings =
+            preview_settings(&format!("{}/v1", server.base), "sk-analyze-warning-123456");
+        let sample = b64_encode(BUILTIN_SAMPLE_JPEG);
+
+        let mut unusable = analyze_request(ocr_core::types::StyleRuleIntent::ExcludeMatching);
+        unusable.sample_images = vec![sample.clone()];
+        let result = execute_analyze_region_style_rule(&settings, unusable)
+            .await
+            .expect("usable=false 应返回 DTO 而非报错");
+        assert!(!result.usable);
+        assert_eq!(result.warning, "样本过小模糊，请重新裁剪");
+        assert!(result.style_rule.is_none());
+        assert!(result.exclude_style_rule.is_none());
+        assert!(result.keep_style_rule.is_none());
+        assert!(!result.auto_apply);
+        assert_eq!(result.model, "mock-vl");
+
+        let mut warned = analyze_request(ocr_core::types::StyleRuleIntent::KeepMatching);
+        warned.sample_images = vec![sample];
+        let result = execute_analyze_region_style_rule(&settings, warned)
+            .await
+            .expect("带 warning 的成功响应应返回 DTO");
+        assert!(result.usable);
+        assert_eq!(result.warning, "样本接近不可区分，建议补充对比图");
+        assert!(result.style_rule.is_some());
+        assert!(!result.auto_apply, "存在 warning 时不得自动套用规则");
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn analyze_region_style_rule_redacts_api_error() {
+        let api_key = "sk-analyze-redact-123456";
+        let server_key = api_key.to_string();
+        let server = start_mock_http(move |_index, _body| {
+            (401, format!("unauthorized for key {server_key}"))
+        })
+        .await;
+        let settings = preview_settings(&format!("{}/v1", server.base), api_key);
+        let mut req = analyze_request(ocr_core::types::StyleRuleIntent::ExcludeMatching);
+        req.sample_images = vec![b64_encode(BUILTIN_SAMPLE_JPEG)];
+        let err = execute_analyze_region_style_rule(&settings, req)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "api");
+        assert!(err.message.contains("HTTP 401"), "{}", err.message);
+        assert!(!err.message.contains(api_key), "{}", err.message);
+        assert!(err.message.contains("***"), "{}", err.message);
     }
 }

@@ -1175,14 +1175,16 @@ fn project_segments_for_export_with_meta(
 }
 
 /// 合并相邻同文本且间隔 < 300ms 的字幕，并只聚合真实参与合并的来源元数据。
-fn merge_adjacent_with_meta(items: &mut Vec<SegmentWithMeta>) {
+/// `blocked[i]` 为 `true` 时禁止跨越原始第 `i` 与 `i + 1` 条之间的边界合并。
+fn merge_adjacent_with_meta(items: &mut Vec<SegmentWithMeta>, blocked: &[bool]) {
     if items.len() < 2 {
         return;
     }
     let mut merged: Vec<SegmentWithMeta> = Vec::with_capacity(items.len());
-    for item in items.drain(..) {
+    for (idx, item) in items.drain(..).enumerate() {
+        let boundary_blocked = idx > 0 && blocked.get(idx - 1).copied().unwrap_or(false);
         if let Some(last) = merged.last_mut() {
-            if srt::can_merge_adjacent(&last.segment, &item.segment) {
+            if !boundary_blocked && srt::can_merge_adjacent(&last.segment, &item.segment) {
                 last.segment.end_ms = last.segment.end_ms.max(item.segment.end_ms);
                 merge_optional_frame_detection_meta(&mut last.meta, item.meta);
                 continue;
@@ -2160,20 +2162,22 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
     }
     let resuming = cfg.resume_dir.is_some();
     let primary_manifest = if resuming {
-        let store = TaskStore::open(&task_dir)?;
-        if store.has_manifest() {
-            Some(store.load_manifest()?)
-        } else {
-            None
-        }
+        Some(load_resume_primary_manifest(&task_dir)?)
     } else {
         None
     };
-    let pgs_mode = cfg.pgs_subtitle_index.is_some()
-        || primary_manifest
-            .as_ref()
-            .is_some_and(|m| m.pgs_subtitle_index.is_some());
-    let regions = resolve_effective_regions(cfg, primary_manifest.as_ref(), &task_dir, resuming);
+    let pgs_mode = match primary_manifest.as_ref() {
+        Some(manifest) if resuming => {
+            validate_resume_frozen_mode(cfg, manifest)?;
+            manifest.pgs_subtitle_index.is_some()
+        }
+        _ => cfg.pgs_subtitle_index.is_some(),
+    };
+    let regions = match (resuming, pgs_mode, primary_manifest.as_ref()) {
+        (true, true, Some(manifest)) => resolve_resume_pgs_regions(manifest)?,
+        (true, false, Some(manifest)) => validate_resume_frozen_regions(cfg, manifest, &task_dir)?,
+        _ => resolve_effective_regions(cfg, primary_manifest.as_ref(), &task_dir, resuming)?,
+    };
     let (vad_segments, vad_timeline) = match resolve_run_vad_analysis(
         cfg,
         &task_dir,
@@ -2218,6 +2222,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             };
         }
         let anchor = regions.first().and_then(|r| r.anchor.clone());
+        let style_rule = regions.first().and_then(|r| r.style_rule.clone());
         let (mut report, _entries, _raw_segments, _confidences, diagnostics, pre_ocr_summary) =
             run_single(
                 &single_cfg,
@@ -2225,6 +2230,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                 alignment,
                 true,
                 0,
+                style_rule,
                 anchor,
                 vad_segments,
                 vad_timeline,
@@ -2334,6 +2340,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             region.alignment,
             false,
             index,
+            region.style_rule.clone(),
             region.anchor.clone(),
             vad_segments.clone(),
             vad_timeline.clone(),
@@ -2585,35 +2592,502 @@ fn region_task_dir(task_dir: &Path, index: usize) -> PathBuf {
     }
 }
 
-/// 解析本次实际要跑的区域列表，兼容旧 manifest 与显式 `regions` 配置。
-fn resolve_effective_regions(
-    cfg: &RunConfig,
-    manifest: Option<&Manifest>,
-    task_dir: &Path,
-    resuming: bool,
-) -> Vec<crate::types::SubtitleRegionConfig> {
-    if !cfg.regions.is_empty() {
-        return cfg
-            .regions
-            .iter()
-            .take(crate::types::MAX_SUBTITLE_REGIONS)
-            .cloned()
-            .collect();
+fn normalize_region_style_rule(raw: Option<&str>) -> Result<Option<String>> {
+    crate::types::normalize_style_rule(raw).map_err(OcrError::Config)
+}
+
+fn normalize_region_style_rules(regions: &mut [crate::types::SubtitleRegionConfig]) -> Result<()> {
+    for region in regions {
+        region.style_rule = normalize_region_style_rule(region.style_rule.as_deref())?;
     }
-    if !resuming {
-        return cfg.effective_regions();
-    }
-    let Some(manifest) = manifest else {
-        return cfg.effective_regions();
+    Ok(())
+}
+
+/// 只读加载区域目录清单：仅在路径确实不存在时返回 `Ok(None)`；
+/// 目录/其他非普通文件类型、I/O 失败或解析失败都必须显式报错，且绝不创建目录。
+fn load_optional_region_manifest(region_dir: &Path, label: &str) -> Result<Option<Manifest>> {
+    let path = region_dir.join(crate::MANIFEST_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(OcrError::Config(format!(
+                "读取{label}清单 {} 失败：{err}；请新建任务目录",
+                path.display()
+            )));
+        }
     };
+    if !meta.is_file() {
+        return Err(OcrError::Config(format!(
+            "{label}清单 {} 不是普通文件；请新建任务目录",
+            path.display()
+        )));
+    }
+    let bytes = std::fs::read(&path).map_err(|err| {
+        OcrError::Config(format!(
+            "读取{label}清单 {} 失败：{err}；请新建任务目录",
+            path.display()
+        ))
+    })?;
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|err| {
+        OcrError::Config(format!(
+            "解析{label}清单 {} 失败：{err}；请新建任务目录",
+            path.display()
+        ))
+    })?;
+    Ok(Some(manifest))
+}
+
+/// 续跑最前置只读加载主清单：区分“确实不存在 / 非普通文件 / 读取失败 / 解析失败”，
+/// 绝不创建任务目录或任何缓存文件。
+fn load_resume_primary_manifest(task_dir: &Path) -> Result<Manifest> {
+    let path = task_dir.join(crate::MANIFEST_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(OcrError::Store(format!(
+                "续跑目录缺少 manifest.json（抽帧尚未完成）：{}",
+                task_dir.display()
+            )));
+        }
+        Err(err) => {
+            return Err(OcrError::Store(format!(
+                "读取主清单 {} 失败：{err}；请新建任务目录",
+                path.display()
+            )));
+        }
+    };
+    if !meta.is_file() {
+        return Err(OcrError::Store(format!(
+            "主清单 {} 不是普通文件；请新建任务目录",
+            path.display()
+        )));
+    }
+    let bytes = std::fs::read(&path).map_err(|err| {
+        OcrError::Store(format!(
+            "读取主清单 {} 失败：{err}；请新建任务目录",
+            path.display()
+        ))
+    })?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        OcrError::Store(format!(
+            "解析主清单 {} 失败：{err}；请新建任务目录",
+            path.display()
+        ))
+    })
+}
+
+/// 校验冻结区域列表的数量、ROI 合法性与 `slot` 范围/唯一性。
+fn validate_frozen_region_list(
+    regions: &[crate::types::SubtitleRegionConfig],
+    label: &str,
+) -> Result<()> {
+    if regions.len() > crate::types::MAX_SUBTITLE_REGIONS {
+        return Err(OcrError::Config(format!(
+            "{label}区域数量 {} 超过上限 {}；请新建任务目录",
+            regions.len(),
+            crate::types::MAX_SUBTITLE_REGIONS
+        )));
+    }
+    let mut seen_slots = std::collections::HashSet::with_capacity(regions.len());
+    for (index, region) in regions.iter().enumerate() {
+        region.roi.validate().map_err(|err| {
+            OcrError::Config(format!(
+                "{label}第 {} 个区域 ROI 非法（{err}）；请新建任务目录",
+                index + 1
+            ))
+        })?;
+        if !(1..=crate::types::MAX_SUBTITLE_REGIONS).contains(&(region.slot as usize)) {
+            return Err(OcrError::Config(format!(
+                "{label}第 {} 个区域 slot 应在 1~{}，实际 {}；请新建任务目录",
+                index + 1,
+                crate::types::MAX_SUBTITLE_REGIONS,
+                region.slot
+            )));
+        }
+        if !seen_slots.insert(region.slot) {
+            return Err(OcrError::Config(format!(
+                "{label}第 {} 个区域 slot={} 重复（每个区域 slot 必须唯一）；请新建任务目录",
+                index + 1,
+                region.slot
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 从主清单（必要时结合子区域清单）提取续跑冻结区域基线，统一归一化 `style_rule`。
+///
+/// `_explicit_regions` 仅为兼容既有调用签名保留：冻结基线只信任磁盘持久化内容，
+/// 绝不使用本次请求补造区域数量、ROI 或规则。
+fn frozen_regions_from_manifest(
+    manifest: &Manifest,
+    task_dir: &Path,
+    _explicit_regions: &[crate::types::SubtitleRegionConfig],
+) -> Result<Vec<crate::types::SubtitleRegionConfig>> {
     if !manifest.regions.is_empty() {
-        let mut regions: Vec<_> = manifest
-            .regions
+        if manifest.regions.len() > crate::types::MAX_SUBTITLE_REGIONS {
+            return Err(OcrError::Config(format!(
+                "续跑主清单区域数量 {} 超过上限 {}；请新建任务目录",
+                manifest.regions.len(),
+                crate::types::MAX_SUBTITLE_REGIONS
+            )));
+        }
+        let mut regions = manifest.regions.clone();
+        normalize_region_style_rules(&mut regions)?;
+        validate_frozen_region_list(&regions, "续跑主清单")?;
+        let primary_effective =
+            normalize_region_style_rule(manifest.effective_style_rule.as_deref())?;
+        if let Some(first) = regions.first() {
+            if first.style_rule != primary_effective {
+                return Err(OcrError::Config(
+                    "续跑主清单第 1 个区域的 style_rule 与 effective_style_rule 不一致；请新建任务目录"
+                        .into(),
+                ));
+            }
+        }
+        return Ok(regions);
+    }
+
+    let primary_style = normalize_region_style_rule(manifest.effective_style_rule.as_deref())?;
+    let primary_region = crate::types::SubtitleRegionConfig {
+        slot: 1,
+        roi: manifest.roi,
+        mode: Some(manifest.mode),
+        alignment: manifest.primary_alignment,
+        wrap: manifest.primary_wrap.clone(),
+        anchor: None,
+        style_rule: primary_style,
+    };
+
+    // 旧主清单（`regions = []`）严格只从磁盘恢复冻结基线：主区域来自顶层
+    // `roi` / `effective_style_rule`，副区域来自 `secondary_roi` 或已存在的
+    // `secondary/manifest.json`；不再自动探测 `region_3` 及以上目录，使未登记
+    // 的后续区域目录交由前置未登记检查显式拒绝。
+    let mut regions = vec![primary_region];
+    let secondary_dir = task_dir.join("secondary");
+    let secondary_manifest = load_optional_region_manifest(&secondary_dir, "副区域")?;
+    if manifest.secondary_roi.is_some() || secondary_manifest.is_some() {
+        let secondary_style = match &secondary_manifest {
+            Some(secondary) => {
+                normalize_region_style_rule(secondary.effective_style_rule.as_deref())?
+            }
+            None => None,
+        };
+        let roi = manifest
+            .secondary_roi
+            .or_else(|| secondary_manifest.as_ref().map(|m| m.roi))
+            .unwrap_or(manifest.roi);
+        regions.push(crate::types::SubtitleRegionConfig {
+            slot: 2,
+            roi,
+            mode: Some(manifest.mode),
+            alignment: manifest.secondary_alignment,
+            wrap: manifest.secondary_wrap.clone(),
+            anchor: None,
+            style_rule: secondary_style,
+        });
+    }
+    validate_frozen_region_list(&regions, "续跑主清单")?;
+    Ok(regions)
+}
+
+/// 列出区域目录中已存在的旧产物；用于缺子清单续跑时拒绝盲目复用。
+/// 目录不存在视为无旧产物；存在但路径类型异常或读取目录/子项失败必须显式报错，
+/// 绝不把读取失败静默当作“无旧产物”。
+fn region_legacy_artifacts(region_dir: &Path) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    match std::fs::symlink_metadata(region_dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(OcrError::Config(format!(
+                    "续跑区域路径 {} 不是目录，无法安全复用；请新建任务目录",
+                    region_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(err) => {
+            return Err(OcrError::Config(format!(
+                "读取续跑区域目录 {} 失败：{err}；请新建任务目录",
+                region_dir.display()
+            )));
+        }
+    }
+    for name in [
+        crate::RESULTS_FILE,
+        PRE_OCR_DECISIONS_FILE,
+        FRAME_FEATURES_CACHE_FILE,
+        crate::DECISIONS_FILE,
+    ] {
+        let path = region_dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.is_file() {
+                    found.push(name.to_string());
+                } else {
+                    return Err(OcrError::Config(format!(
+                        "续跑区域产物 {} 不是普通文件，无法安全复用；请新建任务目录",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(OcrError::Config(format!(
+                    "检查续跑区域产物 {} 失败：{err}；请新建任务目录",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let frames_dir = region_dir.join("frames");
+    match std::fs::symlink_metadata(&frames_dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(OcrError::Config(format!(
+                    "续跑区域帧路径 {} 不是目录，无法安全复用；请新建任务目录",
+                    frames_dir.display()
+                )));
+            }
+            let mut entries = std::fs::read_dir(&frames_dir).map_err(|err| {
+                OcrError::Config(format!(
+                    "读取续跑区域帧目录 {} 失败：{err}；请新建任务目录",
+                    frames_dir.display()
+                ))
+            })?;
+            match entries.next() {
+                Some(Ok(_)) => found.push("frames/".to_string()),
+                Some(Err(err)) => {
+                    return Err(OcrError::Config(format!(
+                        "读取续跑区域帧目录 {} 子项失败：{err}；请新建任务目录",
+                        frames_dir.display()
+                    )));
+                }
+                None => {}
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(OcrError::Config(format!(
+                "检查续跑区域帧目录 {} 失败：{err}；请新建任务目录",
+                frames_dir.display()
+            )));
+        }
+    }
+    Ok(found)
+}
+
+/// 续跑模式冻结校验：任务模式必须由磁盘主清单决定，调用方不得用 PGS 标志或
+/// 显式普通区域覆盖绕过/改变已冻结模式。
+fn validate_resume_frozen_mode(cfg: &RunConfig, manifest: &Manifest) -> Result<()> {
+    match manifest.pgs_subtitle_index {
+        Some(frozen_index) => {
+            if let Some(cfg_index) = cfg.pgs_subtitle_index {
+                if cfg_index != frozen_index {
+                    return Err(OcrError::Config(format!(
+                        "续跑 PGS 字幕轨索引与冻结主清单不一致（清单 #{frozen_index}，本次提交 #{cfg_index}）；请新建任务目录"
+                    )));
+                }
+            }
+            if !cfg.regions.is_empty() || cfg.roi.is_some() || cfg.secondary_roi.is_some() {
+                return Err(OcrError::Config(
+                    "续跑 PGS 任务不允许显式普通字幕区域覆盖；请新建任务目录".into(),
+                ));
+            }
+        }
+        None => {
+            if cfg.pgs_subtitle_index.is_some() {
+                return Err(OcrError::Config(
+                    "续跑普通 OCR 任务不允许启用 PGS 字幕轨直出；请新建任务目录".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 真正的 PGS 续跑只从主清单恢复单区域配置，不探测无关的 secondary/region_N 子目录。
+fn resolve_resume_pgs_regions(
+    manifest: &Manifest,
+) -> Result<Vec<crate::types::SubtitleRegionConfig>> {
+    if let Some(first) = manifest.regions.first() {
+        let mut region = first.clone();
+        region.style_rule = normalize_region_style_rule(region.style_rule.as_deref())?;
+        return Ok(vec![region]);
+    }
+    let style_rule = normalize_region_style_rule(manifest.effective_style_rule.as_deref())?;
+    Ok(vec![crate::types::SubtitleRegionConfig {
+        slot: 1,
+        roi: manifest.roi,
+        mode: Some(manifest.mode),
+        alignment: manifest.primary_alignment,
+        wrap: manifest.primary_wrap.clone(),
+        anchor: None,
+        style_rule,
+    }])
+}
+
+/// 续跑前置全量冻结校验：任何区域启动/VAD 缓存写入前核对主/子清单与显式配置，
+/// 并返回唯一一份通过校验的磁盘冻结区域列表供后续调度直接使用。
+fn validate_resume_frozen_regions(
+    cfg: &RunConfig,
+    primary_manifest: &Manifest,
+    task_dir: &Path,
+) -> Result<Vec<crate::types::SubtitleRegionConfig>> {
+    let mut explicit_regions = cfg.regions.clone();
+    if explicit_regions.len() > crate::types::MAX_SUBTITLE_REGIONS {
+        return Err(OcrError::Config(format!(
+            "续跑区域数量 {} 超过上限 {}；请新建任务目录",
+            explicit_regions.len(),
+            crate::types::MAX_SUBTITLE_REGIONS
+        )));
+    }
+    normalize_region_style_rules(&mut explicit_regions)?;
+    validate_frozen_region_list(&explicit_regions, "本次提交")?;
+    let frozen_regions =
+        frozen_regions_from_manifest(primary_manifest, task_dir, &explicit_regions)?;
+
+    if !explicit_regions.is_empty() {
+        if explicit_regions.len() != frozen_regions.len() {
+            return Err(OcrError::Config(format!(
+                "续跑区域数量与冻结清单不一致（清单 {} 个，本次提交 {} 个）；请新建任务目录",
+                frozen_regions.len(),
+                explicit_regions.len()
+            )));
+        }
+        for (index, (explicit, frozen)) in explicit_regions
             .iter()
-            .take(crate::types::MAX_SUBTITLE_REGIONS)
-            .cloned()
-            .collect();
-        if let Some(first) = regions.first_mut() {
+            .zip(frozen_regions.iter())
+            .enumerate()
+        {
+            if explicit.slot != frozen.slot
+                || explicit.roi != frozen.roi
+                || explicit.style_rule != frozen.style_rule
+            {
+                return Err(OcrError::Config(format!(
+                    "续跑第 {} 个区域配置与冻结清单不一致（slot/roi/style_rule 必须保持不变）；请新建任务目录",
+                    index + 1
+                )));
+            }
+        }
+    } else {
+        // cfg.regions 为空时继承冻结规则，但明确传入的旧 roi / secondary_roi 仍必须
+        // 与冻结 ROI 一致，避免绕过区域数量或边界校验。
+        if let Some(roi) = cfg.roi {
+            if frozen_regions.first().map(|region| region.roi) != Some(roi) {
+                return Err(OcrError::Config(
+                    "续跑显式 roi 与冻结主区域 ROI 不一致；请新建任务目录".into(),
+                ));
+            }
+        }
+        if let Some(roi) = cfg.secondary_roi {
+            if frozen_regions.get(1).map(|region| region.roi) != Some(roi) {
+                return Err(OcrError::Config(
+                    "续跑显式 secondary_roi 与冻结副区域 ROI 不一致；请新建任务目录".into(),
+                ));
+            }
+        }
+    }
+
+    for (index, frozen) in frozen_regions.iter().enumerate() {
+        let region_dir = region_task_dir(task_dir, index);
+        let manifest_path = region_dir.join(crate::MANIFEST_FILE);
+        match load_optional_region_manifest(&region_dir, "区域")? {
+            Some(child) => {
+                if index > 0 && child.pgs_subtitle_index.is_some() {
+                    return Err(OcrError::Config(format!(
+                        "续跑普通 OCR 任务的区域目录 {} 清单标记了 PGS 字幕轨直出，模式冲突；请新建任务目录",
+                        region_dir.display()
+                    )));
+                }
+                validate_manifest_structure(&child, &region_dir).map_err(|err| {
+                    OcrError::Config(format!(
+                        "续跑区域目录 {} 的清单结构校验失败：{err}；请新建任务目录",
+                        region_dir.display()
+                    ))
+                })?;
+                if child.roi != frozen.roi {
+                    return Err(OcrError::Config(format!(
+                        "续跑区域目录 {} 的顶层 roi 与冻结清单不一致（清单 {}，冻结 {}）；请新建任务目录",
+                        region_dir.display(),
+                        child.roi,
+                        frozen.roi
+                    )));
+                }
+                let child_effective =
+                    normalize_region_style_rule(child.effective_style_rule.as_deref())?;
+                if child_effective != frozen.style_rule {
+                    return Err(OcrError::Config(format!(
+                        "续跑区域目录 {} 的 effective_style_rule 与冻结清单不一致；请新建任务目录",
+                        region_dir.display()
+                    )));
+                }
+            }
+            None => {
+                if index == 0 {
+                    return Err(OcrError::Config(format!(
+                        "读取区域清单 {} 失败；请新建任务目录",
+                        manifest_path.display()
+                    )));
+                }
+                let artifacts = region_legacy_artifacts(&region_dir)?;
+                if !artifacts.is_empty() {
+                    return Err(OcrError::Config(format!(
+                        "续跑区域目录 {} 缺少 manifest.json 但存在旧产物（{}），无法安全复用；请新建任务目录",
+                        region_dir.display(),
+                        artifacts.join("、")
+                    )));
+                }
+            }
+        }
+    }
+
+    // 冻结列表之外的受支持物理子目录必须没有任何清单或旧产物，防止静默跳过
+    // 超额区域目录（如主清单只有 2 个区域但磁盘存在损坏的 region_3/manifest.json）。
+    for index in frozen_regions.len()..crate::types::MAX_SUBTITLE_REGIONS {
+        let region_dir = region_task_dir(task_dir, index);
+        let manifest_path = region_dir.join(crate::MANIFEST_FILE);
+        let manifest_exists = match std::fs::symlink_metadata(&manifest_path) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(OcrError::Config(format!(
+                    "检查未登记区域清单 {} 失败：{err}；请新建任务目录",
+                    manifest_path.display()
+                )));
+            }
+        };
+        if manifest_exists {
+            return Err(OcrError::Config(format!(
+                "未登记区域目录 {} 存在 manifest.json，但冻结区域列表仅包含 {} 个区域；请新建任务目录",
+                region_dir.display(),
+                frozen_regions.len()
+            )));
+        }
+        let artifacts = region_legacy_artifacts(&region_dir)?;
+        if !artifacts.is_empty() {
+            return Err(OcrError::Config(format!(
+                "未登记区域目录 {} 存在旧产物（{}），但冻结区域列表仅包含 {} 个区域；请新建任务目录",
+                region_dir.display(),
+                artifacts.join("、"),
+                frozen_regions.len()
+            )));
+        }
+    }
+
+    // 调度仍以磁盘已验证的冻结字段（数量/slot/roi/style_rule）为真源；仅合并
+    // 本次请求中未被冻结的非策略字段（anchor/alignment/wrap/mode），与既有行为兼容。
+    let mut scheduling_regions = frozen_regions;
+    if !explicit_regions.is_empty() {
+        for (scheduled, explicit) in scheduling_regions.iter_mut().zip(explicit_regions.iter()) {
+            scheduled.mode = explicit.mode;
+            scheduled.alignment = explicit.alignment;
+            scheduled.wrap = explicit.wrap.clone();
+            scheduled.anchor = explicit.anchor.clone();
+        }
+    } else {
+        if let Some(first) = scheduling_regions.first_mut() {
             if cfg.primary_alignment != SubtitleAlignment::An2 {
                 first.alignment = cfg.primary_alignment;
             }
@@ -2621,7 +3095,7 @@ fn resolve_effective_regions(
                 first.wrap = cfg.primary_wrap.clone();
             }
         }
-        if let Some(second) = regions.get_mut(1) {
+        if let Some(second) = scheduling_regions.get_mut(1) {
             if cfg.secondary_alignment != SubtitleAlignment::An8 {
                 second.alignment = cfg.secondary_alignment;
             }
@@ -2629,60 +3103,46 @@ fn resolve_effective_regions(
                 second.wrap = cfg.secondary_wrap.clone();
             }
         }
-        return regions;
     }
+    Ok(scheduling_regions)
+}
 
-    let primary_roi = cfg.roi.unwrap_or(manifest.roi);
-    let primary_alignment = if cfg.primary_alignment != SubtitleAlignment::An2 {
-        cfg.primary_alignment
-    } else {
-        manifest.primary_alignment
-    };
-    let primary_wrap = if !cfg.primary_wrap.is_empty() {
-        cfg.primary_wrap.clone()
-    } else {
-        manifest.primary_wrap.clone()
-    };
-    let mut regions = vec![crate::types::SubtitleRegionConfig {
-        slot: 1,
-        roi: primary_roi,
-        mode: Some(manifest.mode),
-        alignment: primary_alignment,
-        wrap: primary_wrap,
-        anchor: None,
-    }];
-
-    let secondary_dir = task_dir.join("secondary");
-    let has_secondary_manifest = secondary_dir.join(crate::MANIFEST_FILE).is_file();
-    let secondary_roi = cfg.secondary_roi.or(manifest.secondary_roi);
-    if secondary_roi.is_some() || has_secondary_manifest {
-        let roi = secondary_roi.unwrap_or_else(|| {
-            TaskStore::open(&secondary_dir)
-                .ok()
-                .and_then(|store| store.load_manifest().ok())
-                .map(|m| m.roi)
-                .unwrap_or(primary_roi)
-        });
-        let alignment = if cfg.secondary_alignment != SubtitleAlignment::An8 {
-            cfg.secondary_alignment
-        } else {
-            manifest.secondary_alignment
-        };
-        let wrap = if !cfg.secondary_wrap.is_empty() {
-            cfg.secondary_wrap.clone()
-        } else {
-            manifest.secondary_wrap.clone()
-        };
-        regions.push(crate::types::SubtitleRegionConfig {
-            slot: (regions.len() + 1) as u8,
-            roi,
-            mode: Some(manifest.mode),
-            alignment,
-            wrap,
-            anchor: None,
-        });
+/// 解析本次实际要跑的区域列表，兼容旧 manifest 与显式 `regions` 配置。
+fn resolve_effective_regions(
+    cfg: &RunConfig,
+    manifest: Option<&Manifest>,
+    task_dir: &Path,
+    resuming: bool,
+) -> Result<Vec<crate::types::SubtitleRegionConfig>> {
+    if !cfg.regions.is_empty() {
+        if cfg.regions.len() > crate::types::MAX_SUBTITLE_REGIONS {
+            return Err(OcrError::Config(format!(
+                "字幕区域最多 {} 个，实际 {} 个",
+                crate::types::MAX_SUBTITLE_REGIONS,
+                cfg.regions.len()
+            )));
+        }
+        let mut regions = cfg.regions.clone();
+        normalize_region_style_rules(&mut regions)?;
+        return Ok(regions);
     }
-    regions
+    if resuming {
+        if let Some(manifest) = manifest {
+            return frozen_regions_from_manifest(manifest, task_dir, &[]);
+        }
+    }
+    let mut regions = cfg.effective_regions();
+    normalize_region_style_rules(&mut regions)?;
+    Ok(regions)
+}
+
+/// 仅底部主字幕区（`An1`/`An2`/`An3`）启用 VAD 后置时间轴精修；
+/// 顶部与中部注释/屏幕字区（`An4`..=`An9`）跳过精修，保留原始视觉时间戳。
+fn should_apply_vad_post_alignment(alignment: SubtitleAlignment) -> bool {
+    matches!(
+        alignment,
+        SubtitleAlignment::An1 | SubtitleAlignment::An2 | SubtitleAlignment::An3
+    )
 }
 
 /// 单框区完整流程；`final_export` 为 false 时只返回条目，由双框区调度统一导出。
@@ -2693,6 +3153,7 @@ async fn run_single(
     alignment: SubtitleAlignment,
     final_export: bool,
     region_index: usize,
+    style_rule: Option<String>,
     anchor: Option<SubtitleAnchorLine>,
     vad_segments: Option<Vec<SpeechSegment>>,
     vad_timeline: Option<VadTimeline>,
@@ -2705,6 +3166,7 @@ async fn run_single(
     PreOcrFilterSummary,
 )> {
     let started = Instant::now();
+    let effective_style_rule = normalize_region_style_rule(style_rule.as_deref())?;
     let task_dir = resolve_task_dir(cfg);
     let store = TaskStore::open(&task_dir)?;
     let mut report = PipelineReport {
@@ -2923,6 +3385,7 @@ async fn run_single(
         )
         .with_wrap(cfg.primary_wrap.clone(), cfg.secondary_wrap.clone())
         .with_regions(cfg.regions.clone())
+        .with_effective_style_rule(effective_style_rule.clone())
         .with_target_language(cfg.target_language.clone());
         manifest.vad_enabled = Some(cfg.vad.enabled);
         manifest.pixel_diff_thresh = Some(cfg.pixel_diff_thresh);
@@ -3005,8 +3468,9 @@ async fn run_single(
         "抽帧帧视觉特征准备完成"
     );
 
-    // PGS 直接采用每条字幕自带的精准 start_ms/end_ms；续跑时以 manifest 为准。
-    let pgs_mode = manifest.pgs_subtitle_index.is_some() || cfg.pgs_subtitle_index.is_some();
+    // PGS 直接采用每条字幕自带的精准 start_ms/end_ms；续跑时以 manifest 为准，
+    // 不允许调用方传入的 cfg.pgs_subtitle_index 改变已冻结模式。
+    let pgs_mode = manifest.pgs_subtitle_index.is_some();
 
     let frames = manifest.frames.clone();
     report.frames_kept = frames.len() as u64;
@@ -3263,7 +3727,9 @@ async fn run_single(
         }
         let client = Some(Arc::new(
             VlmClient::new(api, RetryConfig::default(), stitch_cfg)?
-                .with_target_language(manifest.target_language.clone()),
+                .with_target_language(manifest.target_language.clone())
+                .with_style_rule(effective_style_rule.clone())
+                .map_err(OcrError::Config)?,
         ));
 
         let accumulated = Arc::new(Mutex::new(RecognitionState {
@@ -3618,67 +4084,99 @@ async fn run_single(
         let metas = vec![None; segments.len()];
         (segments, metas)
     } else {
-        merge_adjacent_with_meta(&mut items);
+        let frame_step_ms = (1000.0 / (manifest.fps.max(0.1) as f64)).round() as u64;
+        let blocked = if cfg.vad.enabled && should_apply_vad_post_alignment(alignment) {
+            match vad_segments.as_deref().filter(|items| !items.is_empty()) {
+                Some(vad_segments) => {
+                    let segments: Vec<Segment> =
+                        items.iter().map(|item| item.segment.clone()).collect();
+                    srt::compute_vad_merge_block_boundaries(
+                        &segments,
+                        vad_segments,
+                        frame_step_ms,
+                        srt::VAD_MERGE_SILENCE_GAP_MS,
+                    )
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        merge_adjacent_with_meta(&mut items, &blocked);
         let (mut segments, metas): (Vec<Segment>, Vec<Option<FrameDetectionMeta>>) = items
             .into_iter()
             .map(|item| (item.segment, item.meta))
             .unzip();
         if cfg.vad.enabled {
             if let Some(vad_segments) = vad_segments.as_deref().filter(|items| !items.is_empty()) {
-                let frame_step_ms = (1000.0 / (manifest.fps.max(0.1) as f64)).round() as u64;
-                let max_snap_ms = frame_step_ms.clamp(1, 500);
-                let stats = srt::align_segments_with_vad(
-                    &mut segments,
-                    vad_segments,
-                    max_snap_ms,
-                    cfg.min_duration_ms,
-                    cfg.min_gap_ms,
-                    video_duration_ms,
-                );
-                let total_boundaries = stats.total_segments.saturating_mul(2);
-                let avg_shift_ms = if total_boundaries > 0 {
-                    stats.total_abs_shift_ms as f64 / total_boundaries as f64
-                } else {
-                    0.0
-                };
-                tracing::info!(
-                    region_index,
-                    total_frames = extraction_diagnostics.total_frames,
-                    stage1_prefilter_skipped = extraction_diagnostics.stage1_prefilter_skipped,
-                    det_calls = extraction_diagnostics.det_calls,
-                    det_elapsed_ms = extraction_diagnostics.det_elapsed_ms,
-                    det_blank_filtered = extraction_diagnostics.det_blank_filtered,
-                    cloud_keyframes = frames.len(),
-                    vad_segments = vad_segments.len(),
-                    total_segments = stats.total_segments,
-                    vad_covered_segments = stats.covered_segments,
-                    vad_uncovered_segments = stats.uncovered_segments,
-                    start_snapped_count = stats.start_snapped_count,
-                    end_snapped_count = stats.end_snapped_count,
-                    total_abs_shift_ms = stats.total_abs_shift_ms,
-                    avg_shift_ms,
-                    max_snap_ms,
-                    "VAD 后置时间轴精修完成"
-                );
-                for detail in &stats.details {
-                    let meta = metas
-                        .get(detail.segment_index)
-                        .and_then(|meta| meta.as_ref());
-                    let (max_det_confidence, frame_count) = frame_detection_meta_summary(meta);
-                    tracing::debug!(
+                if !should_apply_vad_post_alignment(alignment) {
+                    tracing::info!(
                         region_index,
-                        segment_index = detail.segment_index,
-                        orig_start_ms = detail.orig_start_ms,
-                        orig_end_ms = detail.orig_end_ms,
-                        aligned_start_ms = detail.aligned_start_ms,
-                        aligned_end_ms = detail.aligned_end_ms,
-                        vad_covered = detail.vad_covered,
-                        start_snapped = detail.start_snapped,
-                        end_snapped = detail.end_snapped,
-                        max_det_confidence = f64::from(max_det_confidence),
-                        frame_count,
-                        "VAD 后置时间轴精修明细"
+                        alignment = %alignment,
+                        vad_segments = vad_segments.len(),
+                        "非底部字幕区域默认跳过 VAD 后置时间轴精修"
                     );
+                } else {
+                    let policy = srt::VadAlignPolicy::asymmetric_for_frame_step(frame_step_ms);
+                    let stats = srt::align_segments_with_vad_policy(
+                        &mut segments,
+                        vad_segments,
+                        policy,
+                        cfg.min_duration_ms,
+                        cfg.min_gap_ms,
+                        (video_duration_ms > 0).then_some(video_duration_ms),
+                    );
+                    let total_boundaries = stats.total_segments.saturating_mul(2);
+                    let avg_shift_ms = if total_boundaries > 0 {
+                        stats.total_abs_shift_ms as f64 / total_boundaries as f64
+                    } else {
+                        0.0
+                    };
+                    tracing::info!(
+                        region_index,
+                        total_frames = extraction_diagnostics.total_frames,
+                        stage1_prefilter_skipped = extraction_diagnostics.stage1_prefilter_skipped,
+                        det_calls = extraction_diagnostics.det_calls,
+                        det_elapsed_ms = extraction_diagnostics.det_elapsed_ms,
+                        det_blank_filtered = extraction_diagnostics.det_blank_filtered,
+                        cloud_keyframes = frames.len(),
+                        vad_segments = vad_segments.len(),
+                        total_segments = stats.total_segments,
+                        vad_covered_segments = stats.covered_segments,
+                        vad_uncovered_segments = stats.uncovered_segments,
+                        start_snapped_count = stats.start_snapped_count,
+                        end_snapped_count = stats.end_snapped_count,
+                        end_shrunk_count = stats.end_shrunk_count,
+                        end_extended_count = stats.end_extended_count,
+                        total_abs_shift_ms = stats.total_abs_shift_ms,
+                        avg_shift_ms,
+                        max_snap_ms = policy.max_start_snap_ms,
+                        max_start_snap_ms = policy.max_start_snap_ms,
+                        max_end_extend_ms = policy.max_end_extend_ms,
+                        max_end_shrink_ms = policy.max_end_shrink_ms,
+                        end_tail_pad_ms = policy.end_tail_pad_ms,
+                        "VAD 后置时间轴精修完成"
+                    );
+                    for detail in &stats.details {
+                        let meta = metas
+                            .get(detail.segment_index)
+                            .and_then(|meta| meta.as_ref());
+                        let (max_det_confidence, frame_count) = frame_detection_meta_summary(meta);
+                        tracing::debug!(
+                            region_index,
+                            segment_index = detail.segment_index,
+                            orig_start_ms = detail.orig_start_ms,
+                            orig_end_ms = detail.orig_end_ms,
+                            aligned_start_ms = detail.aligned_start_ms,
+                            aligned_end_ms = detail.aligned_end_ms,
+                            vad_covered = detail.vad_covered,
+                            start_snapped = detail.start_snapped,
+                            end_snapped = detail.end_snapped,
+                            max_det_confidence = f64::from(max_det_confidence),
+                            frame_count,
+                            "VAD 后置时间轴精修明细"
+                        );
+                    }
                 }
             }
         }
@@ -4176,9 +4674,8 @@ fn extract_keyframes(
 // 续跑校验 / 记录重建
 // ---------------------------------------------------------------------------
 
-/// 续跑前校验 manifest：版本、id 连续、关键帧文件均存在。
-pub fn load_and_validate_manifest(store: &TaskStore, task_dir: &Path) -> Result<Manifest> {
-    let manifest = store.load_manifest()?;
+/// 校验清单结构：版本、id 连续、时间区间合法、关键帧文件均存在。
+fn validate_manifest_structure(manifest: &Manifest, task_dir: &Path) -> Result<()> {
     if manifest.schema_version != Manifest::SCHEMA_VERSION {
         return Err(OcrError::Store(format!(
             "manifest schema 版本不兼容：{}（期望 {}）",
@@ -4208,6 +4705,13 @@ pub fn load_and_validate_manifest(store: &TaskStore, task_dir: &Path) -> Result<
             )));
         }
     }
+    Ok(())
+}
+
+/// 续跑前校验 manifest：版本、id 连续、关键帧文件均存在。
+pub fn load_and_validate_manifest(store: &TaskStore, task_dir: &Path) -> Result<Manifest> {
+    let manifest = store.load_manifest()?;
+    validate_manifest_structure(&manifest, task_dir)?;
     Ok(manifest)
 }
 
@@ -8225,7 +8729,7 @@ mod tests {
         let primary_store = TaskStore::open(&dir).unwrap();
         let primary_manifest = Manifest::new(
             video_meta.clone(),
-            Roi::new(0.1, 0.8, 0.8, 0.1),
+            Roi::new(0.0, 0.5, 1.0, 0.5),
             OcrMode::Bilingual,
             2.0,
             DedupMode::Iou,
@@ -8235,7 +8739,7 @@ mod tests {
         )
         .with_dual_roi(
             SubtitleAlignment::An1,
-            Some(Roi::new(0.1, 0.05, 0.8, 0.1)),
+            Some(Roi::new(0.0, 0.0, 1.0, 0.5)),
             SubtitleAlignment::An9,
         );
         primary_store.save_manifest(&primary_manifest).unwrap();
@@ -8257,7 +8761,7 @@ mod tests {
         let secondary_store = TaskStore::open(&secondary_dir).unwrap();
         let secondary_manifest = Manifest::new(
             video_meta.clone(),
-            Roi::new(0.1, 0.05, 0.8, 0.1),
+            Roi::new(0.0, 0.0, 1.0, 0.5),
             OcrMode::Bilingual,
             2.0,
             DedupMode::Iou,
@@ -8349,7 +8853,6 @@ mod tests {
             ..Default::default()
         };
         let report = run_with(&cfg, hooks).await.expect("双框续跑应成功");
-        server.abort();
 
         assert_eq!(report.batches_total, 3);
         assert_eq!(report.batches_skipped, 1);
@@ -8382,16 +8885,73 @@ mod tests {
             }
         }
 
-        // 2) 当 secondary/manifest.json 缺失时，绝不应报「缺少 manifest.json」，应沿用主框 video.path + secondary_roi 走重抽帧路径。
+        // 2) 当 secondary/manifest.json 缺失但仍留有旧产物时，必须前置拒绝续跑并保持旧产物完好。
+        let secondary_results_path = secondary_dir.join(crate::RESULTS_FILE);
+        let secondary_frame_path = secondary_dir.join("frames/000001.jpg");
+        let secondary_results_before = std::fs::read(&secondary_results_path).unwrap();
+        let secondary_frame_before = std::fs::read(&secondary_frame_path).unwrap();
         std::fs::remove_file(secondary_dir.join(crate::MANIFEST_FILE)).unwrap();
-        // 故意不提供真实视频，验证不会报错为「续跑目录缺少 manifest.json」，而是进入视频探针/抽帧流程。
         let err = run_with(&cfg, PipelineHooks::default()).await.unwrap_err();
         let msg = err.to_string();
         assert!(
-            !msg.contains("续跑目录缺少 manifest.json"),
-            "缺失副框 manifest 时不应按续跑缺文件报错，实际：{msg}"
+            matches!(err, OcrError::Config(_)),
+            "缺子清单且存在旧产物应返回 Config 错误：{msg}"
+        );
+        assert!(
+            msg.contains("旧产物")
+                && msg.contains("缺少 manifest.json")
+                && msg.contains("请新建任务目录"),
+            "错误文案应明确提示旧产物与新建任务目录，实际：{msg}"
+        );
+        assert_eq!(
+            std::fs::read(&secondary_results_path).unwrap(),
+            secondary_results_before,
+            "拒绝续跑不得清除或改写旧 results.jsonl"
+        );
+        assert_eq!(
+            std::fs::read(&secondary_frame_path).unwrap(),
+            secondary_frame_before,
+            "拒绝续跑不得删除旧 frames 产物"
         );
 
+        // 3) 缺子清单且无任何旧产物时，应允许从主清单恢复配置并重建子区域。
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(&secondary_dir).unwrap();
+            let fake_root = dir.join("fake_video_src");
+            std::fs::create_dir_all(&fake_root).unwrap();
+            let (fake_video, ffmpeg, ffprobe) = setup_fake_extract_video(&fake_root);
+            let mut rebuild_cfg = cfg.clone();
+            rebuild_cfg.input = Some(fake_video);
+            rebuild_cfg.ffmpeg_path = Some(ffmpeg);
+            rebuild_cfg.ffprobe_path = Some(ffprobe);
+            rebuild_cfg.fps = 2.0;
+            rebuild_cfg.min_duration_ms = 0;
+            rebuild_cfg.min_gap_ms = 0;
+            rebuild_cfg.text_det_dedup = false;
+            rebuild_cfg.pixel_diff_thresh = 0;
+            rebuild_cfg.batch_size = 4;
+            rebuild_cfg.stitch_width = 512;
+            let report = run_with(&rebuild_cfg, PipelineHooks::default())
+                .await
+                .expect("缺子清单且无旧产物时应从主清单恢复并重建子区域");
+            assert!(!report.cancelled);
+            assert!(report.segments_exported >= 1);
+            let rebuilt = TaskStore::open(&secondary_dir)
+                .unwrap()
+                .load_manifest()
+                .unwrap();
+            assert!(
+                rebuilt.regions.is_empty(),
+                "重建的副区域清单仍应保持 regions=[]"
+            );
+            assert_eq!(
+                rebuilt.effective_style_rule, None,
+                "旧清单缺 style_rule / effective_style_rule 时应按 None 兼容恢复"
+            );
+        }
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9153,7 +9713,7 @@ exit 0
         let raw = build_segments_with_meta(&frames, &records, &metadatas, &mut report);
         let projected = project_segments_for_export_with_meta(raw, ExportMode::Zh);
         let mut items = projected;
-        merge_adjacent_with_meta(&mut items);
+        merge_adjacent_with_meta(&mut items, &[]);
         assert_eq!(items.len(), 1);
         assert_eq!(
             (items[0].segment.start_ms, items[0].segment.end_ms),
@@ -9169,6 +9729,242 @@ exit 0
         let srt = srt::render_srt(&[items[0].segment.clone()], ExportMode::Zh);
         assert!(srt.contains("00:00:01,000 --> 00:00:02,000"));
         assert!(srt.contains("A"));
+    }
+
+    fn segment_item(
+        start_ms: u64,
+        end_ms: u64,
+        zh: &str,
+        confidence: f32,
+        frame_count: u32,
+    ) -> SegmentWithMeta {
+        SegmentWithMeta {
+            segment: Segment {
+                start_ms,
+                end_ms,
+                zh: zh.into(),
+                en: String::new(),
+            },
+            meta: Some(FrameDetectionMeta {
+                start_ms,
+                end_ms,
+                max_det_confidence: confidence,
+                frame_count,
+            }),
+        }
+    }
+
+    #[test]
+    fn vad_merge_blocked_pipeline_preserves_quote_case_and_identical_gap() {
+        let vads = [
+            SpeechSegment {
+                start_ms: 26_876,
+                end_ms: 27_556,
+            },
+            SpeechSegment {
+                start_ms: 28_124,
+                end_ms: 29_156,
+            },
+        ];
+        let build = |second_text: &str| {
+            vec![
+                segment_item(27_000, 28_333, "是吗", 0.9, 1),
+                segment_item(28_333, 30_667, second_text, 0.8, 1),
+            ]
+        };
+        // 3358 + 3359（后句带引号）：保留两条与后句引号。
+        let mut quoted = build("\"是吗\"");
+        let segments: Vec<Segment> = quoted.iter().map(|item| item.segment.clone()).collect();
+        let blocked = srt::compute_vad_merge_block_boundaries(
+            &segments,
+            &vads,
+            500,
+            srt::VAD_MERGE_SILENCE_GAP_MS,
+        );
+        assert_eq!(blocked, vec![true]);
+        merge_adjacent_with_meta(&mut quoted, &blocked);
+        assert_eq!(quoted.len(), 2);
+        assert_eq!(quoted[0].segment.zh, "是吗");
+        assert_eq!(quoted[1].segment.zh, "\"是吗\"");
+        assert_eq!(
+            (
+                quoted[0].segment.start_ms,
+                quoted[0].segment.end_ms,
+                quoted[1].segment.start_ms,
+                quoted[1].segment.end_ms
+            ),
+            (27_000, 28_333, 28_333, 30_667)
+        );
+
+        // 同组 VAD 下两条完全同文：209ms 竞争剔除 + 568ms 静音断档同样禁合并。
+        let mut same_text = build("是吗");
+        let segments: Vec<Segment> = same_text.iter().map(|item| item.segment.clone()).collect();
+        let blocked = srt::compute_vad_merge_block_boundaries(
+            &segments,
+            &vads,
+            500,
+            srt::VAD_MERGE_SILENCE_GAP_MS,
+        );
+        assert_eq!(blocked, vec![true]);
+        merge_adjacent_with_meta(&mut same_text, &blocked);
+        assert_eq!(same_text.len(), 2);
+        assert_eq!(same_text[0].segment.end_ms, 28_333);
+        assert_eq!(same_text[1].segment.start_ms, 28_333);
+    }
+
+    #[test]
+    fn vad_merge_allows_same_voice_positive_cases_with_meta() {
+        let vads = [SpeechSegment {
+            start_ms: 900,
+            end_ms: 3_100,
+        }];
+        // 228 + 229：仅空格差异、同人声段，正常合并并聚合元数据。
+        let mut space_pair = vec![
+            segment_item(1_000, 2_000, "你好 世界", 0.6, 3),
+            segment_item(2_100, 3_000, "你好世界", 0.95, 2),
+        ];
+        let segments: Vec<Segment> = space_pair.iter().map(|item| item.segment.clone()).collect();
+        let blocked = srt::compute_vad_merge_block_boundaries(
+            &segments,
+            &vads,
+            500,
+            srt::VAD_MERGE_SILENCE_GAP_MS,
+        );
+        assert_eq!(blocked, vec![false]);
+        merge_adjacent_with_meta(&mut space_pair, &blocked);
+        assert_eq!(space_pair.len(), 1);
+        assert_eq!(
+            (
+                space_pair[0].segment.start_ms,
+                space_pair[0].segment.end_ms,
+                space_pair[0].segment.zh.as_str()
+            ),
+            (1_000, 3_000, "你好 世界")
+        );
+        let (confidence, frame_count) = frame_detection_meta_summary(space_pair[0].meta.as_ref());
+        assert!((confidence - 0.95).abs() < 1e-6);
+        assert_eq!(frame_count, 5);
+
+        // 3360 + 3361：同文同人声段，正常合并。
+        let mut same_pair = vec![
+            segment_item(1_000, 2_000, "是吗", 0.6, 1),
+            segment_item(2_100, 3_000, "是吗", 0.7, 1),
+        ];
+        let segments: Vec<Segment> = same_pair.iter().map(|item| item.segment.clone()).collect();
+        let blocked = srt::compute_vad_merge_block_boundaries(
+            &segments,
+            &vads,
+            500,
+            srt::VAD_MERGE_SILENCE_GAP_MS,
+        );
+        assert_eq!(blocked, vec![false]);
+        merge_adjacent_with_meta(&mut same_pair, &blocked);
+        assert_eq!(same_pair.len(), 1);
+        assert_eq!(same_pair[0].segment.end_ms, 3_000);
+    }
+
+    #[test]
+    fn vad_merge_chain_precomputed_boundaries_keep_meta_and_timeline() {
+        let vads = [
+            SpeechSegment {
+                start_ms: 500,
+                end_ms: 900,
+            },
+            SpeechSegment {
+                start_ms: 1_000,
+                end_ms: 1_060,
+            },
+            SpeechSegment {
+                start_ms: 1_420,
+                end_ms: 2_000,
+            },
+        ];
+        let mut items = vec![
+            segment_item(500, 900, "嗯", 0.6, 3),
+            segment_item(1_000, 1_120, "嗯", 0.95, 2),
+            segment_item(1_300, 2_000, "嗯", 0.7, 4),
+        ];
+        let segments: Vec<Segment> = items.iter().map(|item| item.segment.clone()).collect();
+        let blocked = srt::compute_vad_merge_block_boundaries(
+            &segments,
+            &vads,
+            500,
+            srt::VAD_MERGE_SILENCE_GAP_MS,
+        );
+        assert_eq!(blocked, vec![false, true]);
+        merge_adjacent_with_meta(&mut items, &blocked);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            (
+                items[0].segment.start_ms,
+                items[0].segment.end_ms,
+                items[1].segment.start_ms,
+                items[1].segment.end_ms
+            ),
+            (500, 1_120, 1_300, 2_000)
+        );
+        // 仅 A+B 聚合元数据，被阻断的 C 保持独立。
+        let (conf_ab, count_ab) = frame_detection_meta_summary(items[0].meta.as_ref());
+        assert!((conf_ab - 0.95).abs() < 1e-6);
+        assert_eq!(count_ab, 5);
+        let (conf_c, count_c) = frame_detection_meta_summary(items[1].meta.as_ref());
+        assert!((conf_c - 0.7).abs() < 1e-6);
+        assert_eq!(count_c, 4);
+
+        let merged_segments: Vec<Segment> = items.iter().map(|item| item.segment.clone()).collect();
+        let indexed = srt::apply_timeline_rules_indexed(&merged_segments, 500, 0, 0);
+        assert_eq!(indexed.len(), 2);
+        assert_eq!(
+            indexed.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn vad_merge_split_short_segments_flow_through_timeline_rules() {
+        let vads = [
+            SpeechSegment {
+                start_ms: 1_000,
+                end_ms: 1_100,
+            },
+            SpeechSegment {
+                start_ms: 1_400,
+                end_ms: 1_500,
+            },
+        ];
+        let mut items = vec![
+            segment_item(1_000, 1_200, "嗯", 0.6, 2),
+            segment_item(1_300, 1_500, "嗯", 0.8, 4),
+        ];
+        let segments: Vec<Segment> = items.iter().map(|item| item.segment.clone()).collect();
+        let blocked = srt::compute_vad_merge_block_boundaries(
+            &segments,
+            &vads,
+            500,
+            srt::VAD_MERGE_SILENCE_GAP_MS,
+        );
+        assert_eq!(blocked, vec![true]);
+        merge_adjacent_with_meta(&mut items, &blocked);
+        assert_eq!(items.len(), 2);
+        let (conf_a, count_a) = frame_detection_meta_summary(items[0].meta.as_ref());
+        assert!((conf_a - 0.6).abs() < 1e-6);
+        assert_eq!(count_a, 2);
+        let (conf_b, count_b) = frame_detection_meta_summary(items[1].meta.as_ref());
+        assert!((conf_b - 0.8).abs() < 1e-6);
+        assert_eq!(count_b, 4);
+
+        let segments: Vec<Segment> = items.iter().map(|item| item.segment.clone()).collect();
+        let indexed = srt::apply_timeline_rules_indexed(&segments, 150, 0, 5_000);
+        assert_eq!(indexed.len(), 2);
+        assert_eq!(
+            indexed.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        let indexed = srt::apply_timeline_rules_indexed(&segments, 250, 0, 5_000);
+        assert!(
+            indexed.is_empty(),
+            "拆开后各段仅 200ms，小于 250ms 最短时长门槛应被最终收口过滤"
+        );
     }
 
     #[cfg(unix)]
@@ -9273,6 +10069,99 @@ exit 0
             }
         });
         (addr, server)
+    }
+
+    async fn spawn_capturing_mock_ocr_server() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let bodies_server = bodies.clone();
+        let hits_server = hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let bodies_server = bodies_server.clone();
+                let hits_server = hits_server.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let headers_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..headers_end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < headers_end + len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    hits_server.fetch_add(1, Ordering::SeqCst);
+                    let body_end = buf.len().min(headers_end + len);
+                    let body_text =
+                        String::from_utf8_lossy(&buf[headers_end..body_end]).to_string();
+                    bodies_server.lock().unwrap().push(body_text.clone());
+                    let row_count = body_text
+                        .find("本批共 ")
+                        .and_then(|pos| {
+                            let rest = &body_text[pos + "本批共 ".len()..];
+                            rest.split(' ').next().and_then(|s| s.parse::<usize>().ok())
+                        })
+                        .unwrap_or(1)
+                        .max(1);
+                    let items: Vec<_> = (1..=row_count)
+                        .map(
+                            |id| serde_json::json!({"id": id, "zh": format!("识别{id}"), "en": ""}),
+                        )
+                        .collect();
+                    let content = serde_json::json!({ "items": items }).to_string();
+                    let payload = serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": content } }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (addr, bodies, hits, server)
     }
 
     #[cfg(unix)]
@@ -9957,6 +10846,339 @@ exit 0
         assert!(
             srt_text.contains("00:00:01,000 --> 00:00:02,000"),
             "空段缓存应保留原始视觉时间轴：{srt_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vad_post_alignment_only_applies_to_bottom_subtitle_alignments() {
+        assert!(should_apply_vad_post_alignment(SubtitleAlignment::An1));
+        assert!(should_apply_vad_post_alignment(SubtitleAlignment::An2));
+        assert!(should_apply_vad_post_alignment(SubtitleAlignment::An3));
+        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An4));
+        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An5));
+        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An6));
+        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An7));
+        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An8));
+        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An9));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vad_merge_block_skips_top_an8_region_but_keeps_quote_protection() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-vad-merge-an8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("frames")).unwrap();
+        for id in 1..=3 {
+            std::fs::write(dir.join(format!("frames/{id:06}.jpg")), b"stub").unwrap();
+        }
+        let video = dir.join("dummy.mp4");
+        std::fs::write(&video, b"dummy").unwrap();
+        let log = dir.join("tools.log");
+        let fake_ffmpeg = dir.join("fake-ffmpeg.sh");
+        write_exec_script(
+            &fake_ffmpeg,
+            &format!(
+                "#!/bin/sh\nprintf 'ffmpeg %s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        );
+        let fake_ffprobe = dir.join("fake-ffprobe.sh");
+        write_fake_vad_ffprobe(&fake_ffprobe, &log);
+
+        let manifest = Manifest::new(
+            VideoMeta {
+                path: video.clone(),
+                width: 320,
+                height: 240,
+                duration_ms: 40_000,
+                fps: 2.0,
+                bit_depth: None,
+                codec: None,
+                pix_fmt: None,
+                subtitle_streams: Vec::new(),
+                container: None,
+                audio_codec: None,
+            },
+            Roi::new(0.1, 0.05, 0.8, 0.1),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            8,
+            vec![
+                FrameEntry {
+                    id: 1,
+                    start_ms: 27_000,
+                    end_ms: 28_333,
+                    image: "frames/000001.jpg".into(),
+                },
+                FrameEntry {
+                    id: 2,
+                    start_ms: 28_333,
+                    end_ms: 30_667,
+                    image: "frames/000002.jpg".into(),
+                },
+                FrameEntry {
+                    id: 3,
+                    start_ms: 30_667,
+                    end_ms: 31_500,
+                    image: "frames/000003.jpg".into(),
+                },
+            ],
+        )
+        .with_dual_roi(SubtitleAlignment::An8, None, SubtitleAlignment::An8);
+        let store = TaskStore::open(&dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 3,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![
+                    SubtitleItem {
+                        id: 1,
+                        zh: "是吗".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 2,
+                        zh: "是吗".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 3,
+                        zh: "\"是吗\"".into(),
+                        en: String::new(),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let output = dir.join("out.srt");
+        let mut cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(output.clone()),
+            export: ExportMode::Zh,
+            api: test_api(),
+            ffmpeg_path: Some(fake_ffmpeg),
+            ffprobe_path: Some(fake_ffprobe),
+            min_duration_ms: 0,
+            min_gap_ms: 0,
+            ..Default::default()
+        };
+        cfg.vad.enabled = true;
+        write_vad_segments_cache(
+            &dir,
+            &cfg.vad,
+            &video,
+            &[(26_876, 27_556), (28_124, 29_156)],
+        );
+
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("An8 顶部区域合并导出应成功");
+        assert_eq!(
+            report.segments_exported, 2,
+            "An8 不受 VAD 断档阻断，但仍受引号区分保护"
+        );
+        let srt_text = std::fs::read_to_string(&output).unwrap();
+        assert!(
+            srt_text.contains("00:00:27,000 --> 00:00:30,667\n{\\an8}是吗"),
+            "An8 同文应跨 VAD 静音断档正常合并：{srt_text}"
+        );
+        assert!(
+            srt_text.contains("00:00:30,667 --> 00:00:31,500\n{\\an8}\"是吗\""),
+            "An8 带引号条目不得与无引号条目合并：{srt_text}"
+        );
+        let logs = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            logs.is_empty(),
+            "命中 VAD 缓存续跑时不应调用检测工具：{logs}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vad_post_alignment_multi_region_refines_bottom_and_skips_top_without_cache_invalidation(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-vad-post-multi-region-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let secondary_dir = dir.join("secondary");
+        std::fs::create_dir_all(dir.join("frames")).unwrap();
+        std::fs::create_dir_all(secondary_dir.join("frames")).unwrap();
+        std::fs::write(dir.join("frames/000001.jpg"), b"stub").unwrap();
+        std::fs::write(secondary_dir.join("frames/000001.jpg"), b"stub").unwrap();
+        let video = dir.join("dummy.mp4");
+        std::fs::write(&video, b"dummy").unwrap();
+        let log = dir.join("tools.log");
+        let fake_ffmpeg = dir.join("fake-ffmpeg.sh");
+        write_exec_script(
+            &fake_ffmpeg,
+            &format!(
+                "#!/bin/sh\nprintf 'ffmpeg %s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        );
+        let fake_ffprobe = dir.join("fake-ffprobe.sh");
+        write_fake_vad_ffprobe(&fake_ffprobe, &log);
+
+        let video_meta = VideoMeta {
+            path: video.clone(),
+            width: 320,
+            height: 240,
+            duration_ms: 10_000,
+            fps: 24.0,
+            bit_depth: None,
+            codec: None,
+            pix_fmt: None,
+            subtitle_streams: Vec::new(),
+            container: None,
+            audio_codec: None,
+        };
+        // 主轨底部 An2：视觉时间轴 [1000, 2740]，VAD 人声段 [1000, 2000]，
+        // 需要非对称策略放宽后的 740ms 尾缩（旧对称 500ms 上限会失效）。
+        let primary_manifest = Manifest::new(
+            video_meta.clone(),
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2740,
+                image: PathBuf::from("frames/000001.jpg"),
+            }],
+        )
+        .with_dual_roi(
+            SubtitleAlignment::An2,
+            Some(Roi::new(0.1, 0.05, 0.8, 0.1)),
+            SubtitleAlignment::An8,
+        );
+        let primary_store = TaskStore::open(&dir).unwrap();
+        primary_store.save_manifest(&primary_manifest).unwrap();
+        primary_store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "主字幕".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        // 副轨顶部 An8 注释区：原始 [1200, 2400]，若误做 VAD 精修会被缩到 [1200, 2000]。
+        let secondary_manifest = Manifest::new(
+            video_meta,
+            Roi::new(0.1, 0.05, 0.8, 0.1),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1200,
+                end_ms: 2400,
+                image: PathBuf::from("frames/000001.jpg"),
+            }],
+        );
+        let secondary_store = TaskStore::open(&secondary_dir).unwrap();
+        secondary_store.save_manifest(&secondary_manifest).unwrap();
+        secondary_store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "顶部注释".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        let output = dir.join("out.srt");
+        let mut cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            output: Some(output.clone()),
+            export: ExportMode::Zh,
+            api: test_api(),
+            ffmpeg_path: Some(fake_ffmpeg),
+            ffprobe_path: Some(fake_ffprobe),
+            min_duration_ms: 0,
+            min_gap_ms: 0,
+            ..Default::default()
+        };
+        cfg.vad.enabled = true;
+        let vad_segments = vec![SpeechSegment {
+            start_ms: 1000,
+            end_ms: 2000,
+        }];
+        write_vad_segments_cache(&dir, &cfg.vad, &video, &[(1000, 2000)]);
+        let fingerprint = vad_cache_fingerprint(&cfg.vad, &video).unwrap();
+        let cache_path = dir.join("vad_segments.json");
+        let cache_bytes_before = std::fs::read(&cache_path).unwrap();
+
+        let report = run(&cfg).await.expect("多区域 VAD 精修应成功");
+        assert_eq!(report.segments_exported, 2);
+        let srt = std::fs::read_to_string(&output).unwrap();
+        assert!(
+            srt.contains("00:00:01,000 --> 00:00:02,000\n主字幕"),
+            "底部 An2 应执行非对称两阶段尾缩（740ms > 500ms）：{srt}"
+        );
+        assert!(
+            !srt.contains("00:00:02,740"),
+            "底部 An2 不应保留超长静音尾巴：{srt}"
+        );
+        assert!(
+            srt.contains("00:00:01,200 --> 00:00:02,400\n{\\an8}顶部注释"),
+            "顶部 An8 应跳过 VAD 精修并保持原时间戳：{srt}"
+        );
+
+        let cache_bytes_after = std::fs::read(&cache_path).unwrap();
+        assert_eq!(
+            cache_bytes_after, cache_bytes_before,
+            "命中 vad_segments.json 缓存后不得改写缓存文件"
+        );
+        assert_eq!(
+            load_cached_vad_segments(&dir, &fingerprint),
+            Some(vad_segments),
+            "vad_segments.json 缓存指纹应保持不变并可正常复用"
+        );
+        let logs = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            logs.is_empty(),
+            "命中 VAD 缓存续跑时不应调用检测工具：{logs}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -11267,6 +12489,7 @@ exit 0
                 alignment: SubtitleAlignment::An2,
                 wrap: Default::default(),
                 anchor: if anchor { Some(test_anchor()) } else { None },
+                style_rule: None,
             }],
             ..Default::default()
         };
@@ -12383,6 +13606,7 @@ exit 0
                 alignment: SubtitleAlignment::An2,
                 wrap: Default::default(),
                 anchor: None,
+                style_rule: None,
             },
             crate::types::SubtitleRegionConfig {
                 slot: 2,
@@ -12391,6 +13615,7 @@ exit 0
                 alignment: SubtitleAlignment::An2,
                 wrap: Default::default(),
                 anchor: Some(anchor_line),
+                style_rule: None,
             },
         ];
         seed_pre_ocr_vad_cache(&fixture, &cfg, true);
@@ -12418,5 +13643,1338 @@ exit 0
         assert_eq!(anchor_row.cloud_keyframes, 2);
         assert_eq!(anchor_row.pre_ocr_filtered, 1);
         let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    fn style_test_region(
+        slot: u8,
+        roi: Roi,
+        alignment: SubtitleAlignment,
+        style_rule: Option<&str>,
+    ) -> crate::types::SubtitleRegionConfig {
+        crate::types::SubtitleRegionConfig {
+            slot,
+            roi,
+            mode: None,
+            alignment,
+            wrap: Default::default(),
+            anchor: None,
+            style_rule: style_rule.map(str::to_string),
+        }
+    }
+
+    fn style_test_video_meta(path: PathBuf) -> VideoMeta {
+        VideoMeta {
+            path,
+            width: 16,
+            height: 16,
+            duration_ms: 3000,
+            fps: 25.0,
+            bit_depth: None,
+            codec: None,
+            pix_fmt: None,
+            subtitle_streams: Vec::new(),
+            container: None,
+            audio_codec: None,
+        }
+    }
+
+    fn seed_style_resume_dual_task(
+        tag: &str,
+        primary_rule: Option<&str>,
+        secondary_rule: Option<&str>,
+        with_secondary_manifest: bool,
+    ) -> (PathBuf, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ocr-style-resume-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let task_dir = root.join("task");
+        let secondary_dir = task_dir.join("secondary");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        std::fs::create_dir_all(secondary_dir.join("frames")).unwrap();
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        img.save(task_dir.join("frames/000001.jpg")).unwrap();
+        img.save(secondary_dir.join("frames/000001.jpg")).unwrap();
+        let primary_roi = Roi::new(0.0, 0.0, 1.0, 1.0);
+        let secondary_roi = Roi::new(0.0, 0.0, 1.0, 1.0);
+        let video_meta = style_test_video_meta(root.join("dummy.mp4"));
+        let frame_entry = || FrameEntry {
+            id: 1,
+            start_ms: 1000,
+            end_ms: 2000,
+            image: PathBuf::from("frames/000001.jpg"),
+        };
+        let primary_manifest = Manifest::new(
+            video_meta.clone(),
+            primary_roi,
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![frame_entry()],
+        )
+        .with_dual_roi(
+            SubtitleAlignment::An2,
+            Some(secondary_roi),
+            SubtitleAlignment::An8,
+        )
+        .with_regions(vec![
+            style_test_region(1, primary_roi, SubtitleAlignment::An2, primary_rule),
+            style_test_region(2, secondary_roi, SubtitleAlignment::An8, secondary_rule),
+        ])
+        .with_effective_style_rule(primary_rule.map(str::to_string));
+        let primary_store = TaskStore::open(&task_dir).unwrap();
+        primary_store.save_manifest(&primary_manifest).unwrap();
+        primary_store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "主旧".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        let secondary_manifest = Manifest::new(
+            video_meta,
+            secondary_roi,
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![frame_entry()],
+        )
+        .with_effective_style_rule(secondary_rule.map(str::to_string));
+        let secondary_store = TaskStore::open(&secondary_dir).unwrap();
+        if with_secondary_manifest {
+            secondary_store.save_manifest(&secondary_manifest).unwrap();
+            secondary_store
+                .append_result(&BatchRecord {
+                    batch_index: 0,
+                    first_id: 1,
+                    last_id: 1,
+                    mode: OcrMode::Zh,
+                    attempts: 1,
+                    items: vec![SubtitleItem {
+                        id: 1,
+                        zh: "副旧".into(),
+                        en: String::new(),
+                    }],
+                })
+                .unwrap();
+        }
+        (root, task_dir)
+    }
+
+    fn add_pending_primary_batch(task_dir: &Path) {
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        let rel = PathBuf::from("frames/000002.jpg");
+        img.save(task_dir.join(&rel)).unwrap();
+        let store = TaskStore::open(task_dir).unwrap();
+        let mut manifest = store.load_manifest().unwrap();
+        manifest.frames.push(FrameEntry {
+            id: 2,
+            start_ms: 2000,
+            end_ms: 3000,
+            image: rel,
+        });
+        store.save_manifest(&manifest).unwrap();
+    }
+
+    fn style_resume_cfg(task_dir: &Path, output: &Path, addr: std::net::SocketAddr) -> RunConfig {
+        RunConfig {
+            resume_dir: Some(task_dir.to_path_buf()),
+            output: Some(output.to_path_buf()),
+            export: ExportMode::Zh,
+            fps: 2.0,
+            min_duration_ms: 0,
+            min_gap_ms: 0,
+            text_det_dedup: false,
+            pixel_diff_thresh: 0,
+            batch_size: 4,
+            stitch_width: 512,
+            api: crate::config::ApiConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-vl".into(),
+                concurrency: 2,
+                timeout_secs: 5,
+                json_object: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    async fn assert_resume_style_rejected(
+        tag: &str,
+        addr: std::net::SocketAddr,
+        hits: &Arc<std::sync::atomic::AtomicUsize>,
+        bodies: &Arc<std::sync::Mutex<Vec<String>>>,
+        mutate: impl FnOnce(&Path, &Path, &mut RunConfig),
+    ) -> String {
+        let (root, task_dir) =
+            seed_style_resume_dual_task(tag, Some("主区域规则"), Some("副区域规则"), true);
+        // 让主区域留有待跑批次，确保一旦前置校验失效会真的发出 VLM 请求/进度事件。
+        add_pending_primary_batch(&task_dir);
+        let output = root.join("out.srt");
+        let primary_results = task_dir.join(crate::RESULTS_FILE);
+        let secondary_results = task_dir.join("secondary").join(crate::RESULTS_FILE);
+        let primary_before = std::fs::read(&primary_results).unwrap();
+        let secondary_before = std::fs::read(&secondary_results).unwrap();
+        let hits_before = hits.load(Ordering::SeqCst);
+        let mut cfg = style_resume_cfg(&task_dir, &output, addr);
+        cfg.vad.enabled = true;
+        mutate(&task_dir, &output, &mut cfg);
+        let events = Arc::new(std::sync::Mutex::new(Vec::<ProgressEvent>::new()));
+        let events_cb = events.clone();
+        let hooks = PipelineHooks::default().with_progress(move |ev| {
+            events_cb.lock().unwrap().push(ev.clone());
+        });
+
+        let err = run_with(&cfg, hooks)
+            .await
+            .expect_err("冻结校验不通过必须拒绝续跑");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, OcrError::Config(_)),
+            "[{tag}] 应返回 Config 错误：{msg}"
+        );
+        assert!(
+            msg.contains("请新建任务目录"),
+            "[{tag}] 错误文案应提示新建任务目录：{msg}"
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "[{tag}] 前置拒绝不得产生任何区域进度事件"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            hits_before,
+            "[{tag}] 不得发起任何 VLM 请求"
+        );
+        assert!(
+            bodies.lock().unwrap().is_empty(),
+            "[{tag}] 不应产生任何请求体"
+        );
+        assert_eq!(
+            std::fs::read(&primary_results).unwrap(),
+            primary_before,
+            "[{tag}] 原主 results.jsonl 不得被清除或改写"
+        );
+        assert_eq!(
+            std::fs::read(&secondary_results).unwrap(),
+            secondary_before,
+            "[{tag}] 原副 results.jsonl 不得被清除或改写"
+        );
+        assert!(
+            !task_dir.join("vad_segments.json").exists()
+                && !task_dir.join("vad_timeline.json").exists(),
+            "[{tag}] 前置校验失败时不得写入 VAD 缓存"
+        );
+        assert!(!output.exists(), "[{tag}] 前置校验失败时不得导出 SRT");
+        let _ = std::fs::remove_dir_all(&root);
+        msg
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn multi_region_style_rules_pass_to_vlm_and_persist_in_manifests() {
+        const RULE_B: &str = "忽略紧贴硬黑描边的顶部注释黑名单";
+        const RULE_C: &str = "仅保留倾斜连笔花体的OST歌词白名单";
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ocr-style-multi-new-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let task_dir = root.join("task");
+        let fake_root = root.join("fake_video_src");
+        std::fs::create_dir_all(&fake_root).unwrap();
+        let (video, ffmpeg, ffprobe) = setup_fake_extract_video(&fake_root);
+        let bottom_roi = Roi::new(0.0, 0.0, 1.0, 1.0);
+        let comment_roi = Roi::new(0.0, 0.0, 1.0, 1.0);
+        let ost_roi = Roi::new(0.0, 0.0, 1.0, 1.0);
+        let output = root.join("out.srt");
+        let mut region_b = style_test_region(2, comment_roi, SubtitleAlignment::An8, Some(RULE_B));
+        region_b.mode = Some(OcrMode::Auto);
+        let mut region_c = style_test_region(3, ost_roi, SubtitleAlignment::An9, Some(RULE_C));
+        region_c.mode = Some(OcrMode::Bilingual);
+        let mut cfg = RunConfig {
+            input: Some(video),
+            task_dir: Some(task_dir.clone()),
+            output: Some(output.clone()),
+            regions: vec![
+                style_test_region(1, bottom_roi, SubtitleAlignment::An2, None),
+                region_b,
+                region_c,
+            ],
+            api: crate::config::ApiConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-vl".into(),
+                concurrency: 2,
+                timeout_secs: 5,
+                json_object: true,
+                ..Default::default()
+            },
+            ffmpeg_path: Some(ffmpeg),
+            ffprobe_path: Some(ffprobe),
+            mode: OcrMode::Zh,
+            fps: 2.0,
+            min_duration_ms: 0,
+            min_gap_ms: 0,
+            text_det_dedup: false,
+            pixel_diff_thresh: 0,
+            batch_size: 4,
+            stitch_width: 512,
+            ..Default::default()
+        };
+        cfg.vad.enabled = false;
+
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("多区域新跑应成功");
+        server.abort();
+
+        assert!(report.segments_exported >= 1);
+        let captured = bodies.lock().unwrap().clone();
+        let mut none_count = 0usize;
+        let mut rule_b_count = 0usize;
+        let mut rule_c_count = 0usize;
+        for body in &captured {
+            let has_b = body.contains(RULE_B);
+            let has_c = body.contains(RULE_C);
+            assert!(
+                !(has_b && has_c),
+                "单次请求不得混入多个区域的 style_rule：{body}"
+            );
+            // 按区域专属 mode 标记绑定请求，确保能捕获“两区域规则对调”的回归。
+            if body.contains("模式：auto") {
+                assert!(
+                    has_b && !has_c,
+                    "auto 区域（区域 2）请求必须携带 RULE_B 且不得串入 RULE_C：{body}"
+                );
+                rule_b_count += 1;
+            } else if body.contains("模式：bilingual") {
+                assert!(
+                    has_c && !has_b,
+                    "bilingual 区域（区域 3）请求必须携带 RULE_C 且不得串入 RULE_B：{body}"
+                );
+                rule_c_count += 1;
+            } else {
+                assert!(
+                    body.contains("模式：zh"),
+                    "请求应携带所属区域的 mode 标记：{body}"
+                );
+                assert!(
+                    !has_b && !has_c,
+                    "无规则底部主字幕框请求不得混入任何 style_rule：{body}"
+                );
+                none_count += 1;
+            }
+        }
+        assert!(
+            none_count > 0,
+            "无规则底部主字幕框请求不得混入任何 style_rule：{captured:?}"
+        );
+        assert!(
+            rule_b_count > 0 && rule_c_count > 0,
+            "两个不同规则区域应分别携带各自规则：{captured:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            captured.len(),
+            "命中计数应与捕获请求数一致"
+        );
+
+        let primary = TaskStore::open(&task_dir).unwrap().load_manifest().unwrap();
+        assert_eq!(primary.regions.len(), 3);
+        assert_eq!(primary.regions[0].style_rule, None);
+        assert_eq!(primary.regions[1].style_rule.as_deref(), Some(RULE_B));
+        assert_eq!(primary.regions[2].style_rule.as_deref(), Some(RULE_C));
+        assert_eq!(primary.effective_style_rule, None, "主目录规则应为首框规则");
+
+        let secondary = TaskStore::open(task_dir.join("secondary"))
+            .unwrap()
+            .load_manifest()
+            .unwrap();
+        assert!(
+            secondary.regions.is_empty(),
+            "非首框子目录清单应保持 regions=[]"
+        );
+        assert_eq!(
+            secondary.effective_style_rule.as_deref(),
+            Some(RULE_B),
+            "副目录 effective_style_rule 应落盘其区域 style_rule"
+        );
+
+        let third = TaskStore::open(task_dir.join("region_3"))
+            .unwrap()
+            .load_manifest()
+            .unwrap();
+        assert!(
+            third.regions.is_empty(),
+            "第 3 个区域目录清单应保持 regions=[]"
+        );
+        assert_eq!(
+            third.effective_style_rule.as_deref(),
+            Some(RULE_C),
+            "第 3 个区域目录 effective_style_rule 应落盘其区域 style_rule"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_without_explicit_regions_inherits_frozen_style_rule_for_pending_batch() {
+        const RULE: &str = "冻结的续跑花体规则";
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ocr-style-resume-pending-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let task_dir = root.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        let mut frames = Vec::new();
+        for id in 1..=2u32 {
+            let rel = PathBuf::from(format!("frames/{id:06}.jpg"));
+            img.save(task_dir.join(&rel)).unwrap();
+            frames.push(FrameEntry {
+                id,
+                start_ms: u64::from(id) * 1000,
+                end_ms: u64::from(id) * 1000 + 500,
+                image: rel,
+            });
+        }
+        let roi = Roi::new(0.1, 0.8, 0.8, 0.1);
+        let raw_rule = " 冻结的续跑花体规则 \r\n ";
+        let manifest = Manifest::new(
+            style_test_video_meta(root.join("dummy.mp4")),
+            roi,
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            1,
+            frames,
+        )
+        .with_regions(vec![style_test_region(
+            1,
+            roi,
+            SubtitleAlignment::An2,
+            Some(raw_rule),
+        )])
+        .with_effective_style_rule(Some(raw_rule.to_string()));
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "旧已完成".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+        let output = root.join("out.srt");
+        let cfg = style_resume_cfg(&task_dir, &output, addr);
+        assert!(cfg.regions.is_empty(), "本用例不显式提交 cfg.regions");
+
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("续跑应继承冻结 style_rule 并完成待跑批次");
+        server.abort();
+
+        assert_eq!(report.batches_total, 2);
+        assert_eq!(report.batches_skipped, 1);
+        assert_eq!(report.batches_run, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let captured = bodies.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert!(
+            captured[0].contains(RULE) && captured[0].contains("STYLE_RULE_DATA"),
+            "pending 批次请求必须携带继承的冻结 style_rule：{}",
+            captured[0]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_frozen_style_validation_rejects_any_mismatch_before_any_region_starts() {
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+
+        assert_resume_style_rejected(
+            "style-changed",
+            addr,
+            &hits,
+            &bodies,
+            |task_dir, _output, cfg| {
+                let manifest = TaskStore::open(task_dir).unwrap().load_manifest().unwrap();
+                cfg.regions = manifest.regions.clone();
+                cfg.regions[0].style_rule = Some("篡改后的规则".into());
+            },
+        )
+        .await;
+
+        assert_resume_style_rejected(
+            "explicit-none-conflict",
+            addr,
+            &hits,
+            &bodies,
+            |task_dir, _output, cfg| {
+                let manifest = TaskStore::open(task_dir).unwrap().load_manifest().unwrap();
+                cfg.regions = manifest.regions.clone();
+                cfg.regions[0].style_rule = None;
+            },
+        )
+        .await;
+
+        assert_resume_style_rejected("slot-changed", addr, &hits, &bodies, |task_dir, _, cfg| {
+            let manifest = TaskStore::open(task_dir).unwrap().load_manifest().unwrap();
+            cfg.regions = manifest.regions.clone();
+            cfg.regions[1].slot = 3;
+        })
+        .await;
+
+        assert_resume_style_rejected("roi-changed", addr, &hits, &bodies, |task_dir, _, cfg| {
+            let manifest = TaskStore::open(task_dir).unwrap().load_manifest().unwrap();
+            cfg.regions = manifest.regions.clone();
+            cfg.regions[1].roi = Roi::new(0.2, 0.1, 0.5, 0.2);
+        })
+        .await;
+
+        assert_resume_style_rejected("count-changed", addr, &hits, &bodies, |task_dir, _, cfg| {
+            let manifest = TaskStore::open(task_dir).unwrap().load_manifest().unwrap();
+            cfg.regions = manifest.regions[..1].to_vec();
+        })
+        .await;
+
+        assert_resume_style_rejected(
+            "primary-effective-mismatch",
+            addr,
+            &hits,
+            &bodies,
+            |task_dir, _output, _cfg| {
+                let store = TaskStore::open(task_dir).unwrap();
+                let mut manifest = store.load_manifest().unwrap();
+                manifest.effective_style_rule = Some("与主区域不一致的规则".into());
+                store.save_manifest(&manifest).unwrap();
+            },
+        )
+        .await;
+
+        assert_resume_style_rejected(
+            "secondary-effective-mismatch",
+            addr,
+            &hits,
+            &bodies,
+            |task_dir, _output, _cfg| {
+                let secondary_dir = task_dir.join("secondary");
+                let store = TaskStore::open(&secondary_dir).unwrap();
+                let mut manifest = store.load_manifest().unwrap();
+                manifest.effective_style_rule = Some("与冻结副区域不一致的规则".into());
+                store.save_manifest(&manifest).unwrap();
+            },
+        )
+        .await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resume_frozen_style_validation_rejects_secondary_manifest_roi_mismatch() {
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+        let msg = assert_resume_style_rejected(
+            "secondary-manifest-roi-mismatch",
+            addr,
+            &hits,
+            &bodies,
+            |task_dir, _output, _cfg| {
+                let secondary_dir = task_dir.join("secondary");
+                let store = TaskStore::open(&secondary_dir).unwrap();
+                let mut manifest = store.load_manifest().unwrap();
+                manifest.roi = Roi::new(0.1, 0.1, 0.8, 0.8);
+                store.save_manifest(&manifest).unwrap();
+            },
+        )
+        .await;
+        server.abort();
+        assert!(
+            msg.contains("顶层 roi 与冻结清单不一致"),
+            "应明确报告顶层 roi 不一致：{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_frozen_style_validation_rejects_unregistered_region_manifest() {
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+        let msg = assert_resume_style_rejected(
+            "unregistered-region-manifest",
+            addr,
+            &hits,
+            &bodies,
+            |task_dir, _output, _cfg| {
+                let region_3 = task_dir.join("region_3");
+                std::fs::create_dir_all(&region_3).unwrap();
+                std::fs::write(region_3.join(crate::MANIFEST_FILE), b"{").unwrap();
+            },
+        )
+        .await;
+        server.abort();
+        assert!(
+            msg.contains("未登记") && msg.contains("manifest.json"),
+            "未登记子目录存在损坏 manifest 也必须显式拒绝：{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_frozen_style_validation_rejects_invalid_secondary_manifest_structure() {
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+        let msg = assert_resume_style_rejected(
+            "secondary-frame-id-gap",
+            addr,
+            &hits,
+            &bodies,
+            |task_dir, _output, _cfg| {
+                let secondary_dir = task_dir.join("secondary");
+                let store = TaskStore::open(&secondary_dir).unwrap();
+                let mut manifest = store.load_manifest().unwrap();
+                manifest.frames[0].id = 2;
+                store.save_manifest(&manifest).unwrap();
+            },
+        )
+        .await;
+        assert!(
+            msg.contains("清单结构校验失败") && msg.contains("帧 id 不连续"),
+            "副清单帧 ID 不连续必须在前置阶段拒绝：{msg}"
+        );
+        let msg = assert_resume_style_rejected(
+            "secondary-missing-keyframe",
+            addr,
+            &hits,
+            &bodies,
+            |task_dir, _output, _cfg| {
+                std::fs::remove_file(task_dir.join("secondary/frames/000001.jpg")).unwrap();
+            },
+        )
+        .await;
+        server.abort();
+        assert!(
+            msg.contains("清单结构校验失败") && msg.contains("关键帧缺失"),
+            "副清单关键帧缺失必须在前置阶段拒绝：{msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_missing_secondary_manifest_with_artifacts_rejected_and_clean_dir_rebuilds() {
+        const PRIMARY_RULE: &str = "主区域黑名单规则";
+        const SECONDARY_RULE: &str = "副区域白名单规则";
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+
+        // 1) 缺子清单且有旧产物：显式拒绝且旧产物完好。
+        let (root, task_dir) = seed_style_resume_dual_task(
+            "secondary-artifact",
+            Some(PRIMARY_RULE),
+            Some(SECONDARY_RULE),
+            false,
+        );
+        let secondary_dir = task_dir.join("secondary");
+        let secondary_results = secondary_dir.join(crate::RESULTS_FILE);
+        std::fs::write(&secondary_results, b"{\"legacy\":true}\n").unwrap();
+        let results_before = std::fs::read(&secondary_results).unwrap();
+        let frame_before = std::fs::read(secondary_dir.join("frames/000001.jpg")).unwrap();
+        let output = root.join("out.srt");
+        let mut cfg = style_resume_cfg(&task_dir, &output, addr);
+        cfg.vad.enabled = true;
+        let err = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect_err("缺子清单且存在旧产物必须拒绝续跑");
+        let msg = err.to_string();
+        assert!(matches!(err, OcrError::Config(_)), "{msg}");
+        assert!(
+            msg.contains("旧产物")
+                && msg.contains("缺少 manifest.json")
+                && msg.contains("请新建任务目录"),
+            "错误文案应明确提示旧产物与新建任务目录：{msg}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(bodies.lock().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(&secondary_results).unwrap(),
+            results_before,
+            "拒绝续跑不得改写旧 results.jsonl"
+        );
+        assert_eq!(
+            std::fs::read(secondary_dir.join("frames/000001.jpg")).unwrap(),
+            frame_before,
+            "拒绝续跑不得删除旧 frames 产物"
+        );
+        assert!(!task_dir.join("vad_segments.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 2) 缺子清单且无旧产物：从主清单恢复该区域配置并重建，继续沿用 style_rule。
+        let (root, task_dir) = seed_style_resume_dual_task(
+            "secondary-clean",
+            Some(PRIMARY_RULE),
+            Some(SECONDARY_RULE),
+            false,
+        );
+        std::fs::remove_dir_all(task_dir.join("secondary")).unwrap();
+        let fake_root = root.join("fake_video_src");
+        std::fs::create_dir_all(&fake_root).unwrap();
+        let (fake_video, ffmpeg, ffprobe) = setup_fake_extract_video(&fake_root);
+        let primary_store = TaskStore::open(&task_dir).unwrap();
+        let mut primary = primary_store.load_manifest().unwrap();
+        primary.video = style_test_video_meta(fake_video);
+        primary_store.save_manifest(&primary).unwrap();
+        let output = root.join("out.srt");
+        let mut cfg = style_resume_cfg(&task_dir, &output, addr);
+        cfg.ffmpeg_path = Some(ffmpeg);
+        cfg.ffprobe_path = Some(ffprobe);
+
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("缺子清单且无旧产物应从主清单恢复重建");
+        assert!(!report.cancelled);
+        assert!(report.segments_exported >= 1);
+        let rebuilt = TaskStore::open(task_dir.join("secondary"))
+            .unwrap()
+            .load_manifest()
+            .unwrap();
+        assert!(rebuilt.regions.is_empty());
+        assert_eq!(
+            rebuilt.effective_style_rule.as_deref(),
+            Some(SECONDARY_RULE),
+            "重建子清单应写入从主清单恢复的 effective_style_rule"
+        );
+        let captured = bodies.lock().unwrap().clone();
+        assert!(!captured.is_empty(), "重建后应发起副区域 VLM 请求");
+        assert!(
+            captured
+                .iter()
+                .all(|body| body.contains(SECONDARY_RULE) && !body.contains(PRIMARY_RULE)),
+            "重建请求应沿用副区域冻结 style_rule 且不串入主区域规则：{captured:?}"
+        );
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_accepts_legacy_manifests_missing_style_rule_fields_as_none() {
+        let (root, task_dir) =
+            seed_style_resume_dual_task("legacy-missing-fields", None, None, true);
+        let primary_json = std::fs::read_to_string(task_dir.join(crate::MANIFEST_FILE)).unwrap();
+        assert!(
+            !primary_json.contains("\"effective_style_rule\""),
+            "旧主清单不应包含 effective_style_rule 字段：{primary_json}"
+        );
+        assert!(
+            !primary_json.contains("\"style_rule\""),
+            "旧主清单区域不应包含 style_rule 字段：{primary_json}"
+        );
+        let secondary_json =
+            std::fs::read_to_string(task_dir.join("secondary").join(crate::MANIFEST_FILE)).unwrap();
+        assert!(
+            !secondary_json.contains("\"effective_style_rule\""),
+            "旧子清单不应包含 effective_style_rule 字段：{secondary_json}"
+        );
+
+        let output = root.join("out.srt");
+        let cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(output.clone()),
+            export: ExportMode::Zh,
+            api: test_api(),
+            ..Default::default()
+        };
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("旧清单缺 style_rule / effective_style_rule 应按 None 兼容续跑");
+        assert_eq!(report.segments_exported, 2);
+        let srt = std::fs::read_to_string(&output).unwrap();
+        assert!(srt.contains("主旧"), "{srt}");
+        assert!(srt.contains("副旧"), "{srt}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn unique_resume_preflight_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ocr-resume-preflight-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[tokio::test]
+    async fn resume_pgs_frozen_ordinary_manifest_rejects_cfg_pgs_and_rule_override() {
+        const RULE_A: &str = "冻结普通任务规则A";
+        const RULE_B: &str = "篡改普通任务规则B";
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+        let root = unique_resume_preflight_root("pgs-frozen-ordinary-conflict");
+        let task_dir = root.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        let mut frames = Vec::new();
+        for id in 1..=2u32 {
+            let rel = PathBuf::from(format!("frames/{id:06}.jpg"));
+            img.save(task_dir.join(&rel)).unwrap();
+            frames.push(FrameEntry {
+                id,
+                start_ms: u64::from(id) * 1000,
+                end_ms: u64::from(id) * 1000 + 500,
+                image: rel,
+            });
+        }
+        let roi = Roi::new(0.0, 0.0, 1.0, 1.0);
+        let manifest = Manifest::new(
+            style_test_video_meta(root.join("dummy.mp4")),
+            roi,
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            1,
+            frames,
+        )
+        .with_regions(vec![style_test_region(
+            1,
+            roi,
+            SubtitleAlignment::An2,
+            Some(RULE_A),
+        )])
+        .with_effective_style_rule(Some(RULE_A.to_string()));
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "已完成旧批次".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        let output = root.join("out.srt");
+        let mut cfg = style_resume_cfg(&task_dir, &output, addr);
+        cfg.vad.enabled = false;
+        cfg.pgs_subtitle_index = Some(0);
+        cfg.regions = vec![style_test_region(
+            1,
+            roi,
+            SubtitleAlignment::An2,
+            Some(RULE_B),
+        )];
+        let events = Arc::new(std::sync::Mutex::new(Vec::<ProgressEvent>::new()));
+        let events_cb = events.clone();
+        let hooks = PipelineHooks::default().with_progress(move |ev| {
+            events_cb.lock().unwrap().push(ev.clone());
+        });
+
+        let err = run_with(&cfg, hooks)
+            .await
+            .expect_err("普通 OCR 续跑传 PGS 标志必须前置拒绝");
+        server.abort();
+
+        let msg = err.to_string();
+        assert!(matches!(err, OcrError::Config(_)), "{msg}");
+        assert!(msg.contains("请新建任务目录"), "{msg}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "前置拒绝不得请求 VLM");
+        assert!(bodies.lock().unwrap().is_empty(), "不得产生任何请求体");
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "前置拒绝不得产生任何区域进度事件"
+        );
+        assert!(!output.exists(), "前置拒绝不得导出 SRT");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_pgs_frozen_legacy_manifest_ignores_corrupt_secondary() {
+        let root = unique_resume_preflight_root("pgs-frozen-legacy");
+        let task_dir = root.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        std::fs::write(task_dir.join("frames/000001.jpg"), b"stub").unwrap();
+        let manifest = Manifest::new(
+            style_test_video_meta(root.join("dummy.mp4")),
+            Roi::new(0.0, 0.0, 1.0, 1.0),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: PathBuf::from("frames/000001.jpg"),
+            }],
+        )
+        .with_pgs_subtitle_index(Some(0));
+        let primary_json = serde_json::to_string_pretty(&manifest).unwrap();
+        assert!(primary_json.contains("\"pgs_subtitle_index\""));
+        assert!(!primary_json.contains("\"effective_style_rule\""));
+        assert!(!primary_json.contains("\"style_rule\""));
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "旧PGS".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+        let secondary_dir = task_dir.join("secondary");
+        std::fs::create_dir_all(&secondary_dir).unwrap();
+        let corrupt_secondary = secondary_dir.join(crate::MANIFEST_FILE);
+        std::fs::write(&corrupt_secondary, b"{").unwrap();
+
+        let output = root.join("out.srt");
+        let cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(output.clone()),
+            api: test_api(),
+            ..Default::default()
+        };
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("旧 PGS 主清单续跑不得探测或解析无关副目录清单");
+        assert_eq!(report.segments_exported, 1);
+        let srt = std::fs::read_to_string(&output).unwrap();
+        assert!(srt.contains("旧PGS"), "{srt}");
+        assert_eq!(
+            std::fs::read(&corrupt_secondary).unwrap(),
+            b"{",
+            "无关副清单不应被改写"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_manifest_preflight_secondary_manifest_directory_rejected() {
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+        let root = unique_resume_preflight_root("secondary-manifest-dir");
+        let task_dir = root.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        img.save(task_dir.join("frames/000001.jpg")).unwrap();
+        let primary_roi = Roi::new(0.0, 0.5, 1.0, 0.5);
+        let secondary_roi = Roi::new(0.0, 0.0, 1.0, 0.5);
+        let manifest = Manifest::new(
+            style_test_video_meta(root.join("dummy.mp4")),
+            primary_roi,
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: PathBuf::from("frames/000001.jpg"),
+            }],
+        )
+        .with_dual_roi(
+            SubtitleAlignment::An2,
+            Some(secondary_roi),
+            SubtitleAlignment::An8,
+        )
+        .with_regions(vec![
+            style_test_region(1, primary_roi, SubtitleAlignment::An2, None),
+            style_test_region(2, secondary_roi, SubtitleAlignment::An8, None),
+        ]);
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        let secondary_manifest_path = task_dir.join("secondary").join(crate::MANIFEST_FILE);
+        std::fs::create_dir_all(&secondary_manifest_path).unwrap();
+        assert!(secondary_manifest_path.is_dir());
+
+        let output = root.join("out.srt");
+        let mut cfg = style_resume_cfg(&task_dir, &output, addr);
+        cfg.vad.enabled = false;
+        let events = Arc::new(std::sync::Mutex::new(Vec::<ProgressEvent>::new()));
+        let events_cb = events.clone();
+        let hooks = PipelineHooks::default().with_progress(move |ev| {
+            events_cb.lock().unwrap().push(ev.clone());
+        });
+
+        let err = run_with(&cfg, hooks)
+            .await
+            .expect_err("副清单路径为目录时必须在抽帧与 VLM 前明确拒绝");
+        server.abort();
+
+        let msg = err.to_string();
+        assert!(matches!(err, OcrError::Config(_)), "{msg}");
+        assert!(
+            msg.contains("不是普通文件") && msg.contains("请新建任务目录"),
+            "错误文案应明确提示非普通文件并建议新建任务目录：{msg}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "不得请求 VLM");
+        assert!(bodies.lock().unwrap().is_empty(), "不得产生任何请求体");
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "前置拒绝不得产生任何区域进度事件（不能进入抽帧）"
+        );
+        assert!(!output.exists(), "前置拒绝不得导出 SRT");
+        assert!(
+            !task_dir.join(crate::RESULTS_FILE).exists(),
+            "前置拒绝不得写主区域 results.jsonl"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_manifest_preflight_missing_primary_manifest_skips_vad_cache() {
+        let root = unique_resume_preflight_root("missing-primary-manifest");
+        let task_dir = root.join("task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let (video, ffmpeg, ffprobe) = setup_fake_extract_video_with_speech(&root);
+        let mut cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            input: Some(video),
+            ffmpeg_path: Some(ffmpeg),
+            ffprobe_path: Some(ffprobe),
+            api: test_api(),
+            ..Default::default()
+        };
+        cfg.vad.enabled = true;
+
+        let err = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect_err("主清单缺失必须在 VAD 与抽帧前前置拒绝");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("缺少 manifest.json"),
+            "应优先报告主清单缺失：{msg}"
+        );
+        assert!(
+            !task_dir.join(VAD_SEGMENTS_CACHE_FILE).exists(),
+            "前置拒绝不得创建 vad_segments.json"
+        );
+        assert!(
+            !task_dir.join(VAD_TIMELINE_CACHE_FILE).exists(),
+            "前置拒绝不得创建 vad_timeline.json"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_frozen_legacy_missing_secondary_rejects_new_rule_and_rebuilds_when_none() {
+        const NEW_SECONDARY_RULE: &str = "旧任务副区新增规则";
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+        let (root, task_dir) =
+            seed_style_resume_dual_task("legacy-frozen-secondary", None, None, false);
+        let primary_store = TaskStore::open(&task_dir).unwrap();
+        let mut primary = primary_store.load_manifest().unwrap();
+        let primary_roi = primary.roi;
+        let secondary_roi = primary
+            .secondary_roi
+            .expect("旧主清单应持久化 secondary_roi");
+        primary.regions.clear();
+        primary.effective_style_rule = None;
+        primary_store.save_manifest(&primary).unwrap();
+        // 副目录整体缺失且无旧产物：除冻结 secondary_roi 外无任何副区规则基线。
+        std::fs::remove_dir_all(task_dir.join("secondary")).unwrap();
+
+        let output = root.join("out.srt");
+        let primary_results = task_dir.join(crate::RESULTS_FILE);
+        let results_before = std::fs::read(&primary_results).unwrap();
+        let mut cfg = style_resume_cfg(&task_dir, &output, addr);
+        cfg.vad.enabled = true;
+        cfg.regions = vec![
+            style_test_region(1, primary_roi, SubtitleAlignment::An2, None),
+            style_test_region(
+                2,
+                secondary_roi,
+                SubtitleAlignment::An8,
+                Some(NEW_SECONDARY_RULE),
+            ),
+        ];
+        let events = Arc::new(std::sync::Mutex::new(Vec::<ProgressEvent>::new()));
+        let events_cb = events.clone();
+        let hooks = PipelineHooks::default().with_progress(move |ev| {
+            events_cb.lock().unwrap().push(ev.clone());
+        });
+
+        let err = run_with(&cfg, hooks)
+            .await
+            .expect_err("旧清单缺失副清单时显式新增副区规则必须前置拒绝");
+        let msg = err.to_string();
+        assert!(matches!(err, OcrError::Config(_)), "{msg}");
+        assert!(
+            msg.contains("第 2 个区域") && msg.contains("请新建任务目录"),
+            "应明确报告副区域配置与冻结清单冲突：{msg}"
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "前置拒绝不得产生任何区域进度事件"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "前置拒绝不得请求 VLM");
+        assert!(bodies.lock().unwrap().is_empty(), "不得产生任何请求体");
+        assert_eq!(
+            std::fs::read(&primary_results).unwrap(),
+            results_before,
+            "前置拒绝不得改写原主 results.jsonl"
+        );
+        assert!(
+            !task_dir.join("vad_segments.json").exists()
+                && !task_dir.join("vad_timeline.json").exists(),
+            "前置拒绝不得写入 VAD 缓存"
+        );
+        assert!(!output.exists(), "前置拒绝不得导出 SRT");
+
+        // 改为 None（与缺失副清单的冻结规则一致）后允许按冻结基线重建副区域。
+        cfg.regions[1].style_rule = None;
+        let fake_root = root.join("fake_video_src");
+        std::fs::create_dir_all(&fake_root).unwrap();
+        let (fake_video, ffmpeg, ffprobe) = setup_fake_extract_video(&fake_root);
+        let mut updated_primary = primary_store.load_manifest().unwrap();
+        updated_primary.video = style_test_video_meta(fake_video);
+        primary_store.save_manifest(&updated_primary).unwrap();
+        cfg.ffmpeg_path = Some(ffmpeg);
+        cfg.ffprobe_path = Some(ffprobe);
+
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("副区显式规则为 None 时应允许按冻结基线重建");
+        server.abort();
+        assert!(!report.cancelled);
+        let rebuilt = TaskStore::open(task_dir.join("secondary"))
+            .unwrap()
+            .load_manifest()
+            .unwrap();
+        assert!(rebuilt.regions.is_empty());
+        assert_eq!(rebuilt.roi, secondary_roi);
+        assert_eq!(
+            rebuilt.effective_style_rule, None,
+            "缺失副清单且无旧产物时副区冻结规则应为 None"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_frozen_legacy_rejects_cfg_roi_conflict_and_inherits_frozen_rule() {
+        const FROZEN_RULE: &str = "旧任务冻结主区规则";
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+        let root = unique_resume_preflight_root("legacy-cfg-roi");
+        let task_dir = root.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        let mut frames = Vec::new();
+        for id in 1..=2u32 {
+            let rel = PathBuf::from(format!("frames/{id:06}.jpg"));
+            img.save(task_dir.join(&rel)).unwrap();
+            let start_ms = u64::from(id) * 1000;
+            frames.push(FrameEntry {
+                id,
+                start_ms,
+                end_ms: start_ms + 500,
+                image: rel,
+            });
+        }
+        let roi_a = Roi::new(0.1, 0.7, 0.8, 0.2);
+        let roi_b = Roi::new(0.2, 0.5, 0.6, 0.3);
+        let manifest = Manifest::new(
+            style_test_video_meta(root.join("dummy.mp4")),
+            roi_a,
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            frames,
+        )
+        .with_effective_style_rule(Some(FROZEN_RULE.to_string()));
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 1,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![SubtitleItem {
+                    id: 1,
+                    zh: "旧已完成".into(),
+                    en: String::new(),
+                }],
+            })
+            .unwrap();
+
+        let output = root.join("out.srt");
+        let primary_results = task_dir.join(crate::RESULTS_FILE);
+        let results_before = std::fs::read(&primary_results).unwrap();
+        let mut cfg = style_resume_cfg(&task_dir, &output, addr);
+        cfg.vad.enabled = true;
+        assert!(cfg.regions.is_empty(), "本用例不显式提交 cfg.regions");
+        cfg.roi = Some(roi_b);
+        let events = Arc::new(std::sync::Mutex::new(Vec::<ProgressEvent>::new()));
+        let events_cb = events.clone();
+        let hooks = PipelineHooks::default().with_progress(move |ev| {
+            events_cb.lock().unwrap().push(ev.clone());
+        });
+
+        let err = run_with(&cfg, hooks)
+            .await
+            .expect_err("cfg.regions 为空时显式旧 cfg.roi 冲突必须前置拒绝");
+        let msg = err.to_string();
+        assert!(matches!(err, OcrError::Config(_)), "{msg}");
+        assert!(
+            msg.contains("roi") && msg.contains("请新建任务目录"),
+            "应明确报告旧 roi 与冻结主区域冲突：{msg}"
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "前置拒绝不得产生任何进度事件"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "前置拒绝不得请求 VLM");
+        assert!(bodies.lock().unwrap().is_empty(), "不得产生任何请求体");
+        assert_eq!(
+            std::fs::read(&primary_results).unwrap(),
+            results_before,
+            "前置拒绝不得改写原 results.jsonl"
+        );
+        assert!(
+            !task_dir.join("vad_segments.json").exists()
+                && !task_dir.join("vad_timeline.json").exists(),
+            "前置拒绝不得写入 VAD 缓存"
+        );
+        assert!(!output.exists(), "前置拒绝不得导出 SRT");
+
+        cfg.roi = Some(roi_a);
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("旧 roi 与冻结主区域一致时续跑应成功");
+        server.abort();
+        assert_eq!(report.batches_run, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let captured = bodies.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert!(
+            captured[0].contains(FROZEN_RULE) && captured[0].contains("STYLE_RULE_DATA"),
+            "待跑批次请求必须继续携带冻结 style_rule：{}",
+            captured[0]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_frozen_legacy_rejects_unregistered_third_region() {
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+        let msg = assert_resume_style_rejected(
+            "legacy-unregistered-third-region",
+            addr,
+            &hits,
+            &bodies,
+            |task_dir, _output, _cfg| {
+                let store = TaskStore::open(task_dir).unwrap();
+                let mut primary = store.load_manifest().unwrap();
+                primary.regions.clear();
+                store.save_manifest(&primary).unwrap();
+
+                let region_3 = task_dir.join("region_3");
+                std::fs::create_dir_all(region_3.join("frames")).unwrap();
+                let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+                img.save(region_3.join("frames/000001.jpg")).unwrap();
+                let manifest = Manifest::new(
+                    style_test_video_meta(task_dir.join("dummy.mp4")),
+                    Roi::new(0.0, 0.0, 1.0, 1.0),
+                    OcrMode::Zh,
+                    2.0,
+                    DedupMode::Iou,
+                    512,
+                    18,
+                    vec![FrameEntry {
+                        id: 1,
+                        start_ms: 1000,
+                        end_ms: 2000,
+                        image: PathBuf::from("frames/000001.jpg"),
+                    }],
+                );
+                TaskStore::open(&region_3)
+                    .unwrap()
+                    .save_manifest(&manifest)
+                    .unwrap();
+            },
+        )
+        .await;
+        server.abort();
+        assert!(
+            msg.contains("未登记"),
+            "旧清单禁止自动登记 region_3，必须按未登记拒绝：{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_pgs_frozen_rejects_pgs_child_in_ordinary_task() {
+        let (addr, bodies, hits, server) = spawn_capturing_mock_ocr_server().await;
+        let msg = assert_resume_style_rejected(
+            "ordinary-task-pgs-child",
+            addr,
+            &hits,
+            &bodies,
+            |task_dir, _output, _cfg| {
+                let secondary_dir = task_dir.join("secondary");
+                let store = TaskStore::open(&secondary_dir).unwrap();
+                let mut manifest = store.load_manifest().unwrap();
+                manifest.pgs_subtitle_index = Some(0);
+                store.save_manifest(&manifest).unwrap();
+            },
+        )
+        .await;
+        server.abort();
+        assert!(
+            msg.contains("模式冲突") && msg.contains("PGS"),
+            "普通 OCR 任务的副清单不得标记 PGS 直出：{msg}"
+        );
     }
 }

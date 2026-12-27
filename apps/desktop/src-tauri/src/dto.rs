@@ -9,9 +9,10 @@ use ocr_core::config::{ApiConfig, EndTimeMode, PreOcrFilterConfig};
 use ocr_core::error::OcrError;
 use ocr_core::ffmpeg::SubtitleStreamInfo;
 use ocr_core::types::{
-    DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment, SubtitleAnchorLine,
-    SubtitleRegionConfig, SubtitleWrap, VideoMeta, DEFAULT_ANCHOR_EXPAND_X,
-    DEFAULT_ANCHOR_EXPAND_Y, MAX_ANCHOR_EXPAND_RATIO, MAX_SUBTITLE_REGIONS,
+    normalize_style_rule, DedupMode, Encoding, ExportMode, OcrMode, Roi, StyleRuleIntent,
+    SubtitleAlignment, SubtitleAnchorLine, SubtitleRegionConfig, SubtitleWrap, VideoMeta,
+    DEFAULT_ANCHOR_EXPAND_X, DEFAULT_ANCHOR_EXPAND_Y, MAX_ANCHOR_EXPAND_RATIO,
+    MAX_SUBTITLE_REGIONS,
 };
 use ocr_core::vad::VadConfig;
 use serde::{Deserialize, Serialize};
@@ -244,6 +245,9 @@ pub struct SubtitleRegionDto {
     /// 可选工字字幕锚点行；旧请求缺省为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<RegionAnchorLineDto>,
+    /// 区域级视觉样式筛选规则；旧请求缺省为空（不做样式筛选）。
+    #[serde(default, alias = "style_rule", skip_serializing_if = "Option::is_none")]
+    pub style_rule: Option<String>,
 }
 
 impl SubtitleRegionDto {
@@ -265,6 +269,8 @@ impl SubtitleRegionDto {
             Some(dto) => Some(dto.to_anchor_line_with_expand(default_expand_x, default_expand_y)?),
             None => None,
         };
+        let style_rule =
+            normalize_style_rule(self.style_rule.as_deref()).map_err(OcrError::Config)?;
         Ok(SubtitleRegionConfig {
             slot: self.slot,
             roi: self.roi.to_roi(),
@@ -272,10 +278,11 @@ impl SubtitleRegionDto {
             alignment: self.alignment,
             wrap: self.wrap.clone(),
             anchor,
+            style_rule,
         })
     }
 
-    /// 校验区域 ROI、槽位与可选锚点。
+    /// 校验区域 ROI、槽位、可选锚点与样式规则。
     pub fn validate(&self) -> IpcResult<()> {
         self.roi.validate()?;
         if !(1..=MAX_SUBTITLE_REGIONS as u8).contains(&self.slot) {
@@ -287,11 +294,20 @@ impl SubtitleRegionDto {
                 ),
             ));
         }
+        normalize_style_rule(self.style_rule.as_deref())
+            .map_err(|err| IpcError::new("config", format!("字幕区域 styleRule 不合法：{err}")))?;
         self.to_config()?;
         Ok(())
     }
 
     pub fn from_config(config: &SubtitleRegionConfig) -> Self {
+        // 旧清单可能持久化了未经 `normalize_style_rule` 的规则文本（尾随空白/CRLF）；
+        // 读取时统一归一化。非法规则保留原值，交由后续 validate/to_config 显式拒绝，
+        // 避免在清单读取阶段把非法值静默降级为“无规则”。
+        let style_rule = match normalize_style_rule(config.style_rule.as_deref()) {
+            Ok(normalized) => normalized,
+            Err(_) => config.style_rule.clone(),
+        };
         Self {
             id: format!("region-{}", config.slot),
             slot: config.slot,
@@ -302,8 +318,40 @@ impl SubtitleRegionDto {
             wrap: config.wrap.clone(),
             origin: None,
             anchor: config.anchor.clone().map(RegionAnchorLineDto::from),
+            style_rule,
         }
     }
+}
+
+/// 校验顶层旧单框 `style_rule` 与显式 `regions` 的互斥关系、可应用的主 ROI，
+/// 以及 PGS 任务不支持视觉样式筛选规则的统一约束，返回归一化结果。
+fn validate_top_level_style_rule(
+    style_rule: Option<&str>,
+    roi: Option<&RoiDto>,
+    regions: &[SubtitleRegionDto],
+    pgs_subtitle_index: Option<usize>,
+) -> IpcResult<Option<String>> {
+    let normalized = normalize_style_rule(style_rule)
+        .map_err(|err| IpcError::new("config", format!("顶层 style_rule 不合法：{err}")))?;
+    if !regions.is_empty() && normalized.is_some() {
+        return Err(IpcError::new(
+            "config",
+            "已提供 regions 时不得同时设置顶层 style_rule（请写入对应字幕区域）",
+        ));
+    }
+    if normalized.is_some() && roi.is_none() {
+        return Err(IpcError::new(
+            "config",
+            "顶层 style_rule 需要配合 roi（主字幕区域）使用，缺少可应用的旧主 ROI",
+        ));
+    }
+    if normalized.is_some() && pgs_subtitle_index.is_some() {
+        return Err(IpcError::new(
+            "config",
+            "PGS 任务不支持顶层 style_rule 视觉样式筛选规则",
+        ));
+    }
+    Ok(normalized)
 }
 
 fn validate_subtitle_regions(regions: &[SubtitleRegionDto]) -> IpcResult<()> {
@@ -1270,6 +1318,9 @@ pub struct TaskDto {
     /// 多字幕框配置；为空时前端按旧 `roi` / `secondary_roi` 回退。
     #[serde(default)]
     pub regions: Vec<SubtitleRegionDto>,
+    /// 旧单框 `roi` 路径的视觉样式筛选规则；`regions` 非空时不得设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_rule: Option<String>,
     /// 内封 PGS 字幕轨序号（0-based）；`Some` 表示直出 OCR、不抽帧。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgs_subtitle_index: Option<usize>,
@@ -1303,7 +1354,14 @@ impl TaskDto {
     pub fn validate_regions(&self) -> IpcResult<()> {
         validate_optional_roi(self.roi.as_ref(), "主字幕区域")?;
         validate_optional_roi(self.secondary_roi.as_ref(), "副字幕区域")?;
-        validate_subtitle_regions(&self.regions)
+        validate_subtitle_regions(&self.regions)?;
+        validate_top_level_style_rule(
+            self.style_rule.as_deref(),
+            self.roi.as_ref(),
+            &self.regions,
+            self.pgs_subtitle_index,
+        )?;
+        Ok(())
     }
 }
 
@@ -1582,6 +1640,9 @@ pub struct PreviewOcrFrameRequest {
     /// 多字幕框配置；非空时逐框裁剪识别并返回 `region_results`，为空时兼容旧单 `roi`。
     #[serde(default)]
     pub regions: Vec<SubtitleRegionDto>,
+    /// 旧单框 `roi` 路径的视觉样式筛选规则；`regions` 非空时不得设置。
+    #[serde(default, alias = "styleRule", skip_serializing_if = "Option::is_none")]
+    pub style_rule: Option<String>,
     #[serde(default)]
     pub ffmpeg_path: Option<PathBuf>,
     #[serde(default)]
@@ -1616,6 +1677,60 @@ pub struct PreviewOcrResultDto {
 
 /// 兼容旧/外部命名：单帧试识别响应即 `PreviewOcrResultDto`。
 pub type PreviewOcrFrameResponse = PreviewOcrResultDto;
+
+/// 一次性样本视觉样式分析请求：1~3 张主样本 + 0~2 张可选对比图。
+///
+/// `capture_current_frame` 为 true 时额外从视频当前时间点按 `roi` 裁剪一张
+/// 主样本（计入 1~3 张主样本上限），因此 `path` / `timestamp_sec` / `roi`
+/// 必须完整且合法。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyzeRegionStyleRuleRequest {
+    pub intent: StyleRuleIntent,
+    #[serde(default, alias = "sample_images")]
+    pub sample_images: Vec<String>,
+    #[serde(default, alias = "contrast_images")]
+    pub contrast_images: Vec<String>,
+    #[serde(default, alias = "video_path", alias = "videoPath")]
+    pub path: Option<PathBuf>,
+    #[serde(default, alias = "timestamp_sec")]
+    pub timestamp_sec: Option<f64>,
+    #[serde(default)]
+    pub roi: Option<RoiDto>,
+    #[serde(default, alias = "capture_current_frame")]
+    pub capture_current_frame: bool,
+    #[serde(default)]
+    pub api: Option<ApiSettings>,
+    #[serde(default, alias = "ffmpeg_path")]
+    pub ffmpeg_path: Option<PathBuf>,
+    #[serde(default, alias = "ffprobe_path")]
+    pub ffprobe_path: Option<PathBuf>,
+}
+
+/// 一次性样本视觉样式分析结果（camelCase 直接映射 core `StyleRuleAnalyzeResult`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyzeRegionStyleRuleResult {
+    pub usable: bool,
+    #[serde(default)]
+    pub visual_traits: String,
+    #[serde(default)]
+    pub contrast_traits: String,
+    #[serde(default)]
+    pub warning: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_style_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_style_rule: Option<String>,
+    #[serde(default)]
+    pub auto_apply: bool,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
 
 /// 自动框选请求：视频路径与可选探测参数。
 #[derive(Debug, Clone, Deserialize)]
@@ -2130,6 +2245,9 @@ pub struct EnqueueTasksRequest {
     /// 多字幕框配置（最多 6 个，camelCase 字段）；为空时回退 `roi` / `secondary_roi`。
     #[serde(default)]
     pub regions: Vec<SubtitleRegionDto>,
+    /// 旧单框 `roi` 路径的视觉样式筛选规则；`regions` 非空时不得设置。
+    #[serde(default, alias = "styleRule", skip_serializing_if = "Option::is_none")]
+    pub style_rule: Option<String>,
     /// 传入后对该批视频使用内封 PGS 字幕轨直出 OCR（0-based）。
     #[serde(default)]
     pub pgs_subtitle_index: Option<usize>,
@@ -2144,7 +2262,14 @@ impl EnqueueTasksRequest {
     pub fn validate_regions(&self) -> IpcResult<()> {
         validate_optional_roi(self.roi.as_ref(), "主字幕区域")?;
         validate_optional_roi(self.secondary_roi.as_ref(), "副字幕区域")?;
-        validate_subtitle_regions(&self.regions)
+        validate_subtitle_regions(&self.regions)?;
+        validate_top_level_style_rule(
+            self.style_rule.as_deref(),
+            self.roi.as_ref(),
+            &self.regions,
+            self.pgs_subtitle_index,
+        )?;
+        Ok(())
     }
 }
 
@@ -3710,6 +3835,7 @@ mod tests {
                 wrap: SubtitleWrap::default(),
                 origin: Some("auto".into()),
                 anchor: None,
+                style_rule: None,
             }],
             sampled_frames: 12,
             used_vad_guidance: true,
@@ -4133,6 +4259,440 @@ mod tests {
         let back: McpSettings =
             serde_json::from_value(serde_json::to_value(&mcp).unwrap()).unwrap();
         assert_eq!(back, mcp);
+    }
+
+    #[test]
+    fn subtitle_region_style_rule_serde_normalization_and_config_roundtrip() {
+        let camel: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "styleRule": "  忽略连笔花体  \r\n第二行  "
+        }))
+        .unwrap();
+        assert_eq!(
+            camel.style_rule.as_deref(),
+            Some("  忽略连笔花体  \r\n第二行  ")
+        );
+        let value = serde_json::to_value(&camel).unwrap();
+        assert_eq!(
+            value["styleRule"],
+            serde_json::json!("  忽略连笔花体  \r\n第二行  ")
+        );
+        assert!(value.get("style_rule").is_none());
+        let cfg = camel.to_config().unwrap();
+        assert_eq!(cfg.style_rule.as_deref(), Some("忽略连笔花体\n第二行"));
+        let back = SubtitleRegionDto::from_config(&cfg);
+        assert_eq!(back.style_rule, cfg.style_rule);
+        assert_eq!(back.to_config().unwrap(), cfg);
+
+        let snake: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "r2",
+            "slot": 2,
+            "roi": {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.1},
+            "style_rule": "仅保留花体"
+        }))
+        .unwrap();
+        assert_eq!(snake.style_rule.as_deref(), Some("仅保留花体"));
+        assert_eq!(
+            snake.to_config().unwrap().style_rule.as_deref(),
+            Some("仅保留花体")
+        );
+
+        // 旧 JSON 缺字段按 None 处理，序列化时省略。
+        let legacy: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "legacy",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1}
+        }))
+        .unwrap();
+        assert!(legacy.style_rule.is_none());
+        assert!(legacy.to_config().unwrap().style_rule.is_none());
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("styleRule").is_none(), "{legacy_json}");
+    }
+
+    #[test]
+    fn subtitle_region_style_rule_rejects_invalid_and_overlong_rules() {
+        let make = |rule: String| -> SubtitleRegionDto {
+            serde_json::from_value(serde_json::json!({
+                "id": "r1",
+                "slot": 1,
+                "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+                "styleRule": rule
+            }))
+            .unwrap()
+        };
+
+        let control = make("花体\u{0007}规则".into());
+        let err = control.validate().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("styleRule"), "{}", err.message);
+        let err = control.to_config().unwrap_err();
+        assert_eq!(err.code, "config");
+
+        let overlong = make("花".repeat(501));
+        let err = overlong.validate().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(overlong.to_config().is_err());
+
+        let exactly_500 = make("花".repeat(500));
+        assert!(exactly_500.validate().is_ok());
+        assert_eq!(
+            exactly_500
+                .to_config()
+                .unwrap()
+                .style_rule
+                .map(|rule| rule.chars().count()),
+            Some(500)
+        );
+
+        let blank = make(" \r\n   ".into());
+        assert!(blank.validate().is_ok());
+        assert!(blank.to_config().unwrap().style_rule.is_none());
+    }
+
+    #[test]
+    fn top_level_style_rule_validation_and_request_aliases() {
+        let region_json = serde_json::json!([{
+            "id": "r1",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1}
+        }]);
+
+        let req: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"],
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "styleRule": "  忽略花体  "
+        }))
+        .unwrap();
+        assert_eq!(req.style_rule.as_deref(), Some("  忽略花体  "));
+        assert!(req.validate_regions().is_ok());
+
+        let snake: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"],
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "style_rule": "仅保留花体"
+        }))
+        .unwrap();
+        assert_eq!(snake.style_rule.as_deref(), Some("仅保留花体"));
+        assert!(snake.validate_regions().is_ok());
+
+        let invalid: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"],
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "style_rule": "花体\u{0000}"
+        }))
+        .unwrap();
+        let err = invalid.validate_regions().unwrap_err();
+        assert_eq!(err.code, "config");
+
+        let conflict: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"],
+            "regions": region_json,
+            "style_rule": "忽略花体"
+        }))
+        .unwrap();
+        let err = conflict.validate_regions().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("不得同时设置顶层"), "{}", err.message);
+
+        // regions 显式区域的规则接受 snake_case alias。
+        let req: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"],
+            "regions": [{
+                "id": "r1",
+                "slot": 1,
+                "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+                "style_rule": "忽略花体"
+            }]
+        }))
+        .unwrap();
+        assert!(req.validate_regions().is_ok());
+
+        let preview: PreviewOcrFrameRequest = serde_json::from_value(serde_json::json!({
+            "path": "/v/a.mp4",
+            "timestamp_sec": 1.5,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "styleRule": "忽略花体"
+        }))
+        .unwrap();
+        assert_eq!(preview.style_rule.as_deref(), Some("忽略花体"));
+        assert!(preview.regions.is_empty());
+
+        let preview_snake: PreviewOcrFrameRequest = serde_json::from_value(serde_json::json!({
+            "path": "/v/a.mp4",
+            "timestamp_sec": 1.5,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "style_rule": "仅保留花体"
+        }))
+        .unwrap();
+        assert_eq!(preview_snake.style_rule.as_deref(), Some("仅保留花体"));
+    }
+
+    #[test]
+    fn subtitle_region_from_config_normalizes_noncanonical_manifest_style_rule() {
+        let mut cfg = SubtitleRegionConfig {
+            slot: 2,
+            roi: Roi::new(0.1, 0.8, 0.8, 0.1),
+            mode: Some(OcrMode::Bilingual),
+            alignment: SubtitleAlignment::An2,
+            wrap: SubtitleWrap::default(),
+            anchor: None,
+            style_rule: Some("  忽略连笔花体  \r\n第二行  ".into()),
+        };
+        let dto = SubtitleRegionDto::from_config(&cfg);
+        assert_eq!(dto.slot, 2);
+        assert_eq!(dto.style_rule.as_deref(), Some("忽略连笔花体\n第二行"));
+        assert_eq!(
+            dto.to_config().unwrap().style_rule.as_deref(),
+            Some("忽略连笔花体\n第二行")
+        );
+
+        cfg.style_rule = Some(" \r\n  ".into());
+        let blank = SubtitleRegionDto::from_config(&cfg);
+        assert_eq!(blank.style_rule, None);
+        assert!(blank.validate().is_ok());
+
+        // 非法规则不得在清单读取时静默丢失，保留原值以便后续校验显式拒绝。
+        cfg.style_rule = Some("花体\u{0007}".into());
+        let invalid = SubtitleRegionDto::from_config(&cfg);
+        assert_eq!(invalid.style_rule.as_deref(), Some("花体\u{0007}"));
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn top_level_style_rule_requires_primary_roi() {
+        let missing: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"],
+            "regions": [],
+            "style_rule": "  忽略花体  "
+        }))
+        .unwrap();
+        let err = missing.validate_regions().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("顶层 style_rule"), "{}", err.message);
+
+        // 仅有副框或 PGS 请求也不能吞掉顶层规则。
+        let secondary_only: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"],
+            "regions": [],
+            "secondary_roi": {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.1},
+            "pgs_subtitle_index": 0,
+            "style_rule": "忽略花体"
+        }))
+        .unwrap();
+        let err = secondary_only.validate_regions().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("顶层 style_rule"), "{}", err.message);
+
+        // 无规则（含纯空白归一化为 None）的合法 PGS/副框请求保持可用。
+        for style_rule in [None, Some(" \r\n  ")] {
+            let mut value = serde_json::json!({
+                "paths": ["/v/a.mp4"],
+                "regions": [],
+                "secondary_roi": {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.1},
+                "pgs_subtitle_index": 0
+            });
+            if let Some(rule) = style_rule {
+                value["style_rule"] = serde_json::json!(rule);
+            }
+            let req: EnqueueTasksRequest = serde_json::from_value(value).unwrap();
+            assert!(req.validate_regions().is_ok());
+        }
+
+        let task: TaskDto = serde_json::from_value(serde_json::json!({
+            "task_id": "t1",
+            "path": "/v/a.mp4",
+            "name": "a.mp4",
+            "status": "waiting",
+            "task_dir": "/tmp/t1",
+            "secondary_roi": {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.1},
+            "style_rule": "忽略花体",
+            "run": {
+                "fps": 2.0,
+                "dedup_mode": "iou",
+                "iou_threshold": 0.8,
+                "mad_threshold": 0.02,
+                "stitch_width": 1280,
+                "batch_size": 18,
+                "mode": "auto"
+            },
+            "export": {"mode": "bilingual", "encoding": "utf8"},
+            "progress": {
+                "frames_extracted": 0,
+                "frames_kept": 0,
+                "batches_done": 0,
+                "batches_total": 0,
+                "tokens": 0
+            }
+        }))
+        .unwrap();
+        let err = task.validate_regions().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("顶层 style_rule"), "{}", err.message);
+    }
+
+    #[test]
+    fn legacy_pgs_style_rule_rejected_with_primary_roi_even_without_regions() {
+        let req: EnqueueTasksRequest = serde_json::from_value(serde_json::json!({
+            "paths": ["/v/a.mp4"],
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "regions": [],
+            "pgs_subtitle_index": 0,
+            "style_rule": "忽略花体"
+        }))
+        .unwrap();
+        let err = req.validate_regions().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("style_rule"), "{}", err.message);
+
+        // 去掉规则（或仅空白规则）后，合法 PGS 请求不被该校验拒绝。
+        let mut without_rule = req.clone();
+        without_rule.style_rule = None;
+        assert!(without_rule.validate_regions().is_ok());
+        let mut blank_rule = req.clone();
+        blank_rule.style_rule = Some(" \r\n ".into());
+        assert!(blank_rule.validate_regions().is_ok());
+
+        // TaskDto 同上：PGS + 主 ROI + 顶层规则同样拒绝。
+        let task: TaskDto = serde_json::from_value(serde_json::json!({
+            "task_id": "pgs1",
+            "path": "/v/a.mp4",
+            "name": "a.mp4",
+            "status": "waiting",
+            "task_dir": "/tmp/pgs1",
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "pgs_subtitle_index": 0,
+            "style_rule": "忽略花体",
+            "run": {
+                "fps": 2.0,
+                "dedup_mode": "iou",
+                "iou_threshold": 0.8,
+                "mad_threshold": 0.02,
+                "stitch_width": 1280,
+                "batch_size": 18,
+                "mode": "auto"
+            },
+            "export": {"mode": "bilingual", "encoding": "utf8"},
+            "progress": {
+                "frames_extracted": 0,
+                "frames_kept": 0,
+                "batches_done": 0,
+                "batches_total": 0,
+                "tokens": 0
+            }
+        }))
+        .unwrap();
+        let err = task.validate_regions().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("style_rule"), "{}", err.message);
+        let mut task_without_rule = task;
+        task_without_rule.style_rule = None;
+        assert!(task_without_rule.validate_regions().is_ok());
+    }
+
+    #[test]
+    fn analyze_region_style_rule_dtos_serde_roundtrip_and_defaults() {
+        let req: AnalyzeRegionStyleRuleRequest = serde_json::from_value(serde_json::json!({
+            "intent": "exclude_matching",
+            "sampleImages": ["aGVsbG8="],
+            "contrastImages": ["d29ybGQ="],
+            "path": "/videos/ep1.mp4",
+            "timestampSec": 12.5,
+            "roi": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.2},
+            "captureCurrentFrame": true,
+            "api": null,
+            "ffmpegPath": "/bin/ffmpeg",
+            "ffprobePath": "/bin/ffprobe"
+        }))
+        .unwrap();
+        assert_eq!(req.intent, StyleRuleIntent::ExcludeMatching);
+        assert_eq!(req.sample_images, vec!["aGVsbG8=".to_string()]);
+        assert_eq!(req.contrast_images, vec!["d29ybGQ=".to_string()]);
+        assert_eq!(req.path.as_deref(), Some(Path::new("/videos/ep1.mp4")));
+        assert_eq!(req.timestamp_sec, Some(12.5));
+        assert!(req.capture_current_frame);
+        assert!(req.api.is_none());
+        assert_eq!(req.ffmpeg_path.as_deref(), Some(Path::new("/bin/ffmpeg")));
+        assert_eq!(req.ffprobe_path.as_deref(), Some(Path::new("/bin/ffprobe")));
+
+        // snake_case aliases 兼容核心/MCP 命名。
+        let aliases: AnalyzeRegionStyleRuleRequest = serde_json::from_value(serde_json::json!({
+            "intent": "keep_matching",
+            "sample_images": [],
+            "contrast_images": [],
+            "video_path": "/videos/ep2.mp4",
+            "timestamp_sec": 3.0,
+            "capture_current_frame": false,
+            "ffmpeg_path": "/ffmpeg",
+            "ffprobe_path": "/ffprobe"
+        }))
+        .unwrap();
+        assert_eq!(aliases.intent, StyleRuleIntent::KeepMatching);
+        assert!(aliases.sample_images.is_empty());
+        assert!(aliases.contrast_images.is_empty());
+        assert_eq!(aliases.path.as_deref(), Some(Path::new("/videos/ep2.mp4")));
+        assert_eq!(aliases.timestamp_sec, Some(3.0));
+        assert!(!aliases.capture_current_frame);
+
+        let minimal: AnalyzeRegionStyleRuleRequest =
+            serde_json::from_value(serde_json::json!({"intent": "keep_matching"})).unwrap();
+        assert!(minimal.sample_images.is_empty());
+        assert!(minimal.contrast_images.is_empty());
+        assert!(minimal.path.is_none());
+        assert!(minimal.timestamp_sec.is_none());
+        assert!(minimal.roi.is_none());
+        assert!(!minimal.capture_current_frame);
+        assert!(minimal.api.is_none());
+        assert!(minimal.ffmpeg_path.is_none());
+        assert!(minimal.ffprobe_path.is_none());
+
+        let result = AnalyzeRegionStyleRuleResult {
+            usable: true,
+            visual_traits: "倾斜花体".into(),
+            contrast_traits: "端正规整印刷体".into(),
+            warning: String::new(),
+            style_rule: Some("仅保留花体".into()),
+            exclude_style_rule: Some("忽略花体".into()),
+            keep_style_rule: Some("仅保留花体".into()),
+            auto_apply: true,
+            model: "mock-vl".into(),
+            elapsed_ms: 42,
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["usable"], true);
+        assert_eq!(json["visualTraits"], "倾斜花体");
+        assert_eq!(json["contrastTraits"], "端正规整印刷体");
+        assert_eq!(json["warning"], "");
+        assert_eq!(json["styleRule"], "仅保留花体");
+        assert_eq!(json["excludeStyleRule"], "忽略花体");
+        assert_eq!(json["keepStyleRule"], "仅保留花体");
+        assert_eq!(json["autoApply"], true);
+        assert_eq!(json["model"], "mock-vl");
+        assert_eq!(json["elapsedMs"], 42);
+        let back: AnalyzeRegionStyleRuleResult = serde_json::from_value(json).unwrap();
+        assert_eq!(back, result);
+
+        let empty = AnalyzeRegionStyleRuleResult {
+            usable: false,
+            visual_traits: String::new(),
+            contrast_traits: String::new(),
+            warning: "样本模糊".into(),
+            style_rule: None,
+            exclude_style_rule: None,
+            keep_style_rule: None,
+            auto_apply: false,
+            model: "mock-vl".into(),
+            elapsed_ms: 0,
+        };
+        let json = serde_json::to_value(&empty).unwrap();
+        assert!(json.get("styleRule").is_none());
+        assert!(json.get("excludeStyleRule").is_none());
+        assert!(json.get("keepStyleRule").is_none());
+        assert_eq!(json["usable"], false);
+        let back: AnalyzeRegionStyleRuleResult = serde_json::from_value(json).unwrap();
+        assert_eq!(back, empty);
     }
 
     #[test]

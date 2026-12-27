@@ -5,6 +5,7 @@ import {
   DEFAULT_AUTO_MAX_REGIONS,
   DEFAULT_REGION_ROI,
   MAX_REGIONS,
+  MAX_STYLE_RULE_CHARS,
   REGION_OVERLAP_IOU_THRESHOLD,
   REGION_PALETTE,
   alignmentForRoi,
@@ -24,6 +25,7 @@ import {
   newRegionId,
   nextFreeSlot,
   normalizeRegions,
+  normalizeStyleRule,
   regionColor,
   regionLabel,
   regionPalette,
@@ -68,6 +70,189 @@ describe("regions 常量与调色板", () => {
     expect(regionLabel(3)).toBe("框3");
     // 未命中槽位回退到第一色，避免 undefined 透传到样式。
     expect(regionPalette(99 as never).slot).toBe(1);
+  });
+});
+
+describe("regions 样式规则规范化（对齐 Rust normalize_style_rule）", () => {
+  it("空值与纯空白归一为 undefined", () => {
+    expect(MAX_STYLE_RULE_CHARS).toBe(500);
+    expect(normalizeStyleRule(undefined)).toEqual({ value: undefined });
+    expect(normalizeStyleRule(null)).toEqual({ value: undefined });
+    expect(normalizeStyleRule("")).toEqual({ value: undefined });
+    expect(normalizeStyleRule("   \r\n  ")).toEqual({ value: undefined });
+  });
+
+  it("统一 CRLF/CR，清理每行行尾空白并整体 trim，保留内部空格与换行", () => {
+    const raw = "  第一行  \r\n第二  行   \r第三行\n\n";
+    expect(normalizeStyleRule(raw)).toEqual({
+      value: "第一行\n第二  行\n第三行",
+    });
+
+    expect(normalizeStyleRule(' 花体 "连笔" \n 阴影 ')).toEqual({
+      value: '花体 "连笔"\n 阴影',
+    });
+  });
+
+  it("trim 前拒绝控制字符与双向控制符", () => {
+    for (const bad of [
+      "\0abc",
+      "abc\0",
+      " \0 ",
+      " \t ",
+      "a\tb",
+      "a\u0007b",
+      "a\u007fb",
+      "前缀'\u202E反转",
+      "a\u2066b",
+      "\u061Cabc",
+      "abc\u200E",
+      "abc\u200F",
+      "\u2069abc",
+      "\u2060abc",
+      "行一\r\n第\u202A二行",
+    ]) {
+      const result = normalizeStyleRule(bad);
+      expect(result.value).toBeUndefined();
+      expect(result.error).toContain("控制字符");
+    }
+  });
+
+  it("拒绝零宽空格与 BOM，但不误拦 ZWNJ/ZWJ", () => {
+    const zwsp = normalizeStyleRule(" \u200B\r\n ");
+    expect(zwsp.value).toBeUndefined();
+    expect(zwsp.error).toContain("U+200B");
+
+    const bom = normalizeStyleRule("白色字芯\uFEFF、黑色描边");
+    expect(bom.value).toBeUndefined();
+    expect(bom.error).toContain("U+FEFF");
+
+    const joined = "白色字芯\u200C\u200D描边";
+    expect(normalizeStyleRule(joined)).toEqual({ value: joined });
+  });
+
+  it("拒绝孤立 UTF-16 代理项，配对补充平面字符按标量值通过", () => {
+    for (const bad of ["\uD800", "\uDC00", "  \uD800  ", "a\uDFFFb"]) {
+      const result = normalizeStyleRule(bad);
+      expect(result.value).toBeUndefined();
+      expect(result.error).toBeTruthy();
+    }
+    const high = normalizeStyleRule("\uD800");
+    expect(high.error).toContain("U+D800");
+    const low = normalizeStyleRule("\uDC00");
+    expect(low.error).toContain("U+DC00");
+
+    const okEmoji = "😀".repeat(MAX_STYLE_RULE_CHARS);
+    expect(normalizeStyleRule(okEmoji)).toEqual({ value: okEmoji });
+    const tooLongEmoji = normalizeStyleRule("😀".repeat(MAX_STYLE_RULE_CHARS + 1));
+    expect(tooLongEmoji.value).toBeUndefined();
+    expect(tooLongEmoji.error).toContain("501");
+  });
+
+  it("按 Unicode 标量值校验 500/501 边界（汉字与 Emoji）", () => {
+    const okHan = "字".repeat(MAX_STYLE_RULE_CHARS);
+    expect(normalizeStyleRule(okHan)).toEqual({ value: okHan });
+    expect(normalizeStyleRule(` ${okHan} `)).toEqual({ value: okHan });
+
+    const tooLongHan = normalizeStyleRule("字".repeat(MAX_STYLE_RULE_CHARS + 1));
+    expect(tooLongHan.value).toBeUndefined();
+    expect(tooLongHan.error).toContain("500");
+    expect(tooLongHan.error).toContain("501");
+
+    // Emoji 在 JS 中占 2 个 UTF-16 code unit，但只计 1 个 Unicode 标量值。
+    const okEmoji = "😀".repeat(MAX_STYLE_RULE_CHARS);
+    expect(normalizeStyleRule(okEmoji)).toEqual({ value: okEmoji });
+    const tooLongEmoji = normalizeStyleRule("😀".repeat(MAX_STYLE_RULE_CHARS + 1));
+    expect(tooLongEmoji.value).toBeUndefined();
+    expect(tooLongEmoji.error).toContain("501");
+  });
+});
+
+describe("regions 区域 styleRule 透传与保留", () => {
+  const ROI = { x: 0.05, y: 0.8, w: 0.9, h: 0.1 };
+
+  it("createRegion 保留并规范化 styleRule，空白归一为 undefined", () => {
+    const withRule = createRegion({ slot: 1, roi: ROI, styleRule: "  忽略花体  " });
+    expect(withRule.styleRule).toBe("忽略花体");
+
+    const blank = createRegion({ slot: 2, roi: ROI, styleRule: "  \r\n  " });
+    expect(blank.styleRule).toBeUndefined();
+    expect("styleRule" in blank).toBe(false);
+
+    const none = createRegion({ slot: 3, roi: ROI });
+    expect(none.styleRule).toBeUndefined();
+  });
+
+  it("createAnchorRegion 通过 overrides 透传 styleRule", () => {
+    const withRule = createAnchorRegion(makeAnchor(1), 1, {
+      styleRule: "  仅保留手写花体\n",
+    });
+    expect(withRule.styleRule).toBe("仅保留手写花体");
+
+    const blank = createAnchorRegion(makeAnchor(2), 2, { styleRule: "   " });
+    expect(blank.styleRule).toBeUndefined();
+  });
+
+  it("normalizeRegions 完整保留 styleRule，并归一化空白/CRLF", () => {
+    const region = createRegion({ slot: 1, roi: ROI });
+    const normalized = normalizeRegions([
+      { ...region, styleRule: "  第一行  \r\n第二行  " },
+    ]);
+    expect(normalized[0].styleRule).toBe("第一行\n第二行");
+
+    const blank = normalizeRegions([{ ...region, styleRule: " \r\n " }]);
+    expect(blank[0].styleRule).toBeUndefined();
+  });
+
+  it("copyRegions 完整保留 styleRule，复制体与源对象互不影响", () => {
+    const source = createRegion({
+      id: "src",
+      slot: 1,
+      roi: ROI,
+      styleRule: "排除连笔花体",
+    });
+    const copies = copyRegions([source]);
+    expect(copies[0].styleRule).toBe("排除连笔花体");
+    copies[0].styleRule = "改后的规则";
+    expect(source.styleRule).toBe("排除连笔花体");
+  });
+
+  it("migrateLegacySelectionToMixedRegions 保留既有区域的 styleRule", () => {
+    const box = createRegion({
+      id: "box-1",
+      slot: 1,
+      roi: ROI,
+      styleRule: "  仅保留印刷体  ",
+    });
+    const anchorRegion = createAnchorRegion(makeAnchor(2), 2, {
+      id: "anchor-2",
+      styleRule: "排除手写花体",
+    });
+
+    const boxOnly = migrateLegacySelectionToMixedRegions({
+      selectionMode: "box",
+      regions: [box],
+    });
+    expect(boxOnly[0].styleRule).toBe("仅保留印刷体");
+
+    const mixed = migrateLegacySelectionToMixedRegions({
+      regions: [box, anchorRegion],
+    });
+    expect(mixed.map((region) => region.styleRule)).toEqual([
+      "仅保留印刷体",
+      "排除手写花体",
+    ]);
+  });
+
+  it("非法 styleRule 原样保留，不静默降级为无规则", () => {
+    const invalid = "花体\u0000";
+    const created = createRegion({ slot: 1, roi: ROI, styleRule: invalid });
+    expect(created.styleRule).toBe(invalid);
+
+    const normalized = normalizeRegions([{ ...created, id: "r1" }]);
+    expect(normalized[0].styleRule).toBe(invalid);
+
+    const copied = copyRegions([{ ...created, id: "r1" }]);
+    expect(copied[0].styleRule).toBe(invalid);
   });
 });
 
@@ -158,6 +343,40 @@ describe("regions 新旧字段双向映射", () => {
     expect(dual[1].roi).toEqual({ x: 0.05, y: 0.04, w: 0.9, h: 0.1 });
     expect(dual[1].alignment).toBe("an8");
     expect(dual[0].wrap).toEqual({ prefix: "(", suffix: ")" });
+  });
+
+  it("regionsFromLegacy 仅将 styleRule 传给槽位 1，副框不继承", () => {
+    const primaryOnly = regionsFromLegacy({
+      roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.12 },
+      dualRoi: false,
+      primaryAlignment: "an2",
+      secondaryAlignment: "an8",
+      styleRule: "  排除花体\r\n ",
+    });
+    expect(primaryOnly).toHaveLength(1);
+    expect(primaryOnly[0].slot).toBe(1);
+    expect(primaryOnly[0].styleRule).toBe("排除花体");
+
+    const dual = regionsFromLegacy({
+      roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.12 },
+      dualRoi: true,
+      secondaryRoi: { x: 0.05, y: 0.04, w: 0.9, h: 0.1 },
+      primaryAlignment: "an2",
+      secondaryAlignment: "an8",
+      styleRule: "排除花体",
+    });
+    expect(dual).toHaveLength(2);
+    expect(dual[0].styleRule).toBe("排除花体");
+    expect(dual[1].styleRule).toBeUndefined();
+
+    const invalid = regionsFromLegacy({
+      roi: { x: 0.1, y: 0.8, w: 0.8, h: 0.12 },
+      dualRoi: false,
+      primaryAlignment: "an2",
+      secondaryAlignment: "an8",
+      styleRule: "花体\u0000",
+    });
+    expect(invalid[0].styleRule).toBe("花体\u0000");
   });
 
   it("没有任何有效 ROI 时不生成框", () => {
@@ -332,6 +551,85 @@ describe("regions 旧工程/旧状态无损迁移", () => {
     ]);
     expect(migrated[1].anchor!.id).toBe(2);
     expect(migrated[1].anchor!.cy).toBeCloseTo(0.2);
+  });
+
+  it("selectionMode=anchor：按唯一 anchor.id 继承已有锚点的 styleRule", () => {
+    const existing = createAnchorRegion(makeAnchor(7, { cy: 0.2, height: 0.04 }), 1, {
+      id: "old-anchor-7",
+      styleRule: "  排除花体\r\n ",
+    });
+    const migrated = migrateLegacySelectionToMixedRegions({
+      selectionMode: "anchor",
+      anchorLines: [makeAnchor(7, { cy: 0.85, height: 0.08 })],
+      regions: [existing],
+    });
+    expect(migrated).toHaveLength(1);
+    expect(migrated[0].id).toBe("anchor-7");
+    expect(migrated[0].anchor?.id).toBe(7);
+    expect(migrated[0].anchor?.cy).toBeCloseTo(0.85);
+    expect(migrated[0].styleRule).toBe("排除花体");
+
+    const unrelated = migrateLegacySelectionToMixedRegions({
+      selectionMode: "anchor",
+      anchorLines: [makeAnchor(8)],
+      regions: [existing],
+    });
+    expect(unrelated).toHaveLength(1);
+    expect(unrelated[0].anchor?.id).toBe(8);
+    expect(unrelated[0].styleRule).toBeUndefined();
+
+    const duplicateMatch = migrateLegacySelectionToMixedRegions({
+      selectionMode: "anchor",
+      anchorLines: [makeAnchor(7)],
+      regions: [
+        createAnchorRegion(makeAnchor(7), 1, { id: "dup-a", styleRule: "规则A" }),
+        createAnchorRegion(makeAnchor(7), 2, { id: "dup-b", styleRule: "规则B" }),
+      ],
+    });
+    expect(duplicateMatch).toHaveLength(1);
+    expect(duplicateMatch[0].anchor?.id).toBe(7);
+    expect(duplicateMatch[0].styleRule).toBeUndefined();
+  });
+
+  it("selectionMode=anchor：目标 anchorLines 重复 id 时两侧均不继承规则", () => {
+    const existing = createAnchorRegion(makeAnchor(7, { cy: 0.2, height: 0.04 }), 1, {
+      id: "old-anchor-7",
+      styleRule: "排除花体",
+    });
+
+    const duplicatedTarget = migrateLegacySelectionToMixedRegions({
+      selectionMode: "anchor",
+      anchorLines: [
+        makeAnchor(7, { cy: 0.2, height: 0.04 }),
+        makeAnchor(7, { cy: 0.85, height: 0.08 }),
+      ],
+      regions: [existing],
+    });
+    expect(duplicatedTarget).toHaveLength(2);
+    expect(duplicatedTarget.every(isAnchorRegion)).toBe(true);
+    expect(new Set(duplicatedTarget.map((region) => region.anchor!.id)).size).toBe(2);
+    expect(duplicatedTarget[0].anchor?.cy).toBeCloseTo(0.2);
+    expect(duplicatedTarget[1].anchor?.cy).toBeCloseTo(0.85);
+    expect(duplicatedTarget[0].slot).toBe(1);
+    expect(duplicatedTarget[1].slot).toBe(2);
+    expect(duplicatedTarget[0].id).toBe("anchor-7");
+    expect(duplicatedTarget[1].id).toBe("anchor-7-2");
+    expect(duplicatedTarget[0].styleRule).toBeUndefined();
+    expect(duplicatedTarget[1].styleRule).toBeUndefined();
+
+    const distinctTarget = migrateLegacySelectionToMixedRegions({
+      selectionMode: "anchor",
+      anchorLines: [
+        makeAnchor(7, { cy: 0.2, height: 0.04 }),
+        makeAnchor(8, { cy: 0.85, height: 0.08 }),
+      ],
+      regions: [existing],
+    });
+    expect(distinctTarget).toHaveLength(2);
+    expect(distinctTarget[0].anchor?.id).toBe(7);
+    expect(distinctTarget[0].styleRule).toBe("排除花体");
+    expect(distinctTarget[1].anchor?.id).toBe(8);
+    expect(distinctTarget[1].styleRule).toBeUndefined();
   });
 
   it("selectionMode=box：保留纯 box 区域并清除残留 anchor 字段", () => {

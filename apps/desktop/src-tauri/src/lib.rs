@@ -169,6 +169,7 @@ pub fn run() {
             commands::analyze_subtitle_anchors,
             commands::probe_frame_anchors,
             commands::preview_ocr_frame,
+            commands::analyze_region_style_rule,
             proof::load_subtitle_file,
             proof::save_subtitle_file,
             proof::list_dictionaries,

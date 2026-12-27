@@ -23,6 +23,7 @@ import {
 import { hasRoi, roiFromPixels, roiToPixels } from "../../lib/roi";
 import { Button } from "../ui/Button";
 import { AlignmentPicker } from "./AlignmentPicker";
+import { RegionStyleRulePanel } from "./RegionStyleRulePanel";
 import { RoiPresets } from "./RoiPresets";
 import { SubtitleWrapPicker } from "./SubtitleWrapPicker";
 import styles from "./UnifiedRegionBar.module.css";
@@ -505,6 +506,10 @@ export interface UnifiedRegionBarProps {
   selectedRegionId?: string;
   videoWidth: number;
   videoHeight: number;
+  /** 当前预览视频路径；用于样式分析按当前帧采样。 */
+  videoPath?: string;
+  /** 当前预览时间戳（秒）；用于样式分析按当前帧采样。 */
+  previewTimeSec?: number;
   /** 辅助框叠加层是否显示。 */
   showAuxiliaryBoxes: boolean;
   analyzing?: boolean;
@@ -529,6 +534,8 @@ export interface UnifiedRegionBarProps {
     patch: Partial<Omit<RegionAnchorLineDto, "id">>,
   ) => void;
   onUpdateRegionRoi: (id: string, roi: RoiDto) => void;
+  /** 可选：更新指定区域的视觉样式筛选规则；传 `undefined` 表示清空。 */
+  onChangeStyleRule?: (id: string, styleRule: string | undefined) => void;
   /** 可选：把当前区域应用到其他视频。 */
   onCopyToAll?: () => void;
   /** 可选：清空全部区域。 */
@@ -546,6 +553,8 @@ export function UnifiedRegionBar({
   selectedRegionId,
   videoWidth,
   videoHeight,
+  videoPath,
+  previewTimeSec,
   showAuxiliaryBoxes,
   analyzing = false,
   disabled = false,
@@ -563,6 +572,7 @@ export function UnifiedRegionBar({
   onChangeWrap,
   onUpdateAnchorRegion,
   onUpdateRegionRoi,
+  onChangeStyleRule,
   onCopyToAll,
   onClearRegions,
   onToggleHideDetections,
@@ -583,6 +593,18 @@ export function UnifiedRegionBar({
     ? effectiveRegions.find((region) => region.id === selectedRegionId)
     : undefined;
   const selectedLabel = selected ? regionDisplayName(selected) : "";
+  const otherStyleRuleRegions = selected
+    ? effectiveRegions
+        .filter((region) => region.id !== selected.id)
+        .slice()
+        .sort((a, b) => a.slot - b.slot)
+        .map((region) => ({
+          id: region.id,
+          slot: region.slot,
+          label: regionDisplayName(region),
+          hasStyleRule: Boolean(region.styleRule?.trim()),
+        }))
+    : [];
   const canAdd = !disabled && canAddRegion(effectiveRegions);
   const showCopyToAll =
     onCopyToAll !== undefined &&
@@ -839,6 +861,23 @@ export function UnifiedRegionBar({
               />
             </>
           ) : null}
+
+          <RegionStyleRulePanel
+            key={selected.id}
+            regionId={selected.id}
+            styleRule={selected.styleRule}
+            roi={selected.roi}
+            disabled={disabled}
+            videoPath={videoPath}
+            previewTimeSec={previewTimeSec}
+            otherRegions={otherStyleRuleRegions}
+            onApplyStyleRuleToRegion={(targetId, rule) =>
+              onChangeStyleRule?.(targetId, rule)
+            }
+            onChangeStyleRule={(_regionId, styleRule) =>
+              onChangeStyleRule?.(selected.id, styleRule)
+            }
+          />
         </section>
       )}
     </section>
