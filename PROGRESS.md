@@ -1,6 +1,32 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-28（**`v1.0.20` 已正式打标并推送（`main` `b91f519` + `tag v1.0.20`，远端已同步，GitHub Actions Release 构建已触发）**：推送链 `278e473..b91f519` 含 `ab4adae`（前置文档）、`2d6a817`（Bug 8/9/10、前端 Bug 6/7、Bug 3 纯视觉门控）、`5daf2ce`（`chore(release): v1.0.20`）、`c0162c4`（Bug 3 桌面端与 CLI 开关）、`b91f519`（文档补录）；修复 Bug 8 跨静音误拆、Bug 9 结尾偏早、Bug 10 极短台词漏检，落地前端 Bug 6 单框/全局叠加层隐藏与 Bug 7 配置区收起/视口保底，并实现 Bug 3 `box_visual_gate` 纯视觉门控（默认 `off`）及桌面端「高级设置 → 非主字幕空帧门控（Box）」四档控件、`ocr-cli` `--pre-ocr-mode` / `--box-visual-gate` 开关；**全仓门禁基线**：Rust **1,083 passed / 0 failed** + 前端 **50 文件 859 passed / 0 failed**，合计 **1,942 passed / 0 failed**，所有 CI 门禁全绿；版本文件与 `CHANGELOG.md` / `bugs.md` / `PROGRESS.md` / `docs/worklog/2026-12-28.md` 已同步至 `1.0.20`，**待确认 GitHub Actions Release 产物与 Windows 真机 `E05-06` + `E11-12` 实片验收**。详见 `docs/worklog/2026-12-28.md`）
+> 更新时间：2026-12-28（**`v1.0.21` 发版准备完成（待总控紧接提交 `chore(release): v1.0.21`、打 annotated tag `v1.0.21` 并执行 `git push origin main v1.0.21`）**：本轮代码提交 `e6444d9` 新增区域语义角色（`主对白 / 注释字幕 / OST 歌词 / 通用`）与可选自定义名称（32 Unicode 码点校验 + 中文 IME 组合输入），`注释字幕 / OST 歌词` 强制跳过人声 VAD 精修与短句补帧、统一走纯视觉 `Box` 作用域并在全局 `box_visual_gate=off` 时自动按保守档评估，MCP `start_task` 同步暴露 `role` / `name` 并提前归一化指纹；同时彻底修复 Bug 7 残留（`UnifiedRegionBar` 同级节点共用 `key={selected.id}` 导致 `字幕行 ↔ 区域框` 切换永久泄漏重复 `中心 X / 中心 Y / 字高` 行）、精简设置抽屉过滤模式按钮文案并允许窄抽屉换行、修正非主字幕 `Box` 及跳过 VAD 区域诊断日志由 `静音拦截` 改为 `视觉拦截 / 视觉观察可拦截`；补录 `v1.0.20` `E05-06` 全集实片验收结果（Bug 3/6/8/9/10 验收关闭）；**全仓门禁基线**：`cargo fmt --check` / `cargo clippy -D warnings` / `cargo test --workspace` **1,096 passed** / `npm run build` / `npm test` **50 文件 887 passed**，合计 **1,983 passed / 0 failed**；5 个版本文件与 `CHANGELOG.md` 已同步至 `1.0.21`。详见 `docs/worklog/2026-12-28.md`）
+
+## 2026-12-28 v1.0.21 交付与待发版（区域语义角色/自定义名称、Bug 7 残留根治与日志文案修正）
+
+- **核心代码提交**：`e6444d9` `feat(ocr,desktop): 新增区域语义角色与自定义名称并修复重复像素行、设置溢出与日志文案`（本轮交付均在此提交）。
+- **交付内容**：
+  1. **区域语义角色与可选自定义名称**：新增 `general / dialogue / note / ost` 四档角色（界面展示 `通用 / 主对白 / 注释字幕 / OST 歌词`）与可选自定义名称（去首尾空白、上限 32 个 Unicode 码点校验、支持中文 IME 组合输入），列表行、画布角标与诊断日志同步展示；`注释字幕 / OST 歌词` 强制跳过人声 VAD 精修与 `vad_gap_rescue` 短句补帧、统一走纯视觉 `Box` 作用域，并在全局 `box_visual_gate=off` 时自动升级为 `conservative` 保守档评估（保留全局 `观察记录 / 启用拦截 / 关闭` 显式开关、绝不改写全局 `mode`、不改动识别 Prompt）；MCP `start_task` 同步暴露 `role` / `name` 并在幂等指纹计算前归一化名称（超长名称返回 `invalid_params` 且零副作用）。
+  2. **彻底修复 Bug 7 残留**：`UnifiedRegionBar` 同级节点共用 `key={selected.id}` 导致 `字幕行 ↔ 区域框` 切换时永久泄漏重复 `中心 X / 中心 Y / 字高` 行；改为按命名空间隔离 `key` 并补齐多轮切换回归测试。
+  3. **设置抽屉过滤模式按钮溢出修复**：`OCR 前静音双向过滤 -> 过滤模式` 右侧按钮文案过长被截断，精简标签并将完整说明移入悬浮提示，同时允许 `Segmented` 在窄抽屉内换行。
+  4. **非主字幕 `Box` 诊断日志文案修正**：`Box`（及跳过 VAD 的 `注释 / OST`）区域由误导性的 `静音拦截` 改为 `视觉拦截 / 视觉观察可拦截`（附带 `视觉通过 / 视觉未知放行`）。
+  5. **补录 `v1.0.20` 实片验收结果**：`v1.0.20` `E05-06` 全集实片验收数据与基线已补录入 `bugs.md` 与本轮记录。
+- **总控审查裁决豁免记录**：本轮代码提交 `e6444d9` 已经总控审查裁决，对非阻断性审查意见予以豁免并按既定实现放行，作为 `v1.0.21` 发版代码提交（豁免范围与裁定以总控记录为准，不改变代码实现）。
+- **`v1.0.20` `E05-06` 全集实片验收数据（已关闭 Bug 3/6/8/9/10）**：
+  - 主对白召回 `99.80%`（漏检 `16 → 3`）、重复误拆 `91 → ~11`、单字抖动 `4 → 0`、结尾平均偏差 `-338.6ms → -177.8ms`、`0` 重叠 / `0` 闪帧 / `0` 超长；
+  - 注释框 `129 → 26` 批省 `80%`、OST 框 `107 → 37` 批省 `65%` 且多捞回 `2` 句真歌词、整集直省 `30.7%` Token（实费约 `¥0.345`）；
+  - Bug 3/6/8/9/10 验收关闭。
+- **全量门禁基线（全部通过）**：
+  - `cargo fmt --all -- --check`：PASS；
+  - `cargo clippy --workspace --all-targets -- -D warnings`：PASS；
+  - `cargo test --workspace`：**1,096 passed / 0 failed**；
+  - `apps/desktop npm run build`：PASS；
+  - `apps/desktop npm test`：**50 文件 887 passed / 0 failed**；
+  - 合计 **1,983 passed / 0 failed**。
+- **版本与发版准备**：5 个版本文件（`Cargo.toml`、`Cargo.lock` 仅 workspace 成员、`apps/desktop/package.json`、`apps/desktop/package-lock.json` 根包、`apps/desktop/src-tauri/tauri.conf.json`）已同步至 `1.0.21`；`CHANGELOG.md` 新增 `## [v1.0.21] - 2026-12-28`；本次将由总控紧接提交 `chore(release): v1.0.21`、打 annotated tag `v1.0.21` 并执行 `git push origin main v1.0.21`，触发 GitHub Actions `release.yml` 构建安装包。
+- **下次开工交接起点（2026-12-29）**：
+  1. 确认 GitHub Actions `v1.0.21` Release 构建产物，并在 Windows 真机复验 Bug 7 重复行根治、设置页按钮排版、Box `视觉拦截` 日志文案以及 `注释字幕 / OST 歌词` 角色与自定义名称（含中文 IME）；
+  2. **下一版本核心新需求（用户已明确排期）**：支持 **VobSub（外挂 `.sub + .idx` 与内封 `dvd_subtitle`）图形字幕直出 OCR**（与现有 `PgsRenderedFrame` 管线对接，顺带评估外部独立 `.sup` 导入入口，以及多 PGS 轨道下拉切轨体验优化）。
 
 ## 2026-12-28 v1.0.20 正式发版（Bug 8/9/10、前端 Bug 6/7 与 Bug 3 纯视觉门控）
 
