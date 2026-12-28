@@ -70,7 +70,8 @@
 - **v1.0.20 落地摘要（提交 `2d6a817`）**：
   - `PreOcrFilterConfig.box_visual_gate` 新增 `off`（默认，兼容单 ROI 旧行为）/ `conservative` / `balanced` / `strict` 档位，共享 `pre_ocr_filter.mode`（`observe` / `enforce`）；`Box` 区域跳过 `evaluate_window`，仅按本地检测视觉特征（`max_det_confidence` / `max_prob` / `max_box_height_ratio` / `max_horizontal_coverage` / `valid_det_frames`）裁决，与音频 / VAD / 时间线完全解耦；
   - `det_conf >= 0.95` 对 `h_ratio` 上下界与 `h_cov` 同时提供高置信几何豁免，`strict` 额外拦截单帧低置信检出；零检出、字段缺失 / 非有限 / 越界一律 `BoxVisualUnknown` Fail-Open；
-  - 新增 `box_visual_passed` / `box_visual_unknown` 诊断理由及 `RegionPipelineReport.pre_ocr_box_visual_passed` / `pre_ocr_box_visual_unknown`，桌面端 `runner.rs` 日志同步透传。
+  - 新增 `box_visual_passed` / `box_visual_unknown` 诊断理由及 `RegionPipelineReport.pre_ocr_box_visual_passed` / `pre_ocr_box_visual_unknown`，桌面端 `runner.rs` 日志同步透传；
+  - Desktop UI 与 CLI 开关已接通（提交 `c0162c4`）：`AdvancedSection.tsx` 新增「非主字幕空帧门控（Box）」独立四档控件（关闭 / 保守 / 平衡 / 严格），MCP `run_settings_summary` 同步透出 `pre_ocr_filter.box_visual_gate`；`ocr-cli run` 新增 `--pre-ocr-mode` 与 `--box-visual-gate` 参数。
 - **记录日期**：2026-12-25（2026-12-27 补齐 `E05-06` 全量 1,886 帧实测特征与规则仿真）
 - **发现版本**：`v1.0.18`（`v1.0.19` 完成 `E05-06` 量化取证）
 - **实测数据（`E05-06` 任务 `1798361048714-000000`，`fps=2.0`、`batch_size=8`）**：

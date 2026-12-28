@@ -7,6 +7,7 @@
 ### 新增与优化
 
 - **非主字幕 `Box` 区域纯视觉空帧门控（Bug 3，提交 `2d6a817`）**：新增 `pre_ocr_filter.box_visual_gate` 档位（`off` / `conservative` / `balanced` / `strict`，默认 `off` 保持单 ROI 用户旧行为兼容），共享 `pre_ocr_filter.mode`（`observe` 只统计拟拦截、`enforce` 实际拦截）并跳过 `Box` 的 `evaluate_window` 音频窗口判定；纯视觉门控与 VAD / 音频 / 时间线完全解耦，零检出 / 缺失 / 非法视觉证据一律 Fail-Open 放行；`h_ratio` 上下界与 `h_cov` 同时受 `det_conf >= 0.95` 高置信几何豁免保护，`strict` 额外要求单帧检出达到高置信度；在 `RegionPipelineReport` 暴露 `pre_ocr_box_visual_passed` / `pre_ocr_box_visual_unknown` 并同步桌面端诊断日志。
+- **Bug 3 开关暴露（提交 `c0162c4`）**：桌面端设置页新增「高级设置 → 非主字幕空帧门控（Box）」独立四档控件（关闭 / 保守 / 平衡 / 严格），MCP `run_settings_summary` 同步透出 `pre_ocr_filter.box_visual_gate`；`ocr-cli run` 新增 `--pre-ocr-mode`（`off` / `observe` / `enforce`）与 `--box-visual-gate`（`off` / `conservative` / `balanced` / `strict`），省略时沿用默认值。
 
 ### 修复
 
@@ -18,7 +19,7 @@
 
 ### 质量门禁基线
 
-- 全仓 Rust **1,077 passed / 0 failed**（`ocr-core` 661 = lib 645 + `ffmpeg_media` 11 + `pipeline_e2e` 5；`ocr-cli` 15；`ocr-desktop` 401）+ 前端 **50 文件 854 passed / 0 failed**，合计 **1,931 passed / 0 failed**（较 `v1.0.19` 净增 **+71** 项单测）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo check --workspace --all-targets`、`cargo test --workspace`、`npm run build`、`npm test` 全部通过。
+- 全仓 Rust **1,083 passed / 0 failed**（`ocr-core` 661 = lib 645 + `ffmpeg_media` 11 + `pipeline_e2e` 5；`ocr-cli` 20；`ocr-desktop` 402）+ 前端 **50 文件 859 passed / 0 failed**，合计 **1,942 passed / 0 failed**（较 `v1.0.19` 净增 **+82** 项单测）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo check --workspace --all-targets`、`cargo test --workspace`、`npm run build`、`npm test` 全部通过。
 
 ## [v1.0.19] - 2026-12-27
 
