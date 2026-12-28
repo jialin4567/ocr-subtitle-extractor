@@ -144,6 +144,7 @@
 .visibility:focus-visible,
 .remove:focus-visible,
 .select:focus-visible,
+.nameInput:focus-visible,
 .pixelInput:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -164,6 +165,27 @@
 .lang {
   flex: none;
   color: var(--text-2);
+}
+
+.roleBadge {
+  flex: none;
+  padding: 0 4px;
+  border-radius: var(--r-sm);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.customName {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-2);
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .overlapBadge {
@@ -281,6 +303,46 @@
 .select:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.metaRow {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.metaField {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.nameInput {
+  width: 180px;
+  height: 24px;
+  padding: 0 var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: var(--fs-small);
+}
+
+.nameInput:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.roleHint {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  line-height: 1.4;
 }
 
 .pixels {

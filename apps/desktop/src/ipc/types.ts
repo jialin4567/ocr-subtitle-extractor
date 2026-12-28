@@ -1,6 +1,8 @@
 // 与 Rust `src-tauri/src/dto.rs` 一一对应；字段名保持 snake_case。
 
-import type { SubtitleRegion } from "../lib/regions";
+import type { RegionRole, SubtitleRegion } from "../lib/regions";
+
+export type { RegionRole };
 
 export type DedupMode = "iou" | "mad";
 /** 关键帧结束时间判定模式；与 Rust `EndTimeMode` 的 snake_case 序列化一致。 */
@@ -137,6 +139,10 @@ export interface SubtitleRegionInput {
   anchor?: RegionAnchorLineInput | null;
   /** 区域级视觉样式筛选规则；缺省不做样式筛选。 */
   styleRule?: string;
+  /** 区域语义角色；缺省按通用处理。 */
+  role?: RegionRole;
+  /** 区域自定义显示名称；缺省为空。 */
+  name?: string;
 }
 
 export interface PreviewFrameDto {
@@ -491,6 +497,16 @@ export interface RegionPipelineReportDto {
   pre_ocr_visual_rescued?: number;
   /** 常规 VAD 未命中但被弱人声豁免放行的帧数。 */
   pre_ocr_weak_speech_rescued?: number;
+  /** 区域语义角色。 */
+  role?: RegionRole;
+  /** 区域自定义显示名称。 */
+  name?: string;
+  /** 音频静音但被视觉正证据判定通过的帧数。 */
+  pre_ocr_box_visual_passed?: number;
+  /** 音频静音且视觉判定不确定但仍放行的帧数。 */
+  pre_ocr_box_visual_unknown?: number;
+  /** VAD 空窗补抽帧数。 */
+  vad_gap_rescued_frames?: number;
 }
 
 export interface PipelineReportDto {

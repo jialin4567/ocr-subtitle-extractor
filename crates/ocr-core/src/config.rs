@@ -699,6 +699,8 @@ impl RunConfig {
                 wrap: self.primary_wrap.clone(),
                 anchor: None,
                 style_rule: None,
+                role: crate::types::RegionRole::General,
+                name: None,
             });
         }
         if let Some(roi) = self.secondary_roi {
@@ -710,6 +712,8 @@ impl RunConfig {
                 wrap: self.secondary_wrap.clone(),
                 anchor: None,
                 style_rule: None,
+                role: crate::types::RegionRole::General,
+                name: None,
             });
         }
         out

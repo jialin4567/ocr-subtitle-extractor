@@ -20,8 +20,8 @@ use ocr_core::pipeline::{
 };
 use ocr_core::store::TaskStore;
 use ocr_core::types::{
-    normalize_style_rule, Manifest, Roi, SubtitleAlignment, SubtitleRegionConfig,
-    MAX_SUBTITLE_REGIONS,
+    normalize_region_name, normalize_style_rule, Manifest, RegionRole, Roi, SubtitleAlignment,
+    SubtitleRegionConfig, MAX_SUBTITLE_REGIONS,
 };
 
 pub const EVENT_PROGRESS: &str = "task://progress";
@@ -205,6 +205,8 @@ pub fn build_run_config(
             wrap: primary_wrap.clone(),
             anchor: None,
             style_rule: Some(style_rule),
+            role: RegionRole::General,
+            name: None,
         });
         if let Some(secondary_roi) = secondary_roi {
             regions.push(SubtitleRegionConfig {
@@ -215,6 +217,8 @@ pub fn build_run_config(
                 wrap: secondary_wrap.clone(),
                 anchor: None,
                 style_rule: None,
+                role: RegionRole::General,
+                name: None,
             });
         }
     }
@@ -300,6 +304,11 @@ fn region_report_to_dto(row: &RegionPipelineReport) -> RegionPipelineReportDto {
         pre_ocr_would_filter: row.pre_ocr_would_filter,
         pre_ocr_visual_rescued: row.pre_ocr_visual_rescued,
         pre_ocr_weak_speech_rescued: row.pre_ocr_weak_speech_rescued,
+        pre_ocr_box_visual_passed: row.pre_ocr_box_visual_passed,
+        pre_ocr_box_visual_unknown: row.pre_ocr_box_visual_unknown,
+        vad_gap_rescued_frames: row.vad_gap_rescued_frames,
+        role: row.role,
+        name: row.name.clone(),
     }
 }
 
@@ -307,6 +316,22 @@ fn region_kind_label(kind: RegionKind) -> &'static str {
     match kind {
         RegionKind::Anchor => "字幕行",
         RegionKind::Box => "区域框",
+    }
+}
+
+/// 区域日志展示标签：默认保持旧格式；有角色或自定义名称时追加括号标签。
+fn format_region_display_tag(kind: RegionKind, role: RegionRole, name: Option<&str>) -> String {
+    let kind_label = region_kind_label(kind);
+    let role_short = role.short_label();
+    let name = normalize_region_name(name);
+    match (name.as_deref(), role_short) {
+        (Some(name), None) => format!("{kind_label}（{name}）"),
+        (Some(name), Some(role_short)) if name.contains(role_short) => {
+            format!("{kind_label}（{name}）")
+        }
+        (Some(name), Some(role_short)) => format!("{kind_label}（{role_short} · {name}）"),
+        (None, Some(role_short)) => format!("{kind_label}（{role_short}）"),
+        (None, None) => kind_label.to_string(),
     }
 }
 
@@ -337,6 +362,14 @@ fn load_primary_manifest_for_log(cfg: &RunConfig) -> Option<Manifest> {
     store.load_manifest().ok()
 }
 
+/// 按槽位查找本次请求的区域名称，避免请求区域顺序变化造成错配。
+fn requested_region_name_for_slot(cfg: &RunConfig, slot: u8) -> Option<String> {
+    cfg.regions
+        .iter()
+        .find(|requested| requested.slot == slot)
+        .and_then(|requested| normalize_region_name(requested.name.as_deref()))
+}
+
 /// 与 core `resolve_effective_regions` 对齐：续跑时优先主 manifest 的显式 `regions`，
 /// 否则回退主 manifest ROI + 显式/主 manifest `secondary_roi` + 已有 `secondary/manifest.json`。
 fn resolve_resume_log_regions(
@@ -351,6 +384,13 @@ fn resolve_resume_log_regions(
             .take(MAX_SUBTITLE_REGIONS)
             .cloned()
             .collect();
+        for region in regions.iter_mut() {
+            // role 以冻结清单为准；若本次显式提交了名称则沿用归一化后的请求名称。
+            region.name = normalize_region_name(region.name.as_deref());
+            if let Some(requested_name) = requested_region_name_for_slot(cfg, region.slot) {
+                region.name = Some(requested_name);
+            }
+        }
         if let Some(first) = regions.first_mut() {
             if cfg.primary_alignment != SubtitleAlignment::An2 {
                 first.alignment = cfg.primary_alignment;
@@ -384,6 +424,7 @@ fn resolve_resume_log_regions(
     let primary_style = normalize_style_rule(manifest.effective_style_rule.as_deref())
         .ok()
         .flatten();
+    let primary_name = requested_region_name_for_slot(cfg, 1);
     let mut regions = vec![SubtitleRegionConfig {
         slot: 1,
         roi: primary_roi,
@@ -392,6 +433,8 @@ fn resolve_resume_log_regions(
         wrap: primary_wrap,
         anchor: None,
         style_rule: primary_style,
+        role: RegionRole::General,
+        name: primary_name,
     }];
 
     let secondary_dir = task_dir.join("secondary");
@@ -423,6 +466,7 @@ fn resolve_resume_log_regions(
                 .ok()
                 .flatten()
         });
+        let secondary_name = requested_region_name_for_slot(cfg, 2);
         regions.push(SubtitleRegionConfig {
             slot: (regions.len() + 1) as u8,
             roi,
@@ -431,6 +475,8 @@ fn resolve_resume_log_regions(
             wrap,
             anchor: None,
             style_rule: secondary_style,
+            role: RegionRole::General,
+            name: secondary_name,
         });
     }
     regions
@@ -474,14 +520,14 @@ fn format_region_start_summary_for_context(ctx: &LoggedRegionContext) -> String 
         .iter()
         .map(|region| {
             let kind = if region.anchor.is_some() {
-                "字幕行"
+                RegionKind::Anchor
             } else {
-                "区域框"
+                RegionKind::Box
             };
             format!(
                 "#{} {}（{}）",
                 region.slot,
-                kind,
+                format_region_display_tag(kind, region.role, region.name.as_deref()),
                 format_roi_brief(&region.roi)
             )
         })
@@ -516,36 +562,68 @@ pub fn format_region_report_line(region: &RegionPipelineReport) -> String {
     let mut line = format!(
         "按区域诊断 #{} {}：{}",
         region.slot,
-        region_kind_label(region.kind),
+        format_region_display_tag(region.kind, region.role, region.name.as_deref()),
         format_region_metrics(region)
     );
-    match region.pre_ocr_mode.as_str() {
-        "observe"
-            if region.pre_ocr_would_filter > 0
-                || region.pre_ocr_visual_rescued > 0
-                || region.pre_ocr_weak_speech_rescued > 0 =>
-        {
-            line.push_str(&format!(
-                "，前置观察可拦截 {} 帧（视觉豁免 {} / 弱人声豁免 {}）",
-                region.pre_ocr_would_filter,
-                region.pre_ocr_visual_rescued,
-                region.pre_ocr_weak_speech_rescued
-            ));
+    let uses_visual_gate = region.kind == RegionKind::Box || region.role.skips_speech_vad();
+    if uses_visual_gate {
+        match region.pre_ocr_mode.as_str() {
+            "observe"
+                if region.pre_ocr_would_filter > 0
+                    || region.pre_ocr_box_visual_passed > 0
+                    || region.pre_ocr_box_visual_unknown > 0 =>
+            {
+                line.push_str(&format!(
+                    "，视觉观察可拦截 {} 帧（视觉通过 {} / 视觉未知放行 {}）",
+                    region.pre_ocr_would_filter,
+                    region.pre_ocr_box_visual_passed,
+                    region.pre_ocr_box_visual_unknown
+                ));
+            }
+            "enforce"
+                if region.pre_ocr_filtered > 0
+                    || region.pre_ocr_box_visual_passed > 0
+                    || region.pre_ocr_box_visual_unknown > 0 =>
+            {
+                line.push_str(&format!(
+                    "，视觉拦截 {} 帧（视觉通过 {} / 视觉未知放行 {}）",
+                    region.pre_ocr_filtered,
+                    region.pre_ocr_box_visual_passed,
+                    region.pre_ocr_box_visual_unknown
+                ));
+            }
+            // `off` / 空串（旧 JSON）及零统计保持既有文案完全不变。
+            _ => {}
         }
-        "enforce"
-            if region.pre_ocr_filtered > 0
-                || region.pre_ocr_visual_rescued > 0
-                || region.pre_ocr_weak_speech_rescued > 0 =>
-        {
-            line.push_str(&format!(
-                "，静音拦截 {} 帧（视觉豁免 {} / 弱人声豁免 {}）",
-                region.pre_ocr_filtered,
-                region.pre_ocr_visual_rescued,
-                region.pre_ocr_weak_speech_rescued
-            ));
+    } else {
+        match region.pre_ocr_mode.as_str() {
+            "observe"
+                if region.pre_ocr_would_filter > 0
+                    || region.pre_ocr_visual_rescued > 0
+                    || region.pre_ocr_weak_speech_rescued > 0 =>
+            {
+                line.push_str(&format!(
+                    "，前置观察可拦截 {} 帧（视觉豁免 {} / 弱人声豁免 {}）",
+                    region.pre_ocr_would_filter,
+                    region.pre_ocr_visual_rescued,
+                    region.pre_ocr_weak_speech_rescued
+                ));
+            }
+            "enforce"
+                if region.pre_ocr_filtered > 0
+                    || region.pre_ocr_visual_rescued > 0
+                    || region.pre_ocr_weak_speech_rescued > 0 =>
+            {
+                line.push_str(&format!(
+                    "，静音拦截 {} 帧（视觉豁免 {} / 弱人声豁免 {}）",
+                    region.pre_ocr_filtered,
+                    region.pre_ocr_visual_rescued,
+                    region.pre_ocr_weak_speech_rescued
+                ));
+            }
+            // `off` / 空串（旧 JSON）及零统计保持既有文案完全不变。
+            _ => {}
         }
-        // `off` / 空串（旧 JSON）及零统计保持既有文案完全不变。
-        _ => {}
     }
     line
 }
@@ -2241,6 +2319,8 @@ mod tests {
                 wrap: Default::default(),
                 anchor: None,
                 style_rule: Some(normalized_rule.into()),
+                role: RegionRole::General,
+                name: None,
             }])
             .with_effective_style_rule(Some(normalized_rule.into()));
         let store = TaskStore::open(&task_dir).unwrap();
@@ -2305,6 +2385,8 @@ mod tests {
             wrap: Default::default(),
             anchor: None,
             style_rule: Some(normalized_rule.into()),
+            role: RegionRole::General,
+            name: None,
         };
         let region2 = SubtitleRegionConfig {
             slot: 2,
@@ -2314,6 +2396,8 @@ mod tests {
             wrap: Default::default(),
             anchor: None,
             style_rule: None,
+            role: RegionRole::General,
+            name: None,
         };
         let primary_manifest = manifest_with(4, 1)
             .with_dual_roi(
@@ -3318,9 +3402,11 @@ mod tests {
                     pre_ocr_would_filter: 3,
                     pre_ocr_visual_rescued: 2,
                     pre_ocr_weak_speech_rescued: 1,
-                    pre_ocr_box_visual_passed: 0,
-                    pre_ocr_box_visual_unknown: 0,
-                    vad_gap_rescued_frames: 0,
+                    pre_ocr_box_visual_passed: 3,
+                    pre_ocr_box_visual_unknown: 1,
+                    vad_gap_rescued_frames: 2,
+                    role: RegionRole::Note,
+                    name: Some(" 注释区 ".into()),
                 },
                 RegionPipelineReport {
                     slot: 1,
@@ -3338,6 +3424,8 @@ mod tests {
                     pre_ocr_box_visual_passed: 0,
                     pre_ocr_box_visual_unknown: 0,
                     vad_gap_rescued_frames: 0,
+                    role: RegionRole::General,
+                    name: None,
                 },
             ],
             ..Default::default()
@@ -3356,6 +3444,11 @@ mod tests {
         assert_eq!(dto.regions[0].pre_ocr_would_filter, 3);
         assert_eq!(dto.regions[0].pre_ocr_visual_rescued, 2);
         assert_eq!(dto.regions[0].pre_ocr_weak_speech_rescued, 1);
+        assert_eq!(dto.regions[0].pre_ocr_box_visual_passed, 3);
+        assert_eq!(dto.regions[0].pre_ocr_box_visual_unknown, 1);
+        assert_eq!(dto.regions[0].vad_gap_rescued_frames, 2);
+        assert_eq!(dto.regions[0].role, RegionRole::Note);
+        assert_eq!(dto.regions[0].name.as_deref(), Some(" 注释区 "));
         assert_eq!(dto.regions[1].slot, 1);
         assert_eq!(dto.regions[1].kind, "anchor");
         assert_eq!(dto.regions[1].segments_exported, 7);
@@ -3451,6 +3544,372 @@ mod tests {
         };
         assert!(format_region_report_line(&enforce_rescued_only)
             .contains("静音拦截 0 帧（视觉豁免 0 / 弱人声豁免 1）"));
+    }
+
+    #[test]
+    fn region_report_line_box_uses_visual_gate_copy() {
+        let base = RegionPipelineReport {
+            slot: 2,
+            kind: RegionKind::Box,
+            det_frames: 80,
+            blank_frames_filtered: 10,
+            cloud_keyframes: 60,
+            cloud_batches: 4,
+            segments_exported: 9,
+            ..Default::default()
+        };
+        let base_line = format_region_report_line(&base);
+
+        // Enforce：纯视觉门控文案，不得出现静音/弱人声字样。
+        let enforce = RegionPipelineReport {
+            pre_ocr_mode: "enforce".into(),
+            pre_ocr_filtered: 5,
+            pre_ocr_would_filter: 5,
+            pre_ocr_box_visual_passed: 3,
+            pre_ocr_box_visual_unknown: 2,
+            ..base.clone()
+        };
+        let enforce_line = format_region_report_line(&enforce);
+        assert!(
+            enforce_line.contains("视觉拦截 5 帧（视觉通过 3 / 视觉未知放行 2）"),
+            "{enforce_line}"
+        );
+        assert!(!enforce_line.contains("静音拦截"), "{enforce_line}");
+        assert!(!enforce_line.contains("弱人声豁免"), "{enforce_line}");
+
+        // Observe：纯视觉观察文案。
+        let observe = RegionPipelineReport {
+            pre_ocr_mode: "observe".into(),
+            pre_ocr_would_filter: 4,
+            pre_ocr_box_visual_passed: 2,
+            pre_ocr_box_visual_unknown: 1,
+            ..base.clone()
+        };
+        let observe_line = format_region_report_line(&observe);
+        assert!(
+            observe_line.contains("视觉观察可拦截 4 帧（视觉通过 2 / 视觉未知放行 1）"),
+            "{observe_line}"
+        );
+        assert!(!observe_line.contains("静音拦截"), "{observe_line}");
+        assert!(!observe_line.contains("弱人声豁免"), "{observe_line}");
+
+        // 全零统计不追加后缀。
+        for mode in ["observe", "enforce"] {
+            let zero = RegionPipelineReport {
+                pre_ocr_mode: mode.into(),
+                ..base.clone()
+            };
+            assert_eq!(format_region_report_line(&zero), base_line, "mode={mode}");
+        }
+
+        // 旧/空/off 模式即使有统计也不追加后缀。
+        let off = RegionPipelineReport {
+            pre_ocr_mode: "off".into(),
+            pre_ocr_filtered: 5,
+            pre_ocr_would_filter: 5,
+            pre_ocr_box_visual_passed: 3,
+            pre_ocr_box_visual_unknown: 2,
+            ..base
+        };
+        assert_eq!(format_region_report_line(&off), base_line);
+    }
+
+    #[test]
+    fn region_report_line_formats_role_and_name_tags() {
+        let line = |mut region: RegionPipelineReport| {
+            if region.slot == 0 {
+                region.slot = 1;
+            }
+            format_region_report_line(&region)
+        };
+
+        let note_box = line(RegionPipelineReport {
+            slot: 2,
+            kind: RegionKind::Box,
+            role: RegionRole::Note,
+            ..Default::default()
+        });
+        assert!(
+            note_box.contains("按区域诊断 #2 区域框（注释）："),
+            "{note_box}"
+        );
+
+        let named_note = line(RegionPipelineReport {
+            slot: 2,
+            kind: RegionKind::Box,
+            role: RegionRole::Note,
+            name: Some("  场景说明  ".into()),
+            ..Default::default()
+        });
+        assert!(
+            named_note.contains("区域框（注释 · 场景说明）"),
+            "{named_note}"
+        );
+
+        // 名称已包含角色短标签时不重复拼接角色。
+        let named_note_repeated = line(RegionPipelineReport {
+            slot: 2,
+            kind: RegionKind::Box,
+            role: RegionRole::Note,
+            name: Some("注释说明".into()),
+            ..Default::default()
+        });
+        assert!(
+            named_note_repeated.contains("区域框（注释说明）"),
+            "{named_note_repeated}"
+        );
+        assert!(
+            !named_note_repeated.contains("注释 · "),
+            "{named_note_repeated}"
+        );
+
+        let ost_anchor = line(RegionPipelineReport {
+            slot: 1,
+            kind: RegionKind::Anchor,
+            role: RegionRole::Ost,
+            ..Default::default()
+        });
+        assert!(ost_anchor.contains("字幕行（OST）"), "{ost_anchor}");
+
+        let ost_anchor_named = line(RegionPipelineReport {
+            slot: 1,
+            kind: RegionKind::Anchor,
+            role: RegionRole::Ost,
+            name: Some("OST 歌词".into()),
+            ..Default::default()
+        });
+        assert!(
+            ost_anchor_named.contains("字幕行（OST 歌词）"),
+            "{ost_anchor_named}"
+        );
+
+        let ost_anchor_plain_name = line(RegionPipelineReport {
+            slot: 1,
+            kind: RegionKind::Anchor,
+            role: RegionRole::Ost,
+            name: Some("歌词".into()),
+            ..Default::default()
+        });
+        assert!(
+            ost_anchor_plain_name.contains("字幕行（OST · 歌词）"),
+            "{ost_anchor_plain_name}"
+        );
+
+        let general_box_named = line(RegionPipelineReport {
+            slot: 1,
+            kind: RegionKind::Box,
+            role: RegionRole::General,
+            name: Some("主区域".into()),
+            ..Default::default()
+        });
+        assert!(
+            general_box_named.contains("区域框（主区域）"),
+            "{general_box_named}"
+        );
+
+        let dialogue_anchor = line(RegionPipelineReport {
+            slot: 1,
+            kind: RegionKind::Anchor,
+            role: RegionRole::Dialogue,
+            ..Default::default()
+        });
+        assert!(
+            dialogue_anchor.contains("字幕行（主对白）"),
+            "{dialogue_anchor}"
+        );
+    }
+
+    #[test]
+    fn region_report_line_skipping_vad_anchor_uses_visual_gate_copy() {
+        let enforce = RegionPipelineReport {
+            slot: 1,
+            kind: RegionKind::Anchor,
+            role: RegionRole::Ost,
+            name: None,
+            pre_ocr_mode: "enforce".into(),
+            pre_ocr_filtered: 5,
+            pre_ocr_would_filter: 5,
+            pre_ocr_box_visual_passed: 3,
+            pre_ocr_box_visual_unknown: 2,
+            ..Default::default()
+        };
+        let enforce_line = format_region_report_line(&enforce);
+        assert!(
+            enforce_line.contains("按区域诊断 #1 字幕行（OST）："),
+            "{enforce_line}"
+        );
+        assert!(
+            enforce_line.contains("视觉拦截 5 帧（视觉通过 3 / 视觉未知放行 2）"),
+            "{enforce_line}"
+        );
+        assert!(!enforce_line.contains("静音拦截"), "{enforce_line}");
+        assert!(!enforce_line.contains("弱人声豁免"), "{enforce_line}");
+
+        let observe = RegionPipelineReport {
+            slot: 1,
+            kind: RegionKind::Anchor,
+            role: RegionRole::Note,
+            name: Some("注释行".into()),
+            pre_ocr_mode: "observe".into(),
+            pre_ocr_would_filter: 4,
+            pre_ocr_box_visual_passed: 2,
+            pre_ocr_box_visual_unknown: 1,
+            ..Default::default()
+        };
+        let observe_line = format_region_report_line(&observe);
+        assert!(
+            observe_line.contains("视觉观察可拦截 4 帧（视觉通过 2 / 视觉未知放行 1）"),
+            "{observe_line}"
+        );
+        assert!(!observe_line.contains("静音拦截"), "{observe_line}");
+        assert!(!observe_line.contains("弱人声豁免"), "{observe_line}");
+
+        // 非跳 VAD 的字幕行仍沿用音频门控文案。
+        let dialogue_anchor = RegionPipelineReport {
+            slot: 1,
+            kind: RegionKind::Anchor,
+            role: RegionRole::Dialogue,
+            pre_ocr_mode: "enforce".into(),
+            pre_ocr_filtered: 2,
+            pre_ocr_visual_rescued: 1,
+            ..Default::default()
+        };
+        let dialogue_line = format_region_report_line(&dialogue_anchor);
+        assert!(
+            dialogue_line.contains("静音拦截 2 帧（视觉豁免 1 / 弱人声豁免 0）"),
+            "{dialogue_line}"
+        );
+    }
+
+    #[test]
+    fn region_start_summary_formats_role_and_name_tags() {
+        let mut note_box = SubtitleRegionConfig::new(
+            1,
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            ocr_core::types::SubtitleAlignment::An2,
+        );
+        note_box.role = RegionRole::Note;
+        note_box.name = Some("  场景说明  ".into());
+        let mut ost_anchor = SubtitleRegionConfig::new(
+            2,
+            Roi::new(0.1, 0.7, 0.8, 0.1),
+            ocr_core::types::SubtitleAlignment::An8,
+        );
+        ost_anchor.role = RegionRole::Ost;
+        ost_anchor.anchor = Some(SubtitleAnchorLine::default());
+        let cfg = RunConfig {
+            regions: vec![note_box, ost_anchor],
+            ..Default::default()
+        };
+        let summary = format_region_start_summary(&cfg);
+        assert!(
+            summary.contains("#1 区域框（注释 · 场景说明）"),
+            "{summary}"
+        );
+        assert!(summary.contains("#2 字幕行（OST）"), "{summary}");
+    }
+
+    #[test]
+    fn region_log_resume_preserves_manifest_role_and_requested_name() {
+        let root = temp_dir("region-log-resume-role-name");
+        let dir = root.join("task");
+        std::fs::create_dir_all(&dir).unwrap();
+        let primary_roi = Roi::new(0.1, 0.8, 0.8, 0.1);
+        let manifest_region = SubtitleRegionConfig {
+            slot: 1,
+            roi: primary_roi,
+            mode: None,
+            alignment: ocr_core::types::SubtitleAlignment::An2,
+            wrap: Default::default(),
+            anchor: None,
+            style_rule: None,
+            role: RegionRole::Note,
+            name: Some("  清单名称  ".into()),
+        };
+        let manifest = manifest_with(4, 1).with_regions(vec![manifest_region]);
+        let mut cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+
+        // 无显式请求名：保留清单归一化名称与 role。
+        let regions = resolve_resume_log_regions(&cfg, &manifest, &dir);
+        assert_eq!(regions[0].role, RegionRole::Note);
+        assert_eq!(regions[0].name.as_deref(), Some("清单名称"));
+
+        // 显式请求名称覆盖名称，但 role 仍以清单为准。
+        let mut requested =
+            SubtitleRegionConfig::new(1, primary_roi, ocr_core::types::SubtitleAlignment::An2);
+        requested.role = RegionRole::Ost;
+        requested.name = Some("  请求名称  ".into());
+        cfg.regions = vec![requested];
+        let regions = resolve_resume_log_regions(&cfg, &manifest, &dir);
+        assert_eq!(regions[0].role, RegionRole::Note);
+        assert_eq!(regions[0].name.as_deref(), Some("请求名称"));
+
+        // 请求未提供名称（None/空白）时保留清单名称。
+        cfg.regions[0].name = Some("  \r\n ".into());
+        let regions = resolve_resume_log_regions(&cfg, &manifest, &dir);
+        assert_eq!(regions[0].name.as_deref(), Some("清单名称"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn region_log_resume_pairs_requested_names_by_slot() {
+        let root = temp_dir("region-log-resume-slot-pairing");
+        let dir = root.join("task");
+        std::fs::create_dir_all(&dir).unwrap();
+        let roi_for = |slot: u8| Roi::new(0.1, 0.1 * slot as f32, 0.8, 0.1);
+        let manifest_region = |slot: u8, role: RegionRole, name: &str| SubtitleRegionConfig {
+            slot,
+            roi: roi_for(slot),
+            mode: None,
+            alignment: if slot == 1 {
+                SubtitleAlignment::An2
+            } else {
+                SubtitleAlignment::An8
+            },
+            wrap: Default::default(),
+            anchor: None,
+            style_rule: None,
+            role,
+            name: Some(name.to_string()),
+        };
+        let manifest = manifest_with(4, 1).with_regions(vec![
+            manifest_region(1, RegionRole::Dialogue, "  清单主对白  "),
+            manifest_region(2, RegionRole::Note, "清单注释"),
+            manifest_region(3, RegionRole::Ost, "清单OST"),
+        ]);
+        let requested = |slot: u8, name: &str| {
+            let mut region = SubtitleRegionConfig::new(slot, roi_for(slot), SubtitleAlignment::An2);
+            // 请求里的 role 不应覆盖冻结清单的 role。
+            region.role = RegionRole::General;
+            region.name = Some(name.to_string());
+            region
+        };
+        let cfg = RunConfig {
+            resume_dir: Some(dir.clone()),
+            // 请求区域顺序与清单不同：名称必须按 slot 配对。
+            regions: vec![
+                requested(3, "  请求OST  "),
+                requested(1, "请求主对白"),
+                requested(2, "  \r\n "),
+            ],
+            ..Default::default()
+        };
+        let regions = resolve_resume_log_regions(&cfg, &manifest, &dir);
+        assert_eq!(regions.len(), 3);
+        let expected = [
+            (1, RegionRole::Dialogue, Some("请求主对白")),
+            (2, RegionRole::Note, Some("清单注释")),
+            (3, RegionRole::Ost, Some("请求OST")),
+        ];
+        for (region, (slot, role, name)) in regions.iter().zip(expected) {
+            assert_eq!(region.slot, slot);
+            assert_eq!(region.role, role);
+            assert_eq!(region.name.as_deref(), name);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn test_state() -> AppState {

@@ -645,6 +645,57 @@ pub const MAX_SUBTITLE_REGIONS: usize = 6;
 /// 区域视觉样式筛选规则的长度上限（按 Unicode 标量值计数）。
 pub const MAX_STYLE_RULE_CHARS: usize = 500;
 
+/// 区域自定义显示名称长度上限（按 Unicode 标量值计数）。
+pub const MAX_REGION_NAME_CHARS: usize = 32;
+
+/// 区域语义角色：决定 VAD / 纯视觉门控策略及导出展示标签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionRole {
+    #[default]
+    General,
+    Dialogue,
+    Note,
+    Ost,
+}
+
+impl RegionRole {
+    pub fn is_general(&self) -> bool {
+        matches!(self, Self::General)
+    }
+
+    /// 注释/屏幕字/OST 区域跳过人声 VAD（对齐精修与空窗补抽）。
+    pub fn skips_speech_vad(self) -> bool {
+        matches!(self, Self::Note | Self::Ost)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Dialogue => "dialogue",
+            Self::Note => "note",
+            Self::Ost => "ost",
+        }
+    }
+
+    /// 导出/展示用短标签；`General` 无额外标签。
+    pub fn short_label(self) -> Option<&'static str> {
+        match self {
+            Self::Dialogue => Some("主对白"),
+            Self::Note => Some("注释"),
+            Self::Ost => Some("OST"),
+            Self::General => None,
+        }
+    }
+}
+
+/// 区域名称归一化：去除首尾空白，空串视为 `None`。
+pub fn normalize_region_name(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
 /// 样式规则分析意图：决定由中性视觉特征渲染成白名单还是黑名单规则。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -737,6 +788,12 @@ pub struct SubtitleRegionConfig {
     /// 区域级视觉样式筛选规则；旧配置缺省为 `None`（不做样式筛选）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style_rule: Option<String>,
+    /// 区域语义角色；旧配置缺省为 `General`。
+    #[serde(default, skip_serializing_if = "RegionRole::is_general")]
+    pub role: RegionRole,
+    /// 区域自定义显示名称；旧配置缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl SubtitleRegionConfig {
@@ -749,15 +806,25 @@ impl SubtitleRegionConfig {
             wrap: SubtitleWrap::default(),
             anchor: None,
             style_rule: None,
+            role: RegionRole::General,
+            name: None,
         }
     }
 
-    /// 校验区域内的可选锚点配置与样式规则（ROI 本身仍由调用方独立校验）。
+    /// 校验区域内的可选锚点配置、样式规则与自定义名称（ROI 本身仍由调用方独立校验）。
     pub fn validate(&self) -> Result<()> {
         if let Some(ref anchor) = self.anchor {
             anchor.validate()?;
         }
         normalize_style_rule(self.style_rule.as_deref()).map_err(OcrError::Config)?;
+        if let Some(name) = normalize_region_name(self.name.as_deref()) {
+            let count = name.chars().count();
+            if count > MAX_REGION_NAME_CHARS {
+                return Err(OcrError::Config(format!(
+                    "区域名称过长：{count} 个 Unicode 字符，上限为 {MAX_REGION_NAME_CHARS}"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -787,6 +854,8 @@ fn legacy_regions(
             wrap: primary_wrap.clone(),
             anchor: None,
             style_rule: None,
+            role: RegionRole::General,
+            name: None,
         });
     }
     if let Some(roi) = secondary {
@@ -798,6 +867,8 @@ fn legacy_regions(
             wrap: secondary_wrap.clone(),
             anchor: None,
             style_rule: None,
+            role: RegionRole::General,
+            name: None,
         });
     }
     out
@@ -1679,6 +1750,55 @@ mod tests {
         };
         region.anchor = Some(bad);
         assert!(region.validate().is_err());
+    }
+
+    #[test]
+    fn region_role_and_name_serde_are_backward_compatible() {
+        let legacy: SubtitleRegionConfig =
+            serde_json::from_str(r#"{"slot":1,"roi":{"x":0.1,"y":0.8,"w":0.8,"h":0.1}}"#).unwrap();
+        assert_eq!(legacy.role, RegionRole::General);
+        assert_eq!(legacy.name, None);
+        assert!(legacy.role.is_general());
+        assert!(legacy.role.short_label().is_none());
+        assert!(!legacy.role.skips_speech_vad());
+
+        let json = serde_json::to_string(&legacy).unwrap();
+        assert!(!json.contains("\"role\""), "{json}");
+        assert!(!json.contains("\"name\""), "{json}");
+
+        for (role, serde_name, label, skips) in [
+            (RegionRole::Dialogue, "dialogue", Some("主对白"), false),
+            (RegionRole::Note, "note", Some("注释"), true),
+            (RegionRole::Ost, "ost", Some("OST"), true),
+            (RegionRole::General, "general", None, false),
+        ] {
+            assert_eq!(role.as_str(), serde_name);
+            assert_eq!(role.short_label(), label);
+            assert_eq!(role.skips_speech_vad(), skips);
+            let roundtrip: RegionRole = serde_json::from_str(&format!("\"{serde_name}\"")).unwrap();
+            assert_eq!(roundtrip, role);
+        }
+
+        let role_region: SubtitleRegionConfig = serde_json::from_str(
+            r#"{"slot":1,"roi":{"x":0.1,"y":0.8,"w":0.8,"h":0.1},"role":"note","name":"注释区"}"#,
+        )
+        .unwrap();
+        assert_eq!(role_region.role, RegionRole::Note);
+        assert_eq!(role_region.name.as_deref(), Some("注释区"));
+        assert_eq!(
+            normalize_region_name(Some("  注释区  ")).as_deref(),
+            Some("注释区")
+        );
+        assert_eq!(normalize_region_name(Some("   ")), None);
+        assert_eq!(normalize_region_name(None), None);
+
+        let mut region =
+            SubtitleRegionConfig::new(1, Roi::new(0.1, 0.8, 0.8, 0.1), SubtitleAlignment::An2);
+        region.name = Some(" ".repeat(4) + &"字".repeat(MAX_REGION_NAME_CHARS));
+        region.validate().unwrap();
+        region.name = Some("字".repeat(MAX_REGION_NAME_CHARS + 1));
+        let err = region.validate().expect_err("超长区域名应被拒绝");
+        assert!(err.to_string().contains("区域名称过长"), "{err}");
     }
 
     #[test]

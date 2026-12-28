@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::auto_roi::{probe_anchor_line_box, TextBox};
-use crate::config::{EndTimeMode, PreOcrFilterMode, RunConfig};
+use crate::config::{BoxVisualGateProfile, EndTimeMode, PreOcrFilterMode, RunConfig};
 use crate::dedup::{
     crop_rgb24_subrect, encode_rgb_jpeg, frame_local_pixel_diff, relative_roi_in_band, union_roi,
     DedupConfig, DedupStats, DedupStream, FrameVerdict, GrayFrame, KeyframeCollector,
@@ -33,9 +33,9 @@ use crate::srt::AlignedSegment;
 use crate::stitch::{SpriteRow, StitchConfig};
 use crate::store::TaskStore;
 use crate::types::{
-    aspect_deviation_percent, BatchRecord, DedupAction, DedupDecision, FrameEntry, Manifest, Roi,
-    Segment, SubtitleAlignment, SubtitleAnchorLine, SubtitleItem, VideoMeta, ASPECT_WARN_PERCENT,
-    OCR_FAILED_MARKER,
+    aspect_deviation_percent, normalize_region_name, BatchRecord, DedupAction, DedupDecision,
+    FrameEntry, Manifest, RegionRole, Roi, Segment, SubtitleAlignment, SubtitleAnchorLine,
+    SubtitleItem, VideoMeta, ASPECT_WARN_PERCENT, OCR_FAILED_MARKER,
 };
 use crate::vad::{SpeechSegment, VadAnalysis, VadConfig, VadTimeline};
 use crate::vad_gap_rescue;
@@ -1411,6 +1411,12 @@ pub struct RegionPipelineReport {
     /// 本次新跑通过 VAD 人声空窗补抽并并入关键帧列表的帧数。
     #[serde(default)]
     pub vad_gap_rescued_frames: usize,
+    /// 区域语义角色；旧报告缺省为 `General`。
+    #[serde(default, skip_serializing_if = "RegionRole::is_general")]
+    pub role: RegionRole,
+    /// 区域自定义显示名称；旧报告缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 type RegionRunMeta = (
@@ -1421,6 +1427,8 @@ type RegionRunMeta = (
     usize,
     PreOcrFilterSummary,
     usize,
+    RegionRole,
+    Option<String>,
 );
 
 /// 将各区域统计统一构造成按 `slot` 升序的诊断行。
@@ -1440,6 +1448,8 @@ fn build_region_pipeline_reports(
                 batches_total,
                 pre_ocr,
                 vad_gap_rescued_frames,
+                role,
+                name,
             )| RegionPipelineReport {
                 slot,
                 kind,
@@ -1458,6 +1468,8 @@ fn build_region_pipeline_reports(
                 pre_ocr_box_visual_passed: pre_ocr.box_visual_passed,
                 pre_ocr_box_visual_unknown: pre_ocr.box_visual_unknown,
                 vad_gap_rescued_frames,
+                role,
+                name,
             },
         )
         .collect();
@@ -2259,6 +2271,17 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         }
         let anchor = regions.first().and_then(|r| r.anchor.clone());
         let style_rule = regions.first().and_then(|r| r.style_rule.clone());
+        // PGS 直出与普通 ROI/区域语义无关：首跑与续跑统一按 General/None 报告。
+        let (role, name) = if pgs_mode {
+            (RegionRole::General, None)
+        } else {
+            (
+                regions.first().map(|r| r.role).unwrap_or_default(),
+                regions
+                    .first()
+                    .and_then(|r| normalize_region_name(r.name.as_deref())),
+            )
+        };
         let (mut report, _entries, _raw_segments, _confidences, diagnostics, pre_ocr_summary) =
             run_single(
                 &single_cfg,
@@ -2268,6 +2291,8 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                 0,
                 style_rule,
                 anchor,
+                role,
+                name.clone(),
                 vad_segments,
                 vad_timeline,
             )
@@ -2299,6 +2324,8 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             pre_ocr_box_visual_passed: pre_ocr_summary.box_visual_passed,
             pre_ocr_box_visual_unknown: pre_ocr_summary.box_visual_unknown,
             vad_gap_rescued_frames: report.vad_gap_rescued_frames,
+            role,
+            name,
         }];
         return Ok(report);
     }
@@ -2366,6 +2393,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
         }
 
         let region_hooks = offset_progress_hooks(&hooks, &base);
+        let region_name = normalize_region_name(region.name.as_deref());
         let (
             mut region_report,
             region_entries,
@@ -2381,6 +2409,8 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             index,
             region.style_rule.clone(),
             region.anchor.clone(),
+            region.role,
+            region_name.clone(),
             vad_segments.clone(),
             vad_timeline.clone(),
         )
@@ -2422,6 +2452,8 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             region_report.batches_total,
             region_pre_ocr_summary,
             region_report.vad_gap_rescued_frames,
+            region.role,
+            region_name,
         ));
 
         let region_batches_done = region_report.batches_skipped + region_report.batches_run;
@@ -2640,6 +2672,16 @@ fn normalize_region_style_rule(raw: Option<&str>) -> Result<Option<String>> {
 fn normalize_region_style_rules(regions: &mut [crate::types::SubtitleRegionConfig]) -> Result<()> {
     for region in regions {
         region.style_rule = normalize_region_style_rule(region.style_rule.as_deref())?;
+        region.name = normalize_region_name(region.name.as_deref());
+        if let Some(name) = region.name.as_deref() {
+            let count = name.chars().count();
+            if count > crate::types::MAX_REGION_NAME_CHARS {
+                return Err(OcrError::Config(format!(
+                    "区域名称过长：{count} 个 Unicode 字符，上限为 {}",
+                    crate::types::MAX_REGION_NAME_CHARS
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -2799,6 +2841,8 @@ fn frozen_regions_from_manifest(
         wrap: manifest.primary_wrap.clone(),
         anchor: None,
         style_rule: primary_style,
+        role: RegionRole::General,
+        name: None,
     };
 
     // 旧主清单（`regions = []`）严格只从磁盘恢复冻结基线：主区域来自顶层
@@ -2827,6 +2871,8 @@ fn frozen_regions_from_manifest(
             wrap: manifest.secondary_wrap.clone(),
             anchor: None,
             style_rule: secondary_style,
+            role: RegionRole::General,
+            name: None,
         });
     }
     validate_frozen_region_list(&regions, "续跑主清单")?;
@@ -2955,6 +3001,8 @@ fn resolve_resume_pgs_regions(
     if let Some(first) = manifest.regions.first() {
         let mut region = first.clone();
         region.style_rule = normalize_region_style_rule(region.style_rule.as_deref())?;
+        region.role = RegionRole::General;
+        region.name = None;
         return Ok(vec![region]);
     }
     let style_rule = normalize_region_style_rule(manifest.effective_style_rule.as_deref())?;
@@ -2966,6 +3014,8 @@ fn resolve_resume_pgs_regions(
         wrap: manifest.primary_wrap.clone(),
         anchor: None,
         style_rule,
+        role: RegionRole::General,
+        name: None,
     }])
 }
 
@@ -3005,9 +3055,10 @@ fn validate_resume_frozen_regions(
             if explicit.slot != frozen.slot
                 || explicit.roi != frozen.roi
                 || explicit.style_rule != frozen.style_rule
+                || explicit.role != frozen.role
             {
                 return Err(OcrError::Config(format!(
-                    "续跑第 {} 个区域配置与冻结清单不一致（slot/roi/style_rule 必须保持不变）；请新建任务目录",
+                    "续跑第 {} 个区域配置与冻结清单不一致（slot/roi/style_rule/role 必须保持不变）；请新建任务目录",
                     index + 1
                 )));
             }
@@ -3126,6 +3177,7 @@ fn validate_resume_frozen_regions(
             scheduled.alignment = explicit.alignment;
             scheduled.wrap = explicit.wrap.clone();
             scheduled.anchor = explicit.anchor.clone();
+            scheduled.name = explicit.name.clone();
         }
     } else {
         if let Some(first) = scheduling_regions.first_mut() {
@@ -3179,11 +3231,40 @@ fn resolve_effective_regions(
 
 /// 仅底部主字幕区（`An1`/`An2`/`An3`）启用 VAD 后置时间轴精修；
 /// 顶部与中部注释/屏幕字区（`An4`..=`An9`）跳过精修，保留原始视觉时间戳。
-fn should_apply_vad_post_alignment(alignment: SubtitleAlignment) -> bool {
+/// `Note`/`Ost` 语义角色无论对齐方式均跳过人声 VAD。
+fn should_apply_vad_post_alignment(alignment: SubtitleAlignment, role: RegionRole) -> bool {
+    if role.skips_speech_vad() {
+        return false;
+    }
     matches!(
         alignment,
         SubtitleAlignment::An1 | SubtitleAlignment::An2 | SubtitleAlignment::An3
     )
+}
+
+/// 区域实际生效的前置过滤作用域：`Note`/`Ost` 强制按自由盒纯视觉门控处理，
+/// 其余角色保留 `anchor` 判定（无锚点回退 `Box`）。
+fn effective_pre_ocr_scope(has_anchor: bool, role: RegionRole) -> PreOcrRegionScope {
+    if role.skips_speech_vad() {
+        PreOcrRegionScope::Box
+    } else if has_anchor {
+        PreOcrRegionScope::Anchor
+    } else {
+        PreOcrRegionScope::Box
+    }
+}
+
+/// 区域实际生效的前置过滤配置：仅对跳过人声 VAD 的 `Note`/`Ost` 区域
+/// 在全局 `box_visual_gate == Off` 时升级为 `Conservative`；绝不改写全局 `mode`。
+fn effective_pre_ocr_filter_config(
+    cfg: &crate::config::PreOcrFilterConfig,
+    role: RegionRole,
+) -> crate::config::PreOcrFilterConfig {
+    let mut effective = cfg.clone();
+    if role.skips_speech_vad() && effective.box_visual_gate == BoxVisualGateProfile::Off {
+        effective.box_visual_gate = BoxVisualGateProfile::Conservative;
+    }
+    effective
 }
 
 /// VAD 空窗补抽 JPEG 编码质量（与 `KeyframeCollector` 保持一致）。
@@ -3195,12 +3276,14 @@ fn should_run_vad_gap_rescue(
     pgs_mode: bool,
     cfg: &RunConfig,
     alignment: SubtitleAlignment,
+    role: RegionRole,
     vad_segments: Option<&[SpeechSegment]>,
 ) -> bool {
-    anchor.is_some()
+    !role.skips_speech_vad()
+        && anchor.is_some()
         && !pgs_mode
         && cfg.vad.enabled
-        && should_apply_vad_post_alignment(alignment)
+        && should_apply_vad_post_alignment(alignment, role)
         && vad_segments.is_some_and(|segments| !segments.is_empty())
 }
 
@@ -3422,6 +3505,8 @@ async fn run_single(
     region_index: usize,
     style_rule: Option<String>,
     anchor: Option<SubtitleAnchorLine>,
+    role: RegionRole,
+    name: Option<String>,
     vad_segments: Option<Vec<SpeechSegment>>,
     vad_timeline: Option<VadTimeline>,
 ) -> Result<(
@@ -3434,6 +3519,14 @@ async fn run_single(
 )> {
     let started = Instant::now();
     let effective_style_rule = normalize_region_style_rule(style_rule.as_deref())?;
+    let normalized_region_name = normalize_region_name(name.as_deref());
+    tracing::debug!(
+        region_index,
+        role = role.as_str(),
+        name = normalized_region_name.as_deref().unwrap_or(""),
+        "开始单区域识别流程"
+    );
+    let effective_pre_ocr_cfg = effective_pre_ocr_filter_config(&cfg.pre_ocr_filter, role);
     let task_dir = resolve_task_dir(cfg);
     let store = TaskStore::open(&task_dir)?;
     let mut report = PipelineReport {
@@ -3491,12 +3584,7 @@ async fn run_single(
             task = %task_dir.display(),
             "检测到完整 manifest，跳过探针与抽帧"
         );
-        let region_scope = if anchor.is_some() {
-            PreOcrRegionScope::Anchor
-        } else {
-            PreOcrRegionScope::Box
-        }
-        .as_str();
+        let region_scope = effective_pre_ocr_scope(anchor.is_some(), role).as_str();
         let fingerprint = compute_frame_features_fingerprint(
             &manifest.frames,
             region_scope,
@@ -3629,6 +3717,7 @@ async fn run_single(
             cfg.pgs_subtitle_index.is_some(),
             cfg,
             alignment,
+            role,
             vad_segments.as_deref(),
         ) {
             let anchor_ref = anchor
@@ -3760,12 +3849,7 @@ async fn run_single(
         store.save_manifest(&manifest)?;
         let features = std::mem::take(&mut extraction.frame_features);
         if !features.is_empty() {
-            let region_scope = if anchor.is_some() {
-                PreOcrRegionScope::Anchor
-            } else {
-                PreOcrRegionScope::Box
-            }
-            .as_str();
+            let region_scope = effective_pre_ocr_scope(anchor.is_some(), role).as_str();
             let fingerprint = compute_frame_features_fingerprint(
                 &manifest.frames,
                 region_scope,
@@ -3862,11 +3946,7 @@ async fn run_single(
     let pre_ocr_decisions: Option<Vec<PreOcrDecisionRecord>> = match filter_mode {
         PreOcrFilterMode::Off => None,
         PreOcrFilterMode::Observe | PreOcrFilterMode::Enforce => {
-            let region_scope = if anchor.is_some() {
-                PreOcrRegionScope::Anchor
-            } else {
-                PreOcrRegionScope::Box
-            };
+            let region_scope = effective_pre_ocr_scope(anchor.is_some(), role);
             let vad_segments_slice: &[SpeechSegment] = vad_segments.as_deref().unwrap_or(&[]);
             let mut decisions: Vec<PreOcrDecisionRecord> = Vec::new();
             for frame in &frames {
@@ -3920,7 +4000,7 @@ async fn run_single(
                     audio,
                     visual,
                 };
-                let decision = evaluate_frame(&input, &cfg.pre_ocr_filter);
+                let decision = evaluate_frame(&input, &effective_pre_ocr_cfg);
                 pre_ocr_summary.record(&decision);
                 if decision.verdict == PreOcrVerdict::Filter {
                     filtered_frames.insert(frame.id);
@@ -4454,7 +4534,7 @@ async fn run_single(
         (segments, metas)
     } else {
         let frame_step_ms = (1000.0 / (manifest.fps.max(0.1) as f64)).round() as u64;
-        let blocked = if cfg.vad.enabled && should_apply_vad_post_alignment(alignment) {
+        let blocked = if cfg.vad.enabled && should_apply_vad_post_alignment(alignment, role) {
             match vad_segments.as_deref().filter(|items| !items.is_empty()) {
                 Some(vad_segments) => {
                     let segments: Vec<Segment> =
@@ -4487,7 +4567,7 @@ async fn run_single(
             .unzip();
         if cfg.vad.enabled {
             if let Some(vad_segments) = vad_segments.as_deref().filter(|items| !items.is_empty()) {
-                if !should_apply_vad_post_alignment(alignment) {
+                if !should_apply_vad_post_alignment(alignment, role) {
                     tracing::info!(
                         region_index,
                         alignment = %alignment,
@@ -4652,7 +4732,7 @@ async fn run_single(
         pre_ocr_would_filter = pre_ocr_summary.would_filter,
         pre_ocr_visual_rescued = pre_ocr_summary.visual_rescued,
         pre_ocr_weak_speech_rescued = pre_ocr_summary.weak_speech_rescued,
-        pre_ocr_box_visual_gate = cfg.pre_ocr_filter.box_visual_gate.as_str(),
+        pre_ocr_box_visual_gate = effective_pre_ocr_cfg.box_visual_gate.as_str(),
         pre_ocr_box_visual_passed = pre_ocr_summary.box_visual_passed,
         pre_ocr_box_visual_unknown = pre_ocr_summary.box_visual_unknown,
         "区域识别完成"
@@ -11281,15 +11361,146 @@ exit 0
 
     #[test]
     fn vad_post_alignment_only_applies_to_bottom_subtitle_alignments() {
-        assert!(should_apply_vad_post_alignment(SubtitleAlignment::An1));
-        assert!(should_apply_vad_post_alignment(SubtitleAlignment::An2));
-        assert!(should_apply_vad_post_alignment(SubtitleAlignment::An3));
-        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An4));
-        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An5));
-        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An6));
-        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An7));
-        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An8));
-        assert!(!should_apply_vad_post_alignment(SubtitleAlignment::An9));
+        let general = RegionRole::General;
+        assert!(should_apply_vad_post_alignment(
+            SubtitleAlignment::An1,
+            general
+        ));
+        assert!(should_apply_vad_post_alignment(
+            SubtitleAlignment::An2,
+            general
+        ));
+        assert!(should_apply_vad_post_alignment(
+            SubtitleAlignment::An3,
+            general
+        ));
+        assert!(!should_apply_vad_post_alignment(
+            SubtitleAlignment::An4,
+            general
+        ));
+        assert!(!should_apply_vad_post_alignment(
+            SubtitleAlignment::An5,
+            general
+        ));
+        assert!(!should_apply_vad_post_alignment(
+            SubtitleAlignment::An6,
+            general
+        ));
+        assert!(!should_apply_vad_post_alignment(
+            SubtitleAlignment::An7,
+            general
+        ));
+        assert!(!should_apply_vad_post_alignment(
+            SubtitleAlignment::An8,
+            general
+        ));
+        assert!(!should_apply_vad_post_alignment(
+            SubtitleAlignment::An9,
+            general
+        ));
+        assert!(should_apply_vad_post_alignment(
+            SubtitleAlignment::An2,
+            RegionRole::Dialogue
+        ));
+        for role in [RegionRole::Note, RegionRole::Ost] {
+            assert!(!should_apply_vad_post_alignment(
+                SubtitleAlignment::An2,
+                role
+            ));
+        }
+    }
+
+    #[test]
+    fn effective_pre_ocr_scope_and_box_visual_gate_for_skipping_vad_roles() {
+        assert_eq!(
+            effective_pre_ocr_scope(true, RegionRole::General),
+            PreOcrRegionScope::Anchor
+        );
+        assert_eq!(
+            effective_pre_ocr_scope(true, RegionRole::Dialogue),
+            PreOcrRegionScope::Anchor
+        );
+        assert_eq!(
+            effective_pre_ocr_scope(false, RegionRole::General),
+            PreOcrRegionScope::Box
+        );
+        for role in [RegionRole::Note, RegionRole::Ost] {
+            assert_eq!(
+                effective_pre_ocr_scope(true, role),
+                PreOcrRegionScope::Box,
+                "{role:?}"
+            );
+            assert_eq!(
+                effective_pre_ocr_scope(false, role),
+                PreOcrRegionScope::Box,
+                "{role:?}"
+            );
+        }
+        let low_conf = crate::pre_ocr_filter::PreOcrVisualObservation {
+            box_count: 1,
+            max_det_confidence: 0.50,
+            max_prob: 0.60,
+            max_box_height_ratio: 0.30,
+            max_horizontal_coverage: 0.30,
+            valid_det_frames: 1,
+            frame_count: 1,
+        };
+        for role in [RegionRole::Note, RegionRole::Ost] {
+            for (mode, expected_verdict, expected_reason) in [
+                (
+                    PreOcrFilterMode::Observe,
+                    PreOcrVerdict::WouldFilter,
+                    crate::pre_ocr_filter::PreOcrReason::BoxLowDetConf,
+                ),
+                (
+                    PreOcrFilterMode::Enforce,
+                    PreOcrVerdict::Filter,
+                    crate::pre_ocr_filter::PreOcrReason::BoxLowDetConf,
+                ),
+                (
+                    PreOcrFilterMode::Off,
+                    PreOcrVerdict::Pass,
+                    crate::pre_ocr_filter::PreOcrReason::ModeOff,
+                ),
+            ] {
+                let global = crate::config::PreOcrFilterConfig {
+                    mode,
+                    box_visual_gate: BoxVisualGateProfile::Off,
+                    ..Default::default()
+                };
+                let effective = effective_pre_ocr_filter_config(&global, role);
+                assert_eq!(
+                    effective.box_visual_gate,
+                    BoxVisualGateProfile::Conservative,
+                    "{role:?} {mode:?}"
+                );
+                assert_eq!(effective.mode, mode, "绝不改写全局 mode：{role:?} {mode:?}");
+                let input = PreOcrFrameInput {
+                    frame_id: 1,
+                    start_ms: 1000,
+                    end_ms: 2000,
+                    region_scope: effective_pre_ocr_scope(true, role),
+                    pgs_subtitle: false,
+                    vad_enabled: false,
+                    timeline_available: false,
+                    speech_coverage_ratio: 0.0,
+                    audio: PreOcrAudioObservation::default(),
+                    visual: Some(low_conf),
+                };
+                let decision = evaluate_frame(&input, &effective);
+                assert_eq!(decision.verdict, expected_verdict, "{role:?} {mode:?}");
+                assert_eq!(decision.reason, expected_reason, "{role:?} {mode:?}");
+            }
+        }
+        let general_global = crate::config::PreOcrFilterConfig {
+            mode: PreOcrFilterMode::Observe,
+            box_visual_gate: BoxVisualGateProfile::Off,
+            ..Default::default()
+        };
+        let general_effective =
+            effective_pre_ocr_filter_config(&general_global, RegionRole::General);
+        assert_eq!(general_effective.box_visual_gate, BoxVisualGateProfile::Off);
+        assert_eq!(general_effective.mode, PreOcrFilterMode::Observe);
     }
 
     #[cfg(unix)]
@@ -12284,6 +12495,197 @@ exit 0
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pgs_region_metadata_new_and_resume_are_general_none() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pgs-region-meta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let task_dir = dir.join("task");
+        std::fs::create_dir_all(&task_dir).unwrap();
+
+        let video = dir.join("movie.mkv");
+        std::fs::write(&video, b"dummy").unwrap();
+        let sup_source = dir.join("source.sup");
+        let mut single_sup = Vec::new();
+        single_sup.extend(pgs_display(90_000, 0x80));
+        single_sup.extend(pgs_clear(180_000));
+        std::fs::write(&sup_source, &single_sup).unwrap();
+
+        let log = dir.join("tools.log");
+        let fake_ffmpeg = dir.join("fake-ffmpeg.sh");
+        std::fs::write(
+            &fake_ffmpeg,
+            format!(
+                "#!/bin/sh\nprintf 'ffmpeg %s\\n' \"$*\" >> '{}'\nfor arg do out=\"$arg\"; done\ncp \"{}\" \"$out\"\n",
+                log.display(),
+                sup_source.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_ffprobe = dir.join("fake-ffprobe.sh");
+        write_fake_vad_ffprobe(&fake_ffprobe, &log);
+
+        let (addr, server) = spawn_mock_ocr_server().await;
+        let output = dir.join("out.srt");
+        let roi = Roi::new(0.0, 0.0, 1.0, 1.0);
+        let mut region = style_test_region(1, roi, SubtitleAlignment::An2, None);
+        region.role = RegionRole::Note;
+        region.name = Some("  注释  ".into());
+        let mut cfg = RunConfig {
+            input: Some(video),
+            task_dir: Some(task_dir.clone()),
+            resume_dir: None,
+            pgs_subtitle_index: Some(0),
+            output: Some(output.clone()),
+            api: crate::config::ApiConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-vl".into(),
+                concurrency: 2,
+                timeout_secs: 5,
+                json_object: true,
+                ..Default::default()
+            },
+            ffmpeg_path: Some(fake_ffmpeg),
+            ffprobe_path: Some(fake_ffprobe),
+            mode: OcrMode::Bilingual,
+            min_duration_ms: 0,
+            min_gap_ms: 0,
+            regions: vec![region],
+            ..Default::default()
+        };
+        cfg.vad.enabled = false;
+
+        let first = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("PGS 新跑应成功");
+        assert_eq!(first.regions.len(), 1);
+        assert_eq!(first.regions[0].role, RegionRole::General);
+        assert_eq!(first.regions[0].name, None);
+        assert!(
+            first.regions[0].pre_ocr_mode.is_empty()
+                || first.regions[0].pre_ocr_mode == "observe"
+                || first.regions[0].pre_ocr_mode == "off"
+                || first.regions[0].pre_ocr_mode == "enforce"
+        );
+
+        let resume_output = dir.join("resume.srt");
+        let resume_cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(resume_output.clone()),
+            api: test_api(),
+            ..Default::default()
+        };
+        let resumed = run_with(&resume_cfg, PipelineHooks::default())
+            .await
+            .expect("PGS 仅续跑导出应成功");
+        assert_eq!(resumed.regions.len(), 1);
+        assert_eq!(resumed.regions[0].role, RegionRole::General);
+        assert_eq!(resumed.regions[0].name, None);
+        let srt = std::fs::read_to_string(&resume_output).unwrap();
+        assert!(srt.contains("00:00:01,000 --> 00:00:02,000"), "{srt}");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pgs_region_metadata_legacy_manifest_without_regions_is_general_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-pgs-region-meta-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let task_dir = dir.join("task");
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        for id in 1..=2u32 {
+            std::fs::write(task_dir.join(format!("frames/{id:06}.jpg")), b"stub").unwrap();
+        }
+        let entries = vec![
+            FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                image: "frames/000001.jpg".into(),
+                source: None,
+            },
+            FrameEntry {
+                id: 2,
+                start_ms: 2100,
+                end_ms: 3000,
+                image: "frames/000002.jpg".into(),
+                source: None,
+            },
+        ];
+        let manifest = Manifest::new(
+            style_test_video_meta(dir.join("dummy.mkv")),
+            Roi::new(0.0, 0.0, 1.0, 1.0),
+            OcrMode::Zh,
+            2.0,
+            DedupMode::Iou,
+            512,
+            18,
+            entries,
+        )
+        .with_pgs_subtitle_index(Some(0));
+        assert!(manifest.regions.is_empty(), "旧 PGS 清单无 regions 字段");
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        store
+            .append_result(&BatchRecord {
+                batch_index: 0,
+                first_id: 1,
+                last_id: 2,
+                mode: OcrMode::Zh,
+                attempts: 1,
+                items: vec![
+                    SubtitleItem {
+                        id: 1,
+                        zh: "第一句".into(),
+                        en: String::new(),
+                    },
+                    SubtitleItem {
+                        id: 2,
+                        zh: "第二句".into(),
+                        en: String::new(),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let output = dir.join("out.srt");
+        let cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            output: Some(output.clone()),
+            api: test_api(),
+            ..Default::default()
+        };
+        let report = run_with(&cfg, PipelineHooks::default())
+            .await
+            .expect("旧 PGS 清单续跑应成功");
+        assert_eq!(report.regions.len(), 1);
+        assert_eq!(report.regions[0].role, RegionRole::General);
+        assert_eq!(report.regions[0].name, None);
+        let srt = std::fs::read_to_string(&output).unwrap();
+        assert!(srt.contains("00:00:01,000 --> 00:00:02,000"), "{srt}");
+        assert!(srt.contains("00:00:02,100 --> 00:00:03,000"), "{srt}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn single_region_run_populates_region_pipeline_report() {
         let dir = std::env::temp_dir().join(format!(
@@ -12931,6 +13333,8 @@ exit 0
                 wrap: Default::default(),
                 anchor: if anchor { Some(test_anchor()) } else { None },
                 style_rule: None,
+                role: RegionRole::General,
+                name: None,
             }],
             ..Default::default()
         };
@@ -13577,6 +13981,8 @@ exit 0
                 wrap: Default::default(),
                 anchor: None,
                 style_rule: None,
+                role: RegionRole::General,
+                name: None,
             },
             crate::types::SubtitleRegionConfig {
                 slot: 2,
@@ -13586,6 +13992,8 @@ exit 0
                 wrap: Default::default(),
                 anchor: Some(anchor_line),
                 style_rule: None,
+                role: RegionRole::General,
+                name: None,
             },
         ];
         seed_pre_ocr_vad_cache(&fixture, &cfg, true);
@@ -14339,6 +14747,8 @@ exit 0
                 wrap: Default::default(),
                 anchor: None,
                 style_rule: None,
+                role: RegionRole::General,
+                name: None,
             },
             crate::types::SubtitleRegionConfig {
                 slot: 2,
@@ -14348,6 +14758,8 @@ exit 0
                 wrap: Default::default(),
                 anchor: Some(anchor_line),
                 style_rule: None,
+                role: RegionRole::General,
+                name: None,
             },
         ];
         seed_pre_ocr_vad_cache(&fixture, &cfg, true);
@@ -14391,6 +14803,8 @@ exit 0
             wrap: Default::default(),
             anchor: None,
             style_rule: style_rule.map(str::to_string),
+            role: RegionRole::General,
+            name: None,
         }
     }
 
@@ -14859,6 +15273,32 @@ exit 0
             captured[0]
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_frozen_region_validation_rejects_role_change_but_allows_name_change() {
+        let (_root, task_dir) =
+            seed_style_resume_dual_task("role-freeze", Some("规则A"), Some("规则B"), true);
+        let manifest = TaskStore::open(&task_dir).unwrap().load_manifest().unwrap();
+        let mut cfg = RunConfig {
+            resume_dir: Some(task_dir.clone()),
+            ..Default::default()
+        };
+
+        // 允许仅修改显示名称。
+        cfg.regions = manifest.regions.clone();
+        cfg.regions[0].name = Some("  主对白区  ".into());
+        let scheduled = validate_resume_frozen_regions(&cfg, &manifest, &task_dir)
+            .expect("修改 name 应允许续跑");
+        assert_eq!(scheduled[0].name.as_deref(), Some("主对白区"));
+
+        // 拒绝冻结 role 变更。
+        cfg.regions = manifest.regions.clone();
+        cfg.regions[0].role = RegionRole::Note;
+        let err = validate_resume_frozen_regions(&cfg, &manifest, &task_dir)
+            .expect_err("修改 role 必须拒绝续跑");
+        assert!(err.to_string().contains("role"), "{err}");
+        let _ = std::fs::remove_dir_all(&_root);
     }
 
     #[tokio::test]
@@ -15800,7 +16240,14 @@ exit 0
             SubtitleAlignment::An3,
         ] {
             assert!(
-                should_run_vad_gap_rescue(Some(&anchor), false, &cfg, alignment, Some(&segments)),
+                should_run_vad_gap_rescue(
+                    Some(&anchor),
+                    false,
+                    &cfg,
+                    alignment,
+                    RegionRole::General,
+                    Some(&segments)
+                ),
                 "{alignment:?}"
             );
         }
@@ -15813,15 +16260,41 @@ exit 0
             SubtitleAlignment::An9,
         ] {
             assert!(
-                !should_run_vad_gap_rescue(Some(&anchor), false, &cfg, alignment, Some(&segments)),
+                !should_run_vad_gap_rescue(
+                    Some(&anchor),
+                    false,
+                    &cfg,
+                    alignment,
+                    RegionRole::General,
+                    Some(&segments)
+                ),
                 "{alignment:?}"
             );
         }
+        for role in [RegionRole::Note, RegionRole::Ost] {
+            assert!(!should_run_vad_gap_rescue(
+                Some(&anchor),
+                false,
+                &cfg,
+                SubtitleAlignment::An2,
+                role,
+                Some(&segments)
+            ));
+        }
+        assert!(should_run_vad_gap_rescue(
+            Some(&anchor),
+            false,
+            &cfg,
+            SubtitleAlignment::An2,
+            RegionRole::Dialogue,
+            Some(&segments)
+        ));
         assert!(!should_run_vad_gap_rescue(
             None,
             false,
             &cfg,
             SubtitleAlignment::An2,
+            RegionRole::General,
             Some(&segments)
         ));
         assert!(!should_run_vad_gap_rescue(
@@ -15829,6 +16302,7 @@ exit 0
             true,
             &cfg,
             SubtitleAlignment::An2,
+            RegionRole::General,
             Some(&segments)
         ));
         let mut vad_disabled = RunConfig::default();
@@ -15838,6 +16312,7 @@ exit 0
             false,
             &vad_disabled,
             SubtitleAlignment::An2,
+            RegionRole::General,
             Some(&segments)
         ));
         assert!(!should_run_vad_gap_rescue(
@@ -15845,6 +16320,7 @@ exit 0
             false,
             &cfg,
             SubtitleAlignment::An2,
+            RegionRole::General,
             Some(&[])
         ));
         assert!(!should_run_vad_gap_rescue(
@@ -15852,6 +16328,7 @@ exit 0
             false,
             &cfg,
             SubtitleAlignment::An2,
+            RegionRole::General,
             None
         ));
     }

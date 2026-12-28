@@ -957,6 +957,8 @@ impl PreviewOcrArgs {
                 origin: None,
                 anchor: None,
                 style_rule,
+                role: Default::default(),
+                name: None,
             });
         }
         let roi = match self.roi {
@@ -1392,6 +1394,8 @@ mod tests {
                 origin: None,
                 anchor: None,
                 style_rule: None,
+                role: Default::default(),
+                name: None,
             }],
             bands: Vec::new(),
             samples: Vec::new(),

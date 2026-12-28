@@ -8,8 +8,8 @@ import {
 import type { RoiDto } from "../../ipc/types";
 import { useRoiDrag, type RoiDragTarget } from "../../hooks/useRoiDrag";
 import {
+  regionCanvasBadgeLabel,
   regionColor,
-  regionLabel,
   type RegionSlot,
   type SubtitleRegion,
 } from "../../lib/regions";
@@ -202,7 +202,7 @@ export function RoiLayer({
   const items: RoiItem[] = multi
     ? regions.map((region) => ({
         id: region.id,
-        label: regionLabel(region.slot),
+        label: regionCanvasBadgeLabel(region),
         roi: region.roi,
         tone: "slot",
         color: regionColor(region.slot as RegionSlot),

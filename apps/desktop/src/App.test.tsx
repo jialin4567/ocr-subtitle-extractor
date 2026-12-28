@@ -42,6 +42,13 @@ vi.mock("./ipc/commands", async (importOriginal) => {
     saveSettings: vi.fn(async (s) => s),
     listTasks: vi.fn().mockResolvedValue([]),
     startTask: vi.fn().mockResolvedValue([]),
+    previewOcrFrame: vi.fn().mockResolvedValue({
+      text: "",
+      secondary_text: "",
+      elapsed_ms: 1,
+      total_tokens: 0,
+      model: "test-model",
+    }),
     probeVideo: vi.fn(),
     checkAspectRatios: vi.fn().mockResolvedValue([]),
     probeSubtitleStreams: vi.fn().mockResolvedValue([]),
@@ -649,6 +656,87 @@ describe("App 区域设置栏与预估成本", () => {
     fireEvent.blur(widthInput);
     expect(useProject.getState().regions[0].roi.w).toBeCloseTo(0.25);
     expect(useProject.getState().roi.w).toBeCloseTo(0.25);
+  });
+
+  it("区域用途与名称接入区域栏和注释提示，并原样透传到试识别与入队 IPC", async () => {
+    const settings = useSettings.getState().settings;
+    useSettings.setState({
+      settings: {
+        ...settings,
+        api: {
+          ...settings.api,
+          base_url: "https://api.example/v1",
+          model: "test-model",
+          api_key: "sk-test",
+        },
+        run: {
+          ...settings.run,
+          pre_ocr_filter: {
+            ...settings.run.pre_ocr_filter,
+            mode: "observe",
+          },
+        },
+      },
+      loaded: true,
+      loadFailed: false,
+      saving: false,
+      error: undefined,
+    });
+    vi.mocked(ipc.loadSettings).mockImplementation(
+      async () => useSettings.getState().settings,
+    );
+    const region = createRegion({
+      id: "box-1",
+      slot: 1,
+      roi: { x: 0.1, y: 0.5, w: 0.4, h: 0.1 },
+      origin: "manual",
+    });
+    useProject.setState({
+      regions: [region],
+      defaultRegions: [region],
+      activeRegionId: region.id,
+      roi: region.roi,
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 0 },
+      timeMs: 0,
+      dualRoi: false,
+    });
+    render(<App />);
+    await waitFor(() => expect(ipc.loadSettings).toHaveBeenCalled());
+
+    fireEvent.change(screen.getByLabelText("区域框 1 用途"), {
+      target: { value: "note" },
+    });
+    expect(useProject.getState().regions[0].role).toBe("note");
+    expect(
+      screen.getByText(
+        "已跳过人声 VAD；当前全局过滤为「观察记录」，切至「启用拦截」后将按视觉门控自动省 Token",
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("区域框 1 名称"), {
+      target: { value: "  顶部注释  " },
+    });
+    expect(useProject.getState().regions[0].name).toBe("顶部注释");
+    expect(screen.getByText("注释")).toBeInTheDocument();
+    expect(screen.getByText("顶部注释")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "试识别当前帧" }));
+    await waitFor(() => expect(ipc.previewOcrFrame).toHaveBeenCalledTimes(1));
+    expect(
+      vi.mocked(ipc.previewOcrFrame).mock.calls[0][0].regions?.[0],
+    ).toMatchObject({ id: region.id, role: "note", name: "顶部注释" });
+
+    const startBtn = screen.getByRole("button", { name: /开始提取/ });
+    await waitFor(() => expect(startBtn).toBeEnabled());
+    fireEvent.click(startBtn);
+    await waitFor(() => expect(ipc.startTask).toHaveBeenCalledTimes(1));
+    const req = vi.mocked(ipc.startTask).mock.calls[0][0];
+    expect(req.regions).toHaveLength(1);
+    expect(req.regions?.[0]).toMatchObject({
+      id: region.id,
+      role: "note",
+      name: "顶部注释",
+    });
   });
 
   it("点击「隐藏全部框」仅隐藏画布叠加层并保留 OCR 区域数据，再点击可恢复显示", () => {

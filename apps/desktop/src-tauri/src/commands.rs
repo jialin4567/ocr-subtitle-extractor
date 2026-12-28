@@ -1306,6 +1306,8 @@ pub(crate) fn map_auto_roi_result(result: AutoRoiResult, elapsed_ms: u64) -> Aut
                 origin: Some("auto".into()),
                 anchor: None,
                 style_rule: None,
+                role: Default::default(),
+                name: None,
             }
         })
         .collect();
@@ -1595,6 +1597,8 @@ pub(crate) fn map_anchor_analysis_result(
                 origin: Some("auto".into()),
                 anchor: None,
                 style_rule: None,
+                role: Default::default(),
+                name: None,
             }
         })
         .collect();
@@ -5597,6 +5601,8 @@ mod tests {
             origin: None,
             anchor: None,
             style_rule: style_rule.map(str::to_string),
+            role: Default::default(),
+            name: None,
         }
     }
 

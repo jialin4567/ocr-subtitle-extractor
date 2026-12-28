@@ -4,6 +4,7 @@ import type { SubtitleAnchorLineDto } from "../ipc/types";
 import {
   DEFAULT_AUTO_MAX_REGIONS,
   DEFAULT_REGION_ROI,
+  MAX_REGION_NAME_CHARS,
   MAX_REGIONS,
   MAX_STYLE_RULE_CHARS,
   REGION_OVERLAP_IOU_THRESHOLD,
@@ -21,18 +22,25 @@ import {
   isAnchorRegion,
   isBoxRegion,
   isValidRegionAnchor,
+  isValidRegionName,
   migrateLegacySelectionToMixedRegions,
   newRegionId,
   nextFreeSlot,
+  normalizeRegionName,
+  normalizeRegionRole,
   normalizeRegions,
   normalizeStyleRule,
+  regionCanvasBadgeLabel,
   regionColor,
   regionLabel,
   regionPalette,
+  regionRoleLabel,
+  regionRoleShortLabel,
   regionsFromLegacy,
   regionsToLegacy,
   roiOverlapRatio,
   sortRegions,
+  type RegionRole,
   type SubtitleRegion,
 } from "./regions";
 
@@ -70,6 +78,135 @@ describe("regions 常量与调色板", () => {
     expect(regionLabel(3)).toBe("框3");
     // 未命中槽位回退到第一色，避免 undefined 透传到样式。
     expect(regionPalette(99 as never).slot).toBe(1);
+  });
+});
+
+describe("regions 角色与自定义名称", () => {
+  const ROI = { x: 0.05, y: 0.8, w: 0.9, h: 0.1 };
+
+  it("合法角色原样返回，其余归一为 general，标签映射对齐后端", () => {
+    expect(MAX_REGION_NAME_CHARS).toBe(32);
+    for (const role of ["general", "dialogue", "note", "ost"] as const) {
+      expect(normalizeRegionRole(role)).toBe(role);
+    }
+    for (const bad of [undefined, null, "", "unknown", "DIALOGUE", 1, {}]) {
+      expect(normalizeRegionRole(bad)).toBe("general");
+    }
+
+    expect(regionRoleLabel("general")).toBe("通用");
+    expect(regionRoleLabel(undefined)).toBe("通用");
+    expect(regionRoleLabel("dialogue")).toBe("主对白");
+    expect(regionRoleLabel("note")).toBe("注释字幕");
+    expect(regionRoleLabel("ost")).toBe("OST 歌词");
+
+    expect(regionRoleShortLabel("general")).toBeUndefined();
+    expect(regionRoleShortLabel(undefined)).toBeUndefined();
+    expect(regionRoleShortLabel("dialogue")).toBe("主对白");
+    expect(regionRoleShortLabel("note")).toBe("注释");
+    expect(regionRoleShortLabel("ost")).toBe("OST");
+  });
+
+  it("normalizeRegionName 去首尾空白，空串与纯空白归一为 undefined", () => {
+    expect(normalizeRegionName("  场景注释  ")).toBe("场景注释");
+    expect(normalizeRegionName("  \r\n\t ")).toBeUndefined();
+    expect(normalizeRegionName("")).toBeUndefined();
+    expect(normalizeRegionName(undefined)).toBeUndefined();
+  });
+
+  it("normalizeRegionName 按 Unicode White_Space 裁剪并保留 U+FEFF，isValidRegionName 校验 32 标量值上限", () => {
+    expect(normalizeRegionName("\u0085场景\u0085")).toBe("场景");
+    expect(normalizeRegionName("\uFEFF")).toBe("\uFEFF");
+    expect(normalizeRegionName("\u00A0\u3000场景\u202F\u2028")).toBe("场景");
+    expect(normalizeRegionName("\uFEFF 场景 \uFEFF")).toBe("\uFEFF 场景 \uFEFF");
+
+    expect(isValidRegionName(undefined)).toBe(true);
+    expect(isValidRegionName("   ")).toBe(true);
+    expect(isValidRegionName("字".repeat(MAX_REGION_NAME_CHARS))).toBe(true);
+    expect(isValidRegionName("😀".repeat(MAX_REGION_NAME_CHARS))).toBe(true);
+    expect(isValidRegionName(`  ${"😀".repeat(MAX_REGION_NAME_CHARS)}  `)).toBe(true);
+    expect(isValidRegionName("字".repeat(MAX_REGION_NAME_CHARS + 1))).toBe(false);
+    expect(isValidRegionName("😀".repeat(MAX_REGION_NAME_CHARS + 1))).toBe(false);
+    expect(isValidRegionName(`  ${"😀".repeat(MAX_REGION_NAME_CHARS + 1)}  `)).toBe(false);
+  });
+
+  it("regionCanvasBadgeLabel 优先级：自定义名称 > 角色短标签 > 槽位", () => {
+    expect(regionCanvasBadgeLabel({ slot: 1, role: undefined, name: undefined })).toBe("框1");
+    expect(regionCanvasBadgeLabel({ slot: 2, role: "general", name: "   " })).toBe("框2");
+    expect(regionCanvasBadgeLabel({ slot: 3, role: "dialogue" })).toBe("框3 · 主对白");
+    expect(regionCanvasBadgeLabel({ slot: 4, role: "note", name: "" })).toBe("框4 · 注释");
+    expect(regionCanvasBadgeLabel({ slot: 5, role: "ost", name: null as never })).toBe(
+      "框5 · OST",
+    );
+    expect(regionCanvasBadgeLabel({ slot: 6, role: "note", name: "  场景  " })).toBe(
+      "框6 · 场景",
+    );
+    expect(regionCanvasBadgeLabel({ slot: 1, role: "general", name: "通用框" })).toBe(
+      "框1 · 通用框",
+    );
+  });
+
+  it("createRegion 规范化 role/name，createAnchorRegion 默认主对白且允许显式覆盖", () => {
+    const box = createRegion({ slot: 1, roi: ROI });
+    expect(box.role).toBeUndefined();
+    expect(box.name).toBeUndefined();
+
+    const named = createRegion({
+      slot: 2,
+      roi: ROI,
+      role: "note",
+      name: "  场景注释  ",
+    });
+    expect(named.role).toBe("note");
+    expect(named.name).toBe("场景注释");
+
+    const blank = createRegion({ slot: 3, roi: ROI, name: "  \r\n " });
+    expect(blank.name).toBeUndefined();
+    expect("name" in blank).toBe(false);
+
+    const invalidRole = createRegion({ slot: 4, roi: ROI, role: "bad" as RegionRole });
+    expect(invalidRole.role).toBe("general");
+
+    const anchor = createAnchorRegion(makeAnchor(1), 1);
+    expect(anchor.role).toBe("dialogue");
+    expect(anchor.name).toBeUndefined();
+
+    const generalAnchor = createAnchorRegion(makeAnchor(2), 2, {
+      role: "general",
+      name: "  通用锚点  ",
+    });
+    expect(generalAnchor.role).toBe("general");
+    expect(generalAnchor.name).toBe("通用锚点");
+  });
+
+  it("normalizeRegions / copyRegions 归一化并保留 role 与 name，包括 resumed general 锚点", () => {
+    const resumed = createAnchorRegion(makeAnchor(1), 1, {
+      role: "general",
+      name: "  保留我  ",
+    });
+    const normalized = normalizeRegions([resumed]);
+    expect(normalized[0].role).toBe("general");
+    expect(normalized[0].name).toBe("保留我");
+
+    const raw = {
+      ...createRegion({ slot: 2, roi: ROI }),
+      role: "ost" as const,
+      name: "  OST 名称 ",
+    };
+    const copied = copyRegions([resumed, raw]);
+    const copiedAnchor = copied.find((region) => region.slot === 1)!;
+    const copiedBox = copied.find((region) => region.slot === 2)!;
+    expect(copiedAnchor.role).toBe("general");
+    expect(copiedAnchor.name).toBe("保留我");
+    expect(copiedBox.role).toBe("ost");
+    expect(copiedBox.name).toBe("OST 名称");
+
+    const cleared = normalizeRegions([{ ...raw, name: "   " }]);
+    expect(cleared[0].name).toBeUndefined();
+    expect("name" in cleared[0]).toBe(false);
+    expect(cleared[0].role).toBe("ost");
+
+    const invalid = normalizeRegions([{ ...raw, role: "bad" as RegionRole }]);
+    expect(invalid[0].role).toBe("general");
   });
 });
 

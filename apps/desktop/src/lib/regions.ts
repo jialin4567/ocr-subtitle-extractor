@@ -15,6 +15,9 @@ export const DEFAULT_AUTO_MAX_REGIONS = 4;
 /** 区域视觉样式筛选规则的长度上限（按 Unicode 标量值计数）。 */
 export const MAX_STYLE_RULE_CHARS = 500;
 
+/** 区域自定义显示名称长度上限（按 Unicode 标量值计数）。 */
+export const MAX_REGION_NAME_CHARS = 32;
+
 /** 与 Rust `is_forbidden_style_rule_char` 对齐：仅允许 `\n` 作为控制字符。 */
 function isForbiddenStyleRuleChar(cp: number): boolean {
   return (
@@ -92,6 +95,9 @@ export type RegionLanguage = "auto" | "zh" | "zh-tw" | "en" | "ja" | "ko";
 
 export type RegionOrigin = "manual" | "auto" | "preset" | "legacy";
 
+/** 区域语义角色：决定 VAD / 纯视觉门控策略及导出展示标签。 */
+export type RegionRole = "general" | "dialogue" | "note" | "ost";
+
 /** 同画布混合区域类型：锚点行区域或自由框区域。 */
 export type SubtitleRegionKind = "anchor" | "box";
 
@@ -109,6 +115,10 @@ export interface SubtitleRegion {
   anchor?: RegionAnchorLineDto;
   /** 区域级视觉样式筛选规则；缺省不做样式筛选。 */
   styleRule?: string;
+  /** 区域语义角色；旧数据缺省按通用处理。 */
+  role?: RegionRole;
+  /** 区域自定义显示名称；缺省为空。 */
+  name?: string;
 }
 
 const REGION_LANGUAGES: RegionLanguage[] = ["auto", "zh", "zh-tw", "en", "ja", "ko"];
@@ -253,7 +263,10 @@ export function createAnchorRegion(
   anchor: SubtitleAnchorLineDto,
   slot: number,
   overrides?: Partial<
-    Pick<SubtitleRegion, "id" | "alignment" | "wrap" | "origin" | "language" | "styleRule">
+    Pick<
+      SubtitleRegion,
+      "id" | "alignment" | "wrap" | "origin" | "language" | "styleRule" | "role" | "name"
+    >
   >,
 ): SubtitleRegion {
   const region = createRegion({
@@ -265,6 +278,8 @@ export function createAnchorRegion(
     wrap: overrides?.wrap,
     origin: overrides?.origin ?? "auto",
     styleRule: overrides?.styleRule,
+    role: overrides?.role ?? "dialogue",
+    name: overrides?.name,
   });
   if (isValidRegionAnchor(anchor)) region.anchor = cloneAnchorLine(anchor);
   return region;
@@ -437,6 +452,75 @@ export function regionLabel(slot: RegionSlot): string {
   return `框${slot}`;
 }
 
+/** 合法角色原样返回，其余一律归一为通用。 */
+export function normalizeRegionRole(role: unknown): RegionRole {
+  return role === "general" || role === "dialogue" || role === "note" || role === "ost"
+    ? role
+    : "general";
+}
+
+/** Unicode `White_Space`：与 Rust `str::trim()` 对齐，不包含 JS 会额外裁剪的 U+FEFF。 */
+const REGION_NAME_LEADING_WS =
+  /^[\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+/;
+const REGION_NAME_TRAILING_WS =
+  /[\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+$/;
+
+/** 区域名称归一化：仅按 Unicode `White_Space` 去除首尾空白，空串视为未命名。 */
+export function normalizeRegionName(name: string | undefined): string | undefined {
+  if (typeof name !== "string") return undefined;
+  const trimmed = name
+    .replace(REGION_NAME_LEADING_WS, "")
+    .replace(REGION_NAME_TRAILING_WS, "");
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** 区域名称长度校验：归一化后按 Unicode 标量值计数不超过上限；空名称合法。 */
+export function isValidRegionName(raw: string | undefined): boolean {
+  const normalized = normalizeRegionName(raw);
+  if (normalized === undefined) return true;
+  return Array.from(normalized).length <= MAX_REGION_NAME_CHARS;
+}
+
+/** 区域角色展示名：用于下拉、列表与提示。 */
+export function regionRoleLabel(role?: RegionRole): string {
+  switch (normalizeRegionRole(role)) {
+    case "dialogue":
+      return "主对白";
+    case "note":
+      return "注释字幕";
+    case "ost":
+      return "OST 歌词";
+    default:
+      return "通用";
+  }
+}
+
+/** 区域角色短标签：通用角色无额外标签。 */
+export function regionRoleShortLabel(role?: RegionRole): string | undefined {
+  switch (normalizeRegionRole(role)) {
+    case "dialogue":
+      return "主对白";
+    case "note":
+      return "注释";
+    case "ost":
+      return "OST";
+    default:
+      return undefined;
+  }
+}
+
+/** 画布角标展示：优先自定义名称，其次非通用角色短标签，否则仅显示槽位。 */
+export function regionCanvasBadgeLabel(
+  region: Pick<SubtitleRegion, "slot" | "role" | "name">,
+): string {
+  const base = regionLabel(region.slot);
+  const name = normalizeRegionName(region.name);
+  if (name !== undefined) return `${base} · ${name}`;
+  const short = regionRoleShortLabel(region.role);
+  if (short !== undefined) return `${base} · ${short}`;
+  return base;
+}
+
 /** 第一个字幕框（无框时）沿用旧版主框位置。 */
 export const DEFAULT_REGION_ROI: RoiDto = { x: 0.05, y: 0.8, w: 0.9, h: 0.12 };
 
@@ -531,6 +615,8 @@ export interface CreateRegionInput {
   origin?: RegionOrigin;
   id?: string;
   styleRule?: string;
+  role?: RegionRole;
+  name?: string;
 }
 
 export function createRegion(input: CreateRegionInput): SubtitleRegion {
@@ -547,6 +633,9 @@ export function createRegion(input: CreateRegionInput): SubtitleRegion {
   if (input.detectedLanguage) region.detectedLanguage = input.detectedLanguage;
   const styleRule = normalizeRegionStyleRule(input.styleRule);
   if (styleRule !== undefined) region.styleRule = styleRule;
+  if (input.role !== undefined) region.role = normalizeRegionRole(input.role);
+  const name = normalizeRegionName(input.name);
+  if (name !== undefined) region.name = name;
   return region;
 }
 
@@ -559,6 +648,17 @@ function withRegion(region: SubtitleRegion, patch: Partial<SubtitleRegion>): Sub
     alignment: merged.alignment ?? alignmentForRoi(merged.roi),
     wrap: normalizeSubtitleWrap(merged.wrap),
   };
+  if (merged.role !== undefined) {
+    next.role = normalizeRegionRole(merged.role);
+  } else {
+    delete next.role;
+  }
+  const name = normalizeRegionName(merged.name);
+  if (name !== undefined) {
+    next.name = name;
+  } else {
+    delete next.name;
+  }
   const styleRule = normalizeRegionStyleRule(merged.styleRule);
   if (styleRule !== undefined) {
     next.styleRule = styleRule;
@@ -627,6 +727,17 @@ export function normalizeRegions(regions: SubtitleRegion[]): SubtitleRegion[] {
 export function copyRegions(regions: SubtitleRegion[]): SubtitleRegion[] {
   return sortRegions(regions).map((region) => {
     const copy: SubtitleRegion = { ...region, id: newRegionId(), roi: { ...region.roi } };
+    if (region.role !== undefined) {
+      copy.role = normalizeRegionRole(region.role);
+    } else {
+      delete copy.role;
+    }
+    const name = normalizeRegionName(region.name);
+    if (name !== undefined) {
+      copy.name = name;
+    } else {
+      delete copy.name;
+    }
     const styleRule = normalizeRegionStyleRule(region.styleRule);
     if (styleRule !== undefined) {
       copy.styleRule = styleRule;

@@ -195,6 +195,38 @@ describe("RoiLayer 框外标签与控制点", () => {
     }
   });
 
+  it("多框画布角标优先显示自定义名称，其次角色短标签，未命名通用框保持槽位名", () => {
+    const regions = [
+      createRegion({ id: "g", slot: 1, roi: { x: 0.1, y: 0.1, w: 0.4, h: 0.1 } }),
+      createRegion({
+        id: "n",
+        slot: 2,
+        roi: { x: 0.1, y: 0.3, w: 0.4, h: 0.1 },
+        role: "note",
+      }),
+      createRegion({
+        id: "o",
+        slot: 3,
+        roi: { x: 0.1, y: 0.5, w: 0.4, h: 0.1 },
+        role: "ost",
+        name: "顶部注释",
+      }),
+      createRegion({
+        id: "d",
+        slot: 4,
+        roi: { x: 0.1, y: 0.7, w: 0.4, h: 0.1 },
+        role: "dialogue",
+      }),
+    ];
+    render(<RoiLayer regions={regions} onRegionChange={vi.fn()} />);
+
+    expect(screen.getByText("框1")).toBeInTheDocument();
+    expect(screen.getByText("框2 · 注释")).toBeInTheDocument();
+    expect(screen.getByText("框3 · 顶部注释")).toBeInTheDocument();
+    expect(screen.getByText("框4 · 主对白")).toBeInTheDocument();
+    expect(screen.getByLabelText("字幕区域（框2 · 注释）")).toBeInTheDocument();
+  });
+
   it("隐藏选中的自由框会移除该框及 data-masked 遮罩，且不会回退遮罩未选中的框", () => {
     const regions = [
       createRegion({

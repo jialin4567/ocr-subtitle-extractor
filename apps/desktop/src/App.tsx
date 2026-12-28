@@ -2485,6 +2485,9 @@ export default function App() {
                       onChangeStyleRule={(id, styleRule) =>
                         updateRegion(id, { styleRule })
                       }
+                      preOcrFilterMode={settings.run.pre_ocr_filter?.mode}
+                      onChangeRole={(id, role) => updateRegion(id, { role })}
+                      onChangeName={(id, name) => updateRegion(id, { name })}
                       onCopyToAll={() => {
                         const state = useProject.getState();
                         const currentPath = state.video?.path;

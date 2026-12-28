@@ -16,7 +16,7 @@ import type {
   SubtitleWrap,
   VideoMetaDto,
 } from "../ipc/types";
-import { createRegion } from "../lib/regions";
+import { createAnchorRegion, createRegion } from "../lib/regions";
 import { hasRoi } from "../lib/roi";
 import { useProject } from "./useProject";
 
@@ -2049,5 +2049,281 @@ describe("useProject 混合区域与辅助框", () => {
     });
     useProject.getState().replaceRegions([replacement]);
     expect(useProject.getState().hiddenRegionIds).toEqual({});
+  });
+});
+
+describe("useProject 区域角色与自定义名称", () => {
+  const wide: VideoMetaDto = {
+    path: "/tmp/role-ep01.mkv",
+    width: 1920,
+    height: 1080,
+    duration_ms: 120_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
+  const narrow: VideoMetaDto = {
+    path: "/tmp/role-ep02.mkv",
+    width: 1440,
+    height: 1080,
+    duration_ms: 120_000,
+    fps: 24,
+    subtitle_streams: [],
+  };
+  const ROI = { x: 0.1, y: 0.2, w: 0.5, h: 0.1 };
+
+  const makeLine = (id: number): SubtitleAnchorLineDto => ({
+    id,
+    cx: 0.5,
+    cy: 0.9,
+    height: 0.06,
+    dedup_expand_x: 0.1,
+    dedup_expand_y: 0,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(ipc.extractPreview).mockResolvedValue(preview("role-frame"));
+    useProject.setState({
+      videos: [wide, narrow],
+      video: wide,
+      regions: [],
+      defaultRegions: [],
+      regionsByVideo: {},
+      activeRegionId: undefined,
+      hiddenRegionIds: {},
+      frameAnchorProbes: [],
+      anchorProbeGeneration: 0,
+      frameDetectedBoxes: [],
+      frameDetectionGeneration: 0,
+      selectionMode: "anchor",
+      anchorLines: [],
+      anchorLinesByVideo: {},
+      activeAnchorId: null,
+      timeMs: 0,
+      requestId: 0,
+      isPlaying: false,
+    });
+  });
+
+  it("addAnchorRegion 默认 dialogue、addBoxRegion 默认 general，updateRegion 归一化并清理 role/name", () => {
+    const anchor = useProject.getState().addAnchorRegion()!;
+    const box = useProject.getState().addBoxRegion(ROI)!;
+    expect(anchor.role).toBe("dialogue");
+    expect(anchor.name).toBeUndefined();
+    expect(box.role).toBe("general");
+    expect(box.name).toBeUndefined();
+
+    useProject.getState().updateRegion(anchor.id, { role: "note", name: "  场景注释  " });
+    let region = useProject.getState().regions.find((item) => item.id === anchor.id)!;
+    expect(region.role).toBe("note");
+    expect(region.name).toBe("场景注释");
+    expect(
+      useProject.getState().regionsByVideo[wide.path].find((item) => item.id === anchor.id),
+    ).toMatchObject({ role: "note", name: "场景注释" });
+
+    useProject.getState().updateRegion(anchor.id, { name: "  \r\n " });
+    region = useProject.getState().regions.find((item) => item.id === anchor.id)!;
+    expect(region.name).toBeUndefined();
+    expect("name" in region).toBe(false);
+    expect(region.role).toBe("note");
+
+    useProject.getState().updateRegion(box.id, { role: "ost", name: "  歌词  " });
+    region = useProject.getState().regions.find((item) => item.id === box.id)!;
+    expect(region.role).toBe("ost");
+    expect(region.name).toBe("歌词");
+
+    useProject.getState().updateRegion(box.id, {
+      role: "bad" as never,
+      name: "",
+    });
+    region = useProject.getState().regions.find((item) => item.id === box.id)!;
+    expect(region.role).toBe("general");
+    expect(region.name).toBeUndefined();
+    expect("name" in region).toBe(false);
+
+    useProject.getState().updateRegion(box.id, { role: "general" });
+    region = useProject.getState().regions.find((item) => item.id === box.id)!;
+    expect(region.role).toBe("general");
+  });
+
+  it("updateRegion 拒绝超过 32 个 Unicode 标量值的名称并保留旧值，32 字符边界放行", () => {
+    const anchor = useProject.getState().addAnchorRegion()!;
+    const tooLong = "😀".repeat(33);
+    useProject.getState().updateRegion(anchor.id, { name: tooLong });
+    let region = useProject.getState().regions.find((item) => item.id === anchor.id)!;
+    expect(region.name).toBeUndefined();
+    expect("name" in region).toBe(false);
+
+    useProject.getState().updateRegion(anchor.id, { name: "  旧名  " });
+    region = useProject.getState().regions.find((item) => item.id === anchor.id)!;
+    expect(region.name).toBe("旧名");
+
+    const maxOk = `  ${"😀".repeat(32)}  `;
+    useProject.getState().updateRegion(anchor.id, { name: maxOk });
+    region = useProject.getState().regions.find((item) => item.id === anchor.id)!;
+    expect(region.name).toBe("😀".repeat(32));
+
+    useProject.getState().updateRegion(anchor.id, { name: tooLong });
+    region = useProject.getState().regions.find((item) => item.id === anchor.id)!;
+    expect(region.name).toBe("😀".repeat(32));
+    expect(
+      useProject.getState().regionsByVideo[wide.path].find((item) => item.id === anchor.id)?.name,
+    ).toBe("😀".repeat(32));
+
+    useProject.getState().updateRegion(anchor.id, { name: "\u0085新名\u0085" });
+    region = useProject.getState().regions.find((item) => item.id === anchor.id)!;
+    expect(region.name).toBe("新名");
+  });
+
+  it("addAnchorRegion / addBoxRegion 支持显式 role/name 覆盖并归一化名称", () => {
+    const anchor = useProject.getState().addAnchorRegion({
+      role: "ost",
+      name: "  片尾歌词  ",
+    })!;
+    expect(anchor.role).toBe("ost");
+    expect(anchor.name).toBe("片尾歌词");
+
+    const box = useProject.getState().addBoxRegion(ROI, {
+      role: "note",
+      name: "  场景注释  ",
+    })!;
+    expect(box.role).toBe("note");
+    expect(box.name).toBe("场景注释");
+
+    const blank = useProject.getState().addAnchorRegion({ name: "   " })!;
+    expect(blank.role).toBe("dialogue");
+    expect(blank.name).toBeUndefined();
+    expect("name" in blank).toBe(false);
+  });
+
+  it("replaceRegions 恢复 general 锚点不覆盖为 dialogue，切换视频与 replaceAnchorRegions 均保留 role/name", async () => {
+    const resumed = createAnchorRegion(makeLine(1), 1, {
+      id: "resumed-anchor",
+      role: "general",
+      name: "通用锚点",
+    });
+    const resumedBox = createRegion({
+      id: "resumed-box",
+      slot: 2,
+      roi: ROI,
+      role: "ost",
+      name: "歌词",
+    });
+    useProject.getState().replaceRegions([resumed, resumedBox]);
+
+    let state = useProject.getState();
+    expect(state.regions.find((region) => region.id === "resumed-anchor")).toMatchObject({
+      role: "general",
+      name: "通用锚点",
+    });
+    expect(state.regionsByVideo[wide.path].find((region) => region.id === "resumed-anchor")).toMatchObject(
+      { role: "general", name: "通用锚点" },
+    );
+    expect(state.defaultRegions.find((region) => region.id === "resumed-anchor")?.role).toBe(
+      "general",
+    );
+
+    await useProject.getState().selectVideo(narrow.path);
+    expect(
+      useProject.getState().regions.find((region) => region.id === "resumed-anchor"),
+    ).toMatchObject({ role: "general", name: "通用锚点" });
+    await useProject.getState().selectVideo(wide.path);
+    expect(
+      useProject.getState().regions.find((region) => region.id === "resumed-anchor"),
+    ).toMatchObject({ role: "general", name: "通用锚点" });
+
+    const replaced = useProject.getState().replaceAnchorRegions([makeLine(1)]);
+    const replacedAnchor = replaced.find((region) => region.anchor)!;
+    const replacedBox = replaced.find((region) => !region.anchor)!;
+    expect(replacedAnchor).toMatchObject({ role: "general", name: "通用锚点" });
+    expect(replacedBox).toMatchObject({ role: "ost", name: "歌词" });
+
+    const fresh = useProject
+      .getState()
+      .replaceAnchorRegions([makeLine(2)], { preserveBoxRegions: false });
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0].role).toBe("dialogue");
+    expect(fresh[0].name).toBeUndefined();
+  });
+
+  it("replaceAnchorRegions 匹配无 role 旧锚点保留隐式 general 与名称，新锚点默认 dialogue 无名称", () => {
+    const legacy = createAnchorRegion(makeLine(1), 1, {
+      id: "legacy-anchor",
+      name: "  旧名  ",
+    });
+    delete legacy.role;
+    useProject.getState().replaceRegions([legacy]);
+
+    const replaced = useProject.getState().replaceAnchorRegions([makeLine(1)]);
+    expect(replaced).toHaveLength(1);
+    expect(replaced[0].role).toBe("general");
+    expect(replaced[0].name).toBe("旧名");
+    expect(useProject.getState().regions[0]).toMatchObject({
+      role: "general",
+      name: "旧名",
+    });
+    expect(useProject.getState().regionsByVideo[wide.path][0]).toMatchObject({
+      role: "general",
+      name: "旧名",
+    });
+
+    const unmatched = useProject.getState().replaceAnchorRegions([makeLine(2)], {
+      preserveBoxRegions: false,
+    });
+    expect(unmatched).toHaveLength(1);
+    expect(unmatched[0].role).toBe("dialogue");
+    expect(unmatched[0].name).toBeUndefined();
+    expect("name" in unmatched[0]).toBe(false);
+
+    useProject.setState({
+      regions: [
+        createAnchorRegion(makeLine(3), 1, { id: "dup-a", role: "note", name: "A" }),
+        createAnchorRegion(makeLine(3), 2, { id: "dup-b", role: "ost", name: "B" }),
+      ],
+      defaultRegions: [],
+      regionsByVideo: {},
+    });
+    const ambiguous = useProject.getState().replaceAnchorRegions([makeLine(3)], {
+      preserveBoxRegions: false,
+    });
+    expect(ambiguous).toHaveLength(1);
+    expect(ambiguous[0].role).toBe("dialogue");
+    expect(ambiguous[0].name).toBeUndefined();
+  });
+
+  it("applyRegionsToVideos 跨视频复制保留 role/name 且撤销快照保留原值", () => {
+    const anchor = useProject.getState().addAnchorRegion()!;
+    const box = useProject.getState().addBoxRegion(ROI)!;
+    useProject.getState().updateRegion(anchor.id, { role: "note", name: "注释锚点" });
+    useProject.getState().updateRegion(box.id, { role: "ost", name: "歌词框" });
+
+    useProject.setState({
+      regionsByVideo: {
+        ...useProject.getState().regionsByVideo,
+        [narrow.path]: [
+          createRegion({
+            id: "old-narrow",
+            slot: 1,
+            roi: ROI,
+            role: "dialogue",
+            name: "旧名称",
+          }),
+        ],
+      },
+    });
+
+    const applied = useProject.getState().applyRegionsToVideos([narrow.path]);
+    expect(applied.count).toBe(1);
+    expect(applied.previousMap[narrow.path][0]).toMatchObject({
+      role: "dialogue",
+      name: "旧名称",
+    });
+    const copied = useProject.getState().regionsByVideo[narrow.path];
+    const copiedAnchor = copied.find((region) => region.anchor)!;
+    const copiedBox = copied.find((region) => !region.anchor)!;
+    expect(copiedAnchor).toMatchObject({ role: "note", name: "注释锚点" });
+    expect(copiedBox).toMatchObject({ role: "ost", name: "歌词框" });
+    expect(copiedAnchor.id).not.toBe(anchor.id);
+    expect(copiedBox.id).not.toBe(box.id);
   });
 });

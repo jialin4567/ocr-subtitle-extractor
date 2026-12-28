@@ -79,6 +79,21 @@ describe("AdvancedSection OCR 前静音双向过滤", () => {
     expect(screen.queryByText(/Box 门控暂不生效/)).not.toBeInTheDocument();
   });
 
+  it("过滤模式按钮使用精简标签并通过 title 提供完整说明", () => {
+    render(<AdvancedSection />);
+
+    const modeGroup = screen.getByRole("radiogroup", { name: "OCR 前静音双向过滤模式" });
+    const observe = within(modeGroup).getByRole("radio", { name: "观察记录（默认）" });
+    const enforce = within(modeGroup).getByRole("radio", { name: "启用拦截" });
+    const off = within(modeGroup).getByRole("radio", { name: "关闭" });
+    expect(observe).toHaveAttribute("title", "观察记录（默认 · 仅诊断不拦截）");
+    expect(enforce).toHaveAttribute(
+      "title",
+      "启用拦截（仅静音且视觉可信无字字幕行 / Box 视觉门控）",
+    );
+    expect(off).toHaveAttribute("title", "关闭前置过滤");
+  });
+
   it("切换到 enforce 和 off 正确更新 pre_ocr_filter.mode", () => {
     render(<AdvancedSection />);
 

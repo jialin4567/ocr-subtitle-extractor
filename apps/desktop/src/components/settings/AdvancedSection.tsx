@@ -517,9 +517,17 @@ export function AdvancedSection() {
             label="OCR 前静音双向过滤模式"
             value={preOcrFilter.mode}
             options={[
-              { value: "observe", label: "观察记录（默认 · 仅诊断不拦截）" },
-              { value: "enforce", label: "启用拦截（仅静音且视觉可信无字字幕行）" },
-              { value: "off", label: "关闭" },
+              {
+                value: "observe",
+                label: "观察记录（默认）",
+                title: "观察记录（默认 · 仅诊断不拦截）",
+              },
+              {
+                value: "enforce",
+                label: "启用拦截",
+                title: "启用拦截（仅静音且视觉可信无字字幕行 / Box 视觉门控）",
+              },
+              { value: "off", label: "关闭", title: "关闭前置过滤" },
             ]}
             onChange={(mode) => setPreOcrFilter({ mode })}
           />

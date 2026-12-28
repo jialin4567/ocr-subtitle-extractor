@@ -4288,6 +4288,8 @@ mod tests {
                 wrap: SubtitleWrap::default(),
                 anchor: None,
                 style_rule: None,
+                role: Default::default(),
+                name: None,
             })
             .collect();
         assert_eq!(many.effective_regions().len(), 6);
@@ -4360,6 +4362,8 @@ mod tests {
                 wrap: SubtitleWrap::default(),
                 anchor: None,
                 style_rule: None,
+                role: Default::default(),
+                name: None,
             },
             SubtitleRegionConfig {
                 slot: 2,
@@ -4369,6 +4373,8 @@ mod tests {
                 wrap: SubtitleWrap::new("(", ")"),
                 anchor: None,
                 style_rule: None,
+                role: Default::default(),
+                name: None,
             },
             SubtitleRegionConfig {
                 slot: 3,
@@ -4378,6 +4384,8 @@ mod tests {
                 wrap: SubtitleWrap::default(),
                 anchor: None,
                 style_rule: None,
+                role: Default::default(),
+                name: None,
             },
         ];
         write_region_manifest(&primary_dir, 1000, regions[0].roi, regions.clone());

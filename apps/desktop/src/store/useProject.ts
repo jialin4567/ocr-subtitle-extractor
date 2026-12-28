@@ -27,8 +27,11 @@ import {
   getRegionKind,
   isAnchorRegion,
   isValidRegionAnchor,
+  isValidRegionName,
   migrateLegacySelectionToMixedRegions,
   nextFreeSlot,
+  normalizeRegionName,
+  normalizeRegionRole,
   normalizeRegions,
   normalizeSlot,
   regionsFromLegacy,
@@ -36,6 +39,7 @@ import {
   type DetectedBox,
   type MigrateLegacySelectionInput,
   type RegionLanguage,
+  type RegionRole,
   type SubtitleRegion,
 } from "../lib/regions";
 import { clampRoi, hasRoi } from "../lib/roi";
@@ -263,6 +267,17 @@ function cloneRegion(region: SubtitleRegion): SubtitleRegion {
     roi: { ...region.roi },
     wrap: { ...region.wrap },
   };
+  if (region.role !== undefined) {
+    copy.role = normalizeRegionRole(region.role);
+  } else {
+    delete copy.role;
+  }
+  const name = normalizeRegionName(region.name);
+  if (name !== undefined) {
+    copy.name = name;
+  } else {
+    delete copy.name;
+  }
   if (region.anchor && isValidRegionAnchor(region.anchor)) {
     const anchor: RegionAnchorLineDto = { ...region.anchor };
     if (anchor.vlm_safe_roi) anchor.vlm_safe_roi = { ...anchor.vlm_safe_roi };
@@ -464,6 +479,8 @@ interface ProjectState extends LegacySnapshot {
       alignment?: SubtitleAlignment;
       wrap?: SubtitleWrap;
       origin?: SubtitleRegion["origin"];
+      role?: RegionRole;
+      name?: string;
     },
   ) => SubtitleRegion | null;
   /** 局部更新混合列表中的锚点区域；非法合并结果拒绝写回并返回 false。 */
@@ -485,7 +502,9 @@ interface ProjectState extends LegacySnapshot {
   /** 新增一个无 anchor 的标准矩形区域框；满 6 个返回 null。 */
   addBoxRegion: (
     roi?: RoiDto,
-    overrides?: Partial<Pick<SubtitleRegion, "language" | "alignment" | "wrap" | "origin">>,
+    overrides?: Partial<
+      Pick<SubtitleRegion, "language" | "alignment" | "wrap" | "origin" | "role" | "name">
+    >,
   ) => SubtitleRegion | null;
   /**
    * 用新的锚点行列表替换（分析字幕落盘）；默认保留已有自由框区域，
@@ -1295,6 +1314,25 @@ export const useProject = create<ProjectState>((set, get) => {
             roi: clampRoi(merged.roi),
             wrap: normalizeSubtitleWrap(merged.wrap),
           };
+          if ("role" in patch) {
+            if (patch.role === undefined) {
+              delete nextRegion.role;
+            } else {
+              nextRegion.role = normalizeRegionRole(patch.role);
+            }
+          }
+          if ("name" in patch) {
+            const name = normalizeRegionName(patch.name);
+            if (name === undefined) {
+              delete nextRegion.name;
+            } else if (isValidRegionName(name)) {
+              nextRegion.name = name;
+            } else if (region.name !== undefined) {
+              nextRegion.name = region.name;
+            } else {
+              delete nextRegion.name;
+            }
+          }
           // box patch 显式清空/携带非法 anchor 时不保留脏锚点，避免自由框残留锚点数据。
           if (!isValidRegionAnchor(nextRegion.anchor)) {
             delete nextRegion.anchor;
@@ -1380,6 +1418,8 @@ export const useProject = create<ProjectState>((set, get) => {
         alignment: input?.alignment,
         wrap: input?.wrap,
         origin: input?.origin ?? "manual",
+        role: input?.role ?? "dialogue",
+        name: input?.name,
       });
       set(commitRegions(s, [...effectiveRegions, region], region.id));
       return region;
@@ -1432,6 +1472,8 @@ export const useProject = create<ProjectState>((set, get) => {
         alignment: overrides?.alignment,
         wrap: overrides?.wrap,
         origin: overrides?.origin ?? "manual",
+        role: overrides?.role ?? "general",
+        name: overrides?.name,
       });
       set(commitRegions(s, [...effectiveRegions, region], region.id));
       return region;
@@ -1449,6 +1491,14 @@ export const useProject = create<ProjectState>((set, get) => {
         : s.regions;
       const result: SubtitleRegion[] = [];
       const usedIds = new Set<string>();
+      const existingAnchorCounts = new Map<number, number>();
+      const existingAnchorMeta = new Map<number, { role?: RegionRole; name?: string }>();
+      for (const region of existing) {
+        if (!isValidRegionAnchor(region.anchor)) continue;
+        const anchorId = region.anchor.id;
+        existingAnchorCounts.set(anchorId, (existingAnchorCounts.get(anchorId) ?? 0) + 1);
+        existingAnchorMeta.set(anchorId, { role: region.role, name: region.name });
+      }
 
       const pushBoxes = (preserveBoxSlots: boolean) => {
         const boxes = existing.filter(
@@ -1480,13 +1530,29 @@ export const useProject = create<ProjectState>((set, get) => {
         const validAnchors = strictValidity
           ? source.filter((line) => isValidRegionAnchor(line))
           : source;
-        for (const anchor of sanitizeRegionAnchorLines(validAnchors)) {
+        const sanitized = sanitizeRegionAnchorLines(validAnchors);
+        const targetAnchorCounts = new Map<number, number>();
+        for (const anchor of sanitized) {
+          targetAnchorCounts.set(anchor.id, (targetAnchorCounts.get(anchor.id) ?? 0) + 1);
+        }
+        for (const anchor of sanitized) {
           if (result.length >= MAX_SUBTITLE_REGIONS) break;
           const slot = nextFreeSlot(result);
           if (slot === undefined) break;
           const id = uniqueRegionId(`anchor-${anchor.id}`, usedIds);
           usedIds.add(id);
-          result.push(createAnchorRegion(anchor, slot, { id }));
+          const matched =
+            existingAnchorCounts.get(anchor.id) === 1 &&
+            targetAnchorCounts.get(anchor.id) === 1
+              ? existingAnchorMeta.get(anchor.id)
+              : undefined;
+          result.push(
+            createAnchorRegion(anchor, slot, {
+              id,
+              role: matched !== undefined ? (matched.role ?? "general") : "dialogue",
+              name: matched?.name,
+            }),
+          );
         }
       };
 

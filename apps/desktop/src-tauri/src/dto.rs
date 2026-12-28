@@ -9,10 +9,10 @@ use ocr_core::config::{ApiConfig, EndTimeMode, PreOcrFilterConfig};
 use ocr_core::error::OcrError;
 use ocr_core::ffmpeg::SubtitleStreamInfo;
 use ocr_core::types::{
-    normalize_style_rule, DedupMode, Encoding, ExportMode, OcrMode, Roi, StyleRuleIntent,
-    SubtitleAlignment, SubtitleAnchorLine, SubtitleRegionConfig, SubtitleWrap, VideoMeta,
-    DEFAULT_ANCHOR_EXPAND_X, DEFAULT_ANCHOR_EXPAND_Y, MAX_ANCHOR_EXPAND_RATIO,
-    MAX_SUBTITLE_REGIONS,
+    normalize_region_name, normalize_style_rule, DedupMode, Encoding, ExportMode, OcrMode,
+    RegionRole, Roi, StyleRuleIntent, SubtitleAlignment, SubtitleAnchorLine, SubtitleRegionConfig,
+    SubtitleWrap, VideoMeta, DEFAULT_ANCHOR_EXPAND_X, DEFAULT_ANCHOR_EXPAND_Y,
+    MAX_ANCHOR_EXPAND_RATIO, MAX_REGION_NAME_CHARS, MAX_SUBTITLE_REGIONS,
 };
 use ocr_core::vad::VadConfig;
 use serde::{Deserialize, Serialize};
@@ -248,6 +248,12 @@ pub struct SubtitleRegionDto {
     /// 区域级视觉样式筛选规则；旧请求缺省为空（不做样式筛选）。
     #[serde(default, alias = "style_rule", skip_serializing_if = "Option::is_none")]
     pub style_rule: Option<String>,
+    /// 区域语义角色；旧请求缺省为 `General`。
+    #[serde(default, skip_serializing_if = "RegionRole::is_general")]
+    pub role: RegionRole,
+    /// 区域自定义显示名称；旧请求缺省为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl SubtitleRegionDto {
@@ -271,6 +277,15 @@ impl SubtitleRegionDto {
         };
         let style_rule =
             normalize_style_rule(self.style_rule.as_deref()).map_err(OcrError::Config)?;
+        let name = normalize_region_name(self.name.as_deref());
+        if let Some(name) = name.as_deref() {
+            let count = name.chars().count();
+            if count > MAX_REGION_NAME_CHARS {
+                return Err(OcrError::Config(format!(
+                    "区域名称过长：{count} 个 Unicode 字符，上限为 {MAX_REGION_NAME_CHARS}"
+                )));
+            }
+        }
         Ok(SubtitleRegionConfig {
             slot: self.slot,
             roi: self.roi.to_roi(),
@@ -279,6 +294,8 @@ impl SubtitleRegionDto {
             wrap: self.wrap.clone(),
             anchor,
             style_rule,
+            role: self.role,
+            name,
         })
     }
 
@@ -319,6 +336,8 @@ impl SubtitleRegionDto {
             origin: None,
             anchor: config.anchor.clone().map(RegionAnchorLineDto::from),
             style_rule,
+            role: config.role,
+            name: normalize_region_name(config.name.as_deref()),
         }
     }
 }
@@ -1398,6 +1417,21 @@ pub struct RegionPipelineReportDto {
     /// 常规 VAD 未命中但被弱人声豁免放行的帧数。
     #[serde(default)]
     pub pre_ocr_weak_speech_rescued: usize,
+    /// `Box` 纯视觉门控通过帧数。
+    #[serde(default)]
+    pub pre_ocr_box_visual_passed: usize,
+    /// `Box` 纯视觉特征不可信 Fail-Open 放行帧数。
+    #[serde(default)]
+    pub pre_ocr_box_visual_unknown: usize,
+    /// 本次新跑通过 VAD 人声空窗补抽并并入关键帧列表的帧数。
+    #[serde(default)]
+    pub vad_gap_rescued_frames: usize,
+    /// 区域语义角色；旧报告缺省为 `General`。
+    #[serde(default)]
+    pub role: RegionRole,
+    /// 区域自定义显示名称；旧报告缺省为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2925,6 +2959,7 @@ mod tests {
                     pre_ocr_would_filter: 3,
                     pre_ocr_visual_rescued: 2,
                     pre_ocr_weak_speech_rescued: 1,
+                    ..Default::default()
                 },
                 RegionPipelineReportDto {
                     slot: 2,
@@ -2939,6 +2974,7 @@ mod tests {
                     pre_ocr_would_filter: 4,
                     pre_ocr_visual_rescued: 1,
                     pre_ocr_weak_speech_rescued: 2,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -3901,6 +3937,8 @@ mod tests {
                 origin: Some("auto".into()),
                 anchor: None,
                 style_rule: None,
+                role: RegionRole::General,
+                name: None,
             }],
             sampled_frames: 12,
             used_vad_guidance: true,
@@ -4505,6 +4543,8 @@ mod tests {
             wrap: SubtitleWrap::default(),
             anchor: None,
             style_rule: Some("  忽略连笔花体  \r\n第二行  ".into()),
+            role: RegionRole::General,
+            name: None,
         };
         let dto = SubtitleRegionDto::from_config(&cfg);
         assert_eq!(dto.slot, 2);
@@ -4524,6 +4564,91 @@ mod tests {
         let invalid = SubtitleRegionDto::from_config(&cfg);
         assert_eq!(invalid.style_rule.as_deref(), Some("花体\u{0007}"));
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn subtitle_region_role_and_name_are_backward_compatible_and_roundtrip() {
+        let legacy: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "legacy",
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1}
+        }))
+        .unwrap();
+        assert_eq!(legacy.role, RegionRole::General);
+        assert!(legacy.name.is_none());
+        assert!(legacy.validate().is_ok());
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("role").is_none(), "{legacy_json}");
+        assert!(legacy_json.get("name").is_none(), "{legacy_json}");
+        let legacy_cfg = legacy.to_config().unwrap();
+        assert_eq!(legacy_cfg.role, RegionRole::General);
+        assert!(legacy_cfg.name.is_none());
+        let legacy_dto = SubtitleRegionDto::from_config(&legacy_cfg);
+        assert_eq!(
+            legacy_dto.role,
+            RegionRole::General,
+            "from_config 不得把 General 改写为 Dialogue"
+        );
+        assert!(legacy_dto.name.is_none());
+
+        let dto: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "id": "r2",
+            "slot": 2,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "role": "note",
+            "name": "  场景注释  "
+        }))
+        .unwrap();
+        assert_eq!(dto.role, RegionRole::Note);
+        assert_eq!(dto.name.as_deref(), Some("  场景注释  "));
+        assert!(dto.validate().is_ok());
+        let cfg = dto.to_config().unwrap();
+        assert_eq!(cfg.role, RegionRole::Note);
+        assert_eq!(cfg.name.as_deref(), Some("场景注释"));
+        let roundtrip = SubtitleRegionDto::from_config(&cfg);
+        assert_eq!(roundtrip.role, RegionRole::Note);
+        assert_eq!(roundtrip.name.as_deref(), Some("场景注释"));
+        let roundtrip_json = serde_json::to_value(&roundtrip).unwrap();
+        assert_eq!(roundtrip_json["role"], "note");
+        assert_eq!(roundtrip_json["name"], "场景注释");
+        let cfg2 = roundtrip.to_config().unwrap();
+        assert_eq!(cfg2.role, RegionRole::Note);
+        assert_eq!(cfg2.name.as_deref(), Some("场景注释"));
+
+        // 空白名称归一化为 None，不改变 role。
+        let blank: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "role": "ost",
+            "name": "  \r\n "
+        }))
+        .unwrap();
+        let blank_cfg = blank.to_config().unwrap();
+        assert_eq!(blank_cfg.role, RegionRole::Ost);
+        assert!(blank_cfg.name.is_none());
+        assert!(SubtitleRegionDto::from_config(&blank_cfg).name.is_none());
+
+        // 名称超长在 validate / to_config 均显式报 config 错误。
+        let overlong: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "name": "字".repeat(MAX_REGION_NAME_CHARS + 1)
+        }))
+        .unwrap();
+        let err = overlong.validate().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("区域名称过长"), "{}", err.message);
+        let err = overlong.to_config().unwrap_err();
+        assert_eq!(err.code, "config");
+        assert!(err.message.contains("区域名称过长"), "{}", err.message);
+
+        let exact: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
+            "slot": 1,
+            "roi": {"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1},
+            "name": format!("  {}  ", "字".repeat(MAX_REGION_NAME_CHARS))
+        }))
+        .unwrap();
+        assert!(exact.validate().is_ok());
     }
 
     #[test]

@@ -1,6 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  Fragment,
+  useEffect,
+  useRef,
+  useState,
+  type CompositionEvent,
+} from "react";
 
 import type {
+  PreOcrFilterMode,
   RegionAnchorLineDto,
   RoiDto,
   SubtitleAlignment,
@@ -15,9 +22,15 @@ import {
   isAnchorRegion,
   isBoxRegion,
   isValidRegionAnchor,
+  isValidRegionName,
+  normalizeRegionName,
+  normalizeRegionRole,
   regionColor,
+  regionRoleLabel,
+  regionRoleShortLabel,
   sortRegions,
   type RegionLanguage,
+  type RegionRole,
   type SubtitleRegion,
 } from "../../lib/regions";
 import { hasRoi, roiFromPixels, roiToPixels } from "../../lib/roi";
@@ -45,6 +58,10 @@ const LANGUAGE_SHORT_LABELS: Record<RegionLanguage, string> = {
   ja: "日文",
   ko: "韩文",
 };
+
+const ROLE_OPTIONS: { value: RegionRole; label: string }[] = (
+  ["general", "dialogue", "note", "ost"] as RegionRole[]
+).map((value) => ({ value, label: regionRoleLabel(value) }));
 
 /** 与画布一致的锚点最小行高。 */
 const MIN_ANCHOR_HEIGHT = 0.01;
@@ -540,6 +557,12 @@ export interface UnifiedRegionBarProps {
   onUpdateRegionRoi: (id: string, roi: RoiDto) => void;
   /** 可选：更新指定区域的视觉样式筛选规则；传 `undefined` 表示清空。 */
   onChangeStyleRule?: (id: string, styleRule: string | undefined) => void;
+  /** 可选：全局 OCR 前静音帧过滤运行模式；用于注释/OST 角色提示。 */
+  preOcrFilterMode?: PreOcrFilterMode;
+  /** 可选：更新指定区域的语义角色。 */
+  onChangeRole?: (id: string, role: RegionRole) => void;
+  /** 可选：更新指定区域的自定义名称；传 `undefined` 表示清空。 */
+  onChangeName?: (id: string, name: string | undefined) => void;
   /** 可选：把当前区域应用到其他视频。 */
   onCopyToAll?: () => void;
   /** 可选：清空全部区域。 */
@@ -583,6 +606,9 @@ export function UnifiedRegionBar({
   onUpdateAnchorRegion,
   onUpdateRegionRoi,
   onChangeStyleRule,
+  preOcrFilterMode,
+  onChangeRole,
+  onChangeName,
   onCopyToAll,
   onClearRegions,
   onToggleHideDetections,
@@ -606,6 +632,194 @@ export function UnifiedRegionBar({
     ? effectiveRegions.find((region) => region.id === selectedRegionId)
     : undefined;
   const selectedLabel = selected ? regionDisplayName(selected) : "";
+  const selectedRole = selected ? normalizeRegionRole(selected.role) : "general";
+  const roleHint =
+    selectedRole === "note" || selectedRole === "ost"
+      ? preOcrFilterMode === "observe"
+        ? "已跳过人声 VAD；当前全局过滤为「观察记录」，切至「启用拦截」后将按视觉门控自动省 Token"
+        : preOcrFilterMode === "enforce"
+          ? "已跳过人声 VAD，并按纯视觉空帧门控省 Token"
+          : undefined
+      : undefined;
+  const [nameDraft, setNameDraft] = useState(selected?.name ?? "");
+  const nameEchoRef = useRef<{ id: string; name: string | undefined } | null>(null);
+  const composingSessionRef = useRef<{
+    regionId: string;
+    target: HTMLInputElement;
+  } | null>(null);
+  const composingDraftRef = useRef<string | null>(null);
+  const lastCommittedNameRef = useRef<{
+    id: string;
+    name: string | undefined;
+    target: HTMLInputElement;
+  } | null>(null);
+  const lastCompositionCommitRef = useRef<{
+    regionId: string;
+    target: HTMLInputElement;
+    name: string | undefined;
+  } | null>(null);
+  const suppressedRawRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    composingSessionRef.current = null;
+    lastCommittedNameRef.current = null;
+    lastCompositionCommitRef.current = null;
+  }, [selected?.id]);
+
+  useEffect(() => {
+    if (!selected) return;
+    const echo = nameEchoRef.current;
+    nameEchoRef.current = null;
+    // 本组件刚提交的回传且父级已同步：保留原始输入，避免中间空格被 trim 后抢光标。
+    if (
+      echo &&
+      echo.id === selected.id &&
+      echo.name === normalizeRegionName(selected.name)
+    ) {
+      return;
+    }
+    lastCommittedNameRef.current = null;
+    setNameDraft(selected.name ?? "");
+  }, [selected?.id, selected?.name]);
+
+  const commitNameDraft = (
+    raw: string,
+    target: HTMLInputElement,
+    updateDraft = true,
+  ): boolean => {
+    if (!selected) return false;
+    if (updateDraft) setNameDraft(raw);
+    // 超长名称不提交（不截断代理对），失焦时恢复为父级最后一次合法名称。
+    if (!isValidRegionName(raw)) return false;
+    const normalized = normalizeRegionName(raw);
+    if (normalized === normalizeRegionName(selected.name)) return false;
+    const last = lastCommittedNameRef.current;
+    // 组合结束后浏览器常再补发一次同值 onChange，避免重复提交。
+    if (
+      last &&
+      last.id === selected.id &&
+      last.target === target &&
+      last.name === normalized
+    ) {
+      return false;
+    }
+    lastCommittedNameRef.current = {
+      id: selected.id,
+      name: normalized,
+      target,
+    };
+    nameEchoRef.current = { id: selected.id, name: normalized };
+    onChangeName?.(selected.id, normalized);
+    return true;
+  };
+
+  const handleNameChange = (
+    raw: string,
+    nativeIsComposing: boolean,
+    target: HTMLInputElement,
+  ) => {
+    if (!selected) return;
+    if (suppressedRawRef.current !== null) {
+      const stale = suppressedRawRef.current;
+      suppressedRawRef.current = null;
+      if (raw === stale) {
+        setNameDraft(selected.name ?? "");
+        return;
+      }
+    }
+    const session = composingSessionRef.current;
+    const isComposing =
+      (session !== null &&
+        session.regionId === selected.id &&
+        session.target === target) ||
+      nativeIsComposing;
+    if (isComposing) {
+      composingDraftRef.current = raw;
+      setNameDraft(raw);
+      return;
+    }
+    composingDraftRef.current = null;
+    setNameDraft(raw);
+    const normalized = normalizeRegionName(raw);
+    const lastComposition = lastCompositionCommitRef.current;
+    if (
+      lastComposition &&
+      lastComposition.regionId === selected.id &&
+      lastComposition.target === target &&
+      lastComposition.name === normalized
+    ) {
+      return;
+    }
+    lastCompositionCommitRef.current = null;
+    commitNameDraft(raw, target);
+  };
+
+  const handleNameCompositionStart = (
+    event: CompositionEvent<HTMLInputElement>,
+  ) => {
+    if (!selected) return;
+    composingSessionRef.current = {
+      regionId: selected.id,
+      target: event.currentTarget,
+    };
+    composingDraftRef.current = null;
+    lastCompositionCommitRef.current = null;
+    suppressedRawRef.current = null;
+  };
+
+  const handleNameCompositionEnd = (
+    raw: string,
+    target: HTMLInputElement,
+  ) => {
+    const session = composingSessionRef.current;
+    composingSessionRef.current = null;
+    const candidate = composingDraftRef.current;
+    composingDraftRef.current = null;
+    if (!selected) return;
+    if (
+      !session ||
+      session.regionId !== selected.id ||
+      session.target !== target
+    ) {
+      // 失焦或切换区域后迟到的组合结束事件：不得把候选写回，同时吞掉随之而来的同值 change。
+      suppressedRawRef.current = candidate ?? raw;
+      setNameDraft(selected.name ?? "");
+      return;
+    }
+    setNameDraft(raw);
+    const committed = commitNameDraft(raw, target);
+    if (committed) {
+      lastCompositionCommitRef.current = {
+        regionId: selected.id,
+        target,
+        name: normalizeRegionName(raw),
+      };
+    }
+  };
+
+  const blurNameDraft = (target: HTMLInputElement) => {
+    if (!selected) return;
+    const session = composingSessionRef.current;
+    const activeComposition =
+      session !== null &&
+      session.regionId === selected.id &&
+      session.target === target;
+    composingSessionRef.current = null;
+    lastCompositionCommitRef.current = null;
+    suppressedRawRef.current = null;
+    if (activeComposition) {
+      // 组合中取消并失焦：丢弃候选文本，不触发回调。
+      setNameDraft(selected.name ?? "");
+      return;
+    }
+    if (!isValidRegionName(nameDraft)) {
+      setNameDraft(selected.name ?? "");
+      return;
+    }
+    const normalized = normalizeRegionName(nameDraft);
+    setNameDraft(normalized ?? "");
+    commitNameDraft(nameDraft, target, false);
+  };
   const otherStyleRuleRegions = selected
     ? effectiveRegions
         .filter((region) => region.id !== selected.id)
@@ -762,6 +976,8 @@ export function UnifiedRegionBar({
             const isHidden = Boolean(hiddenRegionIds?.[region.id]);
             const languageLabel =
               LANGUAGE_SHORT_LABELS[region.language] ?? region.language;
+            const roleShort = regionRoleShortLabel(region.role);
+            const customName = normalizeRegionName(region.name);
             return (
               <div
                 key={region.id}
@@ -794,6 +1010,14 @@ export function UnifiedRegionBar({
                   <span className={styles.kind}>
                     {`${kind === "anchor" ? "●" : "■"} ${label}`}
                   </span>
+                  {roleShort && (
+                    <span className={styles.roleBadge}>{roleShort}</span>
+                  )}
+                  {customName && (
+                    <span className={styles.customName} title={customName}>
+                      {customName}
+                    </span>
+                  )}
                   <span className={styles.lang}>{languageLabel}</span>
                   {hasOverlap && (
                     <span className={styles.overlapBadge}>重叠</span>
@@ -893,9 +1117,68 @@ export function UnifiedRegionBar({
 
           {!editorCollapsed && (
             <>
+              <div key={`meta-${selected.id}`} className={styles.metaRow}>
+                <label className={styles.metaField}>
+                  <span className={styles.fieldLabel}>用途</span>
+                  <select
+                    className={styles.select}
+                    aria-label={`${selectedLabel} 用途`}
+                    value={selectedRole}
+                    disabled={disabled}
+                    onChange={(event) =>
+                      onChangeRole?.(
+                        selected.id,
+                        event.target.value as RegionRole,
+                      )
+                    }
+                  >
+                    {ROLE_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className={styles.metaField}>
+                  <span className={styles.fieldLabel}>名称</span>
+                  <input
+                    className={styles.nameInput}
+                    type="text"
+                    aria-label={`${selectedLabel} 名称`}
+                    placeholder="可选，如顶部注释 / OST"
+                    value={nameDraft}
+                    disabled={disabled}
+                    onChange={(event) =>
+                      handleNameChange(
+                        event.target.value,
+                        (event.nativeEvent as { isComposing?: boolean })
+                          .isComposing === true,
+                        event.currentTarget,
+                      )
+                    }
+                    onCompositionStart={handleNameCompositionStart}
+                    onCompositionEnd={(event) =>
+                      handleNameCompositionEnd(
+                        event.currentTarget.value,
+                        event.currentTarget,
+                      )
+                    }
+                    onBlur={(event) => blurNameDraft(event.currentTarget)}
+                  />
+                </label>
+              </div>
+              {roleHint && (
+                <p
+                  key={`role-hint-${selected.id}`}
+                  className={styles.roleHint}
+                >
+                  {roleHint}
+                </p>
+              )}
+
               {isAnchorRegion(selected) && selected.anchor ? (
                 <AnchorPixelInputs
-                  key={selected.id}
+                  key={`anchor-${selected.id}`}
                   label={selectedLabel}
                   anchor={selected.anchor}
                   videoWidth={videoWidth}
@@ -906,14 +1189,14 @@ export function UnifiedRegionBar({
                   }
                 />
               ) : isBoxRegion(selected) ? (
-                <>
+                <Fragment key={`box-${selected.id}`}>
                   <RoiPresets
                     roi={selected.roi}
                     disabled={disabled}
                     onChange={(roi) => onUpdateRegionRoi(selected.id, roi)}
                   />
                   <RoiPixelInputs
-                    key={selected.id}
+                    key={`roi-${selected.id}`}
                     label={selectedLabel}
                     roi={selected.roi}
                     width={videoWidth}
@@ -921,11 +1204,11 @@ export function UnifiedRegionBar({
                     disabled={disabled}
                     onChange={(roi) => onUpdateRegionRoi(selected.id, roi)}
                   />
-                </>
+                </Fragment>
               ) : null}
 
               <RegionStyleRulePanel
-                key={selected.id}
+                key={`style-${selected.id}`}
                 regionId={selected.id}
                 styleRule={selected.styleRule}
                 roi={selected.roi}

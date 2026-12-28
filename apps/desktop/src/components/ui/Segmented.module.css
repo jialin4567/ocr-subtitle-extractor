@@ -1,6 +1,9 @@
 .group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  max-width: 100%;
+  min-width: 0;
   padding: 2px;
   border: 1px solid var(--border);
   border-radius: var(--r-sm);

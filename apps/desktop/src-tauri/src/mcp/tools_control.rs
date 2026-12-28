@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ocr_core::types::{normalize_style_rule, SubtitleAlignment, SubtitleWrap};
+use ocr_core::types::{
+    normalize_region_name, normalize_style_rule, SubtitleAlignment, SubtitleWrap,
+    MAX_REGION_NAME_CHARS,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -370,6 +373,15 @@ pub fn register_control_tools(registry: &mut ToolRegistry) {
                                 "origin": {
                                     "type": "string",
                                     "description": "区域来源：manual / auto / preset / legacy"
+                                },
+                                "role": {
+                                    "type": "string",
+                                    "enum": ["general", "dialogue", "note", "ost"],
+                                    "description": "区域语义角色：general / dialogue / note / ost（缺省 general）"
+                                },
+                                "name": {
+                                    "type": "string",
+                                    "description": "区域自定义显示名称（可选，最多 32 字符）"
                                 },
                                 "anchor": anchor_schema,
                                 "style_rule": {
@@ -741,6 +753,26 @@ enum StartTaskBlockingError {
     Service(IpcError),
 }
 
+fn normalize_start_task_regions(args: &mut StartTaskArgs) -> Result<(), McpToolCallResult> {
+    for (index, region) in args.regions.iter_mut().enumerate() {
+        let normalized = normalize_region_name(region.name.as_deref());
+        if let Some(name) = normalized.as_deref() {
+            let count = name.chars().count();
+            if count > MAX_REGION_NAME_CHARS {
+                return Err(tool_error(
+                    "invalid_params",
+                    &format!(
+                        "第 {} 个字幕区域名称过长：{count} 个 Unicode 字符，上限为 {MAX_REGION_NAME_CHARS}",
+                        index + 1
+                    ),
+                ));
+            }
+        }
+        region.name = normalized;
+    }
+    Ok(())
+}
+
 fn normalize_start_task_style_rules(args: &mut StartTaskArgs) -> Result<(), McpToolCallResult> {
     let top_level_style_rule = normalize_style_rule(args.style_rule.as_deref())
         .map_err(|err| tool_error("invalid_params", &format!("顶层 style_rule 不合法：{err}")))?;
@@ -811,6 +843,9 @@ async fn handle_start_task(ctx: &McpContext, args: Value) -> McpToolCallResult {
             return tool_error("invalid_params", "videos 中包含非法路径字符");
         }
         videos.push(trimmed.to_string());
+    }
+    if let Err(result) = normalize_start_task_regions(&mut parsed) {
+        return result;
     }
     if let Err(result) = normalize_start_task_style_rules(&mut parsed) {
         return result;
@@ -2020,6 +2055,8 @@ mod tests {
             "alignment",
             "wrap",
             "origin",
+            "role",
+            "name",
             "anchor",
             "style_rule",
         ] {
@@ -2028,6 +2065,12 @@ mod tests {
                 "start_task regions.items schema 缺少字段 {key}"
             );
         }
+        assert_eq!(region_props["role"]["type"], "string");
+        assert_eq!(
+            region_props["role"]["enum"],
+            json!(["general", "dialogue", "note", "ost"])
+        );
+        assert_eq!(region_props["name"]["type"], "string");
         assert_eq!(region_props["style_rule"]["type"], "string");
         assert_eq!(region_item["required"], json!(["roi"]));
         let anchor = &region_props["anchor"];
@@ -2422,6 +2465,128 @@ mod tests {
             "PGS 区域纯空白规则应归一化为 None"
         );
         assert_eq!(count_tasks(&env), pgs_before_tasks + 1);
+
+        env.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn start_task_fingerprints_region_role_and_name() {
+        let (root, env) = start_test_server(
+            "start-region-role-name",
+            Settings::default(),
+            McpAccessMode::ReadWrite,
+        )
+        .await;
+        let root_path = root.path();
+        install_active_blocker(&env, root_path);
+        let clip = root_path.join("media/role.mp4");
+        write_text(&clip, "fake video");
+        let clip_string = clip.display().to_string();
+        let roi = json!({"x": 0.1, "y": 0.8, "w": 0.8, "h": 0.1});
+        let args = json!({
+            "videos": [clip_string],
+            "regions": [{
+                "slot": 1,
+                "roi": roi,
+                "role": "note",
+                "name": "  注释区  "
+            }],
+            "idempotency_key": "role-name-key"
+        });
+        let result = env.call_tool_ok("start_task", args.clone()).await;
+        assert_eq!(result["idempotent_replay"], false);
+        let task_id = result["task_ids"][0]
+            .as_str()
+            .expect("task_id 应为字符串")
+            .to_string();
+        let stored = env.ctx.state.task(&task_id).expect("任务应写入状态表");
+        assert_eq!(stored.regions.len(), 1);
+        assert_eq!(stored.regions[0].role, ocr_core::types::RegionRole::Note);
+        assert_eq!(
+            stored.regions[0].name.as_deref(),
+            Some("注释区"),
+            "入队任务应收到归一化后的区域名称"
+        );
+        let after_first = count_tasks(&env);
+
+        // 只差首尾空白的等价名称应命中同一幂等键重放。
+        let mut normalized_name_replay = args.clone();
+        normalized_name_replay["regions"][0]["name"] = json!("注释区");
+        let replay = env.call_tool_ok("start_task", normalized_name_replay).await;
+        assert_eq!(replay["idempotent_replay"], true);
+        assert_eq!(replay["task_ids"], result["task_ids"]);
+        assert_eq!(count_tasks(&env), after_first, "幂等重放不得产生副作用");
+
+        // 仅修改 name 必须触发幂等冲突。
+        let mut name_conflict = args.clone();
+        name_conflict["regions"][0]["name"] = json!("场景注释");
+        let err = env.call_tool_error_json("start_task", name_conflict).await;
+        assert_eq!(err["error"], "idempotency_conflict");
+        assert_eq!(count_tasks(&env), after_first, "幂等冲突不得产生副作用");
+
+        // 仅修改 role 必须触发幂等冲突。
+        let mut role_conflict = args;
+        role_conflict["regions"][0]["role"] = json!("ost");
+        let err = env.call_tool_error_json("start_task", role_conflict).await;
+        assert_eq!(err["error"], "idempotency_conflict");
+        assert_eq!(count_tasks(&env), after_first, "幂等冲突不得产生副作用");
+
+        // 缺省 name 与纯空白 name 视为等价；缺省 role 等价于 general。
+        let blank_key_args = json!({
+            "videos": [clip_string],
+            "regions": [{
+                "slot": 1,
+                "roi": roi
+            }],
+            "idempotency_key": "role-name-blank-key"
+        });
+        let blank_result = env.call_tool_ok("start_task", blank_key_args.clone()).await;
+        assert_eq!(blank_result["idempotent_replay"], false);
+        let blank_task_id = blank_result["task_ids"][0]
+            .as_str()
+            .expect("task_id 应为字符串")
+            .to_string();
+        let blank_stored = env
+            .ctx
+            .state
+            .task(&blank_task_id)
+            .expect("任务应写入状态表");
+        assert_eq!(
+            blank_stored.regions[0].role,
+            ocr_core::types::RegionRole::General
+        );
+        assert_eq!(blank_stored.regions[0].name, None);
+        let after_blank = count_tasks(&env);
+        let mut blank_name_replay = blank_key_args;
+        blank_name_replay["regions"][0]["name"] = json!("  \r\n ");
+        let replay = env.call_tool_ok("start_task", blank_name_replay).await;
+        assert_eq!(replay["idempotent_replay"], true);
+        assert_eq!(replay["task_ids"], blank_result["task_ids"]);
+        assert_eq!(count_tasks(&env), after_blank, "幂等重放不得产生副作用");
+
+        // 区域名称仍须遵守 32 个 Unicode 字符上限，且拒绝时不产生副作用。
+        let overlong = env
+            .call_tool_error_json(
+                "start_task",
+                json!({
+                    "videos": [clip_string],
+                    "regions": [{
+                        "slot": 1,
+                        "roi": roi,
+                        "name": "字".repeat(MAX_REGION_NAME_CHARS + 1)
+                    }],
+                    "idempotency_key": "role-name-overlong-key"
+                }),
+            )
+            .await;
+        assert_eq!(overlong["error"], "invalid_params");
+        assert!(
+            overlong["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("区域名称过长")),
+            "{overlong}"
+        );
+        assert_eq!(count_tasks(&env), after_blank, "参数被拒后不得入队");
 
         env.shutdown().await;
     }
