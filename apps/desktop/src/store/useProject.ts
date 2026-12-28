@@ -362,6 +362,10 @@ interface ProjectState extends LegacySnapshot {
   hideDetections: boolean;
   /** 辅助框（自由矩形框）叠加层全局显隐；默认关闭。 */
   showAuxiliaryBoxes: boolean;
+  /** 仅 UI 层：被隐藏的单个区域叠加层 ID 集合（不修改后端 OCR 区域数据）。 */
+  hiddenRegionIds: Record<string, true>;
+  /** 仅 UI 层：是否隐藏全部区域叠加层。 */
+  hideAllRegionOverlays: boolean;
   /** @deprecated 旧版编辑模式，待 Step 5 统一移除；请以混合区域 `regions` 为单一真源。 */
   selectionMode: SelectionMode;
   /** @deprecated 旧版多行工字字幕锚点（最多 MAX_REGIONS 条），待 Step 5 统一移除。 */
@@ -510,6 +514,14 @@ interface ProjectState extends LegacySnapshot {
   setShowAuxiliaryBoxes: (show: boolean) => void;
   /** 切换辅助框叠加层显隐。 */
   toggleAuxiliaryBoxes: () => void;
+  /** 设置单个区域叠加层显隐（仅 UI 状态）。 */
+  setRegionHidden: (id: string, hidden: boolean) => void;
+  /** 切换单个区域叠加层显隐（仅 UI 状态）。 */
+  toggleRegionHidden: (id: string) => void;
+  /** 设置全部区域叠加层显隐（仅 UI 状态）。 */
+  setHideAllRegionOverlays: (hidden: boolean) => void;
+  /** 切换全部区域叠加层显隐（仅 UI 状态）。 */
+  toggleHideAllRegionOverlays: () => void;
   /** @deprecated 旧版编辑模式切换，待 Step 5 统一移除。 */
   setSelectionMode: (mode: SelectionMode) => void;
   /** @deprecated 旧版整组替换锚点行，待 Step 5 统一移除；请使用 `replaceAnchorRegions`。 */
@@ -705,6 +717,19 @@ function commitRegions(
     previousRegionIds: new Set(state.regions.map((region) => region.id)),
   });
   const active = activeRegionId ?? state.activeRegionId;
+  const liveRegionIds = new Set(committed.map((region) => region.id));
+  const hiddenRegionIds: Record<string, true> = {};
+  let hiddenChanged = false;
+  for (const id of Object.keys(state.hiddenRegionIds)) {
+    if (liveRegionIds.has(id)) {
+      hiddenRegionIds[id] = true;
+    } else {
+      hiddenChanged = true;
+    }
+  }
+  const hiddenPatch: Partial<ProjectState> = hiddenChanged
+    ? { hiddenRegionIds }
+    : {};
   const secondary = committed[1];
   const beforeAnchors = collectAnchorProbeState(state.regions);
   const afterAnchors = collectAnchorProbeState(committed);
@@ -738,6 +763,7 @@ function commitRegions(
       : state.secondaryDefaults,
     ...legacyOf(committed, legacyOfState(state)),
     ...probePatch,
+    ...hiddenPatch,
   };
 }
 
@@ -765,6 +791,8 @@ function activateRegions(state: ProjectState, path: string): Partial<ProjectStat
   const anchorLines = path ? (state.anchorLinesByVideo[path] ?? []) : [];
   return {
     regions,
+    // 切换/清空视频时清理按裸 ID 记录的隐藏状态，避免同名区域跨视频继承隐藏。
+    hiddenRegionIds: {},
     activeRegionId: undefined,
     anchorLines,
     activeAnchorId: null,
@@ -853,6 +881,8 @@ export const useProject = create<ProjectState>((set, get) => {
     detectedBoxesByVideo: {},
     hideDetections: false,
     showAuxiliaryBoxes: false,
+    hiddenRegionIds: {},
+    hideAllRegionOverlays: false,
     selectionMode: "anchor",
     anchorLines: [],
     anchorLinesByVideo: {},
@@ -1260,11 +1290,16 @@ export const useProject = create<ProjectState>((set, get) => {
         const next = s.regions.map((region) => {
           if (region.id !== id) return region;
           const merged = { ...region, ...patch, id: region.id, slot: region.slot };
-          return {
+          const nextRegion: SubtitleRegion = {
             ...merged,
             roi: clampRoi(merged.roi),
             wrap: normalizeSubtitleWrap(merged.wrap),
           };
+          // box patch 显式清空/携带非法 anchor 时不保留脏锚点，避免自由框残留锚点数据。
+          if (!isValidRegionAnchor(nextRegion.anchor)) {
+            delete nextRegion.anchor;
+          }
+          return nextRegion;
         });
         return commitRegions(s, next, s.activeRegionId);
       }),
@@ -1277,7 +1312,10 @@ export const useProject = create<ProjectState>((set, get) => {
     replaceRegions: (regions) =>
       set((s) => {
         const next = normalizeRegions(regions).slice(0, MAX_REGIONS);
-        return commitRegions(s, next, s.activeRegionId, { freshInstances: true });
+        return {
+          ...commitRegions(s, next, s.activeRegionId, { freshInstances: true }),
+          hiddenRegionIds: {},
+        };
       }),
     resetRegions: () =>
       set((s) => {
@@ -1288,7 +1326,10 @@ export const useProject = create<ProjectState>((set, get) => {
           wrap: s.primaryWrap,
           origin: "manual",
         });
-        return commitRegions(s, [blank], blank.id, { freshInstances: true });
+        return {
+          ...commitRegions(s, [blank], blank.id, { freshInstances: true }),
+          hiddenRegionIds: {},
+        };
       }),
     addAnchorRegion: (input) => {
       const s = get();
@@ -1568,6 +1609,30 @@ export const useProject = create<ProjectState>((set, get) => {
     setShowAuxiliaryBoxes: (showAuxiliaryBoxes) => set({ showAuxiliaryBoxes }),
     toggleAuxiliaryBoxes: () =>
       set((s) => ({ showAuxiliaryBoxes: !s.showAuxiliaryBoxes })),
+    setRegionHidden: (id, hidden) =>
+      set((s) => {
+        if (hidden) {
+          if (s.hiddenRegionIds[id]) return {};
+          return { hiddenRegionIds: { ...s.hiddenRegionIds, [id]: true } };
+        }
+        if (!s.hiddenRegionIds[id]) return {};
+        const hiddenRegionIds = { ...s.hiddenRegionIds };
+        delete hiddenRegionIds[id];
+        return { hiddenRegionIds };
+      }),
+    toggleRegionHidden: (id) =>
+      set((s) => {
+        const hiddenRegionIds = { ...s.hiddenRegionIds };
+        if (hiddenRegionIds[id]) {
+          delete hiddenRegionIds[id];
+        } else {
+          hiddenRegionIds[id] = true;
+        }
+        return { hiddenRegionIds };
+      }),
+    setHideAllRegionOverlays: (hideAllRegionOverlays) => set({ hideAllRegionOverlays }),
+    toggleHideAllRegionOverlays: () =>
+      set((s) => ({ hideAllRegionOverlays: !s.hideAllRegionOverlays })),
     setSelectionMode: (selectionMode) =>
       set((s) => ({
         selectionMode,
@@ -1747,6 +1812,8 @@ export const useProject = create<ProjectState>((set, get) => {
         frameAnchorProbes: [],
         hideAnchorDetections: false,
         showAuxiliaryBoxes: false,
+        hiddenRegionIds: {},
+        hideAllRegionOverlays: false,
       }));
     },
   };

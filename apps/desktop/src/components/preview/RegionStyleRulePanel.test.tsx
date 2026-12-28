@@ -225,6 +225,32 @@ describe("RegionStyleRulePanel 折叠入口与手动规则编辑", () => {
     expect(screen.getByLabelText("视觉样式筛选规则")).toHaveValue("");
     expect(screen.getByRole("button", { name: "清空规则" })).toBeDisabled();
   });
+
+  it("展开后提供显式「收起」按钮与滚动高度上限，点击可立即折叠面板", () => {
+    renderPanel();
+    expect(
+      screen.queryByRole("button", { name: "收起" }),
+    ).not.toBeInTheDocument();
+    expandPanel();
+    const toggle = screen.getByRole("button", {
+      name: "视觉样式筛选（可选）",
+    });
+    const panel = screen.getByRole("region", {
+      name: "视觉样式筛选面板",
+    });
+    expect(panel.style.overflowY).toBe("auto");
+    expect(panel.style.maxHeight).toContain("260px");
+
+    const collapse = screen.getByRole("button", { name: "收起" });
+    fireEvent.click(collapse);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.queryByRole("region", { name: "视觉样式筛选面板" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "收起" }),
+    ).not.toBeInTheDocument();
+  });
 });
 
 describe("RegionStyleRulePanel 样本管理与校验", () => {

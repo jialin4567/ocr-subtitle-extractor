@@ -518,6 +518,10 @@ export interface UnifiedRegionBarProps {
   probeRoisById?: Record<string, RoiDto | undefined>;
   /** 可选：隐藏检测框开关当前值；仅在传入 `onToggleHideDetections` 时渲染。 */
   hideDetections?: boolean;
+  /** 可选：被单独隐藏叠加层的区域 id 集合。 */
+  hiddenRegionIds?: Readonly<Record<string, true>>;
+  /** 可选：是否隐藏全部区域框叠加层（不影响 OCR 区域数据）。 */
+  hideAllRegionOverlays?: boolean;
   /** 可选：项目内视频数量，用于决定是否显示「应用到全部」。 */
   videoCount?: number;
   onAnalyzeSubtitles: () => void;
@@ -542,6 +546,10 @@ export interface UnifiedRegionBarProps {
   onClearRegions?: () => void;
   /** 可选：切换隐藏检测框。 */
   onToggleHideDetections?: (hide: boolean) => void;
+  /** 可选：切换单个区域叠加层显隐。 */
+  onToggleRegionHidden?: (id: string) => void;
+  /** 可选：切换隐藏全部区域框叠加层。 */
+  onToggleHideAllRegionOverlays?: () => void;
 }
 
 /**
@@ -560,6 +568,8 @@ export function UnifiedRegionBar({
   disabled = false,
   probeRoisById,
   hideDetections = false,
+  hiddenRegionIds,
+  hideAllRegionOverlays = false,
   videoCount = 1,
   onAnalyzeSubtitles,
   onAddAnchorRegion,
@@ -576,7 +586,10 @@ export function UnifiedRegionBar({
   onCopyToAll,
   onClearRegions,
   onToggleHideDetections,
+  onToggleRegionHidden,
+  onToggleHideAllRegionOverlays,
 }: UnifiedRegionBarProps) {
+  const [editorCollapsed, setEditorCollapsed] = useState(false);
   const effectiveRegions = sortRegions(regions.filter(isEffectiveRegion));
   const overlaps = findOverlappingRegions(
     effectiveRegions,
@@ -651,6 +664,20 @@ export function UnifiedRegionBar({
           title={showAuxiliaryBoxes ? "隐藏辅助框叠加层" : "显示辅助框叠加层"}
         >
           {showAuxiliaryBoxes ? "隐藏辅助框" : "显示辅助框"}
+        </Button>
+        <Button
+          size="sm"
+          variant={hideAllRegionOverlays ? "secondary" : "ghost"}
+          aria-pressed={hideAllRegionOverlays}
+          disabled={disabled}
+          onClick={() => onToggleHideAllRegionOverlays?.()}
+          title={
+            hideAllRegionOverlays
+              ? "显示全部区域框叠加层（OCR 区域数据保留）"
+              : "隐藏全部区域框叠加层（OCR 区域数据保留）"
+          }
+        >
+          {hideAllRegionOverlays ? "显示全部框" : "隐藏全部框"}
         </Button>
 
         {showCopyToAll && (
@@ -732,6 +759,7 @@ export function UnifiedRegionBar({
             const label = regionDisplayName(region);
             const active = selectedRegionId === region.id;
             const hasOverlap = overlapIds.has(region.id);
+            const isHidden = Boolean(hiddenRegionIds?.[region.id]);
             const languageLabel =
               LANGUAGE_SHORT_LABELS[region.language] ?? region.language;
             return (
@@ -742,6 +770,7 @@ export function UnifiedRegionBar({
                 aria-label={label}
                 data-active={active || undefined}
                 data-kind={kind}
+                data-hidden={isHidden || undefined}
                 onClick={() => {
                   if (!disabled) onSelectRegion(region.id);
                 }}
@@ -769,6 +798,23 @@ export function UnifiedRegionBar({
                   {hasOverlap && (
                     <span className={styles.overlapBadge}>重叠</span>
                   )}
+                  {isHidden && (
+                    <span className={styles.hiddenBadge}>已隐藏</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className={styles.visibility}
+                  disabled={disabled}
+                  aria-pressed={isHidden}
+                  aria-label={`${isHidden ? "显示" : "隐藏"}${label} 叠加层`}
+                  title={`${isHidden ? "显示" : "隐藏"}${label} 叠加层`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onToggleRegionHidden?.(region.id);
+                  }}
+                >
+                  {isHidden ? "显示" : "隐藏"}
                 </button>
                 <button
                   type="button"
@@ -829,55 +875,73 @@ export function UnifiedRegionBar({
               disabled={disabled}
               onChange={(wrap) => onChangeWrap(selected.id, wrap)}
             />
+            <Button
+              size="sm"
+              variant="ghost"
+              className={styles.editorToggle}
+              aria-expanded={!editorCollapsed}
+              onClick={() => setEditorCollapsed((prev) => !prev)}
+              title={
+                editorCollapsed
+                  ? "展开选中区域配置"
+                  : "收起选中区域配置以扩大预览区"
+              }
+            >
+              {editorCollapsed ? "展开配置" : "收起配置"}
+            </Button>
           </div>
 
-          {isAnchorRegion(selected) && selected.anchor ? (
-            <AnchorPixelInputs
-              key={selected.id}
-              label={selectedLabel}
-              anchor={selected.anchor}
-              videoWidth={videoWidth}
-              videoHeight={videoHeight}
-              disabled={disabled}
-              onUpdateAnchor={(patch) =>
-                onUpdateAnchorRegion(selected.id, patch)
-              }
-            />
-          ) : isBoxRegion(selected) ? (
+          {!editorCollapsed && (
             <>
-              <RoiPresets
-                roi={selected.roi}
-                disabled={disabled}
-                onChange={(roi) => onUpdateRegionRoi(selected.id, roi)}
-              />
-              <RoiPixelInputs
+              {isAnchorRegion(selected) && selected.anchor ? (
+                <AnchorPixelInputs
+                  key={selected.id}
+                  label={selectedLabel}
+                  anchor={selected.anchor}
+                  videoWidth={videoWidth}
+                  videoHeight={videoHeight}
+                  disabled={disabled}
+                  onUpdateAnchor={(patch) =>
+                    onUpdateAnchorRegion(selected.id, patch)
+                  }
+                />
+              ) : isBoxRegion(selected) ? (
+                <>
+                  <RoiPresets
+                    roi={selected.roi}
+                    disabled={disabled}
+                    onChange={(roi) => onUpdateRegionRoi(selected.id, roi)}
+                  />
+                  <RoiPixelInputs
+                    key={selected.id}
+                    label={selectedLabel}
+                    roi={selected.roi}
+                    width={videoWidth}
+                    height={videoHeight}
+                    disabled={disabled}
+                    onChange={(roi) => onUpdateRegionRoi(selected.id, roi)}
+                  />
+                </>
+              ) : null}
+
+              <RegionStyleRulePanel
                 key={selected.id}
-                label={selectedLabel}
+                regionId={selected.id}
+                styleRule={selected.styleRule}
                 roi={selected.roi}
-                width={videoWidth}
-                height={videoHeight}
                 disabled={disabled}
-                onChange={(roi) => onUpdateRegionRoi(selected.id, roi)}
+                videoPath={videoPath}
+                previewTimeSec={previewTimeSec}
+                otherRegions={otherStyleRuleRegions}
+                onApplyStyleRuleToRegion={(targetId, rule) =>
+                  onChangeStyleRule?.(targetId, rule)
+                }
+                onChangeStyleRule={(_regionId, styleRule) =>
+                  onChangeStyleRule?.(selected.id, styleRule)
+                }
               />
             </>
-          ) : null}
-
-          <RegionStyleRulePanel
-            key={selected.id}
-            regionId={selected.id}
-            styleRule={selected.styleRule}
-            roi={selected.roi}
-            disabled={disabled}
-            videoPath={videoPath}
-            previewTimeSec={previewTimeSec}
-            otherRegions={otherStyleRuleRegions}
-            onApplyStyleRuleToRegion={(targetId, rule) =>
-              onChangeStyleRule?.(targetId, rule)
-            }
-            onChangeStyleRule={(_regionId, styleRule) =>
-              onChangeStyleRule?.(selected.id, styleRule)
-            }
-          />
+          )}
         </section>
       )}
     </section>

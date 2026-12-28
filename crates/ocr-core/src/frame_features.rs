@@ -492,6 +492,7 @@ mod tests {
                 start_ms: id as u64 * 1000,
                 end_ms: id as u64 * 1000 + 900,
                 image: PathBuf::from(format!("frames/{id:06}.jpg")),
+                source: None,
             })
             .collect()
     }

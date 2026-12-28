@@ -1650,6 +1650,7 @@ mod tests {
                 start_ms: id as u64 * 1000,
                 end_ms: (id as u64 + 1) * 1000,
                 image: PathBuf::from(format!("frames/{id:06}.jpg")),
+                source: None,
             })
             .collect();
         Manifest::new(
@@ -2771,6 +2772,7 @@ mod tests {
                 start_ms: start,
                 end_ms: end,
                 image: rel,
+                source: None,
             });
         }
         let video_path = root.join("ep1.mp4");
@@ -2910,6 +2912,7 @@ mod tests {
                 start_ms: id as u64 * 1000,
                 end_ms: id as u64 * 1000 + 500,
                 image: rel,
+                source: None,
             });
         }
         let region1: SubtitleRegionDto = serde_json::from_value(serde_json::json!({
@@ -3063,6 +3066,7 @@ mod tests {
                 start_ms: id as u64 * 1000,
                 end_ms: id as u64 * 1000 + 500,
                 image: rel,
+                source: None,
             });
         }
         let mut legacy_manifest = Manifest::new(
@@ -3314,6 +3318,9 @@ mod tests {
                     pre_ocr_would_filter: 3,
                     pre_ocr_visual_rescued: 2,
                     pre_ocr_weak_speech_rescued: 1,
+                    pre_ocr_box_visual_passed: 0,
+                    pre_ocr_box_visual_unknown: 0,
+                    vad_gap_rescued_frames: 0,
                 },
                 RegionPipelineReport {
                     slot: 1,
@@ -3328,6 +3335,9 @@ mod tests {
                     pre_ocr_would_filter: 4,
                     pre_ocr_visual_rescued: 1,
                     pre_ocr_weak_speech_rescued: 2,
+                    pre_ocr_box_visual_passed: 0,
+                    pre_ocr_box_visual_unknown: 0,
+                    vad_gap_rescued_frames: 0,
                 },
             ],
             ..Default::default()

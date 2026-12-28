@@ -25,6 +25,7 @@ pub mod srt;
 pub mod stitch;
 pub mod store;
 pub mod types;
+pub mod vad_gap_rescue;
 pub mod vlm;
 
 pub mod auto_roi;

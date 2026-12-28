@@ -233,6 +233,7 @@ mod tests {
                 start_ms: 0,
                 end_ms: 500,
                 image: "frames/000001.jpg".into(),
+                source: None,
             }],
         )
     }

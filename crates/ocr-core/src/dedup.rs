@@ -1713,6 +1713,7 @@ impl KeyframeBuffer {
                     ImageRef::Memory(_) => Self::relative_image_path(m.id),
                     ImageRef::Disk(p) => p.clone(),
                 },
+                source: None,
             })
             .collect()
     }

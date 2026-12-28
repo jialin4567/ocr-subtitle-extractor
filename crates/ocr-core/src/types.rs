@@ -864,6 +864,9 @@ pub struct FrameEntry {
     pub end_ms: u64,
     /// 相对任务目录的 JPEG 文件名（图片落盘后）。
     pub image: PathBuf,
+    /// 帧来源标记；`None` 表示常规抽帧，旧清单缺省按 `None` 处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

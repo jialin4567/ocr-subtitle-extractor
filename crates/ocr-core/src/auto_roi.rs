@@ -4333,6 +4333,7 @@ mod tests {
                 start_ms,
                 end_ms: start_ms + 500,
                 image: "frames/000001.jpg".into(),
+                source: None,
             }],
         );
         manifest.regions = regions;

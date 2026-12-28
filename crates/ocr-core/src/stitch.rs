@@ -641,6 +641,7 @@ mod tests {
                 start_ms: id as u64,
                 end_ms: id as u64 + 1,
                 image: format!("{id}.jpg").into(),
+                source: None,
             })
             .collect();
         let batches = plan_batches(&frames, 18);

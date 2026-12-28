@@ -258,16 +258,21 @@ impl FfmpegTools {
 
     /// 统一的子进程构造：禁用 stdin，Windows 下附加 `CREATE_NO_WINDOW` 防黑框。
     pub fn command(&self, program: &Path) -> Command {
-        let mut cmd = Command::new(program);
-        cmd.stdin(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd
+        tool_command(program)
     }
+}
+
+/// 构造外部工具子进程：禁用 stdin，Windows 下附加 `CREATE_NO_WINDOW` 防黑框。
+fn tool_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 fn normalize_path(path: Option<PathBuf>) -> Option<PathBuf> {
@@ -628,11 +633,18 @@ fn parse_probe_json(input: &Path, json: &serde_json::Value) -> Result<VideoMeta>
     let stream =
         select_video_stream(json).ok_or_else(|| OcrError::Media("文件中未找到视频流".into()))?;
 
-    let width = stream["width"].as_u64().unwrap_or(0) as u32;
-    let height = stream["height"].as_u64().unwrap_or(0) as u32;
-    if width == 0 || height == 0 {
+    let coded_width = stream["width"].as_u64().unwrap_or(0) as u32;
+    let coded_height = stream["height"].as_u64().unwrap_or(0) as u32;
+    if coded_width == 0 || coded_height == 0 {
         return Err(OcrError::Media("ffprobe 未返回有效分辨率".into()));
     }
+    // ffprobe 的 width/height 是编码尺寸；FFmpeg 解码默认按显示矩阵自动旋转，
+    // 90°/270° 旋转时输出宽高交换，因此这里统一返回显示方向尺寸。
+    let (width, height) = if rotation_swaps_dimensions(stream_rotation_degrees(stream)) {
+        (coded_height, coded_width)
+    } else {
+        (coded_width, coded_height)
+    };
 
     let duration_ms = parse_duration_secs(&json["format"]["duration"])
         .or_else(|| parse_duration_secs(&stream["duration"]))
@@ -659,6 +671,36 @@ fn parse_probe_json(input: &Path, json: &serde_json::Value) -> Result<VideoMeta>
         audio_codec,
         subtitle_streams,
     })
+}
+
+fn json_number_or_string(val: &serde_json::Value) -> Option<f64> {
+    val.as_f64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|v| v.is_finite())
+}
+
+/// 读取视频流显示旋转角度（度）：优先 `side_data_list` 的 Display Matrix，
+/// 兼容旧版 `tags.rotate`。
+fn stream_rotation_degrees(stream: &serde_json::Value) -> f64 {
+    let from_side_data = stream["side_data_list"].as_array().and_then(|list| {
+        list.iter().find_map(|side_data| {
+            let kind = side_data["side_data_type"].as_str().unwrap_or_default();
+            if kind.eq_ignore_ascii_case("display matrix") || side_data.get("rotation").is_some() {
+                json_number_or_string(&side_data["rotation"])
+            } else {
+                None
+            }
+        })
+    });
+    from_side_data
+        .or_else(|| json_number_or_string(&stream["tags"]["rotate"]))
+        .or_else(|| json_number_or_string(&stream["rotate"]))
+        .unwrap_or(0.0)
+}
+
+fn rotation_swaps_dimensions(degrees: f64) -> bool {
+    let normalized = ((degrees % 360.0) + 360.0) % 360.0;
+    (normalized - 90.0).abs() < 1.0 || (normalized - 270.0).abs() < 1.0
 }
 
 fn effective_fps(stream: &serde_json::Value) -> f64 {
@@ -800,6 +842,68 @@ pub fn extract_frame_rgb24(
     }
     bytes.truncate(expected);
     Ok(bytes)
+}
+
+/// 输入式 seek 抽取单帧并按 `roi` 裁剪，返回解码后的 `(rgb24, width, height)`。
+///
+/// 裁剪直接由 FFmpeg `crop` 滤镜在自动旋转后的显示帧上执行（使用 `iw`/`ih`
+/// 与输出宽高 `ow`/`oh` 做安全夹紧），因此不依赖 `probe_video` 的编码宽高，
+/// 对 90°/270° 旋转视频也能得到正确的显示方向像素与步幅。
+pub fn extract_frame_roi_rgb24(
+    ffmpeg: &Path,
+    input: &Path,
+    timestamp_ms: u64,
+    roi: Roi,
+) -> Result<(Vec<u8>, u32, u32)> {
+    if ![roi.x, roi.y, roi.w, roi.h].iter().all(|v| v.is_finite()) {
+        return Err(OcrError::Config("抽取 ROI 含非有限值".into()));
+    }
+    let x = f64::from(roi.x).clamp(0.0, 1.0);
+    let y = f64::from(roi.y).clamp(0.0, 1.0);
+    let w = f64::from(roi.w).clamp(0.0, 1.0);
+    let h = f64::from(roi.h).clamp(0.0, 1.0);
+    let vf = format!(
+        "crop=w='min(iw,max(1,floor(iw*{w:.9})))':h='min(ih,max(1,floor(ih*{h:.9})))':\
+         x='min(iw-ow,max(0,floor(iw*{x:.9})))':y='min(ih-oh,max(0,floor(ih*{y:.9})))'"
+    );
+    let output = tool_command(ffmpeg)
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{:.3}", timestamp_ms as f64 / 1000.0),
+            "-i",
+        ])
+        .arg(input)
+        .args([
+            "-an",
+            "-sn",
+            "-frames:v",
+            "1",
+            "-vf",
+            &vf,
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "pipe:1",
+        ])
+        .output()
+        .map_err(|e| OcrError::Media(format!("启动 ffmpeg 抽取 ROI 帧失败：{e}")))?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(OcrError::Media(format!(
+            "按时间点 {timestamp_ms}ms 抽取 ROI 帧失败：{}",
+            tail(&String::from_utf8_lossy(&output.stderr), 400)
+        )));
+    }
+    let decoded = image::load_from_memory(&output.stdout)
+        .map_err(|e| OcrError::Media(format!("解码 ROI 帧 PNG 失败：{e}")))?;
+    let rgb = decoded.to_rgb8();
+    let (width, height) = rgb.dimensions();
+    Ok((rgb.into_raw(), width, height))
 }
 
 // ---------------------------------------------------------------------------
@@ -2677,6 +2781,43 @@ head -c 144 /dev/zero\n",
         assert_eq!(meta.codec.as_deref(), Some("hevc"));
         assert_eq!(meta.audio_codec.as_deref(), Some("ac3"));
         assert_eq!((meta.width, meta.height), (3840, 2160));
+    }
+
+    #[test]
+    fn probe_applies_display_rotation_to_dimensions() {
+        for (rotation, expected) in [
+            (90.0, (240, 320)),
+            (-90.0, (240, 320)),
+            (270.0, (240, 320)),
+            (180.0, (320, 240)),
+            (0.0, (320, 240)),
+        ] {
+            let json = serde_json::json!({
+                "streams": [{
+                    "codec_type": "video",
+                    "width": 320,
+                    "height": 240,
+                    "side_data_list": [{
+                        "side_data_type": "Display Matrix",
+                        "rotation": rotation
+                    }]
+                }]
+            });
+            let meta = parse_probe_json(Path::new("rotated.mp4"), &json).unwrap();
+            assert_eq!((meta.width, meta.height), expected, "rotation={rotation}");
+        }
+
+        // 旧版 ffprobe 通过 tags.rotate 表达旋转。
+        let legacy = serde_json::json!({
+            "streams": [{
+                "codec_type": "video",
+                "width": 320,
+                "height": 240,
+                "tags": {"rotate": "90"}
+            }]
+        });
+        let meta = parse_probe_json(Path::new("legacy.mp4"), &legacy).unwrap();
+        assert_eq!((meta.width, meta.height), (240, 320));
     }
 
     #[test]

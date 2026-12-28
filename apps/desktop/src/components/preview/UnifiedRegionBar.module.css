@@ -2,8 +2,11 @@
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
-  flex: none;
+  flex: 0 1 auto;
   min-width: 0;
+  min-height: 0;
+  max-height: min(44vh, 360px);
+  overflow-y: auto;
   padding: var(--sp-2) var(--sp-3);
   border: 1px solid var(--border);
   border-radius: var(--r-md);
@@ -100,6 +103,16 @@
   background: var(--accent-weak);
 }
 
+.row[data-hidden] {
+  border-style: dashed;
+  background: var(--bg-hover);
+}
+
+.row[data-hidden] .rowSelect {
+  color: var(--text-2);
+  opacity: 0.75;
+}
+
 .rowSelect {
   display: inline-flex;
   align-items: center;
@@ -128,6 +141,7 @@
 }
 
 .rowSelect:focus-visible,
+.visibility:focus-visible,
 .remove:focus-visible,
 .select:focus-visible,
 .pixelInput:focus-visible {
@@ -161,6 +175,45 @@
   font-size: 11px;
   line-height: 16px;
   white-space: nowrap;
+}
+
+.hiddenBadge {
+  flex: none;
+  padding: 0 4px;
+  border-radius: var(--r-sm);
+  background: var(--bg-hover);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.visibility {
+  flex: none;
+  height: 24px;
+  padding: 0 var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  cursor: pointer;
+}
+
+.visibility:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text-1);
+}
+
+.visibility[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.visibility:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .remove {
@@ -207,6 +260,11 @@
   color: var(--text-2);
   font-weight: var(--fw-title);
   white-space: nowrap;
+}
+
+.editorToggle {
+  margin-left: auto;
+  flex: none;
 }
 
 .select {
@@ -276,5 +334,11 @@
 @media (max-width: 900px) {
   .capacity {
     margin-left: 0;
+  }
+}
+
+@media (max-height: 620px) {
+  .wrap {
+    max-height: min(26vh, 140px);
   }
 }

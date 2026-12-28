@@ -938,6 +938,17 @@ export function RegionStyleRulePanel({
           <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
         </button>
         {hasRule && <span style={badgeStyle}>已设规则</span>}
+        {expanded && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setExpanded(false)}
+            title="收起视觉样式筛选面板"
+            style={{ marginLeft: "auto" }}
+          >
+            收起
+          </Button>
+        )}
       </div>
 
       {expanded && (
@@ -1281,6 +1292,8 @@ const bodyStyle: CSSProperties = {
   flexDirection: "column",
   gap: "var(--sp-2)",
   minWidth: 0,
+  maxHeight: "min(30vh, 260px)",
+  overflowY: "auto",
   outline: "none",
 };
 

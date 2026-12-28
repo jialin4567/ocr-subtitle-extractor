@@ -10,8 +10,9 @@ use tokio::sync::Mutex;
 use crate::auto_roi::{probe_anchor_line_box, TextBox};
 use crate::config::{EndTimeMode, PreOcrFilterMode, RunConfig};
 use crate::dedup::{
-    crop_rgb24_subrect, frame_local_pixel_diff, relative_roi_in_band, union_roi, DedupConfig,
-    DedupStats, DedupStream, FrameVerdict, GrayFrame, KeyframeCollector, ScoredVerdict,
+    crop_rgb24_subrect, encode_rgb_jpeg, frame_local_pixel_diff, relative_roi_in_band, union_roi,
+    DedupConfig, DedupStats, DedupStream, FrameVerdict, GrayFrame, KeyframeCollector,
+    ScoredVerdict,
 };
 use crate::error::{OcrError, Result};
 use crate::ffmpeg::{self, FfmpegTools, FramePipeSpec, FrameReader};
@@ -37,6 +38,7 @@ use crate::types::{
     OCR_FAILED_MARKER,
 };
 use crate::vad::{SpeechSegment, VadAnalysis, VadConfig, VadTimeline};
+use crate::vad_gap_rescue;
 use crate::vlm::{FailedRow, RecognizedSegment, RetryConfig, Usage, VlmClient};
 
 /// 工字锚点窄水平行带的纵向扩展比例（相对行高）。
@@ -1131,6 +1133,8 @@ struct FrameDetectionMeta {
 struct SegmentWithMeta {
     segment: Segment,
     meta: Option<FrameDetectionMeta>,
+    /// 该段是否来自 `vad_gap_rescue` 补抽帧（时间轴为按 VAD 空窗切出的合成区间）。
+    is_vad_gap_rescue: bool,
 }
 
 impl FrameDetectionMeta {
@@ -1187,6 +1191,7 @@ fn merge_adjacent_with_meta(items: &mut Vec<SegmentWithMeta>, blocked: &[bool]) 
             if !boundary_blocked && srt::can_merge_adjacent(&last.segment, &item.segment) {
                 last.segment.end_ms = last.segment.end_ms.max(item.segment.end_ms);
                 merge_optional_frame_detection_meta(&mut last.meta, item.meta);
+                last.is_vad_gap_rescue |= item.is_vad_gap_rescue;
                 continue;
             }
         }
@@ -1223,6 +1228,14 @@ fn end_time_mode_manifest_str(mode: EndTimeMode) -> &'static str {
     match mode {
         EndTimeMode::NextFrame => "next_frame",
         EndTimeMode::LastFrame => "last_frame",
+    }
+}
+
+fn end_time_mode_from_manifest_str(value: &str) -> Option<EndTimeMode> {
+    match value {
+        "next_frame" => Some(EndTimeMode::NextFrame),
+        "last_frame" => Some(EndTimeMode::LastFrame),
+        _ => None,
     }
 }
 
@@ -1389,6 +1402,15 @@ pub struct RegionPipelineReport {
     /// 常规 VAD 未命中但被弱人声豁免放行的帧数。
     #[serde(default)]
     pub pre_ocr_weak_speech_rescued: usize,
+    /// `Box` 纯视觉门控通过帧数。
+    #[serde(default)]
+    pub pre_ocr_box_visual_passed: usize,
+    /// `Box` 纯视觉特征不可信 Fail-Open 放行帧数。
+    #[serde(default)]
+    pub pre_ocr_box_visual_unknown: usize,
+    /// 本次新跑通过 VAD 人声空窗补抽并并入关键帧列表的帧数。
+    #[serde(default)]
+    pub vad_gap_rescued_frames: usize,
 }
 
 type RegionRunMeta = (
@@ -1398,6 +1420,7 @@ type RegionRunMeta = (
     u64,
     usize,
     PreOcrFilterSummary,
+    usize,
 );
 
 /// 将各区域统计统一构造成按 `slot` 升序的诊断行。
@@ -1409,7 +1432,15 @@ fn build_region_pipeline_reports(
     let mut rows: Vec<RegionPipelineReport> = region_run_meta
         .into_iter()
         .map(
-            |(slot, kind, diagnostics, frames_kept, batches_total, pre_ocr)| RegionPipelineReport {
+            |(
+                slot,
+                kind,
+                diagnostics,
+                frames_kept,
+                batches_total,
+                pre_ocr,
+                vad_gap_rescued_frames,
+            )| RegionPipelineReport {
                 slot,
                 kind,
                 det_frames: diagnostics.det_calls,
@@ -1424,6 +1455,9 @@ fn build_region_pipeline_reports(
                 pre_ocr_would_filter: pre_ocr.would_filter,
                 pre_ocr_visual_rescued: pre_ocr.visual_rescued,
                 pre_ocr_weak_speech_rescued: pre_ocr.weak_speech_rescued,
+                pre_ocr_box_visual_passed: pre_ocr.box_visual_passed,
+                pre_ocr_box_visual_unknown: pre_ocr.box_visual_unknown,
+                vad_gap_rescued_frames,
             },
         )
         .collect();
@@ -1462,6 +1496,8 @@ pub struct PipelineReport {
     pub failed_batch_indices: Vec<usize>,
     /// 出现过模型返回格式错误（解析失败后拆图/标记失败）的批次数。
     pub parse_failed_batches: usize,
+    /// 本次新跑通过 VAD 人声空窗补抽并并入关键帧列表的帧数。
+    pub vad_gap_rescued_frames: usize,
     /// 本次抽帧去重统计（续跑或 PGS 直出时为 `None`）。
     pub dedup: Option<DedupStats>,
 }
@@ -2260,6 +2296,9 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             pre_ocr_would_filter: pre_ocr_summary.would_filter,
             pre_ocr_visual_rescued: pre_ocr_summary.visual_rescued,
             pre_ocr_weak_speech_rescued: pre_ocr_summary.weak_speech_rescued,
+            pre_ocr_box_visual_passed: pre_ocr_summary.box_visual_passed,
+            pre_ocr_box_visual_unknown: pre_ocr_summary.box_visual_unknown,
+            vad_gap_rescued_frames: report.vad_gap_rescued_frames,
         }];
         return Ok(report);
     }
@@ -2382,6 +2421,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
             region_report.frames_kept,
             region_report.batches_total,
             region_pre_ocr_summary,
+            region_report.vad_gap_rescued_frames,
         ));
 
         let region_batches_done = region_report.batches_skipped + region_report.batches_run;
@@ -2419,6 +2459,7 @@ pub async fn run_with(cfg: &RunConfig, hooks: PipelineHooks) -> Result<PipelineR
                 total.items_parsed += incoming.items_parsed;
                 total.batch_errors += incoming.batch_errors;
                 total.parse_failed_batches += incoming.parse_failed_batches;
+                total.vad_gap_rescued_frames += incoming.vad_gap_rescued_frames;
                 if total.dedup.is_none() {
                     total.dedup = incoming.dedup;
                 }
@@ -3145,6 +3186,232 @@ fn should_apply_vad_post_alignment(alignment: SubtitleAlignment) -> bool {
     )
 }
 
+/// VAD 空窗补抽 JPEG 编码质量（与 `KeyframeCollector` 保持一致）。
+const VAD_GAP_RESCUE_JPEG_QUALITY: u8 = 90;
+
+/// 是否启用 VAD 人声空窗补抽：仅主字幕 `anchor` 新跑且全部前置条件成立时启用。
+fn should_run_vad_gap_rescue(
+    anchor: Option<&SubtitleAnchorLine>,
+    pgs_mode: bool,
+    cfg: &RunConfig,
+    alignment: SubtitleAlignment,
+    vad_segments: Option<&[SpeechSegment]>,
+) -> bool {
+    anchor.is_some()
+        && !pgs_mode
+        && cfg.vad.enabled
+        && should_apply_vad_post_alignment(alignment)
+        && vad_segments.is_some_and(|segments| !segments.is_empty())
+}
+
+/// 补抽裁剪 ROI 选择顺序：合法 `vlm_safe_roi` → 锚点水平行带 → 锚点源裁剪范围 → 回退 ROI。
+fn select_vad_gap_rescue_roi(
+    safe_roi: Option<Roi>,
+    band_roi: Option<Roi>,
+    source_roi: Option<Roi>,
+    fallback_roi: Roi,
+) -> Option<Roi> {
+    [safe_roi, band_roi, source_roi, Some(fallback_roi)]
+        .into_iter()
+        .flatten()
+        .find(|roi| roi.validate().is_ok())
+}
+
+/// 写入补抽帧 JPEG 到 `frames/` 下非冲突路径，返回相对任务目录的路径。
+fn write_vad_gap_rescue_jpeg(
+    task_dir: &Path,
+    index: usize,
+    sample_ms: u64,
+    jpeg: &[u8],
+) -> Result<PathBuf> {
+    use std::io::Write as _;
+
+    let frames_dir = task_dir.join("frames");
+    std::fs::create_dir_all(&frames_dir).map_err(|e| {
+        OcrError::Store(format!(
+            "创建补抽关键帧目录失败 {}：{e}",
+            frames_dir.display()
+        ))
+    })?;
+    for attempt in 0..10_000u32 {
+        let file_name = if attempt == 0 {
+            format!("rescue_{index:05}_{sample_ms}.jpg")
+        } else {
+            format!("rescue_{index:05}_{sample_ms}_{attempt}.jpg")
+        };
+        let abs = frames_dir.join(&file_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&abs)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(jpeg).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&abs);
+                    return Err(OcrError::Store(format!(
+                        "写入补抽关键帧失败 {}：{err}",
+                        abs.display()
+                    )));
+                }
+                return Ok(PathBuf::from("frames").join(file_name));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(OcrError::Store(format!(
+                    "创建补抽关键帧失败 {}：{err}",
+                    abs.display()
+                )))
+            }
+        }
+    }
+    Err(OcrError::Store("补抽关键帧可用文件名耗尽".into()))
+}
+
+#[derive(Debug, Default)]
+struct VadGapRescueExecOutcome {
+    rescued: Vec<(FrameEntry, FrameDetectionMeta)>,
+    skipped: usize,
+    cancelled: bool,
+}
+
+/// 逐目标执行单帧补抽：输入式 seek + 显示方向 ROI 裁剪 → JPEG 编码 → 非冲突落盘。
+/// 单目标失败仅记录告警并跳过，不中断整体流程；每个目标 seek 前检查取消。
+fn execute_vad_gap_rescues<F, C>(
+    task_dir: &Path,
+    targets: &[vad_gap_rescue::VadGapRescueTarget],
+    mut extract_frame: F,
+    mut is_cancelled: C,
+) -> VadGapRescueExecOutcome
+where
+    F: FnMut(u64) -> Result<(Vec<u8>, u32, u32)>,
+    C: FnMut() -> bool,
+{
+    let mut rescued = Vec::with_capacity(targets.len());
+    let mut skipped = 0usize;
+    let mut cancelled = false;
+    for (idx, target) in targets.iter().enumerate() {
+        if is_cancelled() {
+            skipped += targets.len() - idx;
+            cancelled = true;
+            break;
+        }
+        let (cropped_rgb, width, height) = match extract_frame(target.sample_ms) {
+            Ok(frame) => frame,
+            Err(err) => {
+                tracing::warn!(
+                    sample_ms = target.sample_ms,
+                    error = %err,
+                    "VAD 空窗补抽抽取/裁剪单帧失败，跳过该目标"
+                );
+                skipped += 1;
+                continue;
+            }
+        };
+        let jpeg = match encode_rgb_jpeg(&cropped_rgb, width, height, VAD_GAP_RESCUE_JPEG_QUALITY) {
+            Ok(jpeg) => jpeg,
+            Err(err) => {
+                tracing::warn!(
+                    sample_ms = target.sample_ms,
+                    error = %err,
+                    "VAD 空窗补抽 JPEG 编码失败，跳过该目标"
+                );
+                skipped += 1;
+                continue;
+            }
+        };
+        let image = match write_vad_gap_rescue_jpeg(task_dir, idx + 1, target.sample_ms, &jpeg) {
+            Ok(image) => image,
+            Err(err) => {
+                tracing::warn!(
+                    sample_ms = target.sample_ms,
+                    error = %err,
+                    "VAD 空窗补抽写入单帧失败，跳过该目标"
+                );
+                skipped += 1;
+                continue;
+            }
+        };
+        rescued.push((
+            FrameEntry {
+                id: 0,
+                start_ms: target.start_ms,
+                end_ms: target.end_ms,
+                image,
+                source: Some(vad_gap_rescue::FRAME_SOURCE_VAD_GAP_RESCUE.to_string()),
+            },
+            FrameDetectionMeta {
+                start_ms: target.start_ms,
+                end_ms: target.end_ms,
+                max_det_confidence: 0.0,
+                frame_count: 1,
+            },
+        ));
+    }
+    VadGapRescueExecOutcome {
+        rescued,
+        skipped,
+        cancelled,
+    }
+}
+
+struct VadGapRescueStageOutcome {
+    frames: Vec<FrameEntry>,
+    frame_detection_meta: Vec<FrameDetectionMeta>,
+    features: Vec<FrameVisualFeatures>,
+    candidates: usize,
+    rescued: usize,
+    skipped: usize,
+    cancelled: bool,
+}
+
+/// 执行补抽并按时序合并回原帧/元数据/特征，供流水线与离线测试共用。
+#[allow(clippy::too_many_arguments)]
+fn apply_vad_gap_rescues_with<F, C>(
+    task_dir: &Path,
+    frames: Vec<FrameEntry>,
+    frame_detection_meta: Vec<FrameDetectionMeta>,
+    features: Vec<FrameVisualFeatures>,
+    targets: &[vad_gap_rescue::VadGapRescueTarget],
+    extract_frame: F,
+    is_cancelled: C,
+) -> VadGapRescueStageOutcome
+where
+    F: FnMut(u64) -> Result<(Vec<u8>, u32, u32)>,
+    C: FnMut() -> bool,
+{
+    let exec = execute_vad_gap_rescues(task_dir, targets, extract_frame, is_cancelled);
+    let candidates = targets.len();
+    let rescued = exec.rescued.len();
+    if rescued == 0 {
+        return VadGapRescueStageOutcome {
+            frames,
+            frame_detection_meta,
+            features,
+            candidates,
+            rescued,
+            skipped: exec.skipped,
+            cancelled: exec.cancelled,
+        };
+    }
+    let (frames, frame_detection_meta, features) =
+        vad_gap_rescue::merge_rescued_frames_chronologically(
+            frames,
+            frame_detection_meta,
+            features,
+            exec.rescued,
+        );
+    VadGapRescueStageOutcome {
+        frames,
+        frame_detection_meta,
+        features,
+        candidates,
+        rescued,
+        skipped: exec.skipped,
+        cancelled: exec.cancelled,
+    }
+}
+
 /// 单框区完整流程；`final_export` 为 false 时只返回条目，由双框区调度统一导出。
 #[allow(clippy::too_many_arguments)]
 async fn run_single(
@@ -3338,7 +3605,6 @@ async fn run_single(
         stages.extract = started_extract.elapsed();
         resolved_decoder = Some(extraction.decoder.clone());
         let dedup_stats = extraction.dedup_stats;
-        frame_detection_meta = std::mem::take(&mut extraction.frame_detection_meta);
         extraction_diagnostics = extraction.diagnostics;
 
         if extraction.cancelled {
@@ -3355,6 +3621,106 @@ async fn run_single(
                 PreOcrFilterSummary::new(cfg.pre_ocr_filter.mode),
             ));
         }
+
+        // Bug 10：仅主字幕锚点区新跑且 VAD 可用时，对本地 det 漏检的 VAD 空窗
+        // 补抽单帧并按时序并入关键帧/元数据/稀疏特征（续跑绝不补写 manifest）。
+        if should_run_vad_gap_rescue(
+            anchor.as_ref(),
+            cfg.pgs_subtitle_index.is_some(),
+            cfg,
+            alignment,
+            vad_segments.as_deref(),
+        ) {
+            let anchor_ref = anchor
+                .as_ref()
+                .expect("anchor checked by should_run_vad_gap_rescue");
+            let segs = vad_segments
+                .as_deref()
+                .expect("vad_segments checked by should_run_vad_gap_rescue");
+            let targets = vad_gap_rescue::plan_vad_gap_rescues(
+                &extraction.frames,
+                segs,
+                vad_gap_rescue::VAD_GAP_RESCUE_MIN_SPEECH_MS,
+                cfg.min_gap_ms,
+                cfg.min_duration_ms,
+            );
+            let band_roi = anchor_ref
+                .to_horizontal_band_roi(ANCHOR_BAND_VERTICAL_PADDING)
+                .ok();
+            let crop_roi = select_vad_gap_rescue_roi(
+                anchor_ref.vlm_safe_roi,
+                band_roi,
+                extraction.source_roi,
+                cfg.roi.unwrap_or(roi),
+            );
+            let rescue_frames = std::mem::take(&mut extraction.frames);
+            let rescue_meta = std::mem::take(&mut extraction.frame_detection_meta);
+            let rescue_features = std::mem::take(&mut extraction.frame_features);
+            let rescue_task_dir = task_dir.clone();
+            let rescue_tools = tools.clone();
+            let rescue_input = input.clone();
+            let rescue_cancel = hooks.cancel.clone();
+            let outcome = match crop_roi {
+                Some(crop_roi) => tokio::task::spawn_blocking(move || {
+                    apply_vad_gap_rescues_with(
+                        &rescue_task_dir,
+                        rescue_frames,
+                        rescue_meta,
+                        rescue_features,
+                        &targets,
+                        |sample_ms| {
+                            ffmpeg::extract_frame_roi_rgb24(
+                                &rescue_tools.ffmpeg,
+                                &rescue_input,
+                                sample_ms,
+                                crop_roi,
+                            )
+                        },
+                        || {
+                            rescue_cancel
+                                .as_ref()
+                                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        },
+                    )
+                })
+                .await
+                .map_err(|e| OcrError::Media(format!("VAD 空窗补抽任务异常：{e}")))?,
+                None => VadGapRescueStageOutcome {
+                    frames: rescue_frames,
+                    frame_detection_meta: rescue_meta,
+                    features: rescue_features,
+                    candidates: targets.len(),
+                    rescued: 0,
+                    skipped: targets.len(),
+                    cancelled: false,
+                },
+            };
+            tracing::info!(
+                vad_gap_candidates = outcome.candidates,
+                vad_gap_rescued = outcome.rescued,
+                vad_gap_rescue_skipped = outcome.skipped,
+                "VAD 人声空窗补帧完成"
+            );
+            report.vad_gap_rescued_frames = outcome.rescued;
+            if outcome.cancelled {
+                report.cancelled = true;
+                report.frames_extracted = extraction.frames_extracted;
+                report.stages = stages;
+                report.total = started.elapsed();
+                return Ok((
+                    report,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    extraction_diagnostics,
+                    PreOcrFilterSummary::new(cfg.pre_ocr_filter.mode),
+                ));
+            }
+            extraction.frames = outcome.frames;
+            extraction.frame_detection_meta = outcome.frame_detection_meta;
+            extraction.frame_features = outcome.features;
+        }
+        frame_detection_meta = std::mem::take(&mut extraction.frame_detection_meta);
 
         if extraction.frames.is_empty() {
             tracing::warn!("未检测到任何字幕关键帧，将输出空 SRT");
@@ -3507,11 +3873,14 @@ async fn run_single(
                 if completed_items.contains_key(&frame.id) {
                     continue;
                 }
-                let timeline_usable = matches!(
-                    vad_timeline.as_ref(),
-                    Some(timeline)
-                        if !pgs_mode && cfg.vad.enabled && timeline.is_structurally_valid()
-                );
+                // Box 区域与音频 / VAD / 时间线完全隔离：不调用 evaluate_window，
+                // 音频观测恒为默认值。
+                let timeline_usable = region_scope != PreOcrRegionScope::Box
+                    && matches!(
+                        vad_timeline.as_ref(),
+                        Some(timeline)
+                            if !pgs_mode && cfg.vad.enabled && timeline.is_structurally_valid()
+                    );
                 let audio = if timeline_usable {
                     vad_timeline
                         .as_ref()
@@ -4090,11 +4459,20 @@ async fn run_single(
                 Some(vad_segments) => {
                     let segments: Vec<Segment> =
                         items.iter().map(|item| item.segment.clone()).collect();
-                    srt::compute_vad_merge_block_boundaries(
+                    let end_time_mode = manifest
+                        .end_time_mode
+                        .as_deref()
+                        .and_then(end_time_mode_from_manifest_str)
+                        .unwrap_or(cfg.end_time_mode);
+                    let synthetic_timing: Vec<bool> =
+                        items.iter().map(|item| item.is_vad_gap_rescue).collect();
+                    srt::compute_vad_merge_block_boundaries_with_synthetic(
                         &segments,
                         vad_segments,
                         frame_step_ms,
                         srt::VAD_MERGE_SILENCE_GAP_MS,
+                        end_time_mode,
+                        Some(&synthetic_timing),
                     )
                 }
                 None => Vec::new(),
@@ -4274,6 +4652,9 @@ async fn run_single(
         pre_ocr_would_filter = pre_ocr_summary.would_filter,
         pre_ocr_visual_rescued = pre_ocr_summary.visual_rescued,
         pre_ocr_weak_speech_rescued = pre_ocr_summary.weak_speech_rescued,
+        pre_ocr_box_visual_gate = cfg.pre_ocr_filter.box_visual_gate.as_str(),
+        pre_ocr_box_visual_passed = pre_ocr_summary.box_visual_passed,
+        pre_ocr_box_visual_unknown = pre_ocr_summary.box_visual_unknown,
         "区域识别完成"
     );
     Ok((
@@ -4304,6 +4685,8 @@ struct Extraction {
     frame_features: Vec<FrameVisualFeatures>,
     /// 抽帧侧本地检测诊断统计（PGS 直出为默认零值）。
     diagnostics: ExtractionDiagnostics,
+    /// 锚点模式实际抽帧源裁剪范围（整帧归一化坐标）；自由/PGS 模式为 `None`。
+    source_roi: Option<Roi>,
 }
 
 /// 将已收口时间线段写入关键帧收集器，并按真实 frame_id 对齐聚合视觉特征。
@@ -4349,6 +4732,7 @@ fn extract_pgs_frames(
             frame_detection_meta: Vec::new(),
             frame_features: Vec::new(),
             diagnostics: ExtractionDiagnostics::default(),
+            source_roi: None,
         });
     }
     hooks.emit(ProgressEvent {
@@ -4371,6 +4755,7 @@ fn extract_pgs_frames(
             frame_detection_meta: Vec::new(),
             frame_features: Vec::new(),
             diagnostics: ExtractionDiagnostics::default(),
+            source_roi: None,
         });
     }
     let frames_dir = task_dir.join("frames");
@@ -4388,6 +4773,7 @@ fn extract_pgs_frames(
             frame_detection_meta: Vec::new(),
             frame_features: Vec::new(),
             diagnostics: ExtractionDiagnostics::default(),
+            source_roi: None,
         });
     }
     let frames = pgs_rendered_to_entries(&outcome.frames)?;
@@ -4411,6 +4797,7 @@ fn extract_pgs_frames(
         frame_detection_meta: Vec::new(),
         frame_features: Vec::new(),
         diagnostics: ExtractionDiagnostics::default(),
+        source_roi: None,
     })
 }
 
@@ -4426,6 +4813,7 @@ fn pgs_rendered_to_entries(rendered: &[crate::pgs::PgsRenderedFrame]) -> Result<
             start_ms: frame.start_ms,
             end_ms: frame.end_ms,
             image: PathBuf::from(format!("frames/{:06}.jpg", frame.id)),
+            source: None,
         })
         .collect())
 }
@@ -4470,6 +4858,10 @@ fn extract_keyframes(
     if let ExtractMode::Anchor { source_roi, .. } = &mut mode {
         *source_roi = source_roi_from_crop(spec.crop, meta.width, meta.height);
     }
+    let actual_source_roi = match &mode {
+        ExtractMode::Anchor { source_roi, .. } => Some(*source_roi),
+        ExtractMode::Free => None,
+    };
     let mut reader = FrameReader::open(tools, &spec)?;
     let decoder = reader.hwaccel().label().to_string();
     let requested = reader.requested_hwaccel().label().to_string();
@@ -4621,6 +5013,7 @@ fn extract_keyframes(
             frame_detection_meta,
             frame_features: Vec::new(),
             diagnostics,
+            source_roi: actual_source_roi,
         });
     }
 
@@ -4667,6 +5060,7 @@ fn extract_keyframes(
         frame_detection_meta,
         frame_features,
         diagnostics,
+        source_roi: actual_source_roi,
     })
 }
 
@@ -4949,6 +5343,8 @@ fn build_segments_with_meta(
             continue;
         };
         let meta = metas.get(frame_index).cloned();
+        let is_vad_gap_rescue =
+            frame.source.as_deref() == Some(vad_gap_rescue::FRAME_SOURCE_VAD_GAP_RESCUE);
         if zh.trim() == OCR_FAILED_MARKER || en.trim() == OCR_FAILED_MARKER {
             report.failed_rows += 1;
             segments.push(SegmentWithMeta {
@@ -4959,6 +5355,7 @@ fn build_segments_with_meta(
                     en: String::new(),
                 },
                 meta,
+                is_vad_gap_rescue,
             });
             continue;
         }
@@ -4974,6 +5371,7 @@ fn build_segments_with_meta(
                 en,
             },
             meta,
+            is_vad_gap_rescue,
         });
     }
     segments
@@ -5144,6 +5542,7 @@ mod tests {
             start_ms: id as u64 * 1000,
             end_ms: id as u64 * 1000 + 900,
             image: format!("frames/{id:06}.jpg").into(),
+            source: None,
         }
     }
 
@@ -6962,6 +7361,7 @@ mod tests {
                     start_ms: id as u64 * 1000,
                     end_ms: id as u64 * 1000 + 500,
                     image: PathBuf::from(format!("frames/{id:06}.jpg")),
+                    source: None,
                 }
             })
             .collect();
@@ -7485,6 +7885,7 @@ mod tests {
                 start_ms: id as u64 * 1000,
                 end_ms: id as u64 * 1000 + 500,
                 image: rel,
+                source: None,
             });
         }
         let store = TaskStore::open(&dir).unwrap();
@@ -7671,6 +8072,7 @@ mod tests {
             start_ms: 1000,
             end_ms: 2000,
             image: PathBuf::from("frames/000001.jpg"),
+            source: None,
         }];
         let store = TaskStore::open(&dir).unwrap();
         let manifest = Manifest::new(
@@ -7931,12 +8333,14 @@ mod tests {
                 start_ms: 1000,
                 end_ms: 1050,
                 image: "frames/000001.jpg".into(),
+                source: None,
             },
             FrameEntry {
                 id: 2,
                 start_ms: 1050,
                 end_ms: 1200,
                 image: "frames/000002.jpg".into(),
+                source: None,
             },
         ];
         let manifest = Manifest::new(
@@ -8028,18 +8432,21 @@ mod tests {
                 start_ms: 1000,
                 end_ms: 2000,
                 image: "frames/000001.jpg".into(),
+                source: None,
             },
             FrameEntry {
                 id: 2,
                 start_ms: 2040,
                 end_ms: 3000,
                 image: "frames/000002.jpg".into(),
+                source: None,
             },
             FrameEntry {
                 id: 3,
                 start_ms: 4460,
                 end_ms: 5200,
                 image: "frames/000003.jpg".into(),
+                source: None,
             },
         ];
         for entry in &entries {
@@ -8130,18 +8537,21 @@ mod tests {
                 start_ms: 1000,
                 end_ms: 2000,
                 image: "frames/000001.jpg".into(),
+                source: None,
             },
             FrameEntry {
                 id: 2,
                 start_ms: 2100,
                 end_ms: 3000,
                 image: "frames/000002.jpg".into(),
+                source: None,
             },
             FrameEntry {
                 id: 3,
                 start_ms: 3100,
                 end_ms: 4000,
                 image: "frames/000003.jpg".into(),
+                source: None,
             },
         ];
         for entry in &entries {
@@ -8229,6 +8639,7 @@ mod tests {
             start_ms: 1000,
             end_ms: 2000,
             image: "frames/000001.jpg".into(),
+            source: None,
         }];
         for entry in &entries {
             std::fs::write(task_dir.join(&entry.image), b"stub").unwrap();
@@ -8312,6 +8723,7 @@ mod tests {
             start_ms: 1000,
             end_ms: 2000,
             image: "frames/000001.jpg".into(),
+            source: None,
         }];
         std::fs::write(task_dir.join("frames/000001.jpg"), b"stub").unwrap();
         let manifest = Manifest::new(
@@ -8511,6 +8923,7 @@ mod tests {
                 start_ms: id as u64 * 1000,
                 end_ms: id as u64 * 1000 + 500,
                 image: rel,
+                source: None,
             });
         }
         let store = TaskStore::open(&dir).unwrap();
@@ -8706,6 +9119,7 @@ mod tests {
                         start_ms: offset_ms + id as u64 * 1000,
                         end_ms: offset_ms + id as u64 * 1000 + 500,
                         image: rel,
+                        source: None,
                     }
                 })
                 .collect()
@@ -8980,6 +9394,7 @@ mod tests {
                 start_ms,
                 end_ms,
                 image: rel,
+                source: None,
             }
         };
         let video_meta = VideoMeta {
@@ -9111,6 +9526,7 @@ mod tests {
                 start_ms: id as u64 * 1000,
                 end_ms: id as u64 * 1000 + 500,
                 image: rel,
+                source: None,
             });
         }
         let store = TaskStore::open(&dir).unwrap();
@@ -9647,18 +10063,21 @@ exit 0
                 start_ms: 1000,
                 end_ms: 1500,
                 image: "frames/000001.jpg".into(),
+                source: None,
             },
             FrameEntry {
                 id: 2,
                 start_ms: 1500,
                 end_ms: 1700,
                 image: "frames/000002.jpg".into(),
+                source: None,
             },
             FrameEntry {
                 id: 3,
                 start_ms: 1700,
                 end_ms: 2000,
                 image: "frames/000003.jpg".into(),
+                source: None,
             },
         ];
         let metadatas = vec![
@@ -9751,6 +10170,7 @@ exit 0
                 max_det_confidence: confidence,
                 frame_count,
             }),
+            is_vad_gap_rescue: false,
         }
     }
 
@@ -9780,6 +10200,7 @@ exit 0
             &vads,
             500,
             srt::VAD_MERGE_SILENCE_GAP_MS,
+            EndTimeMode::NextFrame,
         );
         assert_eq!(blocked, vec![true]);
         merge_adjacent_with_meta(&mut quoted, &blocked);
@@ -9804,6 +10225,7 @@ exit 0
             &vads,
             500,
             srt::VAD_MERGE_SILENCE_GAP_MS,
+            EndTimeMode::NextFrame,
         );
         assert_eq!(blocked, vec![true]);
         merge_adjacent_with_meta(&mut same_text, &blocked);
@@ -9829,6 +10251,7 @@ exit 0
             &vads,
             500,
             srt::VAD_MERGE_SILENCE_GAP_MS,
+            EndTimeMode::NextFrame,
         );
         assert_eq!(blocked, vec![false]);
         merge_adjacent_with_meta(&mut space_pair, &blocked);
@@ -9856,6 +10279,7 @@ exit 0
             &vads,
             500,
             srt::VAD_MERGE_SILENCE_GAP_MS,
+            EndTimeMode::NextFrame,
         );
         assert_eq!(blocked, vec![false]);
         merge_adjacent_with_meta(&mut same_pair, &blocked);
@@ -9890,6 +10314,7 @@ exit 0
             &vads,
             500,
             srt::VAD_MERGE_SILENCE_GAP_MS,
+            EndTimeMode::NextFrame,
         );
         assert_eq!(blocked, vec![false, true]);
         merge_adjacent_with_meta(&mut items, &blocked);
@@ -9942,6 +10367,7 @@ exit 0
             &vads,
             500,
             srt::VAD_MERGE_SILENCE_GAP_MS,
+            EndTimeMode::NextFrame,
         );
         assert_eq!(blocked, vec![true]);
         merge_adjacent_with_meta(&mut items, &blocked);
@@ -10327,6 +10753,7 @@ exit 0
                 start_ms: 1000,
                 end_ms: 2000,
                 image: "frames/000001.jpg".into(),
+                source: None,
             }],
         );
         let store = TaskStore::open(&task_dir).unwrap();
@@ -10579,6 +11006,7 @@ exit 0
                 start_ms: 1000,
                 end_ms: 2000,
                 image: "frames/000001.jpg".into(),
+                source: None,
             }],
         );
         let store = TaskStore::open(task_dir).unwrap();
@@ -10920,18 +11348,21 @@ exit 0
                     start_ms: 27_000,
                     end_ms: 28_333,
                     image: "frames/000001.jpg".into(),
+                    source: None,
                 },
                 FrameEntry {
                     id: 2,
                     start_ms: 28_333,
                     end_ms: 30_667,
                     image: "frames/000002.jpg".into(),
+                    source: None,
                 },
                 FrameEntry {
                     id: 3,
                     start_ms: 30_667,
                     end_ms: 31_500,
                     image: "frames/000003.jpg".into(),
+                    source: None,
                 },
             ],
         )
@@ -11056,7 +11487,7 @@ exit 0
             audio_codec: None,
         };
         // 主轨底部 An2：视觉时间轴 [1000, 2740]，VAD 人声段 [1000, 2000]，
-        // 需要非对称策略放宽后的 740ms 尾缩（旧对称 500ms 上限会失效）。
+        // 需要非对称策略放宽后的 740ms 尾缩（旧对称 500ms 上限会失效），并叠加 200ms 尾缓冲至 2200ms。
         let primary_manifest = Manifest::new(
             video_meta.clone(),
             Roi::new(0.1, 0.8, 0.8, 0.1),
@@ -11070,6 +11501,7 @@ exit 0
                 start_ms: 1000,
                 end_ms: 2740,
                 image: PathBuf::from("frames/000001.jpg"),
+                source: None,
             }],
         )
         .with_dual_roi(
@@ -11108,6 +11540,7 @@ exit 0
                 start_ms: 1200,
                 end_ms: 2400,
                 image: PathBuf::from("frames/000001.jpg"),
+                source: None,
             }],
         );
         let secondary_store = TaskStore::open(&secondary_dir).unwrap();
@@ -11153,8 +11586,8 @@ exit 0
         assert_eq!(report.segments_exported, 2);
         let srt = std::fs::read_to_string(&output).unwrap();
         assert!(
-            srt.contains("00:00:01,000 --> 00:00:02,000\n主字幕"),
-            "底部 An2 应执行非对称两阶段尾缩（740ms > 500ms）：{srt}"
+            srt.contains("00:00:01,000 --> 00:00:02,200\n主字幕"),
+            "底部 An2 应执行非对称两阶段尾缩并叠加 200ms 尾缓冲（未加 pad 740ms > 500ms）：{srt}"
         );
         assert!(
             !srt.contains("00:00:02,740"),
@@ -11871,6 +12304,7 @@ exit 0
             start_ms: 1000,
             end_ms: 2000,
             image: rel,
+            source: None,
         }];
         let mut region = crate::types::SubtitleRegionConfig::new(
             1,
@@ -11985,6 +12419,7 @@ exit 0
                 start_ms: 1000,
                 end_ms: 2000,
                 image: PathBuf::from("frames/000001.jpg"),
+                source: None,
             }],
         )
         .with_dual_roi(
@@ -12021,6 +12456,7 @@ exit 0
                 start_ms: 1000,
                 end_ms: 2000,
                 image: PathBuf::from("frames/000001.jpg"),
+                source: None,
             }],
         );
         let secondary_store = TaskStore::open(&secondary_dir).unwrap();
@@ -12115,6 +12551,7 @@ exit 0
                 start_ms: 1000,
                 end_ms: 2000,
                 image: PathBuf::from("frames/000001.jpg"),
+                source: None,
             }],
         )
         .with_dual_roi(
@@ -12152,6 +12589,7 @@ exit 0
                 start_ms: 1000,
                 end_ms: 2000,
                 image: PathBuf::from("frames/000001.jpg"),
+                source: None,
             }],
         );
         let secondary_store = TaskStore::open(&secondary_dir).unwrap();
@@ -12252,6 +12690,7 @@ exit 0
                 start_ms: 1000,
                 end_ms: 2000,
                 image: PathBuf::from("frames/000001.jpg"),
+                source: None,
             }],
         )
         .with_dual_roi(
@@ -12289,6 +12728,7 @@ exit 0
                 start_ms: 1000,
                 end_ms: 2000,
                 image: PathBuf::from("frames/000001.jpg"),
+                source: None,
             }],
         );
         let secondary_store = TaskStore::open(&secondary_dir).unwrap();
@@ -12425,6 +12865,7 @@ exit 0
                 start_ms,
                 end_ms: start_ms + 400,
                 image: rel,
+                source: None,
             });
         }
         let manifest = Manifest::new(
@@ -12544,6 +12985,61 @@ exit 0
             valid_det_frames: 0,
             frame_count: 1,
         }
+    }
+
+    fn box_low_conf_visual_feature(frame: &FrameEntry) -> FrameVisualFeatures {
+        FrameVisualFeatures {
+            frame_id: frame.id,
+            start_ms: frame.start_ms,
+            end_ms: frame.end_ms,
+            box_count: 1,
+            max_det_confidence: 0.50,
+            max_prob: 0.60,
+            max_box_height_ratio: 0.30,
+            max_horizontal_coverage: 0.30,
+            valid_det_frames: 1,
+            frame_count: 1,
+        }
+    }
+
+    fn box_passing_visual_feature(frame: &FrameEntry) -> FrameVisualFeatures {
+        FrameVisualFeatures {
+            frame_id: frame.id,
+            start_ms: frame.start_ms,
+            end_ms: frame.end_ms,
+            box_count: 2,
+            max_det_confidence: 0.92,
+            max_prob: 0.999,
+            max_box_height_ratio: 0.50,
+            max_horizontal_coverage: 0.50,
+            valid_det_frames: 2,
+            frame_count: 2,
+        }
+    }
+
+    fn seed_pre_ocr_box_features(fixture: &PreOcrTestFixture, features: Vec<FrameVisualFeatures>) {
+        let fingerprint = compute_frame_features_fingerprint(
+            &fixture.manifest.frames,
+            PreOcrRegionScope::Box.as_str(),
+            Some(&fixture.manifest.roi),
+            None,
+        );
+        save_cached_frame_features(
+            &fixture.task_dir,
+            &FrameFeaturesCache::new(fingerprint, features),
+        )
+        .unwrap();
+    }
+
+    fn seed_pre_ocr_box_low_conf_features(fixture: &PreOcrTestFixture, frame_ids: &[u32]) {
+        let features = fixture
+            .manifest
+            .frames
+            .iter()
+            .filter(|frame| frame_ids.contains(&frame.id))
+            .map(box_low_conf_visual_feature)
+            .collect();
+        seed_pre_ocr_box_features(fixture, features);
     }
 
     fn seed_pre_ocr_negative_features(
@@ -12897,6 +13393,241 @@ exit 0
             decision.verdict == PreOcrVerdict::Pass
                 && decision.reason == crate::pre_ocr_filter::PreOcrReason::BoxRegionExempt
         }));
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[tokio::test]
+    async fn pre_ocr_enforce_box_visual_gate_conservative_filters_low_conf_without_vad() {
+        let (addr, hits, server) = spawn_counting_mock_ocr_server().await;
+        for (tag, vad_enabled, speech_timeline) in [
+            ("box-gate-vad-off", false, false),
+            ("box-gate-speech", true, true),
+        ] {
+            let fixture = seed_pre_ocr_fixture(tag, 3, 1);
+            let mut cfg = pre_ocr_test_cfg(&fixture, addr, PreOcrFilterMode::Enforce, false);
+            cfg.vad.enabled = vad_enabled;
+            cfg.pre_ocr_filter.box_visual_gate = crate::config::BoxVisualGateProfile::Conservative;
+            if speech_timeline {
+                write_vad_segments_cache(&fixture.task_dir, &cfg.vad, &fixture.video, &[]);
+                let mut timeline = silent_vad_timeline(fixture.manifest.video.duration_ms, 0.5);
+                timeline.probs_u8.fill(255);
+                let fingerprint = vad_timeline_cache_fingerprint(
+                    &cfg.vad,
+                    &fixture.video,
+                    fixture.manifest.video.duration_ms,
+                )
+                .unwrap();
+                save_cached_vad_timeline(&fixture.task_dir, &fingerprint, &timeline);
+            }
+            seed_pre_ocr_box_low_conf_features(&fixture, &[1, 3]);
+            let hits_before = hits.load(Ordering::SeqCst);
+
+            let report = run_with(&cfg, PipelineHooks::default()).await.unwrap();
+
+            assert_eq!(
+                hits.load(Ordering::SeqCst) - hits_before,
+                1,
+                "{tag}: 仅未拦截帧进入 OCR 队列"
+            );
+            assert_eq!(report.frames_kept, 3, "{tag}");
+            assert_eq!(report.segments_exported, 1, "{tag}");
+            assert_eq!(report.batches_total, 1, "{tag}");
+            assert_eq!(report.batches_run, 1, "{tag}");
+            let region = &report.regions[0];
+            assert_eq!(region.kind, RegionKind::Box, "{tag}");
+            assert_eq!(region.pre_ocr_mode, "enforce", "{tag}");
+            assert_eq!(region.pre_ocr_filtered, 2, "{tag}");
+            assert_eq!(region.pre_ocr_would_filter, 2, "{tag}");
+            assert_eq!(region.pre_ocr_visual_rescued, 0, "{tag}");
+            assert_eq!(region.cloud_keyframes, 1, "{tag}");
+            assert_eq!(region.cloud_batches, 1, "{tag}");
+
+            let decisions = read_pre_ocr_decisions(&fixture.task_dir);
+            assert_eq!(decisions.len(), 3, "{tag}");
+            for decision in &decisions {
+                assert_eq!(decision.region_scope, PreOcrRegionScope::Box, "{tag}");
+                assert!(
+                    decision.audio_observation == PreOcrAudioObservation::default(),
+                    "{tag}: Box 帧不得携带音频观测"
+                );
+                assert_eq!(
+                    decision.audio_evidence,
+                    crate::pre_ocr_filter::AudioEvidence::Unknown,
+                    "{tag}"
+                );
+                if decision.frame_id == 2 {
+                    assert_eq!(decision.verdict, PreOcrVerdict::Pass, "{tag}");
+                    assert_eq!(
+                        decision.reason,
+                        crate::pre_ocr_filter::PreOcrReason::BoxVisualUnknown,
+                        "{tag}"
+                    );
+                } else {
+                    assert_eq!(decision.verdict, PreOcrVerdict::Filter, "{tag}");
+                    assert_eq!(
+                        decision.reason,
+                        crate::pre_ocr_filter::PreOcrReason::BoxLowDetConf,
+                        "{tag}"
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&fixture.root);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pre_ocr_box_visual_report_counts_single_region() {
+        let fixture = seed_pre_ocr_fixture("box-visual-single-report", 3, 1);
+        let (addr, hits, server) = spawn_counting_mock_ocr_server().await;
+        let mut cfg = pre_ocr_test_cfg(&fixture, addr, PreOcrFilterMode::Enforce, false);
+        cfg.vad.enabled = false;
+        cfg.pre_ocr_filter.box_visual_gate = crate::config::BoxVisualGateProfile::Conservative;
+        let features = fixture
+            .manifest
+            .frames
+            .iter()
+            .filter_map(|frame| match frame.id {
+                1 => Some(box_passing_visual_feature(frame)),
+                3 => Some(box_low_conf_visual_feature(frame)),
+                _ => None,
+            })
+            .collect();
+        seed_pre_ocr_box_features(&fixture, features);
+
+        let report = run_with(&cfg, PipelineHooks::default()).await.unwrap();
+        server.abort();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "2 帧进入 OCR 队列");
+        assert_eq!(report.frames_kept, 3);
+        assert_eq!(report.batches_total, 2);
+        assert_eq!(report.batches_run, 2);
+        let region = &report.regions[0];
+        assert_eq!(region.kind, RegionKind::Box);
+        assert_eq!(region.pre_ocr_box_visual_passed, 1);
+        assert_eq!(region.pre_ocr_box_visual_unknown, 1);
+        assert_eq!(region.pre_ocr_filtered, 1);
+        assert_eq!(region.pre_ocr_would_filter, 1);
+        assert_eq!(region.pre_ocr_visual_rescued, 0);
+        assert_eq!(region.cloud_keyframes, 2);
+
+        let decisions = read_pre_ocr_decisions(&fixture.task_dir);
+        assert_eq!(decisions.len(), 3);
+        let frame1 = decisions.iter().find(|d| d.frame_id == 1).unwrap();
+        assert_eq!(frame1.verdict, PreOcrVerdict::Pass);
+        assert_eq!(
+            frame1.reason,
+            crate::pre_ocr_filter::PreOcrReason::BoxVisualPassed
+        );
+        let frame2 = decisions.iter().find(|d| d.frame_id == 2).unwrap();
+        assert_eq!(frame2.verdict, PreOcrVerdict::Pass);
+        assert_eq!(
+            frame2.reason,
+            crate::pre_ocr_filter::PreOcrReason::BoxVisualUnknown
+        );
+        let frame3 = decisions.iter().find(|d| d.frame_id == 3).unwrap();
+        assert_eq!(frame3.verdict, PreOcrVerdict::Filter);
+        assert_eq!(
+            frame3.reason,
+            crate::pre_ocr_filter::PreOcrReason::BoxLowDetConf
+        );
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[tokio::test]
+    async fn pre_ocr_box_visual_report_counts_multi_region_observe() {
+        let fixture = seed_pre_ocr_fixture("box-visual-multi-report", 3, 1);
+        let secondary_dir = fixture.task_dir.join("secondary");
+        std::fs::create_dir_all(secondary_dir.join("frames")).unwrap();
+        let img = image::RgbImage::from_pixel(16, 8, image::Rgb([255, 255, 255]));
+        let anchor_rel = PathBuf::from("frames/000001.jpg");
+        img.save(secondary_dir.join(&anchor_rel)).unwrap();
+        let anchor_roi = Roi::new(0.1, 0.05, 0.8, 0.1);
+        let anchor_manifest = Manifest::new(
+            fixture.manifest.video.clone(),
+            anchor_roi,
+            OcrMode::Bilingual,
+            fixture.manifest.fps,
+            DedupMode::Iou,
+            fixture.manifest.stitch_width,
+            1,
+            vec![FrameEntry {
+                id: 1,
+                start_ms: 1000,
+                end_ms: 1400,
+                image: anchor_rel,
+                source: None,
+            }],
+        );
+        TaskStore::open(&secondary_dir)
+            .unwrap()
+            .save_manifest(&anchor_manifest)
+            .unwrap();
+
+        let (addr, hits, server) = spawn_counting_mock_ocr_server().await;
+        let anchor_line = test_anchor();
+        let mut cfg = pre_ocr_test_cfg(&fixture, addr, PreOcrFilterMode::Observe, true);
+        cfg.pre_ocr_filter.box_visual_gate = crate::config::BoxVisualGateProfile::Conservative;
+        cfg.regions = vec![
+            crate::types::SubtitleRegionConfig {
+                slot: 1,
+                roi: fixture.manifest.roi,
+                mode: Some(OcrMode::Bilingual),
+                alignment: SubtitleAlignment::An2,
+                wrap: Default::default(),
+                anchor: None,
+                style_rule: None,
+            },
+            crate::types::SubtitleRegionConfig {
+                slot: 2,
+                roi: anchor_roi,
+                mode: Some(OcrMode::Bilingual),
+                alignment: SubtitleAlignment::An2,
+                wrap: Default::default(),
+                anchor: Some(anchor_line),
+                style_rule: None,
+            },
+        ];
+        seed_pre_ocr_vad_cache(&fixture, &cfg, true);
+        let features = fixture
+            .manifest
+            .frames
+            .iter()
+            .filter_map(|frame| match frame.id {
+                1 => Some(box_passing_visual_feature(frame)),
+                3 => Some(box_low_conf_visual_feature(frame)),
+                _ => None,
+            })
+            .collect();
+        seed_pre_ocr_box_features(&fixture, features);
+
+        let report = run_with(&cfg, PipelineHooks::default()).await.unwrap();
+        server.abort();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 4, "Box 3 帧 + Anchor 1 帧");
+        let box_row = report
+            .regions
+            .iter()
+            .find(|row| row.slot == 1)
+            .expect("应有 Box 区域报告");
+        let anchor_row = report
+            .regions
+            .iter()
+            .find(|row| row.slot == 2)
+            .expect("应有 Anchor 区域报告");
+        assert_eq!(box_row.kind, RegionKind::Box);
+        assert_eq!(anchor_row.kind, RegionKind::Anchor);
+        assert_eq!(box_row.pre_ocr_box_visual_passed, 1);
+        assert_eq!(box_row.pre_ocr_box_visual_unknown, 1);
+        assert_eq!(box_row.pre_ocr_filtered, 0);
+        assert_eq!(box_row.pre_ocr_would_filter, 1);
+        assert_eq!(box_row.pre_ocr_visual_rescued, 0);
+        assert_eq!(box_row.cloud_keyframes, 3);
+        assert_eq!(box_row.cloud_batches, 3);
+        assert_eq!(anchor_row.pre_ocr_box_visual_passed, 0);
+        assert_eq!(anchor_row.pre_ocr_box_visual_unknown, 0);
+        assert_eq!(anchor_row.pre_ocr_filtered, 0);
+        assert_eq!(anchor_row.cloud_keyframes, 1);
         let _ = std::fs::remove_dir_all(&fixture.root);
     }
 
@@ -13548,6 +14279,7 @@ exit 0
                 start_ms,
                 end_ms: start_ms + 400,
                 image: rel,
+                source: None,
             });
         }
         let anchor_roi = Roi::new(0.1, 0.05, 0.8, 0.1);
@@ -13708,6 +14440,7 @@ exit 0
             start_ms: 1000,
             end_ms: 2000,
             image: PathBuf::from("frames/000001.jpg"),
+            source: None,
         };
         let primary_manifest = Manifest::new(
             video_meta.clone(),
@@ -13789,6 +14522,7 @@ exit 0
             start_ms: 2000,
             end_ms: 3000,
             image: rel,
+            source: None,
         });
         store.save_manifest(&manifest).unwrap();
     }
@@ -14066,6 +14800,7 @@ exit 0
                 start_ms: u64::from(id) * 1000,
                 end_ms: u64::from(id) * 1000 + 500,
                 image: rel,
+                source: None,
             });
         }
         let roi = Roi::new(0.1, 0.8, 0.8, 0.1);
@@ -14456,6 +15191,7 @@ exit 0
                 start_ms: u64::from(id) * 1000,
                 end_ms: u64::from(id) * 1000 + 500,
                 image: rel,
+                source: None,
             });
         }
         let roi = Roi::new(0.0, 0.0, 1.0, 1.0);
@@ -14546,6 +15282,7 @@ exit 0
                 start_ms: 1000,
                 end_ms: 2000,
                 image: PathBuf::from("frames/000001.jpg"),
+                source: None,
             }],
         )
         .with_pgs_subtitle_index(Some(0));
@@ -14618,6 +15355,7 @@ exit 0
                 start_ms: 1000,
                 end_ms: 2000,
                 image: PathBuf::from("frames/000001.jpg"),
+                source: None,
             }],
         )
         .with_dual_roi(
@@ -14818,6 +15556,7 @@ exit 0
                 start_ms,
                 end_ms: start_ms + 500,
                 image: rel,
+                source: None,
             });
         }
         let roi_a = Roi::new(0.1, 0.7, 0.8, 0.2);
@@ -14938,6 +15677,7 @@ exit 0
                         start_ms: 1000,
                         end_ms: 2000,
                         image: PathBuf::from("frames/000001.jpg"),
+                        source: None,
                     }],
                 );
                 TaskStore::open(&region_3)
@@ -14976,5 +15716,638 @@ exit 0
             msg.contains("模式冲突") && msg.contains("PGS"),
             "普通 OCR 任务的副清单不得标记 PGS 直出：{msg}"
         );
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn vad_gap_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ocr-vad-gap-rescue-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn vad_gap_target(
+        sample_ms: u64,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> vad_gap_rescue::VadGapRescueTarget {
+        vad_gap_rescue::VadGapRescueTarget {
+            sample_ms,
+            start_ms,
+            end_ms,
+            vad_start_ms: start_ms,
+            vad_end_ms: end_ms,
+        }
+    }
+
+    fn vad_gap_frame(
+        id: u32,
+        start_ms: u64,
+        end_ms: u64,
+        image: &str,
+        source: Option<&str>,
+    ) -> FrameEntry {
+        FrameEntry {
+            id,
+            start_ms,
+            end_ms,
+            image: PathBuf::from(image),
+            source: source.map(str::to_string),
+        }
+    }
+
+    fn vad_gap_feature(frame_id: u32, start_ms: u64, end_ms: u64) -> FrameVisualFeatures {
+        FrameVisualFeatures {
+            frame_id,
+            start_ms,
+            end_ms,
+            box_count: 1,
+            max_det_confidence: 0.8,
+            max_prob: 0.7,
+            max_box_height_ratio: 0.2,
+            max_horizontal_coverage: 0.5,
+            valid_det_frames: 1,
+            frame_count: 1,
+        }
+    }
+
+    #[test]
+    fn vad_gap_rescue_scope_guard_checks_anchor_pgs_vad_and_alignment() {
+        let anchor = test_anchor();
+        let segments = vec![SpeechSegment {
+            start_ms: 1000,
+            end_ms: 1600,
+        }];
+        let cfg = RunConfig::default();
+        assert!(cfg.vad.enabled);
+        for alignment in [
+            SubtitleAlignment::An1,
+            SubtitleAlignment::An2,
+            SubtitleAlignment::An3,
+        ] {
+            assert!(
+                should_run_vad_gap_rescue(Some(&anchor), false, &cfg, alignment, Some(&segments)),
+                "{alignment:?}"
+            );
+        }
+        for alignment in [
+            SubtitleAlignment::An4,
+            SubtitleAlignment::An5,
+            SubtitleAlignment::An6,
+            SubtitleAlignment::An7,
+            SubtitleAlignment::An8,
+            SubtitleAlignment::An9,
+        ] {
+            assert!(
+                !should_run_vad_gap_rescue(Some(&anchor), false, &cfg, alignment, Some(&segments)),
+                "{alignment:?}"
+            );
+        }
+        assert!(!should_run_vad_gap_rescue(
+            None,
+            false,
+            &cfg,
+            SubtitleAlignment::An2,
+            Some(&segments)
+        ));
+        assert!(!should_run_vad_gap_rescue(
+            Some(&anchor),
+            true,
+            &cfg,
+            SubtitleAlignment::An2,
+            Some(&segments)
+        ));
+        let mut vad_disabled = RunConfig::default();
+        vad_disabled.vad.enabled = false;
+        assert!(!should_run_vad_gap_rescue(
+            Some(&anchor),
+            false,
+            &vad_disabled,
+            SubtitleAlignment::An2,
+            Some(&segments)
+        ));
+        assert!(!should_run_vad_gap_rescue(
+            Some(&anchor),
+            false,
+            &cfg,
+            SubtitleAlignment::An2,
+            Some(&[])
+        ));
+        assert!(!should_run_vad_gap_rescue(
+            Some(&anchor),
+            false,
+            &cfg,
+            SubtitleAlignment::An2,
+            None
+        ));
+    }
+
+    #[test]
+    fn vad_gap_rescue_roi_prefers_safe_then_band_then_source_then_fallback() {
+        let fallback = Roi::new(0.05, 0.75, 0.9, 0.2);
+        let safe = Roi::new(0.1, 0.35, 0.8, 0.3);
+        let band = Roi::new(0.0, 0.42, 1.0, 0.16);
+        let source = Roi::new(0.0, 0.2, 1.0, 0.75);
+        let invalid = Roi::new(0.9, 0.9, 0.5, 0.5);
+        assert_ne!(source, fallback);
+        assert_ne!(band, source);
+
+        // 优先级：safe → band → source → fallback。
+        assert_eq!(
+            select_vad_gap_rescue_roi(Some(safe), Some(band), Some(source), fallback),
+            Some(safe)
+        );
+        assert_eq!(
+            select_vad_gap_rescue_roi(None, Some(band), Some(source), fallback),
+            Some(band),
+            "合法 band 与合法 source 同时存在时必须优先 band"
+        );
+        assert_eq!(
+            select_vad_gap_rescue_roi(Some(invalid), Some(band), Some(source), fallback),
+            Some(band)
+        );
+
+        // band 缺失/非法时，独立的 source 候选必须生效，不能直接落到 fallback。
+        assert_eq!(
+            select_vad_gap_rescue_roi(None, None, Some(source), fallback),
+            Some(source)
+        );
+        assert_eq!(
+            select_vad_gap_rescue_roi(None, Some(invalid), Some(source), fallback),
+            Some(source)
+        );
+        assert_eq!(
+            select_vad_gap_rescue_roi(Some(invalid), Some(invalid), Some(source), fallback),
+            Some(source)
+        );
+
+        // source 也缺失/非法时才回退 fallback。
+        assert_eq!(
+            select_vad_gap_rescue_roi(None, None, None, fallback),
+            Some(fallback)
+        );
+        assert_eq!(
+            select_vad_gap_rescue_roi(None, Some(invalid), Some(invalid), fallback),
+            Some(fallback)
+        );
+        assert_eq!(
+            select_vad_gap_rescue_roi(Some(invalid), None, Some(invalid), invalid),
+            None
+        );
+    }
+
+    #[test]
+    fn vad_gap_rescue_rotated_frame() {
+        let Ok(tools) = FfmpegTools::detect() else {
+            eprintln!("跳过旋转视频补抽测试：本机未安装 ffmpeg/ffprobe");
+            return;
+        };
+        let dir = vad_gap_test_dir("rotated-frame");
+        let _guard = TempDirGuard(dir.clone());
+        let base = dir.join("base.mp4");
+        let rotated = dir.join("rotated.mp4");
+
+        // 4 象限纯色 320x240：左上蓝、右上绿、左下黄、右下品红。
+        let output = tools
+            .command(&tools.ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=320x240:r=10:d=1",
+                "-vf",
+                "drawbox=x=0:y=0:w=160:h=120:color=blue:t=fill,\
+                 drawbox=x=160:y=0:w=160:h=120:color=green:t=fill,\
+                 drawbox=x=0:y=120:w=160:h=120:color=yellow:t=fill,\
+                 drawbox=x=160:y=120:w=160:h=120:color=magenta:t=fill",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "16",
+            ])
+            .arg(&base)
+            .output()
+            .expect("启动 ffmpeg 生成 4 象限测试视频");
+        assert!(
+            output.status.success(),
+            "生成 4 象限测试视频失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = tools
+            .command(&tools.ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-display_rotation",
+                "90",
+                "-i",
+            ])
+            .arg(&base)
+            .args(["-c", "copy"])
+            .arg(&rotated)
+            .output()
+            .expect("启动 ffmpeg 写入 90° 显示旋转");
+        assert!(
+            output.status.success(),
+            "写入 90° 显示旋转失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // ffprobe 原始流仍为编码尺寸 320x240 + rotation=90；解码显示方向为 240x320。
+        let probe = tools
+            .command(&tools.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height:stream_side_data=rotation",
+                "-of",
+                "json",
+            ])
+            .arg(&rotated)
+            .output()
+            .expect("启动 ffprobe 校验旋转元数据");
+        assert!(probe.status.success());
+        let probe_json: serde_json::Value =
+            serde_json::from_slice(&probe.stdout).expect("ffprobe 输出合法 JSON");
+        let stream = &probe_json["streams"][0];
+        assert_eq!(
+            (
+                stream["width"].as_u64(),
+                stream["height"].as_u64(),
+                stream["side_data_list"][0]["rotation"].as_f64()
+            ),
+            (Some(320), Some(240), Some(90.0)),
+            "测试夹具必须是编码 320x240 且显示旋转 90°"
+        );
+
+        let meta = ffmpeg::probe_video(&tools, &rotated).expect("探测旋转视频元数据");
+        assert_eq!(
+            (meta.width, meta.height),
+            (240, 320),
+            "probe_video 应返回显示方向尺寸"
+        );
+        let roi = Roi::new(0.0, 0.75, 1.0, 0.25);
+        let spec = FramePipeSpec::from_roi(&rotated, &roi, meta.width, meta.height, 2.0)
+            .expect("常规抽帧规格");
+        assert_eq!(spec.crop, (0, 240, 240, 80));
+
+        let (rgb, width, height) = ffmpeg::extract_frame_roi_rgb24(&tools.ffmpeg, &rotated, 0, roi)
+            .expect("抽取旋转视频底部四分之一 ROI");
+        assert_eq!(
+            (width, height),
+            (240, 80),
+            "应输出显示方向 240x80，而不是编码方向的 320x60"
+        );
+        assert_eq!(rgb.len(), 240 * 80 * 3);
+        let pixel = |x: u32, y: u32| -> (u8, u8, u8) {
+            let idx = ((y as usize) * (width as usize) + x as usize) * 3;
+            (rgb[idx], rgb[idx + 1], rgb[idx + 2])
+        };
+        // 90° 旋转后显示帧底部四分之一：左半为蓝，右半为黄。
+        for (x, y, name) in [
+            (60u32, 10u32, "左上蓝"),
+            (60, 70, "左下蓝"),
+            (180, 10, "右上黄"),
+            (180, 70, "右下黄"),
+        ] {
+            let (r, g, b) = pixel(x, y);
+            if name.contains('蓝') {
+                assert!(
+                    b > 180 && r < 80 && g < 80,
+                    "{name} 区域应接近蓝色，实际 rgb=({r},{g},{b})"
+                );
+            } else {
+                assert!(
+                    r > 180 && g > 180 && b < 80,
+                    "{name} 区域应接近黄色，实际 rgb=({r},{g},{b})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vad_gap_rescue_apply_inserts_head_middle_tail_and_remaps_ids_features_meta() {
+        let dir = vad_gap_test_dir("apply");
+        let task_dir = dir.join("task");
+        let frames = vec![
+            vad_gap_frame(5, 2000, 3000, "frames/old_a.jpg", None),
+            vad_gap_frame(9, 4000, 5000, "frames/old_b.jpg", None),
+        ];
+        let metas = vec![
+            FrameDetectionMeta {
+                start_ms: 2000,
+                end_ms: 3000,
+                max_det_confidence: 0.9,
+                frame_count: 1,
+            },
+            FrameDetectionMeta {
+                start_ms: 4000,
+                end_ms: 5000,
+                max_det_confidence: 0.8,
+                frame_count: 1,
+            },
+        ];
+        let features = vec![
+            vad_gap_feature(5, 2000, 3000),
+            vad_gap_feature(9, 4000, 5000),
+        ];
+        let targets = vec![
+            vad_gap_target(1000, 500, 1500),
+            vad_gap_target(3450, 3100, 3800),
+            vad_gap_target(6250, 6000, 6500),
+        ];
+        let mut seen_samples = Vec::new();
+        let outcome = apply_vad_gap_rescues_with(
+            &task_dir,
+            frames,
+            metas,
+            features,
+            &targets,
+            |sample_ms| {
+                seen_samples.push(sample_ms);
+                Ok((vec![128u8; 16 * 16 * 3], 16, 16))
+            },
+            || false,
+        );
+
+        assert_eq!(seen_samples, vec![1000, 3450, 6250]);
+        assert_eq!(outcome.candidates, 3);
+        assert_eq!(outcome.rescued, 3);
+        assert_eq!(outcome.skipped, 0);
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.frames.len(), 5);
+        assert_eq!(outcome.frame_detection_meta.len(), 5);
+        assert_eq!(outcome.features.len(), 2);
+
+        let expected_times = [
+            (500, 1500),
+            (2000, 3000),
+            (3100, 3800),
+            (4000, 5000),
+            (6000, 6500),
+        ];
+        for (idx, frame) in outcome.frames.iter().enumerate() {
+            assert_eq!(frame.id, (idx + 1) as u32);
+            assert_eq!((frame.start_ms, frame.end_ms), expected_times[idx]);
+            let meta = &outcome.frame_detection_meta[idx];
+            assert_eq!((meta.start_ms, meta.end_ms), (frame.start_ms, frame.end_ms));
+        }
+        for idx in [0usize, 2, 4] {
+            let frame = &outcome.frames[idx];
+            assert_eq!(
+                frame.source.as_deref(),
+                Some(vad_gap_rescue::FRAME_SOURCE_VAD_GAP_RESCUE)
+            );
+            let bytes = std::fs::read(task_dir.join(&frame.image)).expect("JPEG 存在");
+            assert!(bytes.len() > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8);
+            assert_eq!(outcome.frame_detection_meta[idx].frame_count, 1);
+        }
+        for idx in [1usize, 3] {
+            assert_eq!(outcome.frames[idx].source, None);
+        }
+        assert_eq!(outcome.frame_detection_meta[1].max_det_confidence, 0.9);
+        assert_eq!(outcome.frame_detection_meta[3].max_det_confidence, 0.8);
+        assert_eq!(outcome.features[0].frame_id, 2);
+        assert_eq!(outcome.features[1].frame_id, 4);
+        assert_eq!(
+            outcome
+                .features
+                .iter()
+                .map(|f| f.frame_id)
+                .collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vad_gap_rescue_apply_skips_errors_and_honors_cancel() {
+        let dir = vad_gap_test_dir("errors-cancel");
+        let targets = vec![
+            vad_gap_target(1200, 1000, 1400),
+            vad_gap_target(2200, 2000, 2400),
+            vad_gap_target(3200, 3000, 3400),
+        ];
+        let pixel = |w: u32, h: u32| (vec![32u8; (w as usize) * (h as usize) * 3], w, h);
+        let outcome = apply_vad_gap_rescues_with(
+            &dir.join("errors"),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &targets,
+            |sample_ms| {
+                if sample_ms == 2200 {
+                    Err(OcrError::Store("mock extract failure".into()))
+                } else {
+                    Ok(pixel(8, 8))
+                }
+            },
+            || false,
+        );
+        assert_eq!(outcome.rescued, 2);
+        assert_eq!(outcome.skipped, 1);
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.frames.len(), 2);
+        assert_eq!(outcome.frame_detection_meta.len(), 2);
+        let rescued_starts: Vec<u64> = outcome.frames.iter().map(|f| f.start_ms).collect();
+        assert_eq!(rescued_starts, vec![1000, 3000]);
+
+        let checks = std::cell::Cell::new(0usize);
+        let extracted = std::cell::Cell::new(0usize);
+        let cancel_outcome = apply_vad_gap_rescues_with(
+            &dir.join("cancel"),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &targets,
+            |_sample_ms| {
+                extracted.set(extracted.get() + 1);
+                Ok(pixel(8, 8))
+            },
+            || {
+                let current = checks.get();
+                checks.set(current + 1);
+                current >= 1
+            },
+        );
+        assert_eq!(cancel_outcome.rescued, 1);
+        assert_eq!(cancel_outcome.skipped, 2);
+        assert!(cancel_outcome.cancelled);
+        assert_eq!(extracted.get(), 1);
+        assert_eq!(cancel_outcome.frames.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vad_gap_rescue_manifest_roundtrip_and_resume_recovery() {
+        let dir = vad_gap_test_dir("manifest");
+        let task_dir = dir.join("task");
+        let frames = vec![
+            vad_gap_frame(
+                1,
+                1000,
+                1400,
+                "frames/000001.jpg",
+                Some(vad_gap_rescue::FRAME_SOURCE_VAD_GAP_RESCUE),
+            ),
+            vad_gap_frame(2, 2000, 2400, "frames/000002.jpg", None),
+            vad_gap_frame(
+                3,
+                3000,
+                3400,
+                "frames/000003.jpg",
+                Some(vad_gap_rescue::FRAME_SOURCE_VAD_GAP_RESCUE),
+            ),
+            vad_gap_frame(4, 4000, 4400, "frames/000004.jpg", None),
+        ];
+        std::fs::create_dir_all(task_dir.join("frames")).unwrap();
+        for frame in &frames {
+            std::fs::write(task_dir.join(&frame.image), b"fake-jpeg").unwrap();
+        }
+        let video = VideoMeta {
+            path: dir.join("movie.mp4"),
+            width: 320,
+            height: 240,
+            duration_ms: 5000,
+            fps: 2.0,
+            bit_depth: None,
+            codec: None,
+            pix_fmt: None,
+            container: None,
+            audio_codec: None,
+            subtitle_streams: Vec::new(),
+        };
+        let manifest = Manifest::new(
+            video,
+            Roi::new(0.1, 0.8, 0.8, 0.1),
+            OcrMode::Bilingual,
+            2.0,
+            DedupMode::Iou,
+            512,
+            2,
+            frames.clone(),
+        );
+        let store = TaskStore::open(&task_dir).unwrap();
+        store.save_manifest(&manifest).unwrap();
+        validate_manifest_structure(&manifest, &task_dir).unwrap();
+        let loaded = load_and_validate_manifest(&store, &task_dir).unwrap();
+        assert_eq!(loaded.frames, frames);
+
+        let classic = BatchRecord {
+            batch_index: 0,
+            first_id: 1,
+            last_id: 2,
+            mode: OcrMode::Bilingual,
+            attempts: 1,
+            items: vec![
+                SubtitleItem {
+                    id: 1,
+                    zh: "c1".into(),
+                    en: String::new(),
+                },
+                SubtitleItem {
+                    id: 2,
+                    zh: "c2".into(),
+                    en: String::new(),
+                },
+            ],
+        };
+        let filtered = BatchRecord {
+            batch_index: 1,
+            first_id: 3,
+            last_id: 3,
+            mode: OcrMode::Bilingual,
+            attempts: 1,
+            items: vec![SubtitleItem {
+                id: 3,
+                zh: "f3".into(),
+                en: String::new(),
+            }],
+        };
+        store.append_result(&classic).unwrap();
+        store.append_result(&filtered).unwrap();
+        let (records, dropped) = store.load_results().unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(records.len(), 2);
+
+        let classic_only = recover_frame_resume_state(
+            &loaded.frames,
+            2,
+            loaded.mode,
+            std::slice::from_ref(&classic),
+        );
+        assert_eq!(
+            classic_only
+                .completed_items
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(classic_only.all_valid_records_classic);
+        assert_eq!(classic_only.max_valid_batch_index, Some(0));
+        assert!(classic_only.invalid_batch_indices.is_empty());
+
+        let partial = recover_frame_resume_state(&loaded.frames, 2, loaded.mode, &records);
+        assert_eq!(
+            partial.completed_items.keys().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(!partial.all_valid_records_classic);
+        assert_eq!(partial.max_valid_batch_index, Some(1));
+        assert!(partial.invalid_batch_indices.is_empty());
+
+        let legacy_dir = dir.join("legacy");
+        std::fs::create_dir_all(legacy_dir.join("frames")).unwrap();
+        for frame in &frames {
+            std::fs::write(legacy_dir.join(&frame.image), b"fake-jpeg").unwrap();
+        }
+        let mut legacy_json = serde_json::to_value(&manifest).unwrap();
+        for frame in legacy_json["frames"].as_array_mut().unwrap() {
+            frame.as_object_mut().unwrap().remove("source");
+        }
+        let legacy_store = TaskStore::open(&legacy_dir).unwrap();
+        std::fs::write(
+            legacy_store.manifest_path(),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let legacy = load_and_validate_manifest(&legacy_store, &legacy_dir).unwrap();
+        assert_eq!(legacy.frames.len(), frames.len());
+        for (loaded, original) in legacy.frames.iter().zip(frames.iter()) {
+            assert_eq!(loaded.source, None);
+            assert_eq!(loaded.id, original.id);
+            assert_eq!(loaded.start_ms, original.start_ms);
+            assert_eq!(loaded.end_ms, original.end_ms);
+            assert_eq!(loaded.image, original.image);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

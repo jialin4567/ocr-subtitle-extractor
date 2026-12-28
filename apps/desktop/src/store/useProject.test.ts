@@ -1396,6 +1396,8 @@ describe("useProject 混合区域与辅助框", () => {
       regionsByVideo: {},
       activeRegionId: undefined,
       showAuxiliaryBoxes: false,
+      hiddenRegionIds: {},
+      hideAllRegionOverlays: false,
       selectionMode: "anchor",
       anchorLines: [],
       anchorLinesByVideo: {},
@@ -1953,5 +1955,99 @@ describe("useProject 混合区域与辅助框", () => {
 
     useProject.getState().clear();
     expect(useProject.getState().showAuxiliaryBoxes).toBe(false);
+  });
+
+  it("hiddenRegionIds 与 hideAllRegionOverlays 仅影响 UI 显隐，可切换并在删除/clear 时清理", () => {
+    const anchor = useProject.getState().addAnchorRegion();
+    const box = useProject
+      .getState()
+      .addBoxRegion({ x: 0.1, y: 0.2, w: 0.5, h: 0.1 });
+    expect(anchor).not.toBeNull();
+    expect(box).not.toBeNull();
+    const idsBefore = useProject
+      .getState()
+      .regions.map((region) => region.id)
+      .sort();
+    const regionsSnapshot = structuredClone(useProject.getState().regions);
+
+    useProject.getState().toggleRegionHidden(box!.id);
+    expect(useProject.getState().hiddenRegionIds).toEqual({ [box!.id]: true });
+    useProject.getState().toggleRegionHidden(box!.id);
+    expect(useProject.getState().hiddenRegionIds).toEqual({});
+
+    useProject.getState().setRegionHidden(anchor!.id, true);
+    expect(useProject.getState().hiddenRegionIds).toEqual({ [anchor!.id]: true });
+    expect(useProject.getState().regions).toEqual(regionsSnapshot);
+    expect(
+      useProject
+        .getState()
+        .regions.map((region) => region.id)
+        .sort(),
+    ).toEqual(idsBefore);
+
+    useProject.getState().setHideAllRegionOverlays(true);
+    expect(useProject.getState().hideAllRegionOverlays).toBe(true);
+    useProject.getState().toggleHideAllRegionOverlays();
+    expect(useProject.getState().hideAllRegionOverlays).toBe(false);
+
+    useProject.getState().removeRegion(anchor!.id);
+    expect(useProject.getState().hiddenRegionIds).toEqual({});
+    expect(
+      useProject.getState().regions.map((region) => region.id),
+    ).toContain(box!.id);
+
+    useProject.getState().setRegionHidden(box!.id, true);
+    useProject.getState().setHideAllRegionOverlays(true);
+    useProject.getState().clear();
+    expect(useProject.getState().hiddenRegionIds).toEqual({});
+    expect(useProject.getState().hideAllRegionOverlays).toBe(false);
+  });
+
+  it("切换视频会清理隐藏状态，另一视频的同名 anchor-1 保持可见", async () => {
+    const anchor = useProject.getState().addAnchorRegion();
+    expect(anchor).not.toBeNull();
+    expect(anchor!.id).toBe("anchor-1");
+
+    useProject.getState().setRegionHidden("anchor-1", true);
+    expect(useProject.getState().hiddenRegionIds).toEqual({ "anchor-1": true });
+
+    await useProject.getState().selectVideo(narrow.path);
+    expect(useProject.getState().video?.path).toBe(narrow.path);
+    expect(useProject.getState().regions.some((region) => region.id === "anchor-1")).toBe(true);
+    expect(useProject.getState().hiddenRegionIds["anchor-1"]).toBeFalsy();
+    expect(useProject.getState().hiddenRegionIds).toEqual({});
+  });
+
+  it("普通单区域更新保留显隐，resetRegions 清理隐藏状态后重建同名 anchor-1 可见", () => {
+    const anchor = useProject.getState().addAnchorRegion();
+    expect(anchor).not.toBeNull();
+    useProject.getState().setRegionHidden("anchor-1", true);
+
+    useProject.getState().updateRegion("anchor-1", {
+      roi: { x: 0.2, y: 0.6, w: 0.5, h: 0.12 },
+    });
+    expect(useProject.getState().hiddenRegionIds).toEqual({ "anchor-1": true });
+
+    useProject.getState().resetRegions();
+    expect(useProject.getState().hiddenRegionIds).toEqual({});
+
+    const recreated = useProject.getState().addAnchorRegion();
+    expect(recreated).not.toBeNull();
+    expect(recreated!.id).toBe("anchor-1");
+    expect(useProject.getState().hiddenRegionIds["anchor-1"]).toBeFalsy();
+    expect(useProject.getState().hiddenRegionIds).toEqual({});
+  });
+
+  it("replaceRegions 整体替换时清理隐藏状态", () => {
+    const anchor = useProject.getState().addAnchorRegion();
+    expect(anchor).not.toBeNull();
+    useProject.getState().setRegionHidden("anchor-1", true);
+
+    const replacement = createRegion({
+      slot: 1,
+      roi: { x: 0.1, y: 0.2, w: 0.5, h: 0.1 },
+    });
+    useProject.getState().replaceRegions([replacement]);
+    expect(useProject.getState().hiddenRegionIds).toEqual({});
   });
 });

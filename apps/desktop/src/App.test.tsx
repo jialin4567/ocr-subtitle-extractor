@@ -651,6 +651,43 @@ describe("App 区域设置栏与预估成本", () => {
     expect(useProject.getState().roi.w).toBeCloseTo(0.25);
   });
 
+  it("点击「隐藏全部框」仅隐藏画布叠加层并保留 OCR 区域数据，再点击可恢复显示", () => {
+    const regions = [
+      createRegion({ slot: 1, roi: { x: 0.1, y: 0.1, w: 0.3, h: 0.1 } }),
+      createRegion({ slot: 2, roi: { x: 0.2, y: 0.5, w: 0.4, h: 0.1 } }),
+    ];
+    useProject.setState({
+      regions,
+      defaultRegions: regions,
+      activeRegionId: regions[0].id,
+      roi: regions[0].roi,
+      preview: { jpeg_base64: "frame", width: 1920, height: 1080, time_ms: 0 },
+      timeMs: 0,
+    });
+    render(<App />);
+
+    expect(screen.getAllByRole("group", { name: /字幕区域（框/ })).toHaveLength(2);
+    const hideAll = screen.getByRole("button", { name: "隐藏全部框" });
+    expect(hideAll).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(hideAll);
+
+    expect(useProject.getState().hideAllRegionOverlays).toBe(true);
+    expect(
+      screen.getByRole("button", { name: "显示全部框" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryAllByRole("group", { name: /字幕区域（框/ })).toHaveLength(0);
+    const stored = useProject.getState().regions;
+    expect(stored).toHaveLength(2);
+    expect(stored.map((region) => region.id)).toEqual(regions.map((region) => region.id));
+    expect(stored[0].roi).toEqual(regions[0].roi);
+    expect(screen.getByRole("listitem", { name: "区域框 1" })).toBeInTheDocument();
+    expect(screen.getByRole("listitem", { name: "区域框 2" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "显示全部框" }));
+    expect(useProject.getState().hideAllRegionOverlays).toBe(false);
+    expect(screen.getAllByRole("group", { name: /字幕区域（框/ })).toHaveLength(2);
+  });
+
   it("存在 3 个有效框时点击清空区域：全部框清空、画布无框且编辑区隐藏", () => {
     const regions = [
       createRegion({ slot: 1, roi: { x: 0.1, y: 0.1, w: 0.3, h: 0.1 } }),

@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::config::EndTimeMode;
 use crate::error::{OcrError, Result};
 use crate::types::{
     Encoding, ExportMode, Segment, SubtitleAlignment, SubtitleWrap, OCR_FAILED_MARKER,
@@ -238,7 +239,7 @@ pub struct VadAlignPolicy {
     pub max_end_extend_ms: u64,
     /// 结尾最大向前收缩偏移。
     pub max_end_shrink_ms: u64,
-    /// 在 VAD 已有 `pad_ms` 之外的额外尾缓冲，默认 0。
+    /// 在 VAD 已有 `pad_ms` 之外的额外尾缓冲，默认 0（非对称策略为 200）。
     pub end_tail_pad_ms: u64,
 }
 
@@ -253,14 +254,14 @@ impl VadAlignPolicy {
         }
     }
 
-    /// 按帧步长推导的非对称策略：尾缩上限放宽至 `1500ms`。
+    /// 按帧步长推导的非对称策略：尾缩上限放宽至 `1500ms`，并附加 `200ms` 尾缓冲。
     pub fn asymmetric_for_frame_step(frame_step_ms: u64) -> Self {
         let base = frame_step_ms.clamp(1, 500);
         Self {
             max_start_snap_ms: base,
             max_end_extend_ms: base,
             max_end_shrink_ms: 1500.max(base),
-            end_tail_pad_ms: 0,
+            end_tail_pad_ms: 200,
         }
     }
 }
@@ -319,6 +320,19 @@ fn resolve_snap_bounds(
 
 /// 相邻字幕跨 VAD 静音断档时阻断合并的阈值（毫秒）。
 pub const VAD_MERGE_SILENCE_GAP_MS: u64 = 300;
+/// 连续长句跨越极端 VAD 静音断档时仍阻断合并的阈值（毫秒）。
+pub const VAD_MERGE_LONG_SILENCE_GAP_MS: u64 = 1500;
+/// 短句保护阈值：任一侧有效字符数不超过该值时，跨 VAD 静音断档阻断合并。
+pub const VAD_MERGE_SHORT_TEXT_MAX_CHARS: usize = 4;
+
+/// 计算字幕语义字符数：优先中文轨道，否则回退英文轨道，仅统计字母数字字符。
+pub fn semantic_char_count(seg: &Segment) -> usize {
+    if !seg.zh.trim().is_empty() {
+        seg.zh.chars().filter(|c| c.is_alphanumeric()).count()
+    } else {
+        seg.en.chars().filter(|c| c.is_alphanumeric()).count()
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct VadOverlapSummary {
@@ -597,6 +611,10 @@ fn align_segments_with_vad_impl(
             if !summary.covered || policy.max_end_shrink_ms == 0 {
                 continue;
             }
+            // 先用未加尾缓冲的 safe_tail_end 判断缩尾资格，避免 pad 掩盖超限收缩。
+            if orig_end.saturating_sub(summary.safe_tail_end) > policy.max_end_shrink_ms {
+                continue;
+            }
             let mut target_end = summary
                 .safe_tail_end
                 .saturating_add(policy.end_tail_pad_ms)
@@ -641,12 +659,18 @@ fn align_segments_with_vad_impl(
                     None => true,
                     Some(prev_orig_end) => {
                         let prev_end = prev_aligned_end.unwrap_or(prev_orig_end);
-                        if prev_orig_end <= orig_start {
-                            // 原本不交叉：起点吸附不得越过真实前驱对齐后的终点。
-                            first_start >= prev_end
+                        if legacy_single_pass {
+                            if prev_orig_end <= orig_start {
+                                // 旧入口保持兼容：原本不交叉时不得越过前驱对齐后的终点。
+                                first_start >= prev_end
+                            } else {
+                                // 旧入口原本已重叠：不使重叠进一步恶化。
+                                first_start >= orig_start
+                            }
                         } else {
-                            // 原本已重叠：不使重叠进一步恶化。
-                            first_start >= orig_start
+                            let required_start = prev_end.saturating_add(min_gap_ms);
+                            // 原本已重叠或间距不足 min_gap_ms 时，以 orig_start 为“不恶化”下界。
+                            first_start >= orig_start.min(required_start)
                         }
                     }
                 };
@@ -663,36 +687,46 @@ fn align_segments_with_vad_impl(
             policy.max_end_extend_ms
         };
         if !shrunk_in_pass1[idx] && summary.covered && end_limit_ms > 0 {
-            let mut desired_end = summary
-                .last_overlap_end
-                .saturating_add(policy.end_tail_pad_ms);
-            if let Some(vd) = effective_video_duration_ms {
-                desired_end = desired_end.min(vd);
-            }
-            let within_threshold = if legacy_single_pass {
-                desired_end != orig_end && desired_end.abs_diff(orig_end) <= end_limit_ms
-            } else {
-                desired_end > working_end[idx]
-                    && desired_end.saturating_sub(orig_end) <= policy.max_end_extend_ms
-            };
-            if within_threshold {
-                let allowed = match next_orig_start {
-                    Some(next_start) => {
-                        if orig_end <= next_start {
-                            // 原本不交叉：终点候选不得越过真实后继原始起点。
-                            desired_end <= next_start
-                        } else if legacy_single_pass {
-                            // 旧入口原本已重叠时仅允许不恶化重叠的收尾方向。
-                            desired_end <= orig_end
-                        } else {
-                            // 原本已重叠：不延长。
-                            false
+            if legacy_single_pass {
+                let mut desired_end = summary
+                    .last_overlap_end
+                    .saturating_add(policy.end_tail_pad_ms);
+                if let Some(vd) = effective_video_duration_ms {
+                    desired_end = desired_end.min(vd);
+                }
+                let within_threshold =
+                    desired_end != orig_end && desired_end.abs_diff(orig_end) <= end_limit_ms;
+                if within_threshold {
+                    let allowed = match next_orig_start {
+                        Some(next_start) => {
+                            if orig_end <= next_start {
+                                // 原本不交叉：终点候选不得越过真实后继原始起点。
+                                desired_end <= next_start
+                            } else {
+                                // 旧入口原本已重叠时仅允许不恶化重叠的收尾方向。
+                                desired_end <= orig_end
+                            }
                         }
+                        None => true,
+                    };
+                    if allowed {
+                        end_candidate = Some(desired_end);
                     }
-                    None => true,
-                };
-                if allowed {
-                    end_candidate = Some(desired_end);
+                }
+            } else if summary.last_overlap_end > orig_end
+                && summary.last_overlap_end.saturating_sub(orig_end) <= policy.max_end_extend_ms
+            {
+                // 仅真实尾音越过 orig_end 才允许延长，且不叠加尾缓冲；
+                // 超限判断先于边界/片长夹紧，避免夹紧后误判为近距延长。
+                let mut clamped_end = summary.last_overlap_end;
+                if let Some(next_start) = next_orig_start {
+                    clamped_end = clamped_end.min(next_start.saturating_sub(min_gap_ms));
+                }
+                if let Some(vd) = effective_video_duration_ms {
+                    clamped_end = clamped_end.min(vd);
+                }
+                if clamped_end > working_end[idx] {
+                    end_candidate = Some(clamped_end);
                 }
             }
         }
@@ -763,6 +797,30 @@ pub fn compute_vad_merge_block_boundaries(
     vad_segments: &[SpeechSegment],
     frame_step_ms: u64,
     min_silence_gap_ms: u64,
+    end_time_mode: EndTimeMode,
+) -> Vec<bool> {
+    compute_vad_merge_block_boundaries_with_synthetic(
+        segments,
+        vad_segments,
+        frame_step_ms,
+        min_silence_gap_ms,
+        end_time_mode,
+        None,
+    )
+}
+
+/// 与 [`compute_vad_merge_block_boundaries`] 相同，但允许为每段标注“合成时间轴”
+/// （`vad_gap_rescue` 补抽帧按 VAD 空窗切出的 `start_ms/end_ms`）。
+///
+/// 相邻任一侧为合成时间轴时，其由 `min_gap_ms` 裁剪形成的间隔不得当作视觉
+/// 抽帧空框证据；短句保护与超长静音规则仍照常生效。
+pub fn compute_vad_merge_block_boundaries_with_synthetic(
+    segments: &[Segment],
+    vad_segments: &[SpeechSegment],
+    frame_step_ms: u64,
+    min_silence_gap_ms: u64,
+    end_time_mode: EndTimeMode,
+    synthetic_timing: Option<&[bool]>,
 ) -> Vec<bool> {
     let Some(boundary_count) = segments.len().checked_sub(1) else {
         return Vec::new();
@@ -794,7 +852,7 @@ pub fn compute_vad_merge_block_boundaries(
             false,
         );
     }
-    let frame_step_ms = frame_step_ms.max(1);
+    let align_tolerance_ms = frame_step_ms.max(1);
     for (idx, is_blocked) in blocked.iter_mut().enumerate() {
         let Some(prev_idx) = summaries[idx].last_attributed_vad_index() else {
             continue;
@@ -820,10 +878,32 @@ pub fn compute_vad_merge_block_boundaries(
         }
         // prev.end_ms 不得明显晚于 curr 人声起点（仅容忍 next_frame 下 1 个抽帧步长），
         // 防止拿 prev 内部较早停顿或与交界无关的内部静音误禁合并。
-        if boundary_ms > curr_vad.start_ms.saturating_add(frame_step_ms) {
+        if boundary_ms > curr_vad.start_ms.saturating_add(align_tolerance_ms) {
             continue;
         }
-        *is_blocked = true;
+        let raw_gap_ms = segments[idx + 1]
+            .start_ms
+            .saturating_sub(segments[idx].end_ms);
+        let effective_sampling_gap_ms = match end_time_mode {
+            EndTimeMode::NextFrame => raw_gap_ms,
+            EndTimeMode::LastFrame => raw_gap_ms.saturating_sub(frame_step_ms),
+        };
+        let has_sampling_gap_evidence = if frame_step_ms > 0 {
+            effective_sampling_gap_ms >= frame_step_ms.saturating_sub(1).max(1)
+        } else {
+            effective_sampling_gap_ms > 0
+        };
+        let has_synthetic_timing = synthetic_timing.is_some_and(|flags| {
+            flags.get(idx).copied().unwrap_or(false) || flags.get(idx + 1).copied().unwrap_or(false)
+        });
+        let has_sampling_gap_evidence = has_sampling_gap_evidence && !has_synthetic_timing;
+        let is_short_utterance = semantic_char_count(&segments[idx])
+            <= VAD_MERGE_SHORT_TEXT_MAX_CHARS
+            || semantic_char_count(&segments[idx + 1]) <= VAD_MERGE_SHORT_TEXT_MAX_CHARS;
+        let is_long_silence = silence_gap >= VAD_MERGE_LONG_SILENCE_GAP_MS;
+        if is_short_utterance || has_sampling_gap_evidence || is_long_silence {
+            *is_blocked = true;
+        }
     }
     blocked
 }
@@ -2808,26 +2888,26 @@ mod tests {
             None,
         );
 
-        // #1494 开头前吸至 51644（相对基准 6492），结尾缩至 56456（缩尾 544ms）。
+        // #1494 开头前吸至 51644（相对基准 6492），结尾缩至 56656（缩尾 344ms，含 200ms 尾缓冲）。
         assert_eq!(
             (segs[3].start_ms, segs[3].end_ms),
-            (BASE + 6492, BASE + 11_304)
+            (BASE + 6492, BASE + 11_504)
         );
         // #1497 开头前吸至 63324（相对基准 18172），不再被 #1496 旧对齐终点挡住。
         assert_eq!(
             (segs[6].start_ms, segs[6].end_ms),
-            (BASE + 18_172, BASE + 19_300)
+            (BASE + 18_172, BASE + 19_500)
         );
-        // #1496 缩尾 576ms 至 17_924，低于非对称上限 1500ms，释放 #1497 零间隙前吸。
+        // #1496 缩尾 376ms 至 18_124，低于非对称上限 1500ms，释放 #1497 零间隙前吸。
         assert_eq!(
             (segs[5].start_ms, segs[5].end_ms),
-            (BASE + 15_400, BASE + 17_924)
+            (BASE + 15_400, BASE + 18_124)
         );
         for i in 0..7 {
             let orig_start = BASE + seg_ranges[i].0;
             let orig_end = BASE + seg_ranges[i].1;
             assert_eq!(segs[i].start_ms, BASE + vad_ranges[i].0, "index {i}");
-            assert_eq!(segs[i].end_ms, BASE + vad_ranges[i].1, "index {i}");
+            assert_eq!(segs[i].end_ms, BASE + vad_ranges[i].1 + 200, "index {i}");
             assert!(segs[i].start_ms < segs[i].end_ms, "index {i}");
             assert!(segs[i].start_ms.abs_diff(orig_start) <= 500, "index {i}");
             assert!(segs[i].end_ms.abs_diff(orig_end) <= 1500, "index {i}");
@@ -2844,7 +2924,7 @@ mod tests {
             stats.end_snapped_count,
             stats.end_shrunk_count + stats.end_extended_count
         );
-        assert_eq!(stats.total_abs_shift_ms, 5848);
+        assert_eq!(stats.total_abs_shift_ms, 4448);
 
         // #1496/#1497 零间隙紧贴边界：原时间戳相等不得误判为重叠而拒绝后段前吸。
         let boundary_segs = [seg(15_300, 18_500, "#1496"), seg(18_500, 19_900, "#1497")];
@@ -2858,8 +2938,8 @@ mod tests {
             1,
             None,
         );
-        assert_eq!((segs[0].start_ms, segs[0].end_ms), (15_400, 17_924));
-        assert_eq!((segs[1].start_ms, segs[1].end_ms), (18_172, 19_300));
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (15_400, 18_124));
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (18_172, 19_500));
         assert!(stats.details[1].start_snapped);
         let out = apply_timeline_rules(segs, 100, 1, 0);
         assert_eq!(out.len(), 2, "收口后两段均须存活：{out:?}");
@@ -2885,6 +2965,29 @@ mod tests {
         assert!(!stats.details[1].start_snapped);
         let out = apply_timeline_rules(segs, 100, 1, 0);
         assert_eq!(out.len(), 2, "收口后两段均须存活：{out:?}");
+    }
+
+    #[test]
+    fn vad_align_legacy_start_snap_ignores_new_min_gap_guard() {
+        // 旧对称入口不得套用非 legacy 的 min_gap_ms 起点下界：
+        // 原本不交叉时只要求 candidate start >= prev_aligned_end（2000），2050 合法。
+        let mut segs = vec![seg(1000, 2000, "前句"), seg(2300, 3000, "后句")];
+        let vads = [vad_seg(1000, 2000), vad_seg(2050, 3000)];
+        let stats = align_segments_with_vad(&mut segs, &vads, 500, 0, 100, 10_000);
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (2050, 3000));
+        assert!(stats.details[1].start_snapped);
+    }
+
+    #[test]
+    fn vad_align_legacy_overlap_start_snap_keeps_orig_start_floor() {
+        // 旧对称入口原本已重叠（2400 < 2500）时仍以 orig_start 2400 为下界，
+        // 不得因前句缩尾释放空间而把后段起点前吸到 2350。
+        let mut segs = vec![seg(1000, 2500, "前句"), seg(2400, 3500, "后句")];
+        let vads = [vad_seg(1000, 2100), vad_seg(2350, 3500)];
+        let stats = align_segments_with_vad(&mut segs, &vads, 500, 0, 0, 10_000);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 2100));
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (2400, 3500));
+        assert!(!stats.details[1].start_snapped);
     }
 
     #[test]
@@ -2936,7 +3039,7 @@ mod tests {
         assert_eq!(policy.max_start_snap_ms, 500);
         assert_eq!(policy.max_end_extend_ms, 500);
         assert_eq!(policy.max_end_shrink_ms, 1500);
-        assert_eq!(policy.end_tail_pad_ms, 0);
+        assert_eq!(policy.end_tail_pad_ms, 200);
         assert_eq!(
             VadAlignPolicy::asymmetric_for_frame_step(0).max_start_snap_ms,
             1
@@ -2950,19 +3053,19 @@ mod tests {
             500
         );
 
-        // 尾缩 1440ms <= 1500ms 允许。
+        // 尾缩 1440ms <= 1500ms 允许，加 200ms 尾缓冲后收至 3760。
         let mut segs = vec![seg(1000, 5000, "尾缩允许")];
         let stats =
             align_segments_with_vad_policy(&mut segs, &[vad_seg(1000, 3560)], policy, 0, 0, None);
-        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3560));
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3760));
         assert_eq!(stats.end_shrunk_count, 1);
         assert_eq!(stats.end_snapped_count, 1);
 
-        // 尾缩恰好 1500ms 允许。
+        // 尾缩恰好 1500ms 允许，加 200ms 尾缓冲后收至 3700。
         let mut segs = vec![seg(1000, 5000, "尾缩上界允许")];
         let stats =
             align_segments_with_vad_policy(&mut segs, &[vad_seg(1000, 3500)], policy, 0, 0, None);
-        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3500));
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3700));
         assert_eq!(stats.end_shrunk_count, 1);
         assert_eq!(stats.end_snapped_count, 1);
 
@@ -3017,19 +3120,22 @@ mod tests {
         let mut segs = vec![seg(1000, 3000, "前句"), seg(3200, 5000, "后句")];
         let stats =
             align_segments_with_vad_policy(&mut segs, &[vad_seg(1000, 3500)], policy, 0, 0, None);
-        // 合并 VAD 横跨两句：前句不得越界延长侵占后句（3500 > 后句起点 3200）。
-        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3000));
+        // 合并 VAD 横跨两句：前句延长被夹紧到后句原始起点（min_gap=0 允许贴合），不得侵占后句。
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3200));
         assert!(segs[0].end_ms <= segs[1].start_ms);
-        // 后句尾部仍按合并 VAD 终点正常缩回。
-        assert_eq!((segs[1].start_ms, segs[1].end_ms), (3200, 3500));
+        // 后句尾部按合并 VAD 终点 + 200ms 尾缓冲缩回至 3700。
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (3200, 3700));
         assert_eq!(stats.end_shrunk_count, 1);
-        assert_eq!(stats.end_extended_count, 0);
+        assert_eq!(stats.end_extended_count, 1);
         assert_eq!(stats.start_snapped_count, 0);
     }
 
     #[test]
     fn vad_align_protects_contained_short_tail_but_not_cross_boundary_edge() {
-        let policy = VadAlignPolicy::asymmetric_for_frame_step(500);
+        let policy = VadAlignPolicy {
+            end_tail_pad_ms: 0,
+            ..VadAlignPolicy::asymmetric_for_frame_step(500)
+        };
 
         // 句尾短促包含型 VAD 80ms < min_overlap_ms 100ms，不得被误切。
         let mut segs = vec![seg(1000, 5000, "短尾保护")];
@@ -3159,7 +3265,10 @@ mod tests {
 
     #[test]
     fn vad_align_min_duration_blocks_over_shrink() {
-        let policy = VadAlignPolicy::asymmetric_for_frame_step(500);
+        let policy = VadAlignPolicy {
+            end_tail_pad_ms: 0,
+            ..VadAlignPolicy::asymmetric_for_frame_step(500)
+        };
 
         // 缩尾后时长 120ms 跌破 min_duration_ms 150ms，必须拒绝并保留原终点。
         let mut segs = vec![seg(1000, 1200, "最短时长保护")];
@@ -3179,13 +3288,248 @@ mod tests {
     }
 
     #[test]
+    fn vad_align_tail_pad_does_not_activate_pass2_without_trailing_speech() {
+        let policy = VadAlignPolicy::asymmetric_for_frame_step(500);
+        assert_eq!(policy.end_tail_pad_ms, 200);
+
+        // orig_end=2000、last_overlap_end=1900、pad=200、max_end_extend_ms=500：
+        // 1900 + 200 不得把结尾推到 2100，必须保持 2000。
+        let mut segs = vec![seg(1000, 2000, "尾缓冲不外推")];
+        let stats =
+            align_segments_with_vad_policy(&mut segs, &[vad_seg(1000, 1900)], policy, 0, 0, None);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 2000));
+        assert!(!stats.details[0].end_snapped);
+        assert_eq!(stats.end_shrunk_count, 0);
+        assert_eq!(stats.end_extended_count, 0);
+    }
+
+    #[test]
+    fn vad_align_shrink_eligibility_uses_unpadded_safe_tail_end() {
+        let policy = VadAlignPolicy::asymmetric_for_frame_step(500);
+        // (safe_tail_end, expected_end, expected_shrunk_count)
+        let cases = [
+            (3501, 3701, 1), // 未加 pad 缩尾 1499ms <= 1500ms，加 200ms 尾缓冲。
+            (3500, 3700, 1), // 未加 pad 缩尾 1500ms 恰好允许。
+            (3499, 5000, 0), // 未加 pad 缩尾 1501ms 拒绝，pad 不得放宽资格。
+            (3400, 5000, 0), // 未加 pad 缩尾 1600ms 拒绝。
+        ];
+        for (safe_tail_end, expected_end, expected_shrunk) in cases {
+            let mut segs = vec![seg(1000, 5000, "尾缩资格")];
+            let stats = align_segments_with_vad_policy(
+                &mut segs,
+                &[vad_seg(1000, safe_tail_end)],
+                policy,
+                0,
+                0,
+                None,
+            );
+            assert_eq!(
+                (segs[0].start_ms, segs[0].end_ms),
+                (1000, expected_end),
+                "safe_tail_end={safe_tail_end}"
+            );
+            assert_eq!(
+                stats.end_shrunk_count, expected_shrunk,
+                "safe_tail_end={safe_tail_end}"
+            );
+            assert_eq!(stats.end_extended_count, 0, "safe_tail_end={safe_tail_end}");
+        }
+    }
+
+    #[test]
+    fn vad_align_policy_explicit_zero_tail_pad_shrinks_to_safe_tail() {
+        let zero_pad = VadAlignPolicy {
+            end_tail_pad_ms: 0,
+            ..VadAlignPolicy::asymmetric_for_frame_step(500)
+        };
+        assert_eq!(zero_pad.end_tail_pad_ms, 0);
+        let mut segs = vec![seg(1000, 5000, "显式零尾缓冲")];
+        let stats =
+            align_segments_with_vad_policy(&mut segs, &[vad_seg(1000, 4000)], zero_pad, 0, 0, None);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 4000));
+        assert_eq!(stats.end_shrunk_count, 1);
+        assert_eq!(stats.end_extended_count, 0);
+    }
+
+    #[test]
+    fn vad_align_pass2_requires_trailing_speech_within_extend_limit() {
+        let policy = VadAlignPolicy::asymmetric_for_frame_step(500);
+
+        // last_overlap_end < orig_end：不得延长。
+        let mut segs = vec![seg(1000, 3000, "尾音不足")];
+        let stats =
+            align_segments_with_vad_policy(&mut segs, &[vad_seg(1000, 2900)], policy, 0, 0, None);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3000));
+        assert_eq!(stats.end_extended_count, 0);
+
+        // last_overlap_end == orig_end：不得延长。
+        let mut segs = vec![seg(1000, 3000, "尾音相等")];
+        let stats =
+            align_segments_with_vad_policy(&mut segs, &[vad_seg(1000, 3000)], policy, 0, 0, None);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3000));
+        assert_eq!(stats.end_extended_count, 0);
+
+        // last_overlap_end > orig_end 且在 max_end_extend_ms 内：允许延长。
+        let mut segs = vec![seg(1000, 3000, "尾音超出")];
+        let stats =
+            align_segments_with_vad_policy(&mut segs, &[vad_seg(1000, 3200)], policy, 0, 0, None);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3200));
+        assert_eq!(stats.end_extended_count, 1);
+
+        // 超出 max_end_extend_ms：即使后继原始起点很近，也不得先夹紧再判为合格。
+        let mut segs = vec![seg(1000, 3000, "远尾音"), seg(3100, 4000, "后句")];
+        let stats =
+            align_segments_with_vad_policy(&mut segs, &[vad_seg(1000, 3600)], policy, 0, 0, None);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3000));
+        assert!(!stats.details[0].end_snapped);
+        assert_eq!(stats.end_extended_count, 0);
+    }
+
+    #[test]
+    fn vad_align_pass2_clamps_to_next_start_minus_min_gap() {
+        let policy = VadAlignPolicy::asymmetric_for_frame_step(500);
+        for (min_gap_ms, expected_end) in [(0u64, 3200u64), (1, 3199), (100, 3100)] {
+            let mut segs = vec![seg(1000, 3000, "前句"), seg(3200, 4000, "后句")];
+            let stats = align_segments_with_vad_policy(
+                &mut segs,
+                &[vad_seg(1000, 3400)],
+                policy,
+                0,
+                min_gap_ms,
+                None,
+            );
+            assert_eq!(
+                (segs[0].start_ms, segs[0].end_ms),
+                (1000, expected_end),
+                "min_gap_ms={min_gap_ms}"
+            );
+            assert!(stats.details[0].end_snapped, "min_gap_ms={min_gap_ms}");
+            assert!(
+                segs[0].end_ms <= segs[1].start_ms.saturating_sub(min_gap_ms),
+                "min_gap_ms={min_gap_ms}"
+            );
+        }
+    }
+
+    #[test]
+    fn vad_align_pass2_clamps_to_video_duration() {
+        let policy = VadAlignPolicy::asymmetric_for_frame_step(500);
+
+        let mut segs = vec![seg(1000, 3000, "片长夹紧")];
+        let stats = align_segments_with_vad_policy(
+            &mut segs,
+            &[vad_seg(1000, 3400)],
+            policy,
+            0,
+            0,
+            Some(3200),
+        );
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3200));
+        assert_eq!(stats.end_extended_count, 1);
+
+        // 夹紧后未超过当前工作终点时不得改写。
+        let mut segs = vec![seg(1000, 3000, "片长不后退")];
+        let stats = align_segments_with_vad_policy(
+            &mut segs,
+            &[vad_seg(1000, 3400)],
+            policy,
+            0,
+            0,
+            Some(3000),
+        );
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 3000));
+        assert_eq!(stats.end_extended_count, 0);
+    }
+
+    #[test]
+    fn vad_align_pass2_skips_degenerate_segment() {
+        let policy = VadAlignPolicy::asymmetric_for_frame_step(500);
+        let mut segs = vec![seg(2000, 2000, "退化段")];
+        let stats =
+            align_segments_with_vad_policy(&mut segs, &[vad_seg(1900, 2200)], policy, 0, 0, None);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (2000, 2000));
+        assert!(!stats.details[0].vad_covered);
+        assert!(!stats.details[0].start_snapped);
+        assert!(!stats.details[0].end_snapped);
+        assert_eq!(stats.total_abs_shift_ms, 0);
+    }
+
+    #[test]
+    fn vad_align_tail_pad_keeps_contained_short_tail_protection() {
+        let policy = VadAlignPolicy::asymmetric_for_frame_step(500);
+
+        // 句尾短促包含型 VAD 80ms < min_overlap_ms，仍须纳入 safe_tail_end：
+        // 保护后 4880 + 200 = 5080；若无保护，safe_tail_end=2000 会因 3600ms > 1500ms 被拒。
+        let mut segs = vec![seg(1000, 5600, "短尾保护")];
+        let vads = [vad_seg(1000, 2000), vad_seg(4800, 4880)];
+        let stats = align_segments_with_vad_policy(&mut segs, &vads, policy, 0, 0, None);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 5080));
+        assert_eq!(stats.end_shrunk_count, 1);
+        assert_eq!(stats.end_extended_count, 0);
+
+        // 短尾保护 + 200ms 缓冲达到/超过 orig_end 时按原终点截断，不计为收缩。
+        let mut segs = vec![seg(1000, 5000, "短尾贴边")];
+        let stats = align_segments_with_vad_policy(&mut segs, &vads, policy, 0, 0, None);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 5000));
+        assert_eq!(stats.end_shrunk_count, 0);
+        assert_eq!(stats.end_extended_count, 0);
+    }
+
+    #[test]
+    fn vad_align_start_snap_respects_min_gap_and_not_worsen_floor() {
+        let policy = VadAlignPolicy::asymmetric_for_frame_step(500);
+
+        // 原始间距 >= min_gap：允许前吸到 prev_aligned_end + min_gap 之后（2150 >= 2000 + 100）。
+        let mut segs = vec![seg(1000, 2000, "前句"), seg(2300, 3000, "后句")];
+        let vads = [vad_seg(1000, 2000), vad_seg(2150, 3000)];
+        let stats = align_segments_with_vad_policy(&mut segs, &vads, policy, 0, 100, None);
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (2150, 3000));
+        assert!(stats.details[1].start_snapped);
+
+        // 前吸会侵入 prev_aligned_end + min_gap（2050 < 2000 + 100）：拒绝。
+        let mut segs = vec![seg(1000, 2000, "前句"), seg(2300, 3000, "后句")];
+        let vads = [vad_seg(1000, 2000), vad_seg(2050, 3000)];
+        let stats = align_segments_with_vad_policy(&mut segs, &vads, policy, 0, 100, None);
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (2300, 3000));
+        assert!(!stats.details[1].start_snapped);
+
+        // 原本间距已小于 min_gap（2050 - 2000 = 50 < 100）：不得继续前吸恶化到 2000。
+        let mut segs = vec![seg(1000, 2000, "前句"), seg(2050, 3000, "后句")];
+        let vads = [vad_seg(1000, 2000), vad_seg(2000, 3000)];
+        let stats = align_segments_with_vad_policy(&mut segs, &vads, policy, 0, 100, None);
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (2050, 3000));
+        assert!(!stats.details[1].start_snapped);
+
+        // 原本已重叠（1950 < 2000）：不得前吸加重重叠。
+        let mut segs = vec![seg(1000, 2000, "前句"), seg(1950, 3000, "后句")];
+        let vads = [vad_seg(1000, 2000), vad_seg(1900, 3000)];
+        let stats = align_segments_with_vad_policy(&mut segs, &vads, policy, 0, 20, None);
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (1950, 3000));
+        assert!(!stats.details[1].start_snapped);
+
+        // 前句缩尾后释放空间：使用对齐后的 prev_aligned_end=2700 + min_gap=100 判定 2850 合法。
+        let mut segs = vec![seg(1000, 3000, "前句"), seg(3000, 4000, "后句")];
+        let vads = [vad_seg(1000, 2500), vad_seg(2850, 4000)];
+        let stats = align_segments_with_vad_policy(&mut segs, &vads, policy, 0, 100, None);
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (1000, 2700));
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (2850, 4000));
+        assert!(stats.details[1].start_snapped);
+    }
+
+    #[test]
     fn vad_merge_block_boundaries_blocks_identical_text_across_real_gap() {
         // 实机 3358/3359 同场景：209ms 跨界 VAD 因后继竞争从当前段剔除，
         // 前后分别归属 v0 / v1，568ms 静音断档必须阻断合并。
         let vads = [vad_seg(26_876, 27_556), vad_seg(28_124, 29_156)];
         let segments = [seg(27_000, 28_333, "是吗"), seg(28_333, 30_667, "是吗")];
         assert_eq!(
-            compute_vad_merge_block_boundaries(&segments, &vads, 500, VAD_MERGE_SILENCE_GAP_MS),
+            compute_vad_merge_block_boundaries(
+                &segments,
+                &vads,
+                500,
+                VAD_MERGE_SILENCE_GAP_MS,
+                EndTimeMode::NextFrame
+            ),
             vec![true]
         );
         // 两条完全同文仍保有各自归属：prev_idx = 0，curr_idx = 1。
@@ -3193,7 +3537,13 @@ mod tests {
         // 3359 带引号时引号语义差异也会阻止合并。
         let quoted = [seg(27_000, 28_333, "是吗"), seg(28_333, 30_667, "\"是吗\"")];
         assert_eq!(
-            compute_vad_merge_block_boundaries(&quoted, &vads, 500, VAD_MERGE_SILENCE_GAP_MS),
+            compute_vad_merge_block_boundaries(
+                &quoted,
+                &vads,
+                500,
+                VAD_MERGE_SILENCE_GAP_MS,
+                EndTimeMode::NextFrame
+            ),
             vec![true]
         );
         assert!(!can_merge_adjacent(&quoted[0], &quoted[1]));
@@ -3208,14 +3558,26 @@ mod tests {
             seg(2_100, 3_000, "你好世界"),
         ];
         assert_eq!(
-            compute_vad_merge_block_boundaries(&space_pair, &vads, 500, VAD_MERGE_SILENCE_GAP_MS),
+            compute_vad_merge_block_boundaries(
+                &space_pair,
+                &vads,
+                500,
+                VAD_MERGE_SILENCE_GAP_MS,
+                EndTimeMode::NextFrame
+            ),
             vec![false]
         );
         assert!(can_merge_adjacent(&space_pair[0], &space_pair[1]));
         // 3360 + 3361：同文同人声段，不得阻断。
         let same_pair = [seg(1_000, 2_000, "是吗"), seg(2_100, 3_000, "是吗")];
         assert_eq!(
-            compute_vad_merge_block_boundaries(&same_pair, &vads, 500, VAD_MERGE_SILENCE_GAP_MS),
+            compute_vad_merge_block_boundaries(
+                &same_pair,
+                &vads,
+                500,
+                VAD_MERGE_SILENCE_GAP_MS,
+                EndTimeMode::NextFrame
+            ),
             vec![false]
         );
         assert!(can_merge_adjacent(&same_pair[0], &same_pair[1]));
@@ -3243,8 +3605,13 @@ mod tests {
         // 与后段 VAD 起点 2400 仍有 300ms 静音断档，必须阻断合并。
         let vads = [vad_seg(1_000, 2_100), vad_seg(2_400, 3_400)];
         let segments = [seg(1_000, 2_000, "你好"), seg(2_200, 3_400, "你好")];
-        let blocked =
-            compute_vad_merge_block_boundaries(&segments, &vads, 500, VAD_MERGE_SILENCE_GAP_MS);
+        let blocked = compute_vad_merge_block_boundaries(
+            &segments,
+            &vads,
+            500,
+            VAD_MERGE_SILENCE_GAP_MS,
+            EndTimeMode::NextFrame,
+        );
         assert_eq!(blocked, vec![true]);
         let mut merged = segments.to_vec();
         merge_with_blocked(&mut merged, &blocked);
@@ -3261,6 +3628,7 @@ mod tests {
             &short_vads,
             500,
             VAD_MERGE_SILENCE_GAP_MS,
+            EndTimeMode::NextFrame,
         );
         assert_eq!(blocked, vec![false]);
         let mut merged = segments.to_vec();
@@ -3275,7 +3643,13 @@ mod tests {
             let vads = [vad_seg(1_000, 2_000), vad_seg(2_000 + gap, 3_500)];
             let items = [seg(1_000, 2_400, "你好"), seg(2_500, 3_500, "你好")];
             assert_eq!(
-                compute_vad_merge_block_boundaries(&items, &vads, 500, VAD_MERGE_SILENCE_GAP_MS),
+                compute_vad_merge_block_boundaries(
+                    &items,
+                    &vads,
+                    500,
+                    VAD_MERGE_SILENCE_GAP_MS,
+                    EndTimeMode::NextFrame
+                ),
                 vec![expected],
                 "gap={gap}"
             );
@@ -3288,7 +3662,8 @@ mod tests {
                 &unowned,
                 &[vad_seg(500, 600)],
                 500,
-                VAD_MERGE_SILENCE_GAP_MS
+                VAD_MERGE_SILENCE_GAP_MS,
+                EndTimeMode::NextFrame
             ),
             vec![false]
         );
@@ -3306,8 +3681,13 @@ mod tests {
             seg(1_000, 1_120, "嗯"),
             seg(1_300, 2_000, "嗯"),
         ];
-        let blocked =
-            compute_vad_merge_block_boundaries(&items, &vads, 500, VAD_MERGE_SILENCE_GAP_MS);
+        let blocked = compute_vad_merge_block_boundaries(
+            &items,
+            &vads,
+            500,
+            VAD_MERGE_SILENCE_GAP_MS,
+            EndTimeMode::NextFrame,
+        );
         assert_eq!(blocked, vec![false, true]);
 
         // 若错误地在 A+B 合并扩长为 500..1120 后重算，B 原本 60ms 的 v0 归属
@@ -3318,12 +3698,321 @@ mod tests {
                 &[merged_ab, items[2].clone()],
                 &vads,
                 500,
-                VAD_MERGE_SILENCE_GAP_MS
+                VAD_MERGE_SILENCE_GAP_MS,
+                EndTimeMode::NextFrame
             ),
             vec![false]
         );
         assert!(can_merge_adjacent(&items[0], &items[1]));
         assert!(can_merge_adjacent(&items[1], &items[2]));
+    }
+
+    fn en_seg(start_ms: u64, end_ms: u64, en: &str) -> Segment {
+        Segment {
+            start_ms,
+            end_ms,
+            zh: String::new(),
+            en: en.into(),
+        }
+    }
+
+    #[test]
+    fn vad_merge_short_text_threshold_char_counting() {
+        assert_eq!(semantic_char_count(&seg(0, 1, "是吗")), 2);
+        assert_eq!(semantic_char_count(&seg(0, 1, "「好。」")), 1);
+        assert_eq!(semantic_char_count(&seg(0, 1, "你刚才说的")), 5);
+        assert_eq!(semantic_char_count(&en_seg(0, 1, "Okay")), 4);
+        assert_eq!(semantic_char_count(&en_seg(0, 1, "Hello")), 5);
+    }
+
+    #[test]
+    fn vad_merge_continuous_long_sentence_not_split_across_mid_pause() {
+        let text = "你刚才说的";
+        for frame_step_ms in [500u64, 250, 167] {
+            for silence_gap_ms in [300u64, 700, 1_499] {
+                let vads = [
+                    vad_seg(1_000, 2_000),
+                    vad_seg(2_000 + silence_gap_ms, 4_000),
+                ];
+                // NextFrame：连续句 raw gap = 0，即使 VAD 静音断档 300~1499ms 也不得误拆。
+                let next_items = [seg(1_000, 2_000, text), seg(2_000, 4_000, text)];
+                assert_eq!(
+                    compute_vad_merge_block_boundaries(
+                        &next_items,
+                        &vads,
+                        frame_step_ms,
+                        VAD_MERGE_SILENCE_GAP_MS,
+                        EndTimeMode::NextFrame,
+                    ),
+                    vec![false],
+                    "NextFrame frame_step={frame_step_ms} gap={silence_gap_ms}"
+                );
+
+                // LastFrame：连续句 raw gap = 1 个采样步长，扣除步长后有效间隔为 0。
+                let last_items = [
+                    seg(1_000, 2_000, text),
+                    seg(2_000 + frame_step_ms, 4_000, text),
+                ];
+                assert_eq!(
+                    compute_vad_merge_block_boundaries(
+                        &last_items,
+                        &vads,
+                        frame_step_ms,
+                        VAD_MERGE_SILENCE_GAP_MS,
+                        EndTimeMode::LastFrame,
+                    ),
+                    vec![false],
+                    "LastFrame frame_step={frame_step_ms} gap={silence_gap_ms}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vad_merge_three_segment_long_chain_merges_in_next_frame() {
+        let text = "你刚才说的";
+        let vads = [
+            vad_seg(1_000, 1_500),
+            vad_seg(1_800, 2_500),
+            vad_seg(2_800, 3_500),
+        ];
+        let segments = [
+            seg(1_000, 1_500, text),
+            seg(1_500, 2_500, text),
+            seg(2_500, 3_500, text),
+        ];
+        let blocked = compute_vad_merge_block_boundaries(
+            &segments,
+            &vads,
+            500,
+            VAD_MERGE_SILENCE_GAP_MS,
+            EndTimeMode::NextFrame,
+        );
+        assert_eq!(blocked, vec![false, false]);
+        let mut merged = segments.to_vec();
+        merge_with_blocked(&mut merged, &blocked);
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].start_ms, merged[0].end_ms), (1_000, 3_500));
+    }
+
+    #[test]
+    fn vad_merge_long_sentence_with_one_empty_frame_is_blocked() {
+        let text = "你刚才说的";
+        for frame_step_ms in [500u64, 250, 167] {
+            let vads = [vad_seg(1_000, 2_000), vad_seg(2_300, 4_000)];
+
+            // NextFrame：中间空 1 帧，raw gap 为 T 或 T-1（含 6fps 的 166ms）。
+            for raw_gap_ms in [frame_step_ms, frame_step_ms.saturating_sub(1)] {
+                let items = [
+                    seg(1_000, 2_000, text),
+                    seg(2_000 + raw_gap_ms, 4_000, text),
+                ];
+                assert_eq!(
+                    compute_vad_merge_block_boundaries(
+                        &items,
+                        &vads,
+                        frame_step_ms,
+                        VAD_MERGE_SILENCE_GAP_MS,
+                        EndTimeMode::NextFrame,
+                    ),
+                    vec![true],
+                    "NextFrame frame_step={frame_step_ms} raw_gap={raw_gap_ms}"
+                );
+            }
+
+            // LastFrame：连续句基准 raw gap 已含 1 个步长，空 1 帧后为 2T 或 2T-1。
+            for raw_gap_ms in [frame_step_ms * 2, frame_step_ms * 2 - 1] {
+                let items = [
+                    seg(1_000, 2_000, text),
+                    seg(2_000 + raw_gap_ms, 4_000, text),
+                ];
+                assert_eq!(
+                    compute_vad_merge_block_boundaries(
+                        &items,
+                        &vads,
+                        frame_step_ms,
+                        VAD_MERGE_SILENCE_GAP_MS,
+                        EndTimeMode::LastFrame,
+                    ),
+                    vec![true],
+                    "LastFrame frame_step={frame_step_ms} raw_gap={raw_gap_ms}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vad_merge_length_boundary_blocks_at_most_four_chars() {
+        let vads = [vad_seg(1_000, 2_000), vad_seg(2_300, 3_500)];
+        for text in ["好的啊呢", "是吗"] {
+            let items = [seg(1_000, 2_000, text), seg(2_000, 3_500, text)];
+            assert_eq!(
+                compute_vad_merge_block_boundaries(
+                    &items,
+                    &vads,
+                    500,
+                    VAD_MERGE_SILENCE_GAP_MS,
+                    EndTimeMode::NextFrame,
+                ),
+                vec![true],
+                "4-chars zh text={text}"
+            );
+        }
+        let en_items = [en_seg(1_000, 2_000, "Okay"), en_seg(2_000, 3_500, "Okay")];
+        assert_eq!(
+            compute_vad_merge_block_boundaries(
+                &en_items,
+                &vads,
+                500,
+                VAD_MERGE_SILENCE_GAP_MS,
+                EndTimeMode::NextFrame,
+            ),
+            vec![true]
+        );
+
+        // 非对称 (4, 5) 组合：任一侧 <= 4 即触发短句保护，顺序无关。
+        for (first, second) in [("好的啊呢", "你刚才说的"), ("你刚才说的", "好的啊呢")]
+        {
+            let asymmetric = [seg(1_000, 2_000, first), seg(2_000, 3_500, second)];
+            assert_eq!(
+                compute_vad_merge_block_boundaries(
+                    &asymmetric,
+                    &vads,
+                    500,
+                    VAD_MERGE_SILENCE_GAP_MS,
+                    EndTimeMode::NextFrame,
+                ),
+                vec![true],
+                "asymmetric ({first}, {second})"
+            );
+        }
+
+        for frame_step_ms in [500u64, 250, 167] {
+            for silence_gap_ms in [300u64, 700, 1_499] {
+                let vads = [
+                    vad_seg(1_000, 2_000),
+                    vad_seg(2_000 + silence_gap_ms, 4_000),
+                ];
+                for text in ["你刚才说话", "Hello"] {
+                    let items = if text == "Hello" {
+                        vec![en_seg(1_000, 2_000, text), en_seg(2_000, 4_000, text)]
+                    } else {
+                        vec![seg(1_000, 2_000, text), seg(2_000, 4_000, text)]
+                    };
+                    assert_eq!(
+                        compute_vad_merge_block_boundaries(
+                            &items,
+                            &vads,
+                            frame_step_ms,
+                            VAD_MERGE_SILENCE_GAP_MS,
+                            EndTimeMode::NextFrame,
+                        ),
+                        vec![false],
+                        "5-chars text={text} frame_step={frame_step_ms} gap={silence_gap_ms}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vad_merge_zero_frame_step() {
+        let text = "你刚才说的";
+        let vads = [vad_seg(1_000, 2_000), vad_seg(2_300, 3_500)];
+
+        for mode in [EndTimeMode::NextFrame, EndTimeMode::LastFrame] {
+            let gapped = [seg(1_000, 2_000, text), seg(2_001, 3_500, text)];
+            assert_eq!(
+                compute_vad_merge_block_boundaries(
+                    &gapped,
+                    &vads,
+                    0,
+                    VAD_MERGE_SILENCE_GAP_MS,
+                    mode,
+                ),
+                vec![true],
+                "1ms gap should block mode={mode:?}"
+            );
+
+            let contiguous = [seg(1_000, 2_000, text), seg(2_000, 3_500, text)];
+            assert_eq!(
+                compute_vad_merge_block_boundaries(
+                    &contiguous,
+                    &vads,
+                    0,
+                    VAD_MERGE_SILENCE_GAP_MS,
+                    mode,
+                ),
+                vec![false],
+                "0ms gap should not block mode={mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vad_merge_silence_boundaries_299_300_1499_1500() {
+        let short_text = "是吗";
+        for (gap, expected) in [(299u64, false), (300u64, true)] {
+            let vads = [vad_seg(1_000, 2_000), vad_seg(2_000 + gap, 3_500)];
+            let items = [seg(1_000, 2_000, short_text), seg(2_000, 3_500, short_text)];
+            assert_eq!(
+                compute_vad_merge_block_boundaries(
+                    &items,
+                    &vads,
+                    500,
+                    VAD_MERGE_SILENCE_GAP_MS,
+                    EndTimeMode::NextFrame,
+                ),
+                vec![expected],
+                "short gap={gap}"
+            );
+        }
+
+        let long_text = "你刚才说话";
+        for (gap, expected) in [(1_499u64, false), (1_500u64, true)] {
+            let vads = [vad_seg(1_000, 2_000), vad_seg(2_000 + gap, 4_500)];
+            let items = [seg(1_000, 2_000, long_text), seg(2_000, 4_500, long_text)];
+            assert_eq!(
+                compute_vad_merge_block_boundaries(
+                    &items,
+                    &vads,
+                    500,
+                    VAD_MERGE_SILENCE_GAP_MS,
+                    EndTimeMode::NextFrame,
+                ),
+                vec![expected],
+                "long gap={gap}"
+            );
+        }
+    }
+
+    #[test]
+    fn vad_merge_quote_variants_remain_split_even_without_vad_block() {
+        let vads = [vad_seg(900, 3_100)];
+        let variants = ["是吗", "\"是吗\"", "「是吗」"];
+        for left in variants {
+            for right in variants {
+                if left == right {
+                    continue;
+                }
+                let items = [seg(1_000, 2_000, left), seg(2_100, 3_000, right)];
+                let blocked = compute_vad_merge_block_boundaries(
+                    &items,
+                    &vads,
+                    500,
+                    VAD_MERGE_SILENCE_GAP_MS,
+                    EndTimeMode::NextFrame,
+                );
+                assert_eq!(blocked, vec![false], "{left} vs {right}");
+                assert!(
+                    !can_merge_adjacent(&items[0], &items[1]),
+                    "{left} vs {right}"
+                );
+                let mut merged = items.to_vec();
+                merge_with_blocked(&mut merged, &blocked);
+                assert_eq!(merged.len(), 2, "{left} vs {right}");
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3707,5 +4396,66 @@ mod tests {
         let texts_b: Vec<_> = out_b.iter().map(|e| e.segment.zh.as_str()).collect();
         assert_eq!(texts_a, vec!["abcdefghij"]);
         assert_eq!(texts_a, texts_b);
+    }
+
+    #[test]
+    fn vad_merge_synthetic_timing_is_not_sampling_gap_evidence() {
+        let text = "你刚才说的";
+        let vads = [vad_seg(1_000, 2_000), vad_seg(2_300, 3_500)];
+        // 合成时间轴由 min_gap_ms 裁剪形成 500ms 视觉空档；真实视觉间隙无合成标记时仍阻断。
+        let items = [seg(1_000, 2_000, text), seg(2_500, 3_500, text)];
+        assert_eq!(
+            compute_vad_merge_block_boundaries(
+                &items,
+                &vads,
+                500,
+                VAD_MERGE_SILENCE_GAP_MS,
+                EndTimeMode::NextFrame,
+            ),
+            vec![true]
+        );
+        for flags in [vec![true, false], vec![false, true], vec![true, true]] {
+            assert_eq!(
+                compute_vad_merge_block_boundaries_with_synthetic(
+                    &items,
+                    &vads,
+                    500,
+                    VAD_MERGE_SILENCE_GAP_MS,
+                    EndTimeMode::NextFrame,
+                    Some(&flags),
+                ),
+                vec![false],
+                "flags={flags:?}"
+            );
+        }
+
+        // 短句保护仍然阻断（<= 4 字）。
+        let short_items = [seg(1_000, 2_000, "是吗"), seg(2_500, 3_500, "是吗")];
+        assert_eq!(
+            compute_vad_merge_block_boundaries_with_synthetic(
+                &short_items,
+                &vads,
+                500,
+                VAD_MERGE_SILENCE_GAP_MS,
+                EndTimeMode::NextFrame,
+                Some(&[true, false]),
+            ),
+            vec![true]
+        );
+
+        // 超长静音仍然阻断（>= 1500ms）。
+        let long_vads = [vad_seg(1_000, 2_000), vad_seg(3_500, 4_500)];
+        let long_items = [seg(1_000, 2_000, text), seg(3_500, 4_500, text)];
+        assert_eq!(
+            compute_vad_merge_block_boundaries_with_synthetic(
+                &long_items,
+                &long_vads,
+                500,
+                VAD_MERGE_SILENCE_GAP_MS,
+                EndTimeMode::NextFrame,
+                Some(&[true, true]),
+            ),
+            vec![true]
+        );
     }
 }

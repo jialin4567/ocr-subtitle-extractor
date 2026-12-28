@@ -89,6 +89,10 @@ export interface PreviewCanvasProps {
   frameDetectedBoxes?: RoiDto[];
   /** 是否隐藏实时紧贴行检测框。 */
   hideDetections?: boolean;
+  /** 仅 UI 层：被隐藏的区域叠加层 ID 集合。 */
+  hiddenRegionIds?: Readonly<Record<string, true>>;
+  /** 仅 UI 层：是否隐藏全部区域叠加层。 */
+  hideAllRegionOverlays?: boolean;
   onSelectAnchor?: (id: number) => void;
   onUpdateAnchor?: (id: number, patch: AnchorPatch) => void;
   onCommitAnchor?: (id: number) => void;
@@ -222,6 +226,8 @@ export function PreviewCanvas({
   hideAnchorDetections,
   frameDetectedBoxes,
   hideDetections = false,
+  hiddenRegionIds,
+  hideAllRegionOverlays = false,
   onSelectAnchor,
   onUpdateAnchor,
   onCommitAnchor,
@@ -342,15 +348,17 @@ export function PreviewCanvas({
   const hasValidUnifiedBox =
     unifiedBoxRegions?.some((region) => hasRoi(region.roi)) ?? false;
   const hasUnifiedAnchor = effectiveAnchorLines.length > 0;
-  const showFrameDetections = unifiedSelection
-    ? !hasValidUnifiedBox &&
-      !hasUnifiedAnchor &&
-      !hideDetections &&
-      sanitizedDetectedBoxes.length > 0
-    : selectionMode === "anchor" &&
-      (anchorLines?.length ?? 0) === 0 &&
-      !hideDetections &&
-      sanitizedDetectedBoxes.length > 0;
+  const showFrameDetections =
+    !hideAllRegionOverlays &&
+    (unifiedSelection
+      ? !hasValidUnifiedBox &&
+        !hasUnifiedAnchor &&
+        !hideDetections &&
+        sanitizedDetectedBoxes.length > 0
+      : selectionMode === "anchor" &&
+        (anchorLines?.length ?? 0) === 0 &&
+        !hideDetections &&
+        sanitizedDetectedBoxes.length > 0);
   // 旧调用方（未启用统一模式）保持外层辅助框默认可见；统一画布默认仅选中/悬停淡显。
   const resolvedShowAuxiliaryBoxes = showAuxiliaryBoxes ?? !unifiedSelection;
 
@@ -507,6 +515,8 @@ export function PreviewCanvas({
                 strictSelection
                 elevated={activeBoxSelected}
                 backgroundPassthrough={activeBoxSelected}
+                hiddenRegionIds={hiddenRegionIds}
+                hideAllOverlays={hideAllRegionOverlays}
               />
               <AnchorLayer
                 anchors={effectiveAnchorLines}
@@ -524,6 +534,8 @@ export function PreviewCanvas({
                 anchorInstanceStampByAnchorId={anchorInstanceStampByAnchorId}
                 onChangeAnchorWithContext={onUpdateAnchorWithContext}
                 onCommitAnchorWithContext={onCommitAnchorWithContext}
+                hiddenRegionIds={hiddenRegionIds}
+                hideAllOverlays={hideAllRegionOverlays}
               />
             </>
           ) : selectionMode === "anchor" ? (
@@ -536,6 +548,8 @@ export function PreviewCanvas({
               onSelectAnchor={onSelectAnchor ?? (() => {})}
               onChangeAnchor={onUpdateAnchor ?? (() => {})}
               onCommitAnchor={onCommitAnchor}
+              hiddenRegionIds={hiddenRegionIds}
+              hideAllOverlays={hideAllRegionOverlays}
             />
           ) : (
             <RoiLayer
@@ -547,6 +561,8 @@ export function PreviewCanvas({
               selectedRegionId={selectedRegionId}
               onSelectRegion={onSelectRegion}
               onRegionChange={onRegionChange}
+              hiddenRegionIds={hiddenRegionIds}
+              hideAllOverlays={hideAllRegionOverlays}
             />
           )}
           {showFrameDetections && (

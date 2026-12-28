@@ -5,11 +5,12 @@
 //! - 显式三态 `Off / Observe / Enforce`（默认 `Observe`）；
 //! - `PGS` 字幕模式、`Box` 区域、VAD 关闭、音频时间线不可用、全片语音覆盖率不足
 //!   等全局守卫一律整区域放行；
-//! - `Box` 区域仍计算视觉证据用于诊断，但裁决恒为 `Pass`。
+//! - `Box` 区域默认（`box_visual_gate = Off`）裁决恒为 `Pass / BoxRegionExempt`；
+//!   启用 `Conservative / Balanced / Strict` 档位后改走纯视觉空帧门控（与音频解耦）。
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{PreOcrFilterConfig, PreOcrFilterMode};
+use crate::config::{BoxVisualGateProfile, PreOcrFilterConfig, PreOcrFilterMode};
 
 /// 音频证据状态（由 VAD 时间线窗口查询产出）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -134,6 +135,20 @@ pub enum PreOcrReason {
     VisualUnknown,
     /// 音频静音 ∧ 视觉 `ConfidentNegative` 双负确证（`Enforce` 跳过 / `Observe` 记为 `WouldFilter`）。
     SilentConfidentNegative,
+    /// `Box` 纯视觉门控判定通过。
+    BoxVisualPassed,
+    /// `Box` 纯视觉特征缺失/非法/无有效检出，Fail-Open 放行。
+    BoxVisualUnknown,
+    /// `Box` 纯视觉门控：最高检测框置信度低于档位阈值。
+    BoxLowDetConf,
+    /// `Box` 纯视觉门控：最高概率图峰值低于档位阈值。
+    BoxLowMaxProb,
+    /// `Box` 纯视觉门控：框高占比越界且未达到高置信几何豁免。
+    BoxHeightRatioOutOfRange,
+    /// `Box` 纯视觉门控：横向覆盖不足且未达到高置信几何豁免。
+    BoxLowHorizontalCoverage,
+    /// `Strict` 档位下仅单帧检出且未达到高置信豁免。
+    BoxSingleFrameLowConf,
 }
 
 impl PreOcrReason {
@@ -152,6 +167,13 @@ impl PreOcrReason {
             PreOcrReason::VisualAmbiguous => "visual_ambiguous",
             PreOcrReason::VisualUnknown => "visual_unknown",
             PreOcrReason::SilentConfidentNegative => "silent_confident_negative",
+            PreOcrReason::BoxVisualPassed => "box_visual_passed",
+            PreOcrReason::BoxVisualUnknown => "box_visual_unknown",
+            PreOcrReason::BoxLowDetConf => "box_low_det_conf",
+            PreOcrReason::BoxLowMaxProb => "box_low_max_prob",
+            PreOcrReason::BoxHeightRatioOutOfRange => "box_height_ratio_out_of_range",
+            PreOcrReason::BoxLowHorizontalCoverage => "box_low_horizontal_coverage",
+            PreOcrReason::BoxSingleFrameLowConf => "box_single_frame_low_conf",
         }
     }
 }
@@ -262,6 +284,10 @@ pub struct PreOcrFilterSummary {
     pub low_speech_coverage_passed: usize,
     /// `Off` 模式放行帧数。
     pub mode_off_passed: usize,
+    /// `Box` 纯视觉门控通过帧数（不混入锚点 `visual_rescued`）。
+    pub box_visual_passed: usize,
+    /// `Box` 纯视觉特征不可信 Fail-Open 放行帧数。
+    pub box_visual_unknown: usize,
 }
 
 impl PreOcrFilterSummary {
@@ -281,6 +307,8 @@ impl PreOcrFilterSummary {
             timeline_unavailable_passed: 0,
             low_speech_coverage_passed: 0,
             mode_off_passed: 0,
+            box_visual_passed: 0,
+            box_visual_unknown: 0,
         }
     }
 
@@ -317,6 +345,14 @@ impl PreOcrFilterSummary {
             | PreOcrReason::VisualUnknown => self.visual_rescued += 1,
             // 双负确证帧已由上方 verdict 分支计入 would_filter / filtered。
             PreOcrReason::SilentConfidentNegative => {}
+            PreOcrReason::BoxVisualPassed => self.box_visual_passed += 1,
+            PreOcrReason::BoxVisualUnknown => self.box_visual_unknown += 1,
+            // Box 纯视觉拦截/拟拦截帧已由上方 verdict 分支计入 would_filter / filtered。
+            PreOcrReason::BoxLowDetConf
+            | PreOcrReason::BoxLowMaxProb
+            | PreOcrReason::BoxHeightRatioOutOfRange
+            | PreOcrReason::BoxLowHorizontalCoverage
+            | PreOcrReason::BoxSingleFrameLowConf => {}
         }
         true
     }
@@ -376,11 +412,100 @@ pub fn classify_visual_evidence(
     }
 }
 
+/// 高置信度几何豁免阈值：`max_det_confidence >= 0.95` 时忽略框高比与横向覆盖约束。
+const HIGH_CONF_EXEMPT: f32 = 0.95;
+
+/// 非主字幕 `Box` 区域的纯视觉空帧门控分类（与音频 / VAD / 锚点视觉状态机完全解耦）。
+///
+/// Fail-Open：缺失观测、任一浮点字段非有限或超出 `[0, 1]`、`frame_count == 0`、
+/// `valid_det_frames == 0`（可能代表检测器未启用或整段失败）或 `valid_det_frames > frame_count`
+/// 一律返回 `BoxVisualUnknown`（放行）。
+pub fn classify_box_visual_gate(
+    visual: Option<&PreOcrVisualObservation>,
+    profile: BoxVisualGateProfile,
+) -> PreOcrReason {
+    if profile == BoxVisualGateProfile::Off {
+        return PreOcrReason::BoxVisualPassed;
+    }
+    let Some(obs) = visual else {
+        return PreOcrReason::BoxVisualUnknown;
+    };
+    if !is_valid_ratio(obs.max_det_confidence)
+        || !is_valid_ratio(obs.max_prob)
+        || !is_valid_ratio(obs.max_box_height_ratio)
+        || !is_valid_ratio(obs.max_horizontal_coverage)
+    {
+        return PreOcrReason::BoxVisualUnknown;
+    }
+    if obs.frame_count == 0 || obs.valid_det_frames == 0 || obs.valid_det_frames > obs.frame_count {
+        return PreOcrReason::BoxVisualUnknown;
+    }
+
+    match profile {
+        BoxVisualGateProfile::Off => PreOcrReason::BoxVisualPassed,
+        BoxVisualGateProfile::Conservative => {
+            if obs.max_det_confidence < 0.85 {
+                return PreOcrReason::BoxLowDetConf;
+            }
+            if obs.max_prob < 0.99 {
+                return PreOcrReason::BoxLowMaxProb;
+            }
+            if (obs.max_box_height_ratio < 0.15 || obs.max_box_height_ratio > 0.80)
+                && obs.max_det_confidence < HIGH_CONF_EXEMPT
+            {
+                return PreOcrReason::BoxHeightRatioOutOfRange;
+            }
+            if obs.max_horizontal_coverage < 0.10 && obs.max_det_confidence < HIGH_CONF_EXEMPT {
+                return PreOcrReason::BoxLowHorizontalCoverage;
+            }
+            PreOcrReason::BoxVisualPassed
+        }
+        BoxVisualGateProfile::Balanced => {
+            if obs.max_det_confidence < 0.90 {
+                return PreOcrReason::BoxLowDetConf;
+            }
+            if obs.max_prob < 0.995 {
+                return PreOcrReason::BoxLowMaxProb;
+            }
+            if (obs.max_box_height_ratio < 0.20 || obs.max_box_height_ratio > 0.75)
+                && obs.max_det_confidence < HIGH_CONF_EXEMPT
+            {
+                return PreOcrReason::BoxHeightRatioOutOfRange;
+            }
+            if obs.max_horizontal_coverage < 0.12 && obs.max_det_confidence < HIGH_CONF_EXEMPT {
+                return PreOcrReason::BoxLowHorizontalCoverage;
+            }
+            PreOcrReason::BoxVisualPassed
+        }
+        BoxVisualGateProfile::Strict => {
+            if obs.max_det_confidence < 0.90 {
+                return PreOcrReason::BoxLowDetConf;
+            }
+            if obs.max_prob < 0.995 {
+                return PreOcrReason::BoxLowMaxProb;
+            }
+            if (obs.max_box_height_ratio < 0.20 || obs.max_box_height_ratio > 0.75)
+                && obs.max_det_confidence < HIGH_CONF_EXEMPT
+            {
+                return PreOcrReason::BoxHeightRatioOutOfRange;
+            }
+            if obs.max_horizontal_coverage < 0.12 && obs.max_det_confidence < HIGH_CONF_EXEMPT {
+                return PreOcrReason::BoxLowHorizontalCoverage;
+            }
+            if obs.valid_det_frames == 1 && obs.max_det_confidence < HIGH_CONF_EXEMPT {
+                return PreOcrReason::BoxSingleFrameLowConf;
+            }
+            PreOcrReason::BoxVisualPassed
+        }
+    }
+}
+
 /// 单帧裁决（设计 §2 裁决矩阵与 §2.1 全局 Fail-Open 守卫）。
 ///
 /// 始终先计算 `visual_evidence` 供诊断（即使命中全局守卫），再按以下优先级裁决：
-/// `ModeOff` → `Pgs` → `Box` → `VadDisabled` → 时间线不可用 → 语音覆盖率不足 →
-/// 音频证据矩阵（仅 `Silent ∧ ConfidentNegative` 依模式给出 `WouldFilter`/`Filter`）。
+/// `ModeOff` → `Pgs` → `Box`（纯视觉门控 / 旧豁免）→ `VadDisabled` → 时间线不可用 →
+/// 语音覆盖率不足 → 音频证据矩阵（仅 `Silent ∧ ConfidentNegative` 依模式给出
+/// `WouldFilter`/`Filter`）。
 pub fn evaluate_frame(input: &PreOcrFrameInput, cfg: &PreOcrFilterConfig) -> PreOcrDecisionRecord {
     let visual_evidence = classify_visual_evidence(input.visual.as_ref(), cfg);
     let audio_evidence = input.audio.evidence;
@@ -413,7 +538,20 @@ fn decide(
         return (PreOcrVerdict::Pass, PreOcrReason::PgsExempt);
     }
     if input.region_scope == PreOcrRegionScope::Box {
-        return (PreOcrVerdict::Pass, PreOcrReason::BoxRegionExempt);
+        if cfg.box_visual_gate == BoxVisualGateProfile::Off {
+            return (PreOcrVerdict::Pass, PreOcrReason::BoxRegionExempt);
+        }
+        let reason = classify_box_visual_gate(input.visual.as_ref(), cfg.box_visual_gate);
+        return match reason {
+            PreOcrReason::BoxVisualPassed | PreOcrReason::BoxVisualUnknown => {
+                (PreOcrVerdict::Pass, reason)
+            }
+            _ => match cfg.mode {
+                PreOcrFilterMode::Observe => (PreOcrVerdict::WouldFilter, reason),
+                PreOcrFilterMode::Enforce => (PreOcrVerdict::Filter, reason),
+                PreOcrFilterMode::Off => (PreOcrVerdict::Pass, PreOcrReason::ModeOff),
+            },
+        };
     }
     if !input.vad_enabled {
         return (PreOcrVerdict::Pass, PreOcrReason::VadDisabled);
@@ -509,6 +647,25 @@ mod tests {
             },
             visual: Some(negative_visual()),
         }
+    }
+
+    fn box_passing_visual() -> PreOcrVisualObservation {
+        PreOcrVisualObservation {
+            box_count: 1,
+            max_det_confidence: 0.92,
+            max_prob: 0.999,
+            max_box_height_ratio: 0.50,
+            max_horizontal_coverage: 0.50,
+            valid_det_frames: 2,
+            frame_count: 2,
+        }
+    }
+
+    fn box_input(visual: Option<PreOcrVisualObservation>) -> PreOcrFrameInput {
+        let mut input = base_input();
+        input.region_scope = PreOcrRegionScope::Box;
+        input.visual = visual;
+        input
     }
 
     fn assert_visual(obs: PreOcrVisualObservation, expected: VisualEvidence) {
@@ -1096,6 +1253,464 @@ mod tests {
     }
 
     #[test]
+    fn evaluate_frame_mode_scope_matrix_box_gate_off_preserves_legacy() {
+        for mode in [
+            PreOcrFilterMode::Off,
+            PreOcrFilterMode::Observe,
+            PreOcrFilterMode::Enforce,
+        ] {
+            let cfg = PreOcrFilterConfig {
+                mode,
+                ..PreOcrFilterConfig::default()
+            };
+            for (scope, pgs) in [
+                (PreOcrRegionScope::Anchor, false),
+                (PreOcrRegionScope::Box, false),
+                (PreOcrRegionScope::Anchor, true),
+                (PreOcrRegionScope::Box, true),
+            ] {
+                let mut input = base_input();
+                input.region_scope = scope;
+                input.pgs_subtitle = pgs;
+                input.audio.evidence = AudioEvidence::Silent;
+                input.visual = Some(negative_visual());
+                let record = evaluate_frame(&input, &cfg);
+                let expected = match mode {
+                    PreOcrFilterMode::Off => (PreOcrVerdict::Pass, PreOcrReason::ModeOff),
+                    PreOcrFilterMode::Observe => match (scope, pgs) {
+                        (_, true) => (PreOcrVerdict::Pass, PreOcrReason::PgsExempt),
+                        (PreOcrRegionScope::Box, false) => {
+                            (PreOcrVerdict::Pass, PreOcrReason::BoxRegionExempt)
+                        }
+                        (PreOcrRegionScope::Anchor, false) => (
+                            PreOcrVerdict::WouldFilter,
+                            PreOcrReason::SilentConfidentNegative,
+                        ),
+                    },
+                    PreOcrFilterMode::Enforce => match (scope, pgs) {
+                        (_, true) => (PreOcrVerdict::Pass, PreOcrReason::PgsExempt),
+                        (PreOcrRegionScope::Box, false) => {
+                            (PreOcrVerdict::Pass, PreOcrReason::BoxRegionExempt)
+                        }
+                        (PreOcrRegionScope::Anchor, false) => {
+                            (PreOcrVerdict::Filter, PreOcrReason::SilentConfidentNegative)
+                        }
+                    },
+                };
+                assert_eq!(
+                    (record.verdict, record.reason),
+                    expected,
+                    "mode={mode:?} scope={scope:?} pgs={pgs}"
+                );
+            }
+        }
+
+        // Off 模式仍拥有最高优先级，即使启用 Box 视觉门控。
+        let off_cfg = PreOcrFilterConfig {
+            mode: PreOcrFilterMode::Off,
+            box_visual_gate: BoxVisualGateProfile::Strict,
+            ..PreOcrFilterConfig::default()
+        };
+        let mut visual = box_passing_visual();
+        visual.max_det_confidence = 0.10;
+        let record = evaluate_frame(&box_input(Some(visual)), &off_cfg);
+        assert_eq!(record.verdict, PreOcrVerdict::Pass);
+        assert_eq!(record.reason, PreOcrReason::ModeOff);
+    }
+
+    #[test]
+    fn evaluate_frame_box_visual_gate_is_audio_invariant() {
+        let mut low_conf = box_passing_visual();
+        low_conf.max_det_confidence = 0.50;
+        for mode in [PreOcrFilterMode::Observe, PreOcrFilterMode::Enforce] {
+            let cfg = PreOcrFilterConfig {
+                mode,
+                box_visual_gate: BoxVisualGateProfile::Conservative,
+                ..PreOcrFilterConfig::default()
+            };
+            let expected_verdict = match mode {
+                PreOcrFilterMode::Observe => PreOcrVerdict::WouldFilter,
+                PreOcrFilterMode::Enforce => PreOcrVerdict::Filter,
+                PreOcrFilterMode::Off => unreachable!(),
+            };
+            for variant in 0..7 {
+                let mut input = box_input(Some(low_conf));
+                match variant {
+                    0 => input.vad_enabled = false,
+                    1 => input.audio.evidence = AudioEvidence::Silent,
+                    2 => input.audio.evidence = AudioEvidence::Speech,
+                    3 => input.audio.evidence = AudioEvidence::WeakSpeech,
+                    4 => input.audio.evidence = AudioEvidence::Unknown,
+                    5 => {
+                        input.timeline_available = false;
+                        input.audio = PreOcrAudioObservation::default();
+                    }
+                    _ => input.speech_coverage_ratio = 0.0,
+                }
+                let record = evaluate_frame(&input, &cfg);
+                assert_eq!(
+                    (record.verdict, record.reason),
+                    (expected_verdict, PreOcrReason::BoxLowDetConf),
+                    "mode={mode:?} variant={variant}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn box_visual_gate_fail_open_for_missing_invalid_and_zero_valid_dets() {
+        let cfg = PreOcrFilterConfig {
+            mode: PreOcrFilterMode::Enforce,
+            box_visual_gate: BoxVisualGateProfile::Strict,
+            ..PreOcrFilterConfig::default()
+        };
+        let assert_unknown = |visual: Option<PreOcrVisualObservation>, label: &str| {
+            assert_eq!(
+                classify_box_visual_gate(visual.as_ref(), cfg.box_visual_gate),
+                PreOcrReason::BoxVisualUnknown,
+                "{label}"
+            );
+            let record = evaluate_frame(&box_input(visual), &cfg);
+            assert_eq!(record.verdict, PreOcrVerdict::Pass, "{label}");
+            assert_eq!(record.reason, PreOcrReason::BoxVisualUnknown, "{label}");
+        };
+
+        assert_unknown(None, "missing visual");
+
+        let mut obs = box_passing_visual();
+        obs.valid_det_frames = 0;
+        assert_unknown(Some(obs), "valid_det_frames == 0");
+
+        let mut obs = box_passing_visual();
+        obs.frame_count = 0;
+        obs.valid_det_frames = 0;
+        assert_unknown(Some(obs), "frame_count == 0");
+
+        let mut obs = box_passing_visual();
+        obs.valid_det_frames = 3;
+        obs.frame_count = 2;
+        assert_unknown(Some(obs), "valid_det_frames > frame_count");
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 1.1] {
+            for field in 0..4 {
+                let mut obs = box_passing_visual();
+                match field {
+                    0 => obs.max_det_confidence = bad,
+                    1 => obs.max_prob = bad,
+                    2 => obs.max_box_height_ratio = bad,
+                    _ => obs.max_horizontal_coverage = bad,
+                }
+                assert_unknown(Some(obs), &format!("field={field} bad={bad}"));
+            }
+        }
+    }
+
+    #[test]
+    fn box_visual_gate_high_conf_geometry_guard_applies_to_both_bounds_and_coverage() {
+        // 大横框：横向覆盖极低，但高置信度豁免几何限制。
+        let mut big_box = box_passing_visual();
+        big_box.max_det_confidence = 0.96;
+        big_box.max_prob = 0.999;
+        big_box.max_horizontal_coverage = 0.05;
+        // 紧凑高框：框高占比超出所有档位上限，但高置信度豁免几何限制。
+        let mut tight_box = box_passing_visual();
+        tight_box.max_det_confidence = 0.96;
+        tight_box.max_prob = 0.999;
+        tight_box.max_box_height_ratio = 0.85;
+
+        for profile in [
+            BoxVisualGateProfile::Conservative,
+            BoxVisualGateProfile::Balanced,
+            BoxVisualGateProfile::Strict,
+        ] {
+            let cfg = PreOcrFilterConfig {
+                mode: PreOcrFilterMode::Enforce,
+                box_visual_gate: profile,
+                ..PreOcrFilterConfig::default()
+            };
+            for obs in [big_box, tight_box] {
+                assert_eq!(
+                    classify_box_visual_gate(Some(&obs), profile),
+                    PreOcrReason::BoxVisualPassed,
+                    "profile={profile:?} obs={obs:?}"
+                );
+                let record = evaluate_frame(&box_input(Some(obs)), &cfg);
+                assert_eq!(record.verdict, PreOcrVerdict::Pass, "profile={profile:?}");
+                assert_eq!(
+                    record.reason,
+                    PreOcrReason::BoxVisualPassed,
+                    "profile={profile:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn box_visual_gate_strict_single_frame_requires_high_conf() {
+        // 单帧高置信真实字幕在 Strict 下仍放行。
+        let mut caption = box_passing_visual();
+        caption.valid_det_frames = 1;
+        caption.frame_count = 1;
+        caption.max_det_confidence = 0.96;
+        caption.max_prob = 0.9999;
+        for profile in [
+            BoxVisualGateProfile::Conservative,
+            BoxVisualGateProfile::Balanced,
+            BoxVisualGateProfile::Strict,
+        ] {
+            assert_eq!(
+                classify_box_visual_gate(Some(&caption), profile),
+                PreOcrReason::BoxVisualPassed,
+                "profile={profile:?}"
+            );
+        }
+
+        // 单帧但未达 0.95 高置信豁免：仅 Strict 额外拦截。
+        let mut single_low = box_passing_visual();
+        single_low.valid_det_frames = 1;
+        single_low.frame_count = 1;
+        single_low.max_det_confidence = 0.94;
+        single_low.max_prob = 0.9999;
+        assert_eq!(
+            classify_box_visual_gate(Some(&single_low), BoxVisualGateProfile::Conservative),
+            PreOcrReason::BoxVisualPassed
+        );
+        assert_eq!(
+            classify_box_visual_gate(Some(&single_low), BoxVisualGateProfile::Balanced),
+            PreOcrReason::BoxVisualPassed
+        );
+        assert_eq!(
+            classify_box_visual_gate(Some(&single_low), BoxVisualGateProfile::Strict),
+            PreOcrReason::BoxSingleFrameLowConf
+        );
+        let strict_cfg = PreOcrFilterConfig {
+            mode: PreOcrFilterMode::Enforce,
+            box_visual_gate: BoxVisualGateProfile::Strict,
+            ..PreOcrFilterConfig::default()
+        };
+        let record = evaluate_frame(&box_input(Some(single_low)), &strict_cfg);
+        assert_eq!(record.verdict, PreOcrVerdict::Filter);
+        assert_eq!(record.reason, PreOcrReason::BoxSingleFrameLowConf);
+    }
+
+    #[test]
+    fn box_visual_gate_exact_reason_triggers_across_profiles() {
+        use BoxVisualGateProfile::{Balanced, Conservative, Strict};
+
+        // Conservative：低检测置信度边界（< 0.85）。
+        let mut obs = box_passing_visual();
+        obs.max_det_confidence = 0.85;
+        obs.max_prob = 0.989;
+        assert_eq!(
+            classify_box_visual_gate(Some(&obs), Conservative),
+            PreOcrReason::BoxLowMaxProb
+        );
+        obs.max_prob = 0.99;
+        assert_eq!(
+            classify_box_visual_gate(Some(&obs), Conservative),
+            PreOcrReason::BoxVisualPassed
+        );
+        obs.max_det_confidence = 0.849;
+        obs.max_prob = 0.9999;
+        assert_eq!(
+            classify_box_visual_gate(Some(&obs), Conservative),
+            PreOcrReason::BoxLowDetConf
+        );
+
+        // Conservative：低概率图峰值边界（< 0.99）。
+        let mut obs = box_passing_visual();
+        obs.max_det_confidence = 0.90;
+        obs.max_prob = 0.989;
+        assert_eq!(
+            classify_box_visual_gate(Some(&obs), Conservative),
+            PreOcrReason::BoxLowMaxProb
+        );
+        obs.max_prob = 0.99;
+        assert_eq!(
+            classify_box_visual_gate(Some(&obs), Conservative),
+            PreOcrReason::BoxVisualPassed
+        );
+
+        // Conservative：框高占比越界（< 0.15 或 > 0.80）且未达高置信豁免。
+        for ratio in [0.149, 0.801] {
+            let mut obs = box_passing_visual();
+            obs.max_det_confidence = 0.94;
+            obs.max_prob = 0.999;
+            obs.max_box_height_ratio = ratio;
+            assert_eq!(
+                classify_box_visual_gate(Some(&obs), Conservative),
+                PreOcrReason::BoxHeightRatioOutOfRange,
+                "ratio={ratio}"
+            );
+        }
+        for ratio in [0.15, 0.80] {
+            let mut obs = box_passing_visual();
+            obs.max_det_confidence = 0.94;
+            obs.max_prob = 0.999;
+            obs.max_box_height_ratio = ratio;
+            assert_eq!(
+                classify_box_visual_gate(Some(&obs), Conservative),
+                PreOcrReason::BoxVisualPassed,
+                "ratio={ratio}"
+            );
+        }
+
+        // Conservative：横向覆盖不足（< 0.10）且未达高置信豁免。
+        let mut obs = box_passing_visual();
+        obs.max_det_confidence = 0.94;
+        obs.max_box_height_ratio = 0.50;
+        obs.max_horizontal_coverage = 0.099;
+        assert_eq!(
+            classify_box_visual_gate(Some(&obs), Conservative),
+            PreOcrReason::BoxLowHorizontalCoverage
+        );
+        obs.max_horizontal_coverage = 0.10;
+        assert_eq!(
+            classify_box_visual_gate(Some(&obs), Conservative),
+            PreOcrReason::BoxVisualPassed
+        );
+
+        // Balanced / Strict：低检测置信度（< 0.90）。
+        for profile in [Balanced, Strict] {
+            let mut obs = box_passing_visual();
+            obs.max_det_confidence = 0.899;
+            obs.max_prob = 0.9999;
+            assert_eq!(
+                classify_box_visual_gate(Some(&obs), profile),
+                PreOcrReason::BoxLowDetConf,
+                "profile={profile:?}"
+            );
+            obs.max_det_confidence = 0.90;
+            obs.max_prob = 0.994;
+            assert_eq!(
+                classify_box_visual_gate(Some(&obs), profile),
+                PreOcrReason::BoxLowMaxProb,
+                "profile={profile:?}"
+            );
+            obs.max_prob = 0.995;
+            assert_eq!(
+                classify_box_visual_gate(Some(&obs), profile),
+                PreOcrReason::BoxVisualPassed,
+                "profile={profile:?}"
+            );
+
+            // 框高占比越界（< 0.20 或 > 0.75）。
+            for ratio in [0.199, 0.751] {
+                let mut obs = box_passing_visual();
+                obs.max_det_confidence = 0.94;
+                obs.max_prob = 0.999;
+                obs.max_box_height_ratio = ratio;
+                assert_eq!(
+                    classify_box_visual_gate(Some(&obs), profile),
+                    PreOcrReason::BoxHeightRatioOutOfRange,
+                    "profile={profile:?} ratio={ratio}"
+                );
+            }
+            for ratio in [0.20, 0.75] {
+                let mut obs = box_passing_visual();
+                obs.max_det_confidence = 0.94;
+                obs.max_prob = 0.999;
+                obs.max_box_height_ratio = ratio;
+                assert_eq!(
+                    classify_box_visual_gate(Some(&obs), profile),
+                    PreOcrReason::BoxVisualPassed,
+                    "profile={profile:?} ratio={ratio}"
+                );
+            }
+
+            // 横向覆盖不足（< 0.12）。
+            let mut obs = box_passing_visual();
+            obs.max_det_confidence = 0.94;
+            obs.max_prob = 0.999;
+            obs.max_box_height_ratio = 0.50;
+            obs.max_horizontal_coverage = 0.119;
+            assert_eq!(
+                classify_box_visual_gate(Some(&obs), profile),
+                PreOcrReason::BoxLowHorizontalCoverage,
+                "profile={profile:?}"
+            );
+            obs.max_horizontal_coverage = 0.12;
+            assert_eq!(
+                classify_box_visual_gate(Some(&obs), profile),
+                PreOcrReason::BoxVisualPassed,
+                "profile={profile:?}"
+            );
+
+            // Balanced 对单帧低置信不额外拦截；Strict 才触发 BoxSingleFrameLowConf。
+            let mut obs = box_passing_visual();
+            obs.valid_det_frames = 1;
+            obs.frame_count = 1;
+            obs.max_det_confidence = 0.94;
+            obs.max_prob = 0.9999;
+            let expected = if profile == Strict {
+                PreOcrReason::BoxSingleFrameLowConf
+            } else {
+                PreOcrReason::BoxVisualPassed
+            };
+            assert_eq!(
+                classify_box_visual_gate(Some(&obs), profile),
+                expected,
+                "profile={profile:?}"
+            );
+            obs.max_det_confidence = 0.95;
+            assert_eq!(
+                classify_box_visual_gate(Some(&obs), profile),
+                PreOcrReason::BoxVisualPassed,
+                "profile={profile:?} high-conf single frame"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_tracks_box_visual_counts_without_touching_visual_rescued() {
+        let enforce_cfg = PreOcrFilterConfig {
+            mode: PreOcrFilterMode::Enforce,
+            box_visual_gate: BoxVisualGateProfile::Conservative,
+            ..PreOcrFilterConfig::default()
+        };
+        let mut summary = PreOcrFilterSummary::new(PreOcrFilterMode::Enforce);
+
+        // BoxVisualPassed 只计入 box_visual_passed，不得污染 visual_rescued。
+        assert!(summary.record(&evaluate_frame(
+            &box_input(Some(box_passing_visual())),
+            &enforce_cfg
+        )));
+        assert_eq!(summary.box_visual_passed, 1);
+        assert_eq!(summary.box_visual_unknown, 0);
+        assert_eq!(summary.visual_rescued, 0);
+        assert_eq!(summary.filtered, 0);
+        assert_eq!(summary.would_filter, 0);
+
+        // BoxVisualUnknown 只计入 box_visual_unknown。
+        assert!(summary.record(&evaluate_frame(&box_input(None), &enforce_cfg)));
+        assert_eq!(summary.box_visual_unknown, 1);
+        assert_eq!(summary.visual_rescued, 0);
+        assert_eq!(summary.filtered, 0);
+
+        // Box 纯视觉拦截计入 filtered / would_filter。
+        let mut low_conf = box_passing_visual();
+        low_conf.max_det_confidence = 0.50;
+        assert!(summary.record(&evaluate_frame(&box_input(Some(low_conf)), &enforce_cfg)));
+        assert_eq!(summary.filtered, 1);
+        assert_eq!(summary.would_filter, 1);
+        assert_eq!(summary.box_visual_passed, 1);
+        assert_eq!(summary.box_visual_unknown, 1);
+        assert_eq!(summary.visual_rescued, 0);
+
+        // Observe 下 Box 视觉拟拦截只计入 would_filter。
+        let observe_cfg = PreOcrFilterConfig {
+            mode: PreOcrFilterMode::Observe,
+            box_visual_gate: BoxVisualGateProfile::Conservative,
+            ..PreOcrFilterConfig::default()
+        };
+        let mut observe_summary = PreOcrFilterSummary::new(PreOcrFilterMode::Observe);
+        assert!(observe_summary.record(&evaluate_frame(&box_input(Some(low_conf)), &observe_cfg)));
+        assert_eq!(observe_summary.filtered, 0);
+        assert_eq!(observe_summary.would_filter, 1);
+        assert_eq!(observe_summary.visual_rescued, 0);
+    }
+
+    #[test]
     fn decision_record_serde_roundtrip_and_mode_strings() {
         let cfg = PreOcrFilterConfig {
             mode: PreOcrFilterMode::Enforce,
@@ -1155,6 +1770,25 @@ mod tests {
         assert_eq!(
             PreOcrReason::SilentConfidentNegative.as_str(),
             "silent_confident_negative"
+        );
+        assert_eq!(PreOcrReason::BoxVisualPassed.as_str(), "box_visual_passed");
+        assert_eq!(
+            PreOcrReason::BoxVisualUnknown.as_str(),
+            "box_visual_unknown"
+        );
+        assert_eq!(PreOcrReason::BoxLowDetConf.as_str(), "box_low_det_conf");
+        assert_eq!(PreOcrReason::BoxLowMaxProb.as_str(), "box_low_max_prob");
+        assert_eq!(
+            PreOcrReason::BoxHeightRatioOutOfRange.as_str(),
+            "box_height_ratio_out_of_range"
+        );
+        assert_eq!(
+            PreOcrReason::BoxLowHorizontalCoverage.as_str(),
+            "box_low_horizontal_coverage"
+        );
+        assert_eq!(
+            PreOcrReason::BoxSingleFrameLowConf.as_str(),
+            "box_single_frame_low_conf"
         );
     }
 

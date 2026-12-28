@@ -56,6 +56,10 @@ export interface AnchorLayerProps {
     context: AnchorDragContext,
   ) => void;
   onCommitAnchorWithContext?: (id: number, context: AnchorDragContext) => void;
+  /** 仅 UI 层：被隐藏的区域叠加层 ID 集合。 */
+  hiddenRegionIds?: Readonly<Record<string, true>>;
+  /** 仅 UI 层：是否隐藏全部叠加层。 */
+  hideAllOverlays?: boolean;
 }
 
 const ANCHOR_COLORS = [
@@ -256,6 +260,8 @@ export function AnchorLayer({
   anchorInstanceStampByAnchorId,
   onChangeAnchorWithContext,
   onCommitAnchorWithContext,
+  hiddenRegionIds,
+  hideAllOverlays = false,
 }: AnchorLayerProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragSession | null>(null);
@@ -264,6 +270,8 @@ export function AnchorLayer({
     useState<HoveredAnchorSnapshot | null>(null);
 
   useLayoutEffect(() => {
+    // hideAllOverlays 会卸载根节点，重新显示后必须重新测量并绑定新的 ResizeObserver。
+    if (hideAllOverlays) return;
     const element = rootRef.current;
     if (!element) return;
     const updateHeight = () => {
@@ -277,7 +285,7 @@ export function AnchorLayer({
     const observer = new ResizeObserver(updateHeight);
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [hideAllOverlays]);
 
   const cancelDrag = (release = true) => {
     const session = dragRef.current;
@@ -324,6 +332,14 @@ export function AnchorLayer({
       prev && anchors.includes(prev.anchor) ? prev : null,
     );
   }, [anchors]);
+
+  if (hideAllOverlays) return null;
+
+  const isAnchorHidden = (anchor: SubtitleAnchorLineDto) => {
+    if (!hiddenRegionIds) return false;
+    const regionId = anchorRegionIdByAnchorId?.get(anchor.id) ?? anchor.id;
+    return Boolean(hiddenRegionIds[regionId]);
+  };
 
   const markAnchorHovered = (anchor: SubtitleAnchorLineDto) => {
     setHoveredAnchor({
@@ -492,6 +508,7 @@ export function AnchorLayer({
     >
       {!hideDetections &&
         anchors.map((anchor, index) => {
+          if (isAnchorHidden(anchor)) return null;
           const probe = probeById.get(anchor.id);
           if (!probe?.matched) return null;
           const color = anchorLineColor(index);
@@ -538,6 +555,7 @@ export function AnchorLayer({
         })}
 
       {anchors.map((anchor, index) => {
+        if (isAnchorHidden(anchor)) return null;
         const color = anchorLineColor(index);
         const active = activeAnchorId === anchor.id;
         const effective = normalizeAnchorGeometry(anchor);

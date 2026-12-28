@@ -460,6 +460,12 @@ export default function App() {
   const updateRegion = useProject((s) => s.updateRegion);
   const resetRegions = useProject((s) => s.resetRegions);
   const showAuxiliaryBoxes = useProject((s) => s.showAuxiliaryBoxes);
+  const hiddenRegionIds = useProject((s) => s.hiddenRegionIds);
+  const hideAllRegionOverlays = useProject((s) => s.hideAllRegionOverlays);
+  const toggleRegionHidden = useProject((s) => s.toggleRegionHidden);
+  const toggleHideAllRegionOverlays = useProject(
+    (s) => s.toggleHideAllRegionOverlays,
+  );
   const frameAnchorProbes = useProject((s) => s.frameAnchorProbes);
   const hideDetections = useProject((s) => s.hideDetections);
   const anchorProbeGeneration = useProject((s) => s.anchorProbeGeneration);
@@ -2449,6 +2455,8 @@ export default function App() {
                       videoPath={video.path}
                       previewTimeSec={Math.round(timeMs) / 1000}
                       showAuxiliaryBoxes={showAuxiliaryBoxes}
+                      hiddenRegionIds={hiddenRegionIds}
+                      hideAllRegionOverlays={hideAllRegionOverlays}
                       analyzing={analyzingAnchors}
                       probeRoisById={probeRoisById}
                       hideDetections={hideDetections}
@@ -2499,6 +2507,10 @@ export default function App() {
                       }}
                       onClearRegions={resetRegions}
                       onToggleHideDetections={setHideDetections}
+                      onToggleRegionHidden={toggleRegionHidden}
+                      onToggleHideAllRegionOverlays={
+                        toggleHideAllRegionOverlays
+                      }
                     />
                   )}
                   <PreviewCanvas
@@ -2524,6 +2536,8 @@ export default function App() {
                     onRegionChange={(id, nextRoi) => updateRegion(id, { roi: nextRoi })}
                     unifiedSelection
                     showAuxiliaryBoxes={showAuxiliaryBoxes}
+                    hiddenRegionIds={hiddenRegionIds}
+                    hideAllRegionOverlays={hideAllRegionOverlays}
                     frameAnchorProbes={frameAnchorProbes}
                     hideAnchorDetections={hideDetections}
                     frameDetectedBoxes={frameDetectedBoxes}

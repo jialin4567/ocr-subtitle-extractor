@@ -1159,4 +1159,93 @@ describe("PreviewCanvas 统一混合渲染", () => {
     expect(onSelectRegion).toHaveBeenNthCalledWith(1, "anchor-1");
     expect(onSelectRegion).toHaveBeenNthCalledWith(2, "anchor-1-2");
   });
+
+  it("统一混合模式下 hiddenRegionIds 分别隐藏对应锚点/自由框且保留兄弟叠加层", () => {
+    const probes = [
+      {
+        anchor_id: 7,
+        matched: true,
+        dedup_roi: { x: 0.2, y: 0.75, w: 0.6, h: 0.1 },
+        ocr_roi: { x: 0.1, y: 0.73, w: 0.8, h: 0.14 },
+        matched_boxes: [],
+      },
+    ];
+    const { rerender } = renderUnified({
+      regions: [anchorRegion, boxRegion],
+      frameAnchorProbes: probes,
+      selectedRegionId: anchorRegion.id,
+      hiddenRegionIds: { [anchorRegion.id]: true },
+    });
+
+    expect(screen.queryByTestId("anchor-7")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-dedup-box-7")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-top-handle-7")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("字幕区域（框2）")).toBeInTheDocument();
+
+    rerender(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        unifiedSelection
+        regions={[anchorRegion, boxRegion]}
+        frameAnchorProbes={probes}
+        selectedRegionId={boxRegion.id}
+        hiddenRegionIds={{ [boxRegion.id]: true }}
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.queryByLabelText("字幕区域（框2）")).not.toBeInTheDocument();
+    expect(screen.getByTestId("anchor-7")).toBeInTheDocument();
+    expect(screen.getByTestId("anchor-dedup-box-7")).toBeInTheDocument();
+  });
+
+  it("hideAllRegionOverlays 为 true 时隐藏全部区域层与逐帧检测框，关闭后恢复", () => {
+    const frameDetectedBoxes = [{ x: 0.1, y: 0.1, w: 0.2, h: 0.1 }];
+    const { rerender } = renderUnified({
+      regions: [],
+      frameDetectedBoxes,
+    });
+    expect(screen.getAllByTestId("frame-detected-layer")).toHaveLength(1);
+
+    rerender(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        unifiedSelection
+        regions={[anchorRegion, boxRegion]}
+        frameDetectedBoxes={frameDetectedBoxes}
+        hideAllRegionOverlays
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.queryByTestId("anchor-layer")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("application", { name: "字幕区域选择" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-7")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("字幕区域（框2）")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("frame-detected-layer")).not.toBeInTheDocument();
+
+    rerender(
+      <PreviewCanvas
+        preview={preview}
+        video={video}
+        loading={false}
+        roi={{ x: 0.05, y: 0.8, w: 0.9, h: 0.12 }}
+        onRoiChange={() => {}}
+        unifiedSelection
+        regions={[]}
+        frameDetectedBoxes={frameDetectedBoxes}
+        hideAllRegionOverlays={false}
+        onRetry={() => {}}
+      />,
+    );
+    expect(screen.getAllByTestId("frame-detected-layer")).toHaveLength(1);
+  });
 });

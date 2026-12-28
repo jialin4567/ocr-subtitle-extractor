@@ -56,6 +56,10 @@ export interface RoiLayerProps {
   elevated?: boolean;
   /** 选中自由框时让空白背景穿透，仅自由框本体与缩放手柄接收指针事件。 */
   backgroundPassthrough?: boolean;
+  /** 仅 UI 层：被隐藏的区域叠加层 ID 集合。 */
+  hiddenRegionIds?: Readonly<Record<string, true>>;
+  /** 仅 UI 层：是否隐藏全部叠加层。 */
+  hideAllOverlays?: boolean;
 }
 
 type Drag = ReturnType<typeof useRoiDrag>;
@@ -187,9 +191,12 @@ export function RoiLayer({
   strictSelection = false,
   elevated = false,
   backgroundPassthrough = false,
+  hiddenRegionIds,
+  hideAllOverlays = false,
 }: RoiLayerProps) {
   const boundsRef = useRef<HTMLDivElement>(null);
   const controller = useRoiDrag({ roi: EMPTY_ROI, onChange: noop, boundsRef });
+  if (hideAllOverlays) return null;
   const multi = regions !== undefined;
 
   const items: RoiItem[] = multi
@@ -231,6 +238,9 @@ export function RoiLayer({
     ? (items.find((item) => item.id === selectedRegionId) ??
       (strictSelection ? undefined : items[0]))
     : items[0];
+  // 隐藏的选中框不可作为键盘/空白画布拖拽目标，也不得把遮罩回退给其他未选中框。
+  const interactiveSelectedItem =
+    selectedItem && !hiddenRegionIds?.[selectedItem.id] ? selectedItem : undefined;
   const hasDrawable = items.some((item) => hasRoi(item.roi));
   const backgroundPassingThrough = backgroundPassthrough && !controller.dragging;
 
@@ -245,18 +255,20 @@ export function RoiLayer({
   };
 
   const moveWhole = (event: KeyboardEvent) => {
-    if (event.target !== event.currentTarget || !selectedItem) return;
+    if (event.target !== event.currentTarget || !interactiveSelectedItem) return;
     const step = event.shiftKey ? 0.02 : 0.005;
     const dx = event.key === "ArrowLeft" ? -step : event.key === "ArrowRight" ? step : 0;
     const dy = event.key === "ArrowUp" ? -step : event.key === "ArrowDown" ? step : 0;
     if (dx === 0 && dy === 0) return;
     event.preventDefault();
-    selectedItem.onChange(applyRoiDrag(selectedItem.roi, "move", dx, dy));
+    interactiveSelectedItem.onChange(
+      applyRoiDrag(interactiveSelectedItem.roi, "move", dx, dy),
+    );
   };
 
   const createOnBackground = (event: ReactPointerEvent<HTMLElement>) => {
-    if (!selectedItem || hasRoi(selectedItem.roi)) return;
-    beginFor(selectedItem, "create", event);
+    if (!interactiveSelectedItem || hasRoi(interactiveSelectedItem.roi)) return;
+    beginFor(interactiveSelectedItem, "create", event);
   };
 
   const isDraggingItem = (id: string) =>
@@ -289,18 +301,22 @@ export function RoiLayer({
       {!hasDrawable && (
         <p className={styles.hint}>在画面上拖拽，框选字幕区域</p>
       )}
-      {items.map((item, index) => (
-        <RoiBox
-          key={item.id}
-          item={item}
-          viewRoi={isDraggingItem(item.id) ? controller.viewRoi : item.roi}
-          dragging={isDraggingItem(item.id)}
-          mode={isDraggingItem(item.id) ? controller.mode : undefined}
-          selected={item.id === selectedItem?.id}
-          masked={multi ? item.id === selectedItem?.id : index === 0}
-          onBegin={(mode, event) => beginFor(item, mode, event)}
-        />
-      ))}
+      {items
+        .filter((item) => !hiddenRegionIds?.[item.id])
+        .map((item) => (
+          <RoiBox
+            key={item.id}
+            item={item}
+            viewRoi={isDraggingItem(item.id) ? controller.viewRoi : item.roi}
+            dragging={isDraggingItem(item.id)}
+            mode={isDraggingItem(item.id) ? controller.mode : undefined}
+            selected={item.id === interactiveSelectedItem?.id}
+            masked={
+              multi ? item.id === interactiveSelectedItem?.id : item.id === items[0]?.id
+            }
+            onBegin={(mode, event) => beginFor(item, mode, event)}
+          />
+        ))}
     </div>
   );
 }

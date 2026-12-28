@@ -220,6 +220,32 @@ impl PreOcrFilterMode {
     }
 }
 
+/// 非主字幕 `Box` 区域的纯视觉空帧门控档位（默认 `Off`）。
+///
+/// - `Off`：完全沿用旧行为，`Box` 区域恒放行（`BoxRegionExempt`）。
+/// - `Conservative` / `Balanced` / `Strict`：仅依据本地检测视觉特征裁决 `Box` 帧，
+///   与音频 / VAD / 时间线完全解耦。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxVisualGateProfile {
+    #[default]
+    Off,
+    Conservative,
+    Balanced,
+    Strict,
+}
+
+impl BoxVisualGateProfile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BoxVisualGateProfile::Off => "off",
+            BoxVisualGateProfile::Conservative => "conservative",
+            BoxVisualGateProfile::Balanced => "balanced",
+            BoxVisualGateProfile::Strict => "strict",
+        }
+    }
+}
+
 /// OCR 前静音帧双向过滤配置（挂载在 `RunConfig.pre_ocr_filter`，不修改 `VadConfig`）。
 ///
 /// 旧配置缺失该字段时由 `#[serde(default)]` 回退默认值；既有 `VadConfig` 5 参数
@@ -245,6 +271,9 @@ pub struct PreOcrFilterConfig {
     pub max_neg_valid_det_frames: u32,
     /// 可信视觉负证据的横向覆盖占比上限（默认 `0.15`）。
     pub neg_horizontal_coverage_max: f32,
+    /// 非主字幕 `Box` 区域纯视觉空帧门控档位（默认 `Off`，保持 100% 旧行为兼容）。
+    #[serde(default)]
+    pub box_visual_gate: BoxVisualGateProfile,
 }
 
 impl Default for PreOcrFilterConfig {
@@ -259,6 +288,7 @@ impl Default for PreOcrFilterConfig {
             neg_max_prob_max: 0.50,
             max_neg_valid_det_frames: 1,
             neg_horizontal_coverage_max: 0.15,
+            box_visual_gate: BoxVisualGateProfile::Off,
         }
     }
 }
@@ -1280,6 +1310,7 @@ mod tests {
         assert_eq!(filter.neg_max_prob_max, 0.50);
         assert_eq!(filter.max_neg_valid_det_frames, 1);
         assert_eq!(filter.neg_horizontal_coverage_max, 0.15);
+        assert_eq!(filter.box_visual_gate, BoxVisualGateProfile::Off);
 
         assert_eq!(PreOcrFilterMode::Off.as_str(), "off");
         assert_eq!(PreOcrFilterMode::Observe.as_str(), "observe");
@@ -1315,6 +1346,43 @@ mod tests {
 
         let debug = format!("{:?}", cfg);
         assert!(debug.contains("pre_ocr_filter"), "{debug}");
+    }
+
+    #[test]
+    fn box_visual_gate_serde_roundtrip_and_missing_defaults_off() {
+        assert_eq!(BoxVisualGateProfile::default(), BoxVisualGateProfile::Off);
+        assert_eq!(BoxVisualGateProfile::Off.as_str(), "off");
+        assert_eq!(BoxVisualGateProfile::Conservative.as_str(), "conservative");
+        assert_eq!(BoxVisualGateProfile::Balanced.as_str(), "balanced");
+        assert_eq!(BoxVisualGateProfile::Strict.as_str(), "strict");
+        for (profile, json) in [
+            (BoxVisualGateProfile::Off, "\"off\""),
+            (BoxVisualGateProfile::Conservative, "\"conservative\""),
+            (BoxVisualGateProfile::Balanced, "\"balanced\""),
+            (BoxVisualGateProfile::Strict, "\"strict\""),
+        ] {
+            assert_eq!(serde_json::to_string(&profile).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<BoxVisualGateProfile>(json).unwrap(),
+                profile
+            );
+        }
+
+        let mut filter = PreOcrFilterConfig {
+            box_visual_gate: BoxVisualGateProfile::Balanced,
+            ..PreOcrFilterConfig::default()
+        };
+        let json = serde_json::to_string(&filter).unwrap();
+        let restored: PreOcrFilterConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, filter);
+
+        // 旧配置缺少 `box_visual_gate` 字段时必须回退为 Off。
+        filter = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(filter.box_visual_gate, BoxVisualGateProfile::Off);
+        let legacy = serde_json::json!({ "mode": "enforce", "strong_det_conf": 0.6 });
+        let restored: PreOcrFilterConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.box_visual_gate, BoxVisualGateProfile::Off);
+        assert_eq!(restored.mode, PreOcrFilterMode::Enforce);
     }
 
     #[test]

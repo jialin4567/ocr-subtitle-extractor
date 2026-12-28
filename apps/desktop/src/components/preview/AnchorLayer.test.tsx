@@ -1686,3 +1686,204 @@ describe("AnchorLayer 越界夹紧与零位移去重", () => {
     expect(onCommitAnchor).toHaveBeenCalledWith(1);
   });
 });
+
+describe("AnchorLayer 区域级与全局叠加层隐藏", () => {
+  it("隐藏单个区域会同时隐藏其探测框与锚点线/手柄，兄弟锚点保持可见", () => {
+    render(
+      <AnchorLayer
+        anchors={anchors}
+        activeAnchorId={1}
+        probes={probes}
+        showAuxiliaryBoxes
+        anchorRegionIdByAnchorId={
+          new Map([
+            [1, "anchor-region-1"],
+            [2, "anchor-region-2"],
+          ])
+        }
+        hiddenRegionIds={{ "anchor-region-1": true }}
+        onSelectAnchor={vi.fn()}
+        onChangeAnchor={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByTestId("anchor-1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-top-handle-1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-center-handle-1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-dedup-box-1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-ocr-box-1")).not.toBeInTheDocument();
+
+    expect(screen.getByTestId("anchor-2")).toBeInTheDocument();
+    expect(screen.getByTestId("anchor-top-handle-2")).toBeInTheDocument();
+    expect(screen.getByTestId("anchor-center-handle-2")).toBeInTheDocument();
+    expect(screen.getByTestId("anchor-dedup-box-2")).toBeInTheDocument();
+    expect(screen.getByTestId("anchor-ocr-box-2")).toBeInTheDocument();
+  });
+
+  it("hideAllOverlays 为 true 时整层不渲染任何锚点、手柄或探测框", () => {
+    const { container } = render(
+      <AnchorLayer
+        anchors={anchors}
+        activeAnchorId={1}
+        probes={probes}
+        showAuxiliaryBoxes
+        hideAllOverlays
+        onSelectAnchor={vi.fn()}
+        onChangeAnchor={vi.fn()}
+      />,
+    );
+
+    expect(container.firstChild).toBeNull();
+    expect(screen.queryByTestId("anchor-layer")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("anchor-dedup-box-1")).not.toBeInTheDocument();
+  });
+
+  it("重新显示叠加层后重新测量新根节点并绑定新的 ResizeObserver", () => {
+    const originalResizeObserver = (globalThis as { ResizeObserver?: unknown })
+      .ResizeObserver;
+    const observedNodes: Element[] = [];
+    const instances: Array<{ observed: Element[]; disconnected: boolean }> = [];
+    class MockResizeObserver {
+      private record: { observed: Element[]; disconnected: boolean };
+      constructor(_callback: ResizeObserverCallback) {
+        this.record = { observed: [], disconnected: false };
+        instances.push(this.record);
+      }
+      observe(element: Element) {
+        this.record.observed.push(element);
+        observedNodes.push(element);
+      }
+      unobserve(element: Element) {
+        this.record.observed = this.record.observed.filter((item) => item !== element);
+      }
+      disconnect() {
+        this.record.disconnected = true;
+      }
+    }
+    (globalThis as { ResizeObserver?: unknown }).ResizeObserver = MockResizeObserver;
+
+    const originalGetRect = HTMLElement.prototype.getBoundingClientRect;
+    let rootHeight = 300;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.dataset?.testid === "anchor-layer") {
+        return {
+          left: 0,
+          top: 0,
+          width: 1000,
+          height: rootHeight,
+          right: 1000,
+          bottom: rootHeight,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return originalGetRect.call(this);
+    });
+
+    try {
+      const props = {
+        anchors,
+        activeAnchorId: 1,
+        onSelectAnchor: vi.fn(),
+        onChangeAnchor: vi.fn(),
+      };
+      const { rerender } = render(<AnchorLayer {...props} />);
+      const firstRoot = screen.getByTestId("anchor-layer");
+      expect(screen.getByTestId("anchor-center-handle-1").style.top).toBe("234px");
+      expect(instances).toHaveLength(1);
+      expect(instances[0].observed).toContain(firstRoot);
+
+      rerender(<AnchorLayer {...props} hideAllOverlays />);
+      expect(screen.queryByTestId("anchor-layer")).not.toBeInTheDocument();
+      expect(instances[0].disconnected).toBe(true);
+
+      rootHeight = 150;
+      rerender(<AnchorLayer {...props} hideAllOverlays={false} />);
+      const secondRoot = screen.getByTestId("anchor-layer");
+      expect(secondRoot).not.toBe(firstRoot);
+      expect(screen.getByTestId("anchor-center-handle-1").style.top).toBe("114px");
+      expect(instances).toHaveLength(2);
+      expect(instances[1].observed).toContain(secondRoot);
+      expect(instances[1].observed).not.toContain(firstRoot);
+      expect(observedNodes).toContain(firstRoot);
+      expect(observedNodes).toContain(secondRoot);
+    } finally {
+      if (originalResizeObserver === undefined) {
+        delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+      } else {
+        (globalThis as { ResizeObserver?: unknown }).ResizeObserver =
+          originalResizeObserver;
+      }
+    }
+  });
+
+  it("初始隐藏时挂载后再显示，会执行测量并绑定 ResizeObserver", () => {
+    const originalResizeObserver = (globalThis as { ResizeObserver?: unknown })
+      .ResizeObserver;
+    const instances: Array<{ observed: Element[]; disconnected: boolean }> = [];
+    class MockResizeObserver {
+      private record: { observed: Element[]; disconnected: boolean };
+      constructor(_callback: ResizeObserverCallback) {
+        this.record = { observed: [], disconnected: false };
+        instances.push(this.record);
+      }
+      observe(element: Element) {
+        this.record.observed.push(element);
+      }
+      unobserve(_element: Element) {}
+      disconnect() {
+        this.record.disconnected = true;
+      }
+    }
+    (globalThis as { ResizeObserver?: unknown }).ResizeObserver = MockResizeObserver;
+
+    const originalGetRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.dataset?.testid === "anchor-layer") {
+        return {
+          left: 0,
+          top: 0,
+          width: 1000,
+          height: 200,
+          right: 1000,
+          bottom: 200,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return originalGetRect.call(this);
+    });
+
+    try {
+      const props = {
+        anchors,
+        activeAnchorId: 1,
+        onSelectAnchor: vi.fn(),
+        onChangeAnchor: vi.fn(),
+      };
+      const { rerender } = render(<AnchorLayer {...props} hideAllOverlays />);
+      expect(screen.queryByTestId("anchor-layer")).not.toBeInTheDocument();
+      expect(instances).toHaveLength(0);
+
+      rerender(<AnchorLayer {...props} hideAllOverlays={false} />);
+      const root = screen.getByTestId("anchor-layer");
+      expect(screen.getByTestId("anchor-center-handle-1").style.top).toBe("154px");
+      expect(instances).toHaveLength(1);
+      expect(instances[0].observed).toContain(root);
+    } finally {
+      if (originalResizeObserver === undefined) {
+        delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+      } else {
+        (globalThis as { ResizeObserver?: unknown }).ResizeObserver =
+          originalResizeObserver;
+      }
+    }
+  });
+});

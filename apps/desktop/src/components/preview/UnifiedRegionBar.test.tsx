@@ -907,3 +907,126 @@ describe("UnifiedRegionBar 视觉样式筛选面板接入", () => {
     expect(analyzeRegionStyleRule).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("UnifiedRegionBar 叠加层显隐与配置折叠", () => {
+  it("全局隐藏全部框开关切换文案与 aria-pressed，并触发回调", () => {
+    const onToggleHideAllRegionOverlays = vi.fn();
+    const { rerender } = renderBar({
+      hideAllRegionOverlays: false,
+      onToggleHideAllRegionOverlays,
+    });
+
+    const hideAll = screen.getByRole("button", { name: "隐藏全部框" });
+    expect(hideAll).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(hideAll);
+    expect(onToggleHideAllRegionOverlays).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          hideAllRegionOverlays: true,
+          onToggleHideAllRegionOverlays,
+        })}
+      />,
+    );
+    const showAll = screen.getByRole("button", { name: "显示全部框" });
+    expect(showAll).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(showAll);
+    expect(onToggleHideAllRegionOverlays).toHaveBeenCalledTimes(2);
+  });
+
+  it("单行隐藏/显示按钮只切换叠加层，不选中也不删除该行，并弱化隐藏行样式", () => {
+    const box = makeBoxRegion(1, { x: 0.1, y: 0.5, w: 0.4, h: 0.1 });
+    const onToggleRegionHidden = vi.fn();
+    const onSelectRegion = vi.fn();
+    const onRemoveRegion = vi.fn();
+    const { rerender } = renderBar({
+      regions: [box],
+      onToggleRegionHidden,
+      onSelectRegion,
+      onRemoveRegion,
+    });
+
+    const hideButton = screen.getByRole("button", {
+      name: "隐藏区域框 1 叠加层",
+    });
+    expect(hideButton).toHaveAttribute("aria-pressed", "false");
+    expect(hideButton).toHaveTextContent("隐藏");
+    fireEvent.click(hideButton);
+    expect(onToggleRegionHidden).toHaveBeenCalledWith(box.id);
+    expect(onSelectRegion).not.toHaveBeenCalled();
+    expect(onRemoveRegion).not.toHaveBeenCalled();
+
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({
+          regions: [box],
+          hiddenRegionIds: { [box.id]: true },
+          onToggleRegionHidden,
+        })}
+      />,
+    );
+    const showButton = screen.getByRole("button", {
+      name: "显示区域框 1 叠加层",
+    });
+    expect(showButton).toHaveAttribute("aria-pressed", "true");
+    expect(showButton).toHaveTextContent("显示");
+    const row = screen.getByRole("listitem", { name: "区域框 1" });
+    expect(row).toHaveAttribute("data-hidden", "true");
+    expect(screen.getByText("已隐藏")).toBeInTheDocument();
+  });
+
+  it("选中区域默认展开配置，可通过「收起配置」/「展开配置」一键隐藏与恢复编辑体", () => {
+    const box = makeBoxRegion(1);
+    renderBar({ regions: [box], selectedRegionId: box.id });
+
+    expect(screen.getByLabelText("区域框 1 X (px)")).toBeInTheDocument();
+    const collapse = screen.getByRole("button", { name: "收起配置" });
+    expect(collapse).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(collapse);
+
+    expect(
+      screen.queryByLabelText("区域框 1 X (px)"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "视觉样式筛选（可选）" }),
+    ).not.toBeInTheDocument();
+    const expand = screen.getByRole("button", { name: "展开配置" });
+    expect(expand).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(expand);
+
+    expect(screen.getByLabelText("区域框 1 X (px)")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "视觉样式筛选（可选）" }),
+    ).toBeInTheDocument();
+  });
+
+  it("回归：自由框不渲染任何中心 X/Y/字高输入，锚点行仅渲染一组", () => {
+    const box = makeBoxRegion(1, { x: 0.1, y: 0.5, w: 0.4, h: 0.1 });
+    const anchor = makeAnchorRegion(2);
+    const { rerender } = renderBar({
+      regions: [box, anchor],
+      selectedRegionId: box.id,
+    });
+
+    expect(screen.queryAllByLabelText(/中心 X/)).toHaveLength(0);
+    expect(screen.queryAllByLabelText(/中心 Y/)).toHaveLength(0);
+    expect(screen.queryAllByLabelText(/字高/)).toHaveLength(0);
+    expect(screen.getByLabelText("区域框 1 X (px)")).toBeInTheDocument();
+    expect(screen.getByLabelText("区域框 1 Y (px)")).toBeInTheDocument();
+    expect(screen.getByLabelText("区域框 1 宽 (px)")).toBeInTheDocument();
+    expect(screen.getByLabelText("区域框 1 高 (px)")).toBeInTheDocument();
+
+    rerender(
+      <UnifiedRegionBar
+        {...makeProps({ regions: [box, anchor], selectedRegionId: anchor.id })}
+      />,
+    );
+    expect(screen.getAllByLabelText(/中心 X/)).toHaveLength(1);
+    expect(screen.getAllByLabelText(/中心 Y/)).toHaveLength(1);
+    expect(screen.getAllByLabelText(/字高/)).toHaveLength(1);
+    expect(
+      screen.queryByLabelText("字幕行 2 X (px)"),
+    ).not.toBeInTheDocument();
+  });
+});

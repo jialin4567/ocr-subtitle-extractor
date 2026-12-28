@@ -175,6 +175,7 @@
 
 @media (max-height: 620px) {
   .canvas {
+    flex: 1 1 120px;
     min-height: 120px;
   }
 }

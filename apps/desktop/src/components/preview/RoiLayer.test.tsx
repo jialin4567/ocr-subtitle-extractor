@@ -194,4 +194,95 @@ describe("RoiLayer 框外标签与控制点", () => {
       expect(box).not.toHaveAttribute("data-masked");
     }
   });
+
+  it("隐藏选中的自由框会移除该框及 data-masked 遮罩，且不会回退遮罩未选中的框", () => {
+    const regions = [
+      createRegion({
+        id: "box-1",
+        slot: 1,
+        roi: { x: 0.1, y: 0.1, w: 0.4, h: 0.1 },
+      }),
+      createRegion({
+        id: "box-2",
+        slot: 2,
+        roi: { x: 0.1, y: 0.5, w: 0.4, h: 0.1 },
+      }),
+    ];
+    render(
+      <RoiLayer
+        regions={regions}
+        selectedRegionId="box-1"
+        strictSelection
+        hiddenRegionIds={{ "box-1": true }}
+        onSelectRegion={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByLabelText("字幕区域（框1）")).not.toBeInTheDocument();
+    const sibling = screen.getByLabelText("字幕区域（框2）");
+    expect(sibling).toBeInTheDocument();
+    expect(sibling).not.toHaveAttribute("data-masked");
+    expect(sibling).not.toHaveAttribute("data-selected");
+    expect(document.querySelector('[data-masked="true"]')).toBeNull();
+  });
+
+  it("隐藏的选中框不响应画布方向键且不回退遮罩，取消隐藏后仅移动选中框", () => {
+    const regions = [
+      createRegion({
+        id: "box-1",
+        slot: 1,
+        roi: { x: 0.1, y: 0.1, w: 0.4, h: 0.1 },
+      }),
+      createRegion({
+        id: "box-2",
+        slot: 2,
+        roi: { x: 0.1, y: 0.5, w: 0.4, h: 0.1 },
+      }),
+    ];
+    const onRegionChange = vi.fn();
+    const baseProps = {
+      regions,
+      selectedRegionId: "box-1",
+      strictSelection: true,
+      onRegionChange,
+    };
+    const { rerender } = render(
+      <RoiLayer {...baseProps} hiddenRegionIds={{ "box-1": true }} />,
+    );
+
+    const layer = screen.getByRole("application", { name: "字幕区域选择" });
+    layer.focus();
+    fireEvent.keyDown(layer, { key: "ArrowRight" });
+    expect(onRegionChange).not.toHaveBeenCalled();
+    const sibling = screen.getByLabelText("字幕区域（框2）");
+    expect(sibling).not.toHaveAttribute("data-masked");
+    expect(document.querySelector('[data-masked="true"]')).toBeNull();
+
+    rerender(<RoiLayer {...baseProps} hiddenRegionIds={{}} />);
+    const visibleLayer = screen.getByRole("application", { name: "字幕区域选择" });
+    visibleLayer.focus();
+    fireEvent.keyDown(visibleLayer, { key: "ArrowRight" });
+    expect(onRegionChange).toHaveBeenCalledTimes(1);
+    const [id, next] = onRegionChange.mock.calls[0] as [string, RoiDto];
+    expect(id).toBe("box-1");
+    expect(next.x).toBeCloseTo(0.105);
+    expect(next.w).toBeCloseTo(0.4);
+  });
+
+  it("hideAllOverlays 为 true 时整层不渲染任何遮罩、框体或手柄", () => {
+    const region = createRegion({
+      id: "box-1",
+      slot: 1,
+      roi: { x: 0.1, y: 0.1, w: 0.4, h: 0.1 },
+    });
+    const { container } = render(
+      <RoiLayer regions={[region]} hideAllOverlays onRegionChange={vi.fn()} />,
+    );
+
+    expect(container.firstChild).toBeNull();
+    expect(
+      screen.queryByRole("application", { name: "字幕区域选择" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryAllByRole("slider")).toHaveLength(0);
+  });
 });
