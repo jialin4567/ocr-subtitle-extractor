@@ -1,13 +1,15 @@
 # 项目进度日志（PROGRESS）
 
-> 更新时间：2026-12-28（**`v1.0.20` 本地就绪（待用户确认发版）**：功能提交 `2d6a817` `feat(ocr,desktop): 修复 Bug 8/9/10、前端 Bug 6/7 并落地 Bug 3 非主字幕纯视觉门控`，前置文档提交 `ab4adae`，Bug 3 Desktop UI + CLI 开关暴露提交 `c0162c4`；修复 Bug 8 跨静音误拆、Bug 9 结尾偏早、Bug 10 极短台词漏检，落地前端 Bug 6 单框/全局叠加层隐藏与 Bug 7 配置区收起/视口保底，并实现 Bug 3 `box_visual_gate` 纯视觉门控（默认 `off`）及桌面端「高级设置 → 非主字幕空帧门控（Box）」四档控件、`ocr-cli` `--pre-ocr-mode` / `--box-visual-gate` 开关；**全仓门禁基线**：Rust **1,083 passed / 0 failed** + 前端 **50 文件 859 passed / 0 failed**，合计 **1,942 passed / 0 failed**，所有 CI 门禁全绿；版本文件与 `CHANGELOG.md` / `bugs.md` / `PROGRESS.md` / `docs/worklog/2026-12-28.md` 已同步至 `1.0.20`，**待用户确认 tag / push 与 Windows 真机 `E05-06` + `E11-12` 实片验收**。详见 `docs/worklog/2026-12-28.md`）
+> 更新时间：2026-12-28（**`v1.0.20` 已正式打标并推送（`main` `b91f519` + `tag v1.0.20`，远端已同步，GitHub Actions Release 构建已触发）**：推送链 `278e473..b91f519` 含 `ab4adae`（前置文档）、`2d6a817`（Bug 8/9/10、前端 Bug 6/7、Bug 3 纯视觉门控）、`5daf2ce`（`chore(release): v1.0.20`）、`c0162c4`（Bug 3 桌面端与 CLI 开关）、`b91f519`（文档补录）；修复 Bug 8 跨静音误拆、Bug 9 结尾偏早、Bug 10 极短台词漏检，落地前端 Bug 6 单框/全局叠加层隐藏与 Bug 7 配置区收起/视口保底，并实现 Bug 3 `box_visual_gate` 纯视觉门控（默认 `off`）及桌面端「高级设置 → 非主字幕空帧门控（Box）」四档控件、`ocr-cli` `--pre-ocr-mode` / `--box-visual-gate` 开关；**全仓门禁基线**：Rust **1,083 passed / 0 failed** + 前端 **50 文件 859 passed / 0 failed**，合计 **1,942 passed / 0 failed**，所有 CI 门禁全绿；版本文件与 `CHANGELOG.md` / `bugs.md` / `PROGRESS.md` / `docs/worklog/2026-12-28.md` 已同步至 `1.0.20`，**待确认 GitHub Actions Release 产物与 Windows 真机 `E05-06` + `E11-12` 实片验收**。详见 `docs/worklog/2026-12-28.md`）
 
-## 2026-12-28 v1.0.20 本地就绪（Bug 8/9/10、前端 Bug 6/7 与 Bug 3 纯视觉门控）
+## 2026-12-28 v1.0.20 正式发版（Bug 8/9/10、前端 Bug 6/7 与 Bug 3 纯视觉门控）
 
-- **核心提交与文档**：
-  - 功能提交：`2d6a817` `feat(ocr,desktop): 修复 Bug 8/9/10、前端 Bug 6/7 并落地 Bug 3 非主字幕纯视觉门控`；
+- **核心提交与文档（已推送 `origin/main` `278e473..b91f519`，`tag v1.0.20` 远端已同步）**：
   - 前置文档提交：`ab4adae` `docs: 补录 v1.0.19 验收复盘、Bug 3 定盘及 v1.0.20 排期`；
-  - 开关暴露提交：`c0162c4` `feat(desktop,cli): 暴露 Bug 3 非主字幕纯视觉门控设置开关与 CLI 参数`。
+  - 功能提交：`2d6a817` `feat(ocr,desktop): 修复 Bug 8/9/10、前端 Bug 6/7 并落地 Bug 3 非主字幕纯视觉门控`；
+  - 发版提交：`5daf2ce` `chore(release): v1.0.20`；
+  - 开关暴露提交：`c0162c4` `feat(desktop,cli): 暴露 Bug 3 非主字幕纯视觉门控设置开关与 CLI 参数`；
+  - 文档补录提交：`b91f519` `docs: 补录 v1.0.20 Bug 3 桌面端与 CLI 开关及最新 1942 基线`。
 - **六项交付**：
   1. **Bug 8（P0，`merge` 跨 VAD 静音误拆）**：收窄阻断条件——仅超短台词（语义字符 `<= 4`）、真实抽帧视觉断档（排除 `vad_gap_rescue` 合成时间轴）或静音断档 `>= 1500ms` 阻断合并，连续挂屏长句句中换气恢复合并，语义标点 / 引号差异（`E11-12` `是吗` / `"是吗"`）继续阻断；
   2. **Bug 9（P1，结尾偏早消失）**：`VadAlignPolicy::asymmetric_for_frame_step` 默认 `end_tail_pad_ms` 由 `0` 调优至 `200ms`，缩尾资格改用未加尾缓冲的 `safe_tail_end` 判定，保持防重叠夹紧不变量；
@@ -24,7 +26,11 @@
   - `apps/desktop npm test`：**50 文件 859 passed / 0 failed**；
   - 合计 **1,942 passed / 0 failed**（较 `v1.0.19` 净增 **+82**）。
 - **版本同步与发版准备**：`Cargo.toml`、`Cargo.lock`（仅 workspace 成员 `ocr-cli`/`ocr-core`/`ocr-desktop`）、`apps/desktop/package.json`、`apps/desktop/package-lock.json`（仅根包）、`apps/desktop/src-tauri/tauri.conf.json` 已同步至 `1.0.20`；`CHANGELOG.md` 新增 `## [v1.0.20] - 2026-12-28`；`bugs.md` 已更新 Bug 3/6/7/8/9/10 状态与实现摘要；`PROGRESS.md` 与 `docs/worklog/2026-12-28.md` 已更新。
-- **当前状态与下一步**：本地 `v1.0.20` 就绪，**待用户确认后提交发版、打 tag 并推送**；同时待 Windows 真机完成 `E05-06` + `E11-12` 实片验收（Bug 8/9/10/3 与前端 Bug 6/7）。详见 `docs/worklog/2026-12-28.md`。
+- **当前状态与下一步**：**`v1.0.20` 已正式打标并推送（`main` `b91f519` + `tag v1.0.20`，远端已同步，GitHub Actions Release 构建已触发）**；下一步确认 Release 产物并下载 Windows 安装包，在 Windows 真机复跑 `E05-06` + `E11-12` 实片验收（Bug 8/9/10/3 与前端 Bug 6/7）。详见 `docs/worklog/2026-12-28.md`。
+- **下次开工交接起点**：
+  1. 确认 GitHub Actions `v1.0.20` Release 产物构建成功并下载 Windows 安装包；
+  2. 在 Windows 真机用 `v1.0.20` 复跑 `E05-06` 全集（开启「前置过滤模式 = 启用拦截 / 仅观测」+「非主字幕空帧门控（Box）= 保守」）与 `E11-12` 引号片段，按 `bugs.md` 逐项核对 Bug 3/6/7/8/9/10 实测指标（含 Bug 3 实测省费与零误杀、Bug 7 自由框重复行现场确认、Bug 8 `92` 处拆条清零、Bug 9 结尾误差改善、Bug 10 `16` 条极短台词召回）；
+  3. 验收通过后回填 `bugs.md` 关闭状态，再视实测结果决定是否推进后续优化（如 Bug 8 可选 1 字抖动容错 / Bug 3 默认档位评估）。
 
 ## 2026-12-27 v1.0.19 正式发布、E05-06 实片验收复盘与 v1.0.20 排期定盘
 
