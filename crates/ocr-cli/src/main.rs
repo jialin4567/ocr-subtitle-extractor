@@ -126,6 +126,8 @@ fn build_run_config(
         vad_min_speech_ms,
         vad_min_silence_ms,
         vad_pad_ms,
+        pre_ocr_mode,
+        box_visual_gate,
         api,
     } = args;
     if anchor_expand_x.is_some() || anchor_expand_y.is_some() {
@@ -134,6 +136,13 @@ fn build_run_config(
         ));
     }
     let defaults = RunConfig::default();
+    let mut pre_ocr_filter = defaults.pre_ocr_filter.clone();
+    if let Some(mode) = pre_ocr_mode {
+        pre_ocr_filter.mode = mode.into();
+    }
+    if let Some(gate) = box_visual_gate {
+        pre_ocr_filter.box_visual_gate = gate.into();
+    }
     Ok((
         RunConfig {
             input,
@@ -182,8 +191,8 @@ fn build_run_config(
                 min_silence_ms: vad_min_silence_ms,
                 pad_ms: vad_pad_ms,
             },
-            // CLI 暂未暴露前置过滤开关，沿用 core 默认 `Observe`（仅观察落盘、不跳过 OCR）。
-            pre_ocr_filter: defaults.pre_ocr_filter,
+            // 从 core 默认（`Observe` + `Off`）出发，仅当 CLI 显式传参时覆盖。
+            pre_ocr_filter,
         },
         vad_override,
     ))
@@ -594,6 +603,78 @@ mod tests {
             cfg.pre_ocr_filter.mode,
             ocr_core::config::PreOcrFilterMode::Observe
         );
+    }
+
+    #[test]
+    fn build_run_config_pre_ocr_filter_defaults_and_explicit_overrides() {
+        use ocr_core::config::{BoxVisualGateProfile, PreOcrFilterConfig, PreOcrFilterMode};
+
+        let dir = std::env::temp_dir();
+        let dir_s = dir.display().to_string();
+        let build_valid = |extra: &[&str]| {
+            let mut args = vec!["--resume", &dir_s, "--dry-run"];
+            args.extend_from_slice(extra);
+            build_cfg(&args)
+        };
+
+        // 默认：保持 core 默认 Observe + Off。
+        let cfg = build_cfg(&[]);
+        assert_eq!(cfg.pre_ocr_filter, PreOcrFilterConfig::default());
+        assert_eq!(cfg.pre_ocr_filter.mode, PreOcrFilterMode::Observe);
+        assert_eq!(
+            cfg.pre_ocr_filter.box_visual_gate,
+            BoxVisualGateProfile::Off
+        );
+
+        // 显式模式覆盖仅改变 mode，gate 仍为默认 Off。
+        for (raw, expected) in [
+            ("off", PreOcrFilterMode::Off),
+            ("observe", PreOcrFilterMode::Observe),
+            ("enforce", PreOcrFilterMode::Enforce),
+        ] {
+            let cfg = build_valid(&["--pre-ocr-mode", raw]);
+            assert_eq!(cfg.pre_ocr_filter.mode, expected, "mode={raw}");
+            assert_eq!(
+                cfg.pre_ocr_filter.box_visual_gate,
+                BoxVisualGateProfile::Off
+            );
+            assert!(cfg.validate().is_ok(), "mode={raw} 应通过校验");
+        }
+
+        // 显式门控档位覆盖仅改变 box_visual_gate，mode 仍为默认 Observe。
+        for (raw, expected) in [
+            ("off", BoxVisualGateProfile::Off),
+            ("conservative", BoxVisualGateProfile::Conservative),
+            ("balanced", BoxVisualGateProfile::Balanced),
+            ("strict", BoxVisualGateProfile::Strict),
+        ] {
+            let cfg = build_valid(&["--box-visual-gate", raw]);
+            assert_eq!(cfg.pre_ocr_filter.box_visual_gate, expected, "gate={raw}");
+            assert_eq!(cfg.pre_ocr_filter.mode, PreOcrFilterMode::Observe);
+            assert!(cfg.validate().is_ok(), "gate={raw} 应通过校验");
+        }
+
+        // 两个开关可同时显式传入。
+        let cfg = build_valid(&["--pre-ocr-mode", "enforce", "--box-visual-gate", "strict"]);
+        assert_eq!(cfg.pre_ocr_filter.mode, PreOcrFilterMode::Enforce);
+        assert_eq!(
+            cfg.pre_ocr_filter.box_visual_gate,
+            BoxVisualGateProfile::Strict
+        );
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn build_run_config_rejects_unknown_pre_ocr_filter_values() {
+        for (flag, value) in [("--pre-ocr-mode", "bogus"), ("--box-visual-gate", "bogus")] {
+            let err = Cli::try_parse_from(["ocr", "run", flag, value])
+                .expect_err("非法枚举值应在 clap 解析阶段被拒绝");
+            let text = err.to_string();
+            assert!(
+                text.contains("bogus") || text.contains("invalid value"),
+                "{flag}={value} 错误信息应说明非法取值：{text}"
+            );
+        }
     }
 
     #[test]

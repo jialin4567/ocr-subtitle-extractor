@@ -43,6 +43,7 @@ const run: RunSettings = {
   },
   pre_ocr_filter: {
     mode: "observe",
+    box_visual_gate: "off",
     weak_speech_prob_thresh: 0.1,
     audio_window_margin_ms: 150,
     min_speech_coverage: 0.02,
@@ -171,6 +172,9 @@ describe("设置即时校验", () => {
     for (const mode of ["off", "observe", "enforce"] as const) {
       expect(withFilter({ mode })).toEqual({});
     }
+    for (const box_visual_gate of ["off", "conservative", "balanced", "strict"] as const) {
+      expect(withFilter({ box_visual_gate })).toEqual({});
+    }
     expect(
       withFilter({
         weak_speech_prob_thresh: 0,
@@ -214,6 +218,11 @@ describe("设置即时校验", () => {
     expect(filterError({ mode: "invalid" as RunSettings["pre_ocr_filter"]["mode"] })).toMatch(
       /off \/ observe \/ enforce/,
     );
+    expect(
+      filterError({
+        box_visual_gate: "invalid" as RunSettings["pre_ocr_filter"]["box_visual_gate"],
+      }),
+    ).toMatch(/off \/ conservative \/ balanced \/ strict/);
 
     const unitFields = [
       "weak_speech_prob_thresh",

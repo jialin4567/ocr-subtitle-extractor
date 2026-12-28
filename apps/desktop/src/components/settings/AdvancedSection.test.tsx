@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { DEFAULT_SETTINGS, useSettings } from "../../store/useSettings";
@@ -53,41 +53,47 @@ describe("AdvancedSection OCR 前静音双向过滤", () => {
   it("默认渲染 observe 模式与说明文案", () => {
     render(<AdvancedSection />);
 
-    expect(
-      screen.getByRole("radiogroup", { name: "OCR 前静音双向过滤模式" }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: /^观察记录/ })).toHaveAttribute(
+    const modeGroup = screen.getByRole("radiogroup", { name: "OCR 前静音双向过滤模式" });
+    expect(modeGroup).toBeInTheDocument();
+    expect(within(modeGroup).getByRole("radio", { name: /^观察记录/ })).toHaveAttribute(
       "aria-checked",
       "true",
     );
-    expect(screen.getByRole("radio", { name: /^启用拦截/ })).toHaveAttribute(
+    expect(within(modeGroup).getByRole("radio", { name: /^启用拦截/ })).toHaveAttribute(
       "aria-checked",
       "false",
     );
-    expect(screen.getByRole("radio", { name: /^关闭$/ })).toHaveAttribute(
+    expect(within(modeGroup).getByRole("radio", { name: /^关闭$/ })).toHaveAttribute(
       "aria-checked",
       "false",
     );
     expect(screen.getByText(/pre_ocr_decisions\.jsonl/)).toBeInTheDocument();
-    expect(screen.getByText(/仅对字幕行（Anchor）生效/)).toBeInTheDocument();
-    expect(screen.getByText(/区域框（Box）无声文字与弱人声始终豁免/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/主字幕（Anchor）的静音 \+ 视觉过滤与上方模式联动/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/非主字幕区域框（Box）纯视觉门控默认关闭（保护传统单框主字幕）/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/完全不依赖 VAD 音频/)).toBeInTheDocument();
     expect(screen.queryByText(/当前已关闭 VAD 语音检测/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Box 门控暂不生效/)).not.toBeInTheDocument();
   });
 
   it("切换到 enforce 和 off 正确更新 pre_ocr_filter.mode", () => {
     render(<AdvancedSection />);
 
-    const enforce = screen.getByRole("radio", { name: /^启用拦截/ });
+    const modeGroup = screen.getByRole("radiogroup", { name: "OCR 前静音双向过滤模式" });
+    const enforce = within(modeGroup).getByRole("radio", { name: /^启用拦截/ });
     fireEvent.click(enforce);
     expect(useSettings.getState().settings.run.pre_ocr_filter.mode).toBe("enforce");
     expect(useSettings.getState().settings.run.pre_ocr_filter.strong_det_conf).toBe(0.6);
     expect(enforce).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByRole("radio", { name: /^观察记录/ })).toHaveAttribute(
+    expect(within(modeGroup).getByRole("radio", { name: /^观察记录/ })).toHaveAttribute(
       "aria-checked",
       "false",
     );
 
-    const off = screen.getByRole("radio", { name: /^关闭$/ });
+    const off = within(modeGroup).getByRole("radio", { name: /^关闭$/ });
     fireEvent.click(off);
     expect(useSettings.getState().settings.run.pre_ocr_filter.mode).toBe("off");
     expect(off).toHaveAttribute("aria-checked", "true");
@@ -105,6 +111,71 @@ describe("AdvancedSection OCR 前静音双向过滤", () => {
     expect(enforce).not.toBeDisabled();
     fireEvent.click(enforce);
     expect(useSettings.getState().settings.run.pre_ocr_filter.mode).toBe("enforce");
+  });
+
+  it("Box 门控渲染 4 个档位且默认关闭", () => {
+    render(<AdvancedSection />);
+
+    const boxGroup = screen.getByRole("radiogroup", { name: "非主字幕空帧门控（Box）" });
+    expect(within(boxGroup).getAllByRole("radio")).toHaveLength(4);
+    for (const label of ["关闭", "保守", "平衡", "严格"]) {
+      expect(within(boxGroup).getByRole("radio", { name: label })).toBeInTheDocument();
+    }
+    expect(within(boxGroup).getByRole("radio", { name: "关闭" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(useSettings.getState().settings.run.pre_ocr_filter.box_visual_gate).toBe("off");
+  });
+
+  it("选择 Box 档位只更新 box_visual_gate，不改动 mode", () => {
+    seed({ pre_ocr_filter: { ...DEFAULT_SETTINGS.run.pre_ocr_filter, mode: "enforce" } });
+    render(<AdvancedSection />);
+
+    const boxGroup = screen.getByRole("radiogroup", { name: "非主字幕空帧门控（Box）" });
+    fireEvent.click(within(boxGroup).getByRole("radio", { name: "保守" }));
+    expect(useSettings.getState().settings.run.pre_ocr_filter.box_visual_gate).toBe(
+      "conservative",
+    );
+    expect(useSettings.getState().settings.run.pre_ocr_filter.mode).toBe("enforce");
+    expect(within(boxGroup).getByRole("radio", { name: "保守" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(within(boxGroup).getByRole("radio", { name: "关闭" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+  });
+
+  it("全局模式关闭且 Box 门控开启时提示暂不生效", () => {
+    seed({
+      pre_ocr_filter: {
+        ...DEFAULT_SETTINGS.run.pre_ocr_filter,
+        mode: "off",
+        box_visual_gate: "conservative",
+      },
+    });
+    render(<AdvancedSection />);
+
+    expect(
+      screen.getByText(/当前全局 OCR 前过滤模式为「关闭」，Box 门控暂不生效/),
+    ).toBeInTheDocument();
+  });
+
+  it("展示 errors.pre_ocr_filter 中 box_visual_gate 的校验错误", () => {
+    seed({
+      pre_ocr_filter: {
+        ...DEFAULT_SETTINGS.run.pre_ocr_filter,
+        box_visual_gate: "invalid" as unknown as "off",
+      },
+    });
+    render(<AdvancedSection />);
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(
+      "pre_ocr_filter.box_visual_gate 必须为 off / conservative / balanced / strict",
+    );
   });
 
   it("展示 errors.pre_ocr_filter 校验错误", () => {

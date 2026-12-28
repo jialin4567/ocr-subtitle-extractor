@@ -2759,6 +2759,7 @@ mod tests {
             .expect("pre_ocr_filter 应序列化为对象");
         for key in [
             "mode",
+            "box_visual_gate",
             "weak_speech_prob_thresh",
             "audio_window_margin_ms",
             "min_speech_coverage",
@@ -2771,6 +2772,7 @@ mod tests {
             assert!(filter.contains_key(key), "缺少字段 {key}: {value}");
         }
         assert_eq!(filter["mode"], "observe");
+        assert_eq!(filter["box_visual_gate"], "off");
 
         // Enforce / Off 往返保持。
         for (mode, raw) in [
@@ -2804,6 +2806,69 @@ mod tests {
         let mut run = RunSettings::default();
         run.pre_ocr_filter.audio_window_margin_ms = 5_001;
         assert!(run.validate().is_err());
+    }
+
+    #[test]
+    fn run_settings_box_visual_gate_legacy_default_and_roundtrip() {
+        use ocr_core::config::{BoxVisualGateProfile, PreOcrFilterConfig};
+
+        // 旧 settings.json 完全不含 pre_ocr_filter/box_visual_gate：回退 Off。
+        let legacy = serde_json::json!({
+            "fps": 2.0,
+            "dedup_mode": "iou",
+            "iou_threshold": 0.8,
+            "mad_threshold": 0.02,
+            "stitch_width": 1280,
+            "batch_size": 18,
+            "mode": "auto"
+        });
+        let run: RunSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            run.pre_ocr_filter.box_visual_gate,
+            BoxVisualGateProfile::Off
+        );
+        run.validate()
+            .expect("旧配置补齐默认 box_visual_gate 后应通过校验");
+
+        // 已存在 pre_ocr_filter 但缺少 box_visual_gate 的旧配置也应回退 Off。
+        let legacy_filter = serde_json::json!({
+            "fps": 2.0,
+            "dedup_mode": "iou",
+            "iou_threshold": 0.8,
+            "mad_threshold": 0.02,
+            "stitch_width": 1280,
+            "batch_size": 18,
+            "mode": "auto",
+            "pre_ocr_filter": { "mode": "enforce" }
+        });
+        let run: RunSettings = serde_json::from_value(legacy_filter).unwrap();
+        assert_eq!(
+            run.pre_ocr_filter.box_visual_gate,
+            BoxVisualGateProfile::Off
+        );
+        run.validate()
+            .expect("缺少 box_visual_gate 的旧 pre_ocr_filter 应通过校验");
+
+        // 显式档位序列化/反序列化往返保持，并通过校验。
+        for (profile, raw) in [
+            (BoxVisualGateProfile::Off, "off"),
+            (BoxVisualGateProfile::Conservative, "conservative"),
+            (BoxVisualGateProfile::Balanced, "balanced"),
+            (BoxVisualGateProfile::Strict, "strict"),
+        ] {
+            let run = RunSettings {
+                pre_ocr_filter: PreOcrFilterConfig {
+                    box_visual_gate: profile,
+                    ..PreOcrFilterConfig::default()
+                },
+                ..RunSettings::default()
+            };
+            let json = serde_json::to_value(&run).unwrap();
+            assert_eq!(json["pre_ocr_filter"]["box_visual_gate"], raw);
+            let back: RunSettings = serde_json::from_value(json).unwrap();
+            assert_eq!(back.pre_ocr_filter.box_visual_gate, profile);
+            assert!(back.validate().is_ok(), "box_visual_gate={raw} 应通过校验");
+        }
     }
 
     #[test]

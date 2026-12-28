@@ -180,6 +180,14 @@ export function validateRun(run: RunSettings): FieldErrors {
     filter.mode !== "enforce"
   ) {
     errors.pre_ocr_filter = "pre_ocr_filter.mode 必须为 off / observe / enforce";
+  } else if (
+    filter.box_visual_gate !== "off" &&
+    filter.box_visual_gate !== "conservative" &&
+    filter.box_visual_gate !== "balanced" &&
+    filter.box_visual_gate !== "strict"
+  ) {
+    errors.pre_ocr_filter =
+      "pre_ocr_filter.box_visual_gate 必须为 off / conservative / balanced / strict";
   } else {
     const unitFields = [
       ["weak_speech_prob_thresh", filter.weak_speech_prob_thresh],

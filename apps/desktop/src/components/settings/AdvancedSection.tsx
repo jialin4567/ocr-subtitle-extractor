@@ -1,6 +1,11 @@
 import { useState } from "react";
 
-import type { DedupMode, EndTimeMode, PreOcrFilterMode } from "../../ipc/types";
+import type {
+  BoxVisualGateProfile,
+  DedupMode,
+  EndTimeMode,
+  PreOcrFilterMode,
+} from "../../ipc/types";
 import { validateApi, validateRun } from "../../lib/settings";
 import { useSettings } from "../../store/useSettings";
 import { toast } from "../../store/useToast";
@@ -519,13 +524,34 @@ export function AdvancedSection() {
             onChange={(mode) => setPreOcrFilter({ mode })}
           />
         </div>
+        <div className={styles.stack}>
+          <span className={styles.rowLabel}>非主字幕空帧门控（Box）</span>
+          <Segmented<BoxVisualGateProfile>
+            label="非主字幕空帧门控（Box）"
+            value={preOcrFilter.box_visual_gate}
+            options={[
+              { value: "off", label: "关闭" },
+              { value: "conservative", label: "保守" },
+              { value: "balanced", label: "平衡" },
+              { value: "strict", label: "严格" },
+            ]}
+            onChange={(box_visual_gate) => setPreOcrFilter({ box_visual_gate })}
+          />
+        </div>
         <p className={styles.note}>
-          观察记录会照常完成全部 OCR 并在区域目录写入 pre_ocr_decisions.jsonl
-          供实测核对零漏字；启用拦截仅对字幕行（Anchor）生效，区域框（Box）无声文字与弱人声始终豁免。
+          主字幕（Anchor）的静音 + 视觉过滤与上方模式联动：观察记录会照常完成全部 OCR 并在区域目录写入
+          pre_ocr_decisions.jsonl 供实测核对零漏字，启用拦截仅对静音且视觉可信无字的字幕行生效。
+          非主字幕区域框（Box）纯视觉门控默认关闭（保护传统单框主字幕），开启「保守 / 平衡 /
+          严格」后完全不依赖 VAD 音频，在「仅观测」下记录统计、在「启用拦截」下真正省费拦截空帧。
         </p>
+        {preOcrFilter.mode === "off" && preOcrFilter.box_visual_gate !== "off" && (
+          <p className={styles.note}>
+            当前全局 OCR 前过滤模式为「关闭」，Box 门控暂不生效；请将上方模式切换为「观察记录（仅观测）」或「启用拦截」。
+          </p>
+        )}
         {!vad.enabled && (
           <p className={styles.note}>
-            当前已关闭 VAD 语音检测，静音双向过滤会自动降级放行（不生效）。
+            当前已关闭 VAD 语音检测，静音双向过滤会自动降级放行（不生效）；Box 纯视觉门控不依赖 VAD 音频，仍可独立生效。
           </p>
         )}
         {errors.pre_ocr_filter && (

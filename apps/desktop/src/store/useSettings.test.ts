@@ -210,6 +210,7 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     });
     expect(DEFAULT_SETTINGS.run.pre_ocr_filter).toEqual({
       mode: "observe",
+      box_visual_gate: "off",
       weak_speech_prob_thresh: 0.1,
       audio_window_margin_ms: 150,
       min_speech_coverage: 0.02,
@@ -265,6 +266,7 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
     await useSettings.getState().load();
     expect(useSettings.getState().settings.run.pre_ocr_filter).toEqual({
       mode: "observe",
+      box_visual_gate: "off",
       weak_speech_prob_thresh: 0.1,
       audio_window_margin_ms: 150,
       min_speech_coverage: 0.02,
@@ -298,6 +300,34 @@ describe("useSettings 多语种自动识别默认值与兼容", () => {
       strong_det_conf: 0.75,
       audio_window_margin_ms: 0,
     });
+  });
+
+  it("旧 settings.json 缺少 box_visual_gate 时回退 off，且修改它不影响 mode", async () => {
+    const legacy = {
+      ...DEFAULT_SETTINGS,
+      run: {
+        ...DEFAULT_SETTINGS.run,
+        pre_ocr_filter: {
+          ...DEFAULT_SETTINGS.run.pre_ocr_filter,
+          mode: "enforce",
+          box_visual_gate: undefined,
+        },
+      },
+    } as unknown as Settings;
+    vi.mocked(ipc.loadSettings).mockResolvedValue(legacy);
+
+    await useSettings.getState().load();
+    expect(useSettings.getState().settings.run.pre_ocr_filter).toEqual({
+      ...DEFAULT_SETTINGS.run.pre_ocr_filter,
+      mode: "enforce",
+      box_visual_gate: "off",
+    });
+
+    useSettings.getState().setPreOcrFilter({ box_visual_gate: "conservative" });
+    expect(useSettings.getState().settings.run.pre_ocr_filter.box_visual_gate).toBe(
+      "conservative",
+    );
+    expect(useSettings.getState().settings.run.pre_ocr_filter.mode).toBe("enforce");
   });
 
   it("旧 settings.json 仅含局部 vad 字段时深度合并剩余默认值", async () => {

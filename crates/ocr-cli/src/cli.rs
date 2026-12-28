@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use ocr_core::config::EndTimeMode;
+use ocr_core::config::{BoxVisualGateProfile, EndTimeMode, PreOcrFilterMode};
 use ocr_core::types::{DedupMode, Encoding, ExportMode, OcrMode, Roi, SubtitleAlignment};
 
 /// CLI 侧关键帧结束时间判定模式（映射到 `ocr_core::config::EndTimeMode`）。
@@ -20,6 +20,53 @@ impl From<EndTimeModeArg> for EndTimeMode {
         match value {
             EndTimeModeArg::NextFrame => EndTimeMode::NextFrame,
             EndTimeModeArg::LastFrame => EndTimeMode::LastFrame,
+        }
+    }
+}
+
+/// CLI 侧 OCR 前置过滤模式（映射到 `ocr_core::config::PreOcrFilterMode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum PreOcrFilterModeArg {
+    /// 关闭前置过滤
+    Off,
+    /// 默认：仅观察并记录诊断，不跳过 OCR
+    Observe,
+    /// 对双负确证帧实际跳过 VLM OCR
+    Enforce,
+}
+
+impl From<PreOcrFilterModeArg> for PreOcrFilterMode {
+    fn from(value: PreOcrFilterModeArg) -> Self {
+        match value {
+            PreOcrFilterModeArg::Off => PreOcrFilterMode::Off,
+            PreOcrFilterModeArg::Observe => PreOcrFilterMode::Observe,
+            PreOcrFilterModeArg::Enforce => PreOcrFilterMode::Enforce,
+        }
+    }
+}
+
+/// CLI 侧非主字幕 Box 区域纯视觉门控档位（映射到 `ocr_core::config::BoxVisualGateProfile`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum BoxVisualGateProfileArg {
+    /// 默认：沿用旧行为，Box 区域恒放行
+    Off,
+    /// 保守门控
+    Conservative,
+    /// 平衡门控
+    Balanced,
+    /// 严格门控
+    Strict,
+}
+
+impl From<BoxVisualGateProfileArg> for BoxVisualGateProfile {
+    fn from(value: BoxVisualGateProfileArg) -> Self {
+        match value {
+            BoxVisualGateProfileArg::Off => BoxVisualGateProfile::Off,
+            BoxVisualGateProfileArg::Conservative => BoxVisualGateProfile::Conservative,
+            BoxVisualGateProfileArg::Balanced => BoxVisualGateProfile::Balanced,
+            BoxVisualGateProfileArg::Strict => BoxVisualGateProfile::Strict,
         }
     }
 }
@@ -244,6 +291,12 @@ pub struct RunArgs {
     /// VAD 语音段前后扩展留白（毫秒，默认 100）
     #[arg(long, default_value_t = 100, value_name = "MS")]
     pub vad_pad_ms: u64,
+    /// OCR 前置过滤模式（省略时沿用默认 observe）
+    #[arg(long, value_name = "MODE")]
+    pub pre_ocr_mode: Option<PreOcrFilterModeArg>,
+    /// 非主字幕 Box 区域纯视觉空帧门控档位（省略时沿用默认 off）
+    #[arg(long, value_name = "PROFILE")]
+    pub box_visual_gate: Option<BoxVisualGateProfileArg>,
     #[command(flatten)]
     pub api: ApiArgs,
 }
@@ -488,6 +541,57 @@ mod tests {
         assert!(
             text.contains("bogus") || text.contains("invalid value"),
             "错误信息应说明非法取值：{text}"
+        );
+    }
+
+    #[test]
+    fn run_args_pre_ocr_filter_flags_default_to_none() {
+        let args = parse_run(&[]);
+        assert_eq!(args.pre_ocr_mode, None);
+        assert_eq!(args.box_visual_gate, None);
+    }
+
+    #[test]
+    fn run_args_parses_explicit_pre_ocr_mode_and_box_visual_gate() {
+        for (raw, expected) in [
+            ("off", PreOcrFilterMode::Off),
+            ("observe", PreOcrFilterMode::Observe),
+            ("enforce", PreOcrFilterMode::Enforce),
+        ] {
+            let args = parse_run(&["--pre-ocr-mode", raw]);
+            assert_eq!(
+                args.pre_ocr_mode.map(PreOcrFilterMode::from),
+                Some(expected)
+            );
+        }
+        for (raw, expected) in [
+            ("off", BoxVisualGateProfile::Off),
+            ("conservative", BoxVisualGateProfile::Conservative),
+            ("balanced", BoxVisualGateProfile::Balanced),
+            ("strict", BoxVisualGateProfile::Strict),
+        ] {
+            let args = parse_run(&["--box-visual-gate", raw]);
+            assert_eq!(
+                args.box_visual_gate.map(BoxVisualGateProfile::from),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn run_args_rejects_unknown_pre_ocr_mode_and_box_visual_gate() {
+        let err = Cli::try_parse_from(["ocr", "run", "--pre-ocr-mode", "bogus"]).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("bogus") || text.contains("invalid value"),
+            "错误信息应说明非法 pre-ocr-mode：{text}"
+        );
+
+        let err = Cli::try_parse_from(["ocr", "run", "--box-visual-gate", "bogus"]).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("bogus") || text.contains("invalid value"),
+            "错误信息应说明非法 box-visual-gate：{text}"
         );
     }
 }

@@ -234,10 +234,15 @@ export interface VadSettings {
 /** OCR 前静音帧双向过滤运行模式；与 Rust `PreOcrFilterMode` 一致。 */
 export type PreOcrFilterMode = "off" | "observe" | "enforce";
 
+/** 非主字幕区域框（Box）纯视觉门控档位；与 Rust `BoxVisualGateProfile` 一致。 */
+export type BoxVisualGateProfile = "off" | "conservative" | "balanced" | "strict";
+
 /** OCR 前静音帧双向过滤配置（与 Rust `PreOcrFilterConfig` 对齐，默认 `observe`）。 */
 export interface PreOcrFilterSettings {
   /** 运行模式：`off` 关闭 / `observe` 仅诊断 / `enforce` 实际跳过 VLM OCR。 */
   mode: PreOcrFilterMode;
+  /** 非主字幕区域框（Box）纯视觉门控档位，默认 `off`。 */
+  box_visual_gate: BoxVisualGateProfile;
   /** 弱人声放行概率阈值，范围 `[0, 1]`，默认 `0.10`。 */
   weak_speech_prob_thresh: number;
   /** 音频审计窗口前后扩展边距（ms），范围 `0..=5000`，默认 `150`。 */

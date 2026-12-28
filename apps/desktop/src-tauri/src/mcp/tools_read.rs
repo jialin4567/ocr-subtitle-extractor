@@ -1162,6 +1162,7 @@ fn run_settings_summary(run: &RunSettings) -> Value {
         },
         "pre_ocr_filter": {
             "mode": run.pre_ocr_filter.mode.as_str(),
+            "box_visual_gate": run.pre_ocr_filter.box_visual_gate.as_str(),
             "weak_speech_prob_thresh": run.pre_ocr_filter.weak_speech_prob_thresh,
             "audio_window_margin_ms": run.pre_ocr_filter.audio_window_margin_ms,
             "min_speech_coverage": run.pre_ocr_filter.min_speech_coverage,
@@ -3500,6 +3501,7 @@ mod tests {
         assert_eq!(run_settings["batch_size"], 4);
         assert_eq!(run_settings["vad"]["enabled"], true);
         assert_eq!(run_settings["pre_ocr_filter"]["mode"], "observe");
+        assert_eq!(run_settings["pre_ocr_filter"]["box_visual_gate"], "off");
         assert!(run_settings.get("api_key").is_none());
         assert!(run_settings.get("mcp_token").is_none());
         let detail_text = detail.to_string();

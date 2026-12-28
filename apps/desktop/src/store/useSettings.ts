@@ -23,6 +23,7 @@ import type {
 /** OCR 前静音帧双向过滤默认配置（与 Rust `PreOcrFilterConfig::default()` 对齐）。 */
 export const DEFAULT_PRE_OCR_FILTER: PreOcrFilterSettings = {
   mode: "observe",
+  box_visual_gate: "off",
   weak_speech_prob_thresh: 0.1,
   audio_window_margin_ms: 150,
   min_speech_coverage: 0.02,
