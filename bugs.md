@@ -66,7 +66,11 @@
 
 ## Bug 3：非主字幕区域框（Free / `box` 模式）86.9%～94.5% 纯空帧穿透本地文本检测，白烧约 40% 云端 Token
 
-- **状态**：已完成 `E05-06` 全量特征取证（待定稿并排期实施）
+- **状态**：已在 v1.0.20 修复/落地（待真机验收）
+- **v1.0.20 落地摘要（提交 `2d6a817`）**：
+  - `PreOcrFilterConfig.box_visual_gate` 新增 `off`（默认，兼容单 ROI 旧行为）/ `conservative` / `balanced` / `strict` 档位，共享 `pre_ocr_filter.mode`（`observe` / `enforce`）；`Box` 区域跳过 `evaluate_window`，仅按本地检测视觉特征（`max_det_confidence` / `max_prob` / `max_box_height_ratio` / `max_horizontal_coverage` / `valid_det_frames`）裁决，与音频 / VAD / 时间线完全解耦；
+  - `det_conf >= 0.95` 对 `h_ratio` 上下界与 `h_cov` 同时提供高置信几何豁免，`strict` 额外拦截单帧低置信检出；零检出、字段缺失 / 非有限 / 越界一律 `BoxVisualUnknown` Fail-Open；
+  - 新增 `box_visual_passed` / `box_visual_unknown` 诊断理由及 `RegionPipelineReport.pre_ocr_box_visual_passed` / `pre_ocr_box_visual_unknown`，桌面端 `runner.rs` 日志同步透传。
 - **记录日期**：2026-12-25（2026-12-27 补齐 `E05-06` 全量 1,886 帧实测特征与规则仿真）
 - **发现版本**：`v1.0.18`（`v1.0.19` 完成 `E05-06` 量化取证）
 - **实测数据（`E05-06` 任务 `1798361048714-000000`，`fps=2.0`、`batch_size=8`）**：
@@ -127,7 +131,11 @@
 
 ## Bug 6：区域框/字幕行叠加层（暗色遮罩 + 框线手柄）缺少单框及全局隐藏按钮，干扰截图取样与画面观察
 
-- **状态**：待修复
+- **状态**：已在 v1.0.20 修复/落地（待真机验收）
+- **v1.0.20 修复摘要（提交 `2d6a817`）**：
+  - `useProject` 新增仅 UI 层的 `hiddenRegionIds` 与 `hideAllRegionOverlays`（切换 / 清空视频时重置，绝不修改或禁用后端 OCR 区域数据）；
+  - `UnifiedRegionBar` 为每个区域新增独立「隐藏 / 显示」按钮与「隐藏全部框 / 显示全部框」快捷开关（显示已隐藏徽标）；
+  - `PreviewCanvas`、`RoiLayer`、`AnchorLayer` 对隐藏框跳过叠加层与暗色遮罩，隐藏的选中框不再将遮罩回退给其他框，实现纯净画面观察与截图取样。
 - **记录日期**：2026-12-27
 - **发现版本**：`v1.0.19`
 - **现象（实机截图确认）**：
@@ -142,7 +150,10 @@
 
 ## Bug 7：配置区与「视觉样式筛选」面板展开后缺少醒目收起/隐藏按钮且纵向高度失控，将视频预览区域挤没
 
-- **状态**：待修复
+- **状态**：已在 v1.0.20 修复/落地（待真机验收）
+- **v1.0.20 修复摘要（提交 `2d6a817`）**：
+  - `UnifiedRegionBar` 新增显性「收起配置 / 展开配置」切换按钮，配置区设置 `max-height: min(44vh, 360px)`（矮视口媒体查询进一步收敛）与内部独立滚动并保持预览区基础高度，`RegionStyleRulePanel` 面板增加醒目「收起」按钮；
+  - 修正 Free 区域框误渲染字幕行 `中心 X / 中心 Y / 字高` 控件（含重复行）的问题：重构条件渲染，仅对 `anchor` 区域渲染 `AnchorPixelInputs`。配套单测覆盖 `UnifiedRegionBar`、`RegionStyleRulePanel` 与 `App`。
 - **记录日期**：2026-12-27
 - **发现版本**：`v1.0.19`
 - **现象（实机截图确认）**：
@@ -159,7 +170,8 @@
 
 ## Bug 8（P0）：`merge` 跨 VAD 静音阻断策略过宽，导致全集 91 条正常单句因句中换气被拆成重复字幕
 
-- **状态**：待修复（P0 高优）
+- **状态**：已在 v1.0.20 修复/落地（待真机验收）
+- **v1.0.20 修复摘要（提交 `2d6a817`）**：`compute_vad_merge_block_boundaries` 收窄阻断条件——仅当任一侧有效语义字符数 `<= 4`（`VAD_MERGE_SHORT_TEXT_MAX_CHARS`）、存在真实抽帧视觉断档（按 `end_time_mode` 扣除帧步长并排除 `vad_gap_rescue` 合成时间轴）或 VAD 静音断档 `>= 1500ms`（`VAD_MERGE_LONG_SILENCE_GAP_MS`）时阻断合并；连续挂屏且文本一致的长句跨句中换气恢复合并，语义标点 / 引号差异仍直接阻断（`E11-12` `是吗` / `"是吗"` 保持拆分）。同步补充 NextFrame / LastFrame 与三段链式合并回归单测。
 - **记录日期**：2026-12-27
 - **发现版本**：`v1.0.19`
 - **关联素材与基准**：`[记得你][蓝光导剪版双语.E05-06][小玩剧]`，任务 `1798361048714-000000`（对比人工校对基准 `1,493` 条）
@@ -186,7 +198,8 @@
 
 ## Bug 9（P1）：VAD 结尾精修 `end_tail_pad_ms = 0` 导致字幕普遍偏早约 `340 ms` 消失，短句闪灭
 
-- **状态**：待修复（P1 中优）
+- **状态**：已在 v1.0.20 修复/落地（待真机验收）
+- **v1.0.20 修复摘要（提交 `2d6a817`）**：`VadAlignPolicy::asymmetric_for_frame_step` 默认 `end_tail_pad_ms` 由 `0` 调优至 `200ms`；Pass 1 缩尾资格改用未叠加尾缓冲的 `safe_tail_end` 判断，避免缓冲掩盖超限收缩；结尾夹紧继续满足 `min(seg.end_ms, last_vad_end + end_tail_pad_ms)`，Pass 2 起点 / 终点仍受 `next.start_ms - min_gap_ms` 防重叠约束，补充 `min_gap_ms` 与短尾音保护回归单测。
 - **记录日期**：2026-12-27
 - **发现版本**：`v1.0.19`
 - **关联素材与实测数据**：`E05-06` 任务 `1798361048714-000000`（`1,356` 条一对一主字幕对照人工校对基准）
@@ -202,7 +215,11 @@
 
 ## Bug 10（P1）：全集仍漏检 16 条极短单字/双字母台词（VAD 已检出人声，但本地 det 全判空）
 
-- **状态**：待修复（P1 中优）
+- **状态**：已在 v1.0.20 修复/落地（待真机验收）
+- **v1.0.20 修复摘要（提交 `2d6a817`）**：
+  - 新增纯逻辑 `vad_gap_rescue` 模块：仅对主字幕 `anchor` 区域（非 `box`、非 PGS、`vad.enabled=true` 且启用 VAD 后置对齐）扫描 VAD 语音段，对时长 `>= 350ms` 且中点未被现有帧覆盖 / 覆盖率不足的空窗规划补抽目标；
+  - 在空窗中点抽取 ROI 帧写入任务帧目录，帧元数据标记 `source=vad_gap_rescue`，按时间顺序重排并重编帧 ID，同时将补抽帧标注为合成时间轴，避免被 Bug 8 的视觉断档误判拆分；`RegionPipelineReport.vad_gap_rescued_frames` 与桌面端日志同步透传；
+  - 同期修复 90° / 270° 旋转视频显示方向宽高（兼容 `side_data_list` Display Matrix 与旧版 `tags.rotate`）及单帧 ROI 抽取在 FFmpeg 自动旋转显示帧上的裁剪，Windows 工具子进程补充禁用 stdin 与 `CREATE_NO_WINDOW`。
 - **记录日期**：2026-12-27
 - **发现版本**：`v1.0.19`
 - **关联素材与实测数据**：`E05-06` 任务 `1798361048714-000000`

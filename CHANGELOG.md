@@ -2,6 +2,24 @@
 
 本文件记录 OCR 字幕提取工具各版本的面向用户的更新与修复内容，按发布时间倒序排列。
 
+## [v1.0.20] - 2026-12-28
+
+### 新增与优化
+
+- **非主字幕 `Box` 区域纯视觉空帧门控（Bug 3，提交 `2d6a817`）**：新增 `pre_ocr_filter.box_visual_gate` 档位（`off` / `conservative` / `balanced` / `strict`，默认 `off` 保持单 ROI 用户旧行为兼容），共享 `pre_ocr_filter.mode`（`observe` 只统计拟拦截、`enforce` 实际拦截）并跳过 `Box` 的 `evaluate_window` 音频窗口判定；纯视觉门控与 VAD / 音频 / 时间线完全解耦，零检出 / 缺失 / 非法视觉证据一律 Fail-Open 放行；`h_ratio` 上下界与 `h_cov` 同时受 `det_conf >= 0.95` 高置信几何豁免保护，`strict` 额外要求单帧检出达到高置信度；在 `RegionPipelineReport` 暴露 `pre_ocr_box_visual_passed` / `pre_ocr_box_visual_unknown` 并同步桌面端诊断日志。
+
+### 修复
+
+- **后处理 `merge` 跨 VAD 静音阻断过宽导致长句被句中换气拆条（Bug 8，提交 `2d6a817`）**：收窄 `compute_vad_merge_block_boundaries` 阻断条件——仅当任一侧为语义字符数 `<= 4` 的超短台词、存在真实抽帧视觉断档（扣除 `end_time_mode` 步长且排除 `vad_gap_rescue` 合成时间轴）或 VAD 静音断档 `>= 1500ms` 时阻断；连续挂屏且文本一致的长句句中换气允许合并，同时保留语义标点 / 引号差异直接阻断（`E11-12` `是吗` / `"是吗"` 仍保持拆分）。
+- **VAD 结尾精修尾缓冲为 `0` 导致字幕普遍偏早约 `340ms` 消失、短句闪灭（Bug 9，提交 `2d6a817`）**：`VadAlignPolicy::asymmetric_for_frame_step` 默认 `end_tail_pad_ms` 由 `0` 调整为 `200ms`；缩尾资格改用未叠加尾缓冲的 `safe_tail_end` 判定，结尾夹紧仍遵循 `min(seg.end_ms, last_vad_end + end_tail_pad_ms)` 与 Pass 2 `next.start_ms - min_gap_ms` 防重叠不变量，收敛结尾偏早偏差并改善短句可读时长。
+- **全集漏检 `16` 条极短单字 / 双字母台词（Bug 10，提交 `2d6a817`）**：新增纯逻辑 `vad_gap_rescue` 模块与流水线补帧链路——仅对主字幕 `anchor` 区域（非 `box`、非 PGS、`vad.enabled=true` 且启用 VAD 后置对齐）扫描 `duration >= 350ms` 且中点未被现有帧覆盖的 VAD 语音段，在其时间中点补抽 1 帧并写 `source=vad_gap_rescue`，补帧后按时间重排重编 ID 并标注合成时间轴以防误触发视觉断档拆分；`RegionPipelineReport` 新增 `vad_gap_rescued_frames` 并同步桌面端日志。同期修复 90° / 270° 旋转视频显示方向尺寸（识别 Display Matrix / `tags.rotate` 并交换宽高）及单帧 ROI 抽取在自动旋转显示帧上的裁剪，Windows 外部工具子进程补充 `CREATE_NO_WINDOW` 与禁用 stdin。
+- **区域框 / 字幕行叠加层缺少单框与全局隐藏开关（Bug 6，提交 `2d6a817`）**：前端状态新增 `hiddenRegionIds` 与 `hideAllRegionOverlays`（切换 / 清空视频时清理，仅影响 UI 叠加层、不修改 OCR 区域数据）；`UnifiedRegionBar` 为每个区域提供独立隐藏 / 显示按钮与「隐藏全部框 / 显示全部框」快捷开关；`PreviewCanvas`、`RoiLayer`、`AnchorLayer` 对隐藏框跳过叠加层与暗色遮罩（隐藏的选中框不再把遮罩回退给其他框），便于纯净画面观察与截图取样。
+- **配置区与「视觉样式筛选」面板展开后高度失控挤出视频预览且 Free 框属性区渲染重复锚点行（Bug 7，提交 `2d6a817`）**：`UnifiedRegionBar` 新增显性「收起配置 / 展开配置」切换按钮，为配置区设置 `max-height` 与独立纵向滚动并保持预览区基础高度，`RegionStyleRulePanel` 增加醒目「收起」按钮；修正 Free 区域框误渲染字幕行 `中心 X / 中心 Y / 字高` 控件（含重复行）的问题，仅对 `anchor` 区域渲染 `AnchorPixelInputs`。
+
+### 质量门禁基线
+
+- 全仓 Rust **1,077 passed / 0 failed**（`ocr-core` 661 = lib 645 + `ffmpeg_media` 11 + `pipeline_e2e` 5；`ocr-cli` 15；`ocr-desktop` 401）+ 前端 **50 文件 854 passed / 0 failed**，合计 **1,931 passed / 0 failed**（较 `v1.0.19` 净增 **+71** 项单测）；`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo check --workspace --all-targets`、`cargo test --workspace`、`npm run build`、`npm test` 全部通过。
+
 ## [v1.0.19] - 2026-12-27
 
 ### 新增与优化
